@@ -14,7 +14,11 @@ setup() {
   cat > "$root/bin/curl" << 'EOF'
 #!/usr/bin/env bash
 echo call >> "$ROOT/calls"
-read -r exit code body < <(sed -n "$(wc -l < "$ROOT/calls")p" "$ROOT/answers")
+n=$(($(wc -l < "$ROOT/calls")))
+line=$(sed -n "${n}p" "$ROOT/answers")
+# Each call's answer, shown when a test fails.
+printf 'call %s: %s\n' "$n" "$line" >> "$ROOT/trace"
+read -r exit code body <<< "$line"
 (( exit == 0 )) || { echo "curl: transport failure" >&2; exit "$exit"; }
 printf '%s\n%s' "$body" "$code"
 EOF
@@ -29,6 +33,12 @@ wait_for() {
     bash "$deploy/lab" wait 7 > "$root/out" 2> "$root/err"
 }
 calls() { wc -l < "$root/calls" | tr -d '[:space:]'; }
+# ended_refused <status>: the wait must end with status 1 after one request; otherwise show what each call answered.
+ended_refused() {
+  [[ "$1" == 1 && "$(calls)" == 1 ]] || { echo "  answers:"; cat "$root/trace"; echo "  stderr:"; cat "$root/err"; } >&2
+  equal 1 "$1" "status"
+  equal 1 "$(calls)" "requests"
+}
 
 test_transport_failures_server_errors_and_running_answers_are_retried() {
   setup
@@ -41,16 +51,14 @@ test_transport_failures_server_errors_and_running_answers_are_retried() {
 test_an_unknown_job_fails_at_once() {
   setup
   wait_for '0 404 {"error":"no such job 7"}' '0 200 {"status":"DONE"}'
-  equal 1 "$?" "status"
-  equal 1 "$(calls)" "requests"
+  ended_refused "$?"
   check "names the job" grep -q "no job 7" "$root/err"
 }
 
 test_another_refused_request_fails_at_once() {
   setup
   wait_for '0 401 {"error":"password required"}' '0 200 {"status":"DONE"}'
-  equal 1 "$?" "status"
-  equal 1 "$(calls)" "requests"
+  ended_refused "$?"
   check "gives the answer" grep -q "HTTP 401" "$root/err"
 }
 
