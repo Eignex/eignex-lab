@@ -260,11 +260,28 @@ deploy/lab run --tags 'arch:x86_64,simd:avx2,!spot' experiment.json
 `--tags` requires comma-separated labels; `!` excludes one. Detected architecture/SIMD tags and custom node labels
 are supported. Capability tags do not prove which instructions a benchmark executed.
 
-To hold the CPU fixed across a comparison, require a `cpu:` tag. Each names one microarchitecture and is carried
-only by pools of a single instance type: `cpu:apple-m4` (the local Mac), `cpu:zen2` (AVX2 pools), `cpu:graviton2`
-(NEON), `cpu:graviton3` (SVE) and `cpu:graviton4` (SVE2). The AVX-512 pools mix Ice Lake and Sapphire Rapids
-instances and carry no `cpu:` tag, so `simd:avx512` alone can place one job's rows on either; read each case's CPU
-model from its metadata there.
+To hold the CPU fixed across a comparison, require a `cpu:` tag. Each names one microarchitecture, which the lab
+derives from what the machine itself reports, next to its `arch:` and `simd:` tags, never from an instance-type name:
+
+| Tag | Detected from |
+| --- | --- |
+| `cpu:apple-m1` … `cpu:apple-m4` | the macOS brand string, such as `Apple M4 Pro` |
+| `cpu:graviton2`, `cpu:graviton3`, `cpu:graviton4` | the Arm CPU part in `/proc/cpuinfo`: Neoverse N1 (`0xd0c`), V1 (`0xd40`), V2 (`0xd4f`) |
+| `cpu:zen2` (and `zen1`, `zen3`, `zen4`, `zen5`) | the EPYC model number's generation digit, such as `AMD EPYC 7R32` |
+| `cpu:icelake`, `cpu:sapphirerapids` | the Intel CPU family and model in `/proc/cpuinfo` (6/106 or 6/108, 6/143) |
+
+Other CPUs, and machines whose cores disagree, have no `cpu:` tag. A label in `LAB_NODE_TAGS` cannot set one.
+The local Mac carries the family it detects, `cpu:apple-m4`; that tag matches only the local machine, so it suits
+jobs that stay local, such as schedules. An older bare `apple-m4` label is still an ordinary operator label; require
+`cpu:apple-m4` instead.
+
+Cloud capacity grows before its nodes exist, so a cloud pool offers a `cpu:` tag only when its settings declare it,
+and its hosts are checked against that family when they boot; one that reports another never joins
+([cloud infrastructure](../deploy/infra/README.md)). Pools of a single CPU family
+declare it: `cpu:zen2` (AVX2 pools), `cpu:graviton2` (NEON), `cpu:graviton3` (SVE) and `cpu:graviton4` (SVE2). The
+AVX-512 pools mix Ice Lake and Sapphire Rapids instances and declare no `cpu:` tag, so `simd:avx512` alone can place
+one job's rows on either; each of their nodes still reports its own family (its Nomad node meta `lab_cpu_family`),
+and each case's CPU model is in its metadata.
 
 The API and experiment JSON files use the same flat array:
 

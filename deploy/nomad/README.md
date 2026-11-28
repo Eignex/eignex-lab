@@ -557,7 +557,11 @@ in the API, runner and coordinator environments.
 
 Replace the example's release, immutable launcher/image, node classes, datacenter, private API address and fingerprinted
 `cpu.usablecompute`/logical CPU values. Declare the native target's usable CPU/memory ceiling and cloud targets within
-the configured capacity pool's reserves. Each target's tags must describe its actual hardware. Worker images for the
+the configured capacity pool's reserves. Each target's tags must describe its actual hardware. The native target
+needs no `cpu:` tag: the API and coordinator add the family they detect on this machine, and refuse a native target
+that declares another. A cloud target and its capacity pool declare `cpu:<family>` only when every instance type of
+the pool is that family ([usage](../../docs/runs.md#optional-controls)); set the pool's OpenTofu `cpu_family` to the
+same family so bootstrap refuses any other host. Worker images for the
 same OS/architecture must use the same digest so prepared binaries can be shared across providers. Raw HTTP requires
 an authenticated private network and `LAB_WORKER_PRIVATE_TRANSPORT=true`; the public operator listener is never a
 worker endpoint.
