@@ -3,7 +3,6 @@ package com.eignex.lab.reference
 import com.eignex.lab.domain.*
 
 import java.io.BufferedReader
-import java.io.StringWriter
 import java.io.Writer
 import java.math.BigInteger
 import kotlin.math.abs
@@ -111,8 +110,6 @@ object ClaspReference {
                 }
             }
         }
-
-        fun text(): String = StringWriter().also(::writeTo).toString()
 
         companion object {
             fun of(format: Format, open: () -> BufferedReader): ClaspInput = when (format) {
