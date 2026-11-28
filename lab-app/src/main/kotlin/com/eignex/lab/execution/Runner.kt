@@ -9,7 +9,6 @@ import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
 import java.nio.file.Files
-import java.nio.file.Path
 import kotlin.concurrent.thread
 import kotlin.io.path.createDirectories
 import kotlin.io.path.writeText
@@ -30,7 +29,6 @@ class Runner(
     internal val checks = CaseChecks(store, sourceChecker, ::log)
     @Volatile private var stopping = false
     private val schedules = Schedules(config.paths, config.workers, config.retry, store, sourceUrl) { stopping }
-    private val confirmations = Confirmations(config.local, config.paths, store)
     private val analysis = AnalysisJobs(config.paths, config.archives, store, checks)
     private val updater by lazy { selfUpdater ?: SelfUpdater(
         config.sourceDir, config.updateCheckSec * 1000,
@@ -119,10 +117,7 @@ class Runner(
         return true
     }
 
-    internal fun queueConfirmation(job: Job) = confirmations.queue(job)
     internal fun enqueueScheduled() = schedules.enqueue()
-    internal fun reportCompilation(jobId: Long, index: Int, dir: Path, analyzeJob: Long? = null) =
-        analysis.reportCompilation(jobId, index, dir, analyzeJob)
     internal fun analyze(job: Job) = analysis.analyze(job)
     internal fun cancel(jobId: Long) = analysis.cancel(jobId)
     internal fun log(jobId: Long, message: String) = logJob(config.paths, jobId, message)
