@@ -60,6 +60,11 @@ variable "minimum_features" {
   type    = list(string)
   default = ["avx2"]
 }
+variable "cpu_family" {
+  type        = string
+  default     = null
+  description = "The family of the pool's declared cpu:<family> tag, such as zen2; bootstrap refuses a host whose node-capabilities.sh reports another or none. Null when the pool declares no cpu: tag."
+}
 variable "functions_package" {
   type        = string
   default     = null

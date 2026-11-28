@@ -44,7 +44,7 @@ test_draining_tls_and_cloud_identity_are_host_only() {
    "ca_file": "/etc/eignex-lab/ca.pem", "cert_file": "/etc/eignex-lab/client.pem",
    "key_file": "/etc/eignex-lab/client-key.pem"},
  "client": {"enabled": true, "servers": ["100.64.0.10:4647"], "node_class": "general",
-   "meta": {"lab_capacity_id": "i-instance", "lab_pool": "general", "lab_cpu_model": "CPU"},
+   "meta": {"lab_capacity_id": "i-instance", "lab_pool": "general", "lab_cpu_model": "CPU", "lab_cpu_family": ""},
    "reserved": {"cpu": 2000, "memory": 1024},
    "host_volume": {"lab-status": {"path": "/run/eignex-lab/status", "read_only": true}},
    "drain_on_shutdown": {"deadline": "60s", "force": false, "ignore_system_jobs": false}},
@@ -90,6 +90,21 @@ test_incompatible_hardware_and_mutable_images_never_enable_scheduling() {
   if printf '' | bootstrap_render "$root/config.json" i-instance "$probe" 16 64000 > "$root/out" 2>&1; then
     echo "  failed: rendered without a secret" >&2; exit 1
   fi
+}
+
+test_a_declared_cpu_family_admits_only_hosts_reporting_it() {
+  setup
+  local graviton=$'detected=1\narch=aarch64\nfeatures=asimd sve\nmodel=\nfamily=graviton3'
+  edit "$root/config.json" '.architecture = "arm64" | .minimumFeatures = ["asimd", "sve"]'
+  equal graviton3 "$(render i-arm "$graviton" | jq -r .client.meta.lab_cpu_family)" "each node's own family without a declaration"
+  edit "$root/config.json" '.cpuFamily = null'
+  render i-arm "${graviton/graviton3/graviton4}" > /dev/null || { echo "  failed: a null family declared one" >&2; exit 1; }
+  edit "$root/config.json" '.cpuFamily = "graviton3"'
+  equal graviton3 "$(render i-arm "$graviton" | jq -r .client.meta.lab_cpu_family)" "family meta"
+  refuses "worker CPU family is not the declared pool family cpu:graviton3" render i-arm "${graviton/graviton3/graviton4}"
+  refuses "worker CPU family is not the declared pool family cpu:graviton3" render i-arm "${graviton/family=graviton3/family=}"
+  # An older probe reports no family: a pool that declares one cannot admit it.
+  refuses "worker CPU family is not the declared pool family cpu:graviton3" render i-arm "${graviton/$'\nfamily=graviton3'/}"
 }
 
 test_linux_arm64_alias_retains_hardware_validation() {

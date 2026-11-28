@@ -14,7 +14,7 @@ locals {
     provider     = "aws"
     pool         = var.pool_id, nodeClass = var.node_class, datacenter = var.datacenter, servers = var.nomad_servers,
     workerImage  = var.worker_image, vcpus = var.vcpus, memoryMiB = coalesce(var.bootstrap_memory_mib, var.memory_mib),
-    architecture = var.architecture, minimumFeatures = var.minimum_features, lifetimeSeconds = 21600
+    architecture = var.architecture, minimumFeatures = var.minimum_features, cpuFamily = var.cpu_family, lifetimeSeconds = 21600
   }
 }
 check "finite_capacity" {

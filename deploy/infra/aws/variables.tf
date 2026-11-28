@@ -83,6 +83,11 @@ variable "minimum_features" {
   type    = list(string)
   default = ["avx2"]
 }
+variable "cpu_family" {
+  type        = string
+  default     = null
+  description = "The family of the pool's declared cpu:<family> tag, such as graviton3; bootstrap refuses a host whose node-capabilities.sh reports another or none. Null when the pool declares no cpu: tag."
+}
 variable "alarm_topic_arn" {
   type    = string
   default = null

@@ -2,6 +2,9 @@ deployment_id = "lab"
 pool_id = "general-spot"
 # Optional, prequalified alternatives with identical architecture, vCPUs and memory:
 # spot_instance_types = ["m7i.4xlarge", "m6i.4xlarge", "m6in.4xlarge"]
+# The family of the pool's declared cpu:<family> tag, only when every instance type above is that family
+# (c7i alone: "sapphirerapids"; with the m6i alternatives, Ice Lake joins it, so none):
+# cpu_family = "sapphirerapids"
 ami_id = "ami-REPLACE_WITH_BAKED_IMMUTABLE_IMAGE"
 instance_type = "c7i.4xlarge"
 vcpus = 16
