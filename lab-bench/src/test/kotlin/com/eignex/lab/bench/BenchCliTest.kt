@@ -214,7 +214,7 @@ class BenchCliTest {
     private fun readResult(output: Path): BenchResult = BenchProtocol.json.decodeFromString(output.resolve("result.json").readText())
 
     private inline fun withDirectory(action: (Path) -> Unit) {
-        val root = Files.createTempDirectory("bench cli ")
+        val root = testDir("bench cli ")
         try { action(root) } finally { root.toFile().deleteRecursively() }
     }
 }
