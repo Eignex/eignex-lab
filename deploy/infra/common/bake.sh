@@ -15,8 +15,6 @@ hashicorp_fetch nomad "$(hashicorp_platform)" "$nomad"
 install -m 755 "$nomad" /usr/local/bin/nomad
 rm -f "$nomad"
 install -d -m 755 /opt/eignex-lab
-# Images baked before the bash host scripts carried a Python environment and these scripts.
-rm -rf /opt/eignex-lab/host-venv /opt/eignex-lab/host-python.lock /opt/eignex-lab/*.py
 install -m 755 "$root"/deploy/infra/common/{bootstrap,interruption}.sh "$root/deploy/infra/aws/bootstrap-aws.sh" \
   "$root/deploy/infra/gcp/bootstrap-gcp.sh" /opt/eignex-lab/
 install -m 755 "$root/lab-app/src/main/resources/node-capabilities.sh" /opt/eignex-lab/
