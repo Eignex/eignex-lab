@@ -9,6 +9,9 @@ import kotlin.test.assertTrue
 class ClaspReferenceTest {
     private val cmd = listOf("docker", "run", "clasp")
 
+    /** What clasp reads on stdin, as [ClaspReference.run] streams it. */
+    private fun ClaspReference.ClaspInput.written(): String = java.io.StringWriter().also(::writeTo).toString()
+
     @Test
     fun `reference objectives should preserve arbitrary integer precision`() {
         for (value in listOf("9007199254740993", "9223372036854775808")) {
@@ -81,14 +84,14 @@ class ClaspReferenceTest {
     @Test
     fun `opb should gain the problem line when absent`() {
         val opb = "* a comment\nmin: 1 x1 +2 x2 +3 x3 ;\n+1 x1 +1 x2 >= 1 ;\n+1 x2 +1 x3 >= 1 ;\n"
-        val out = ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.text()
+        val out = ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.written()
         assertEquals("* #variable= 3 #constraint= 2", out.lineSequence().first())
     }
 
     @Test
     fun `opb comments should not count toward the synthesized problem line`() {
         val opb = "* generated from x99 with 7 rules;\nmin: 1 x1 ;\n+1 x1 +1 x2 >= 1 ;\n"
-        val out = ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.text()
+        val out = ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.written()
         assertEquals("* #variable= 2 #constraint= 1", out.lineSequence().first())
     }
 
@@ -104,7 +107,7 @@ class ClaspReferenceTest {
     @Test
     fun `opb with an existing problem line should be unchanged`() {
         val opb = "* #variable= 2 #constraint= 1\nmin: 1 x1 +1 x2 ;\n+1 x1 +1 x2 >= 1 ;\n"
-        assertEquals(opb, ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.text())
+        assertEquals(opb, ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.written())
     }
 
     @Test
@@ -113,7 +116,7 @@ class ClaspReferenceTest {
             "+1 x1 +1 x2 >= 1 ;\n"
         assertEquals(
             "* #variable= 2 #constraint= 1 #soft= 1 mincost= 1 maxcost= 1 sumcost= 1",
-            ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.text().lineSequence().first(),
+            ClaspReference.ClaspInput.of(Format.OPB) { opb.reader().buffered() }.written().lineSequence().first(),
         )
     }
 
@@ -121,7 +124,7 @@ class ClaspReferenceTest {
     fun `a new-format wcnf should get a problem line and hard clauses at the top weight`() {
         val wcnf = "c two soft, one hard\nh 1 2 0\n3 -1 0\n4 -2 0\n"
 
-        val out = ClaspReference.ClaspInput.of(Format.WCNF) { wcnf.reader().buffered() }.text()
+        val out = ClaspReference.ClaspInput.of(Format.WCNF) { wcnf.reader().buffered() }.written()
 
         assertEquals("p wcnf 2 3 8\n8 1 2 0\n3 -1 0\n4 -2 0\n", out)
     }
@@ -130,7 +133,7 @@ class ClaspReferenceTest {
     fun `a tab-separated hard clause should get the top weight too`() {
         val wcnf = "h\t1 2 0\n3\t-1 0\n"
 
-        val out = ClaspReference.ClaspInput.of(Format.WCNF) { wcnf.reader().buffered() }.text()
+        val out = ClaspReference.ClaspInput.of(Format.WCNF) { wcnf.reader().buffered() }.written()
 
         assertEquals("p wcnf 2 2 4\n4 1 2 0\n3\t-1 0\n", out)
     }
@@ -139,12 +142,12 @@ class ClaspReferenceTest {
     fun `a classic wcnf should pass unchanged`() {
         val wcnf = "p wcnf 2 2 9\n9 1 2 0\n3 -1 0\n"
 
-        assertEquals(wcnf, ClaspReference.ClaspInput.of(Format.WCNF) { wcnf.reader().buffered() }.text())
+        assertEquals(wcnf, ClaspReference.ClaspInput.of(Format.WCNF) { wcnf.reader().buffered() }.written())
     }
 
     @Test
     fun `a SATLIB trailer should not be passed on as an empty clause`() {
-        val text = ClaspReference.ClaspInput.of(Format.DIMACS) { "p cnf 2 1\n1 2 0\n%\n0\n".reader().buffered() }.text()
+        val text = ClaspReference.ClaspInput.of(Format.DIMACS) { "p cnf 2 1\n1 2 0\n%\n0\n".reader().buffered() }.written()
 
         assertEquals("p cnf 2 1\n1 2 0\n", text)
     }
