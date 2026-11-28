@@ -18,10 +18,10 @@ import kotlin.io.path.invariantSeparatorsPathString
 /** Bounded, locked, checksum-verified extraction with atomic publication. No archive-supplied links or modes. */
 class VerifiedCache(private val root: Path, private val maxBytes: Long = 32L * 1024 * 1024 * 1024,
     private val materialize: ((WorkerBundle, List<InputFile>, Path, Path, () -> Unit) -> Boolean)? = null) {
-    fun stage(bundle: WorkerBundle, checkActive: () -> Unit = {}, download: () -> InputStream): Path = stage(bundle, checkActive, false, download)
-    internal fun stage(bundle: WorkerBundle, checkActive: () -> Unit, download: () -> InputStream, trace: PreparationTrace): Path = stage(bundle, checkActive, false, download, trace)
+    fun stage(bundle: WorkerBundle, checkActive: () -> Unit = {}, download: () -> InputStream): Path = staged(bundle, checkActive, download)
+    internal fun stage(bundle: WorkerBundle, checkActive: () -> Unit, download: () -> InputStream, trace: PreparationTrace): Path = staged(bundle, checkActive, download, trace)
     internal fun seed(bundle: WorkerBundle, source: Path, sourceReceipt: Path, checkActive: () -> Unit, trace: PreparationTrace) =
-        stage(bundle, checkActive, false, { error("seed cannot download") }, trace, "prepared-input", seed = { tree, receipt, verifier ->
+        staged(bundle, checkActive, { error("seed cannot download") }, trace, "prepared-input", seed = { tree, receipt, verifier ->
             // Missing/corrupt receipts take the checksum path before using filesystem-copy proof.
             require(verifier.valid(source, bundle.files, sourceReceipt, checkActive, exactExecutables = true)) { "seed source differs from approved files" }
             verifier.copy(source, sourceReceipt, tree, receipt, checkActive, copy = { WorkerTrees.copy(source, tree, checkActive) })
@@ -30,16 +30,13 @@ class VerifiedCache(private val root: Path, private val maxBytes: Long = 32L * 1
 
     /** Only the files [select] keeps, keyed by their content, so bundles that agree on them share one tree. */
     fun stageSelected(bundle: WorkerBundle, select: (String) -> Boolean, download: () -> InputStream): Path =
-        stage(bundle, {}, false, download, select = select)
+        staged(bundle, {}, download, select = select)
 
-    internal fun stageRuntime(bundle: WorkerBundle, checkActive: () -> Unit = {}, download: () -> InputStream): Path = stage(bundle, checkActive, true, download)
-    internal fun stageRuntime(bundle: WorkerBundle, checkActive: () -> Unit, download: () -> InputStream, trace: PreparationTrace): Path = stage(bundle, checkActive, true, download, trace)
-
-    private fun stage(bundle: WorkerBundle, checkActive: () -> Unit, runtimeOnly: Boolean, download: () -> InputStream,
-                      trace: PreparationTrace = PreparationTrace(), cacheName: String = "input", seed: ((Path, Path, TreeVerification) -> Boolean)? = null,
-                      select: ((String) -> Boolean)? = null): Path {
+    private fun staged(bundle: WorkerBundle, checkActive: () -> Unit, download: () -> InputStream,
+                       trace: PreparationTrace = PreparationTrace(), cacheName: String = "input", seed: ((Path, Path, TreeVerification) -> Boolean)? = null,
+                       select: ((String) -> Boolean)? = null): Path {
         checkActive()
-        fun kept(path: String) = (!runtimeOnly || WorkerTrees.runtimePath(Path.of(path))) && select?.invoke(path) != false
+        fun kept(path: String) = select?.invoke(path) != false
         val included = bundle.files.filter { kept(it.path) }
         val declaredBytes = bundle.files.fold(0L) { total, file ->
             require(file.bytes <= maxBytes - total) { "expanded archive exceeds cache limit" }
@@ -47,7 +44,7 @@ class VerifiedCache(private val root: Path, private val maxBytes: Long = 32L * 1
         }
         require(declaredBytes <= maxBytes)
         Files.createDirectories(root)
-        val key = if (select == null) inputCacheKey(bundle, runtimeOnly) else selectedCacheKey(included)
+        val key = if (select == null) inputCacheKey(bundle) else selectedCacheKey(included)
         val destination = root.resolve(key)
         val receipt = root.resolve("$key.verified.json")
         var waitingMs = 0L
@@ -78,7 +75,7 @@ class VerifiedCache(private val root: Path, private val maxBytes: Long = 32L * 1
             try {
                 if (seed?.invoke(tree, receipt, localVerification) == true ||
                     bundle.tree != null && (NativePreparedTrees.environment()?.materialize(bundle, included, tree, receipt, checkActive) == true ||
-                        materialize?.invoke(bundle, included, tree, receipt, checkActive) == true) || runtimeOnly && materialize?.invoke(bundle, included, tree, receipt, checkActive) == true) {
+                        materialize?.invoke(bundle, included, tree, receipt, checkActive) == true)) {
                     require(localVerification.valid(tree, included, receipt, checkActive, exactExecutables = true)) { "local distribution does not match approved input files" }
                     checkActive(); Files.move(tree, destination, ATOMIC_MOVE)
                     observed("miss", "verified-local")
@@ -156,7 +153,6 @@ class VerifiedCache(private val root: Path, private val maxBytes: Long = 32L * 1
 internal fun selectedCacheKey(files: List<InputFile>): String = ExecutionStore.digest("selected-inputs-v1\n" +
     files.sortedBy { it.path }.joinToString("\n") { "${it.path}\u0000${it.sha256}\u0000${it.bytes}\u0000${it.executable}" })
 
-/** Keep full/source and reduced runtime layouts separate, while retaining existing keys when no files are omitted. */
-internal fun inputCacheKey(bundle: WorkerBundle, runtimeOnly: Boolean = false): String = ExecutionStore.digest(
-    (if (runtimeOnly && bundle.files.any { !WorkerTrees.runtimePath(Path.of(it.path)) }) "runtime-inputs-v1\n" else "") +
-        kotlinx.serialization.json.Json.encodeToString(WorkerBundle.serializer(), bundle))
+/** A staged bundle's key: the bundle itself, so a tree holds exactly the files it declares. */
+internal fun inputCacheKey(bundle: WorkerBundle): String = ExecutionStore.digest(
+    kotlinx.serialization.json.Json.encodeToString(WorkerBundle.serializer(), bundle))

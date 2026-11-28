@@ -24,12 +24,12 @@ import java.util.UUID
  * eviction bounds compressed bytes, and neither cache hits nor creation expose a shared mutable workspace. */
 internal class WorkerArchiveCache(private val root: Path, private val maxBytes: Long = 2L * 1024 * 1024 * 1024,
                                   cleanupExecutor: java.util.concurrent.Executor? = null,
-                                  private val create: ((Path, Path, WorkerBundle, Boolean, () -> Unit) -> WorkerBundle)? = null) {
+                                  private val create: ((Path, Path, WorkerBundle, () -> Unit) -> WorkerBundle)? = null) {
     init { require(maxBytes >= 0) }
     private val cleanup = WorkerCacheCleanup(root, cleanupExecutor)
     @Serializable private data class Entry(val bundle: WorkerBundle, val bytes: Long)
 
-    fun <T> use(tree: Path, identity: WorkerBundle, runtimeOnly: Boolean, checkActive: () -> Unit,
+    fun <T> use(tree: Path, identity: WorkerBundle, checkActive: () -> Unit,
                 trace: PreparationTrace = PreparationTrace(), action: (Path, WorkerBundle) -> T): T {
         Files.createDirectories(root)
         // A private workspace copy already has a receipt proving the bytes copied from the build cache.
@@ -39,7 +39,7 @@ internal class WorkerArchiveCache(private val root: Path, private val maxBytes: 
         val inventoryStarted = System.nanoTime()
         val inventoryVerifier = TreeVerification()
         val directories = mutableListOf<String>()
-        val files = trace.step("archive") { inventoryVerifier.capture(tree, receipt, checkActive, directories) { !runtimeOnly || WorkerTrees.runtimePath(it) } }
+        val files = trace.step("archive") { inventoryVerifier.capture(tree, receipt, checkActive, directories) }
         val inventoryMs = (System.nanoTime() - inventoryStarted) / 1_000_000
         val key = ExecutionStore.digest("archive-v2\n" + Json.encodeToString(files.sortedBy { it.path }) + "\n" + Json.encodeToString(directories.sorted()))
         val destination = root.resolve(key)
@@ -65,7 +65,7 @@ internal class WorkerArchiveCache(private val root: Path, private val maxBytes: 
                     try {
                         val data = Files.createDirectory(staging.resolve("data")); val output = data.resolve("archive.zip")
                         val writeStarted = System.nanoTime()
-                        val bundle = create?.invoke(tree, output, identity, runtimeOnly, checkActive)
+                        val bundle = create?.invoke(tree, output, identity, checkActive)
                             ?: archiveInventory(tree, output, identity, files.map { tree.resolve(it.path) }, directories.map { "$it/" }, checkActive)
                         require(bundle.files.toSet() == files.toSet()) { "archive source changed" }
                         val bytes = Files.size(output)

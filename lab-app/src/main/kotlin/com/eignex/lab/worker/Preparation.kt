@@ -146,7 +146,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                             BenchRuns.request(bench, arm.arm), corpusIdentity, source)
                     } catch (_: IllegalArgumentException) { null } }
                 }
-                privateWorkspaces?.copy(ExecutionStore.digest(sha), built, ::checkActive, false, paths)?.let { return@step it }
+                privateWorkspaces?.copy(ExecutionStore.digest(sha), built, ::checkActive, paths)?.let { return@step it }
                 val tree = directory.resolve("worktrees/$sha")
                 if (paths == null) WorkerTrees.copy(built, tree, ::checkActive)
                 else WorkerTrees.copySelected(built, tree, paths, ::checkActive)
@@ -378,10 +378,10 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                     trace.cache("handoff", "hit", "job-owned-snapshot", bytes = snapshot.files.sumOf { it.bytes }, files = snapshot.files.size)
                     snapshot
                 }
-            } else if (archives != null) trace.step("archive") { archives.use(tree, output, false, ::checkActive, trace, ::publish) }
+            } else if (archives != null) trace.step("archive") { archives.use(tree, output, ::checkActive, trace, ::publish) }
             else {
                 val zip = directory.resolve("$sha.zip")
-                publish(zip, trace.step("archive") { archive(tree, zip, output, runtimeOnly = false, checkActive = ::checkActive) })
+                publish(zip, trace.step("archive") { archive(tree, zip, output, checkActive = ::checkActive) })
             }
         }
         val corpusBundle = if (sharing == null && Files.walk(corpus).use { files -> files.anyMatch { Files.isRegularFile(it, NOFOLLOW_LINKS) } }) {
@@ -408,21 +408,18 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
 }
 
 /** Archive inventory and stream are bounded independently; links and special files never leave a worker. */
-internal fun archive(tree: Path, output: Path, identity: WorkerBundle, runtimeOnly: Boolean = false, checkActive: () -> Unit): WorkerBundle {
+internal fun archive(tree: Path, output: Path, identity: WorkerBundle, checkActive: () -> Unit): WorkerBundle {
     var total = 0L
     val directories = mutableListOf<String>()
     val paths = mutableListOf<Path>()
     Files.walkFileTree(tree, object : java.nio.file.SimpleFileVisitor<Path>() {
         override fun preVisitDirectory(dir: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
             checkActive()
-            val relative = tree.relativize(dir)
-            if (runtimeOnly && !WorkerTrees.runtimePath(relative)) return java.nio.file.FileVisitResult.SKIP_SUBTREE
-            if (dir != tree) directories += relative.toString().replace('\\', '/') + "/"
+            if (dir != tree) directories += tree.relativize(dir).toString().replace('\\', '/') + "/"
             return java.nio.file.FileVisitResult.CONTINUE
         }
         override fun visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
             checkActive()
-            if (runtimeOnly && !WorkerTrees.runtimePath(tree.relativize(file))) return java.nio.file.FileVisitResult.CONTINUE
             require(attrs.isRegularFile)
             require(attrs.size() <= 32L * 1024 * 1024 * 1024 - total); total += attrs.size()
             paths.add(file)

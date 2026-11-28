@@ -81,7 +81,7 @@ internal class IterationExecutor(
                     val bundle = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
                     val local = if (bundle.tree == null) null else nativeTrees
                     if (local != null) local.use(bundle, check) { source, _ -> consume(source) }
-                    else withInput(bundle, check, runtimeOnly = false) { source ->
+                    else withInput(bundle, check) { source ->
                         if (bundle.build == null) consume(source) else requireNotNull(buildCache) { "source build cache is not configured" }
                             .withPrepared(bundle, source, manifest.budget, environment(), ::runRemaining, remainingLeaseMs, use = consume)
                     }
@@ -211,11 +211,9 @@ internal class IterationExecutor(
     }
 
     private fun environment(): Map<String, String> = workerExecutionEnvironment(os == "mac")
-    private fun <T> withInput(bundle: WorkerBundle, check: () -> Unit, runtimeOnly: Boolean = false, use: (Path) -> T): T =
-        if (inputCache != null) {
-            if (runtimeOnly) inputCache.useRuntime(bundle, check, { bundleInput(bundle) }, use)
-            else inputCache.use(bundle, check, { bundleInput(bundle) }, use)
-        } else use(if (runtimeOnly) cache.stageRuntime(bundle, check) { bundleInput(bundle) } else cache.stage(bundle, check) { bundleInput(bundle) })
+    private fun <T> withInput(bundle: WorkerBundle, check: () -> Unit, use: (Path) -> T): T =
+        if (inputCache != null) inputCache.use(bundle, check, { bundleInput(bundle) }, use)
+        else use(cache.stage(bundle, check) { bundleInput(bundle) })
     private fun copyTree(source: Path, destination: Path, checkActive: () -> Unit) {
         WorkerTrees.copy(source, destination, checkActive)
     }

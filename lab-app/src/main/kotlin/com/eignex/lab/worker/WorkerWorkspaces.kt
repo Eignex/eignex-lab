@@ -78,8 +78,8 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
 
     internal fun awaitCleanupIdle(timeoutMs: Long = 10_000): Boolean = cleanup.awaitIdle(timeoutMs)
 
-    internal fun copy(key: String, source: Path, checkActive: () -> Unit, runtimeOnly: Boolean, paths: List<String>? = null): Path =
-        guarded(key) { copyWithProof(key, source, checkActive, runtimeOnly, paths).first }
+    internal fun copy(key: String, source: Path, checkActive: () -> Unit, paths: List<String>? = null): Path =
+        guarded(key) { copyWithProof(key, source, checkActive, paths).first }
 
     /** Execution has no setup between the trusted private copy and its first use. Keep its complete copy proof;
      * its receipt is RAM-only and dies with this Ready entry/session. Preparation callers still use [copy]
@@ -87,7 +87,7 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
     internal fun copySealed(key: String, source: Path, checkActive: () -> Unit): Path = guarded(key) {
         val memory = TreeVerification.MemoryReceipt()
         val receipt = root.resolve("$key.verified.json")
-        val (tree, files) = copyWithProof(key, source, checkActive, false, null, memory)
+        val (tree, files) = copyWithProof(key, source, checkActive, null, memory)
         checkActive()
         val sealing = System.nanoTime()
         val sealed = files ?: TreeVerification(memoryReceipt = memory).capture(tree, receipt, checkActive)
@@ -97,7 +97,7 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
         tree
     }
 
-    private fun copyWithProof(key: String, source: Path, checkActive: () -> Unit, runtimeOnly: Boolean,
+    private fun copyWithProof(key: String, source: Path, checkActive: () -> Unit,
                               paths: List<String>?, memoryReceipt: TreeVerification.MemoryReceipt? = null): Pair<Path, List<InputFile>?> {
         var files: List<InputFile>? = null
         val tree = create(key, checkActive) { destination ->
@@ -105,9 +105,9 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
                 else source.resolveSibling("${source.fileName}.verified.json")
             val selected = paths?.map(::safeRelative)
             files = TreeVerification(memoryReceipt = memoryReceipt).copy(source, sourceReceipt, destination, root.resolve("$key.verified.json"), checkActive,
-                { path -> (selected == null || selected.any { path.startsWith(it) }) && (!runtimeOnly || WorkerTrees.runtimePath(path)) }) {
+                { path -> selected == null || selected.any { path.startsWith(it) } }) {
                 if (paths != null) WorkerTrees.copySelected(source, destination, paths, checkActive)
-                else if (runtimeOnly) WorkerTrees.copyRuntime(source, destination, checkActive) else WorkerTrees.copy(source, destination, checkActive)
+                else WorkerTrees.copy(source, destination, checkActive)
             }
         }
         return tree to files
