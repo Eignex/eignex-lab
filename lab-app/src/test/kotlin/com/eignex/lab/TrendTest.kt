@@ -11,7 +11,6 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -23,7 +22,7 @@ class TrendTest {
     @Test
     fun `sweep and reference charts retain one problem set across harness changes without comparing incompatible controls`() {
         for (name in listOf("status-sweep", "klause-reference", "klause-reference-ls", "klause-reference-bt", "klause-reference-parallel")) {
-            val store = Store(Files.createTempDirectory("trend-series").resolve("lab.db"))
+            val store = Store(testDir("trend-series").resolve("lab.db"))
             val spec = ExperimentSpec(name, listOf(mapOf("suite" to "a")))
             store.schedules.create(name, "main", spec, 3600)
             val first = run(store, "$name@aaa", listOf(true))
@@ -58,7 +57,7 @@ class TrendTest {
 
     @Test
     fun `stored trend points survive a restart and another job finishing does not recompute them`() {
-        val store = Store(Files.createTempDirectory("stored-trend").resolve("lab.db"))
+        val store = Store(testDir("stored-trend").resolve("lab.db"))
         run(store, "sweep@first", listOf(true)); run(store, "sweep@second", listOf(false))
         TrendCache(TrendPoints.of(store)).use { cache -> assertEquals(2, Trend.runs(TrendData.of(store), "sweep", cache).size) }
         run(store, "other@unrelated", listOf(true))
@@ -77,7 +76,7 @@ class TrendTest {
 
     @Test
     fun `a stored point past its maximum age is served and recomputed`() {
-        val store = Store(Files.createTempDirectory("aged-trend").resolve("lab.db"))
+        val store = Store(testDir("aged-trend").resolve("lab.db"))
         run(store, "sweep@first", listOf(true))
         var now = 1_000_000L
         TrendCache(TrendPoints.of(store), maxAgeMs = 1000, clock = { now }).use { cache ->
@@ -92,7 +91,7 @@ class TrendTest {
 
     @Test
     fun `rechecking a finished run refreshes its cached outcome count`() {
-        val store = Store(Files.createTempDirectory("rechecked-trend").resolve("lab.db"))
+        val store = Store(testDir("rechecked-trend").resolve("lab.db"))
         val id = run(store, "sweep@checked", listOf(true))
         TrendCache().use { cache ->
             assertEquals(1.0, Trend.runs(TrendData.of(store), "sweep", cache).single().solved.value)
@@ -105,7 +104,7 @@ class TrendTest {
 
     @Test
     fun `a confirmation ending or being rechecked makes its run's stored point another version`() {
-        val store = Store(Files.createTempDirectory("confirmed-trend").resolve("lab.db"))
+        val store = Store(testDir("confirmed-trend").resolve("lab.db"))
         val id = run(store, "sweep@aaa", listOf(true))
         val confirmation = store.job(run(store, "sweep${Confirm.SUFFIX}@aaa", listOf(true)))!!
         val job = store.job(id)!!
@@ -155,7 +154,7 @@ class TrendTest {
 
     @Test
     fun `native completion losses count without independent point checks`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val first = run(store, "sweep@aaa", listOf(true))
         val second = run(store, "sweep@bbb", listOf(true))
         val optimum = """{"kind":"optimize","feasible":true,"proven":true,"exactObjective":"7"}"""
@@ -187,7 +186,7 @@ class TrendTest {
 
     @Test
     fun `a schedule's runs come oldest first with their solved shares, other jobs left out`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val first = run(store, "sweep@aaa", listOf(true, false, false, false))
         run(store, "other@aaa", listOf(true))
         val second = run(store, "sweep@bbb", listOf(true, true, true, false), finish = false)
@@ -201,7 +200,7 @@ class TrendTest {
 
     @Test
     fun `a run that contradicts the reference counts its disagreements`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         store.references.put(listOf(ProblemKey("", "p0") to Reference("clasp", false, null, false, true, 10, 1000)), "test")
         run(store, "sweep@aaa", listOf(true, false))
 
@@ -213,7 +212,7 @@ class TrendTest {
 
     @Test
     fun `each run counts what it lost and gained against the run before`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         run(store, "sweep@aaa", listOf(true, true, false))
         run(store, "sweep@bbb", listOf(false, true, true))
 
@@ -246,7 +245,7 @@ class TrendTest {
 
     @Test
     fun `a reference change on one problem marks stale only the points that ran it`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         store.references.put(listOf(ProblemKey("", "p9") to Reference("clasp", false, null, false, true, 10, 1000)), "test")
         val ranA = run(store, "sweep@aaa", listOf(true, false))
         val other = run(store, "sweep@bbb", listOf(true, false), first = 5)
@@ -270,7 +269,7 @@ class TrendTest {
 
     @Test
     fun `a finished run with no cases is remembered as having no point, not as being computed`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val failed = store.create("sweep@aaa", "sha", emptyList(), experiment = ExperimentSpec("sweep", listOf(mapOf("suite" to "a"))))
         store.startForTest()
         store.finish(failed, Status.FAILED)
@@ -292,7 +291,7 @@ class TrendTest {
 
     @Test
     fun `the warm-up computes a schedule's older runs as well as its current ones`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val older = run(store, "sweep@aaa", listOf(true))
         store.schedules.create("sweep", "main", ExperimentSpec("sweep", listOf(mapOf("suite" to "b"))), 3600)
         val cache = TrendCache()
@@ -323,7 +322,7 @@ class TrendTest {
 
     @Test
     fun `a page load computes no run and shows each once the background stored it, a running one too`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val done = run(store, "sweep@aaa", listOf(true, false))
         val going = run(store, "sweep@bbb", listOf(true), finish = false)
         val cache = TrendCache()
@@ -341,7 +340,7 @@ class TrendTest {
 
     @Test
     fun `a solution whose checker could not run or could not decide counts in its theme`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val id = run(store, "sweep@aaa", listOf(false, false, false))
         fun mps(reason: String) = """{"solver":"klause","kind":"optimize","maximize":false,"feasible":null,"objective":null,
             "timeToBestMs":null,"proven":false,"budgetMs":1000,"validationPolicy":"mps-miplib2017-point-gzip-v1",
@@ -361,7 +360,7 @@ class TrendTest {
 
     @Test
     fun `a run's proven problems are counted by theme as the run's own proven count`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val id = run(store, "sweep@aaa", listOf(true, true, false))
         store.caseRecord(id, 0, """{"kind":"optimize","feasible":true,"objective":3,"proven":true,"budgetMs":1000}""")
         store.caseRecord(id, 1, """{"kind":"satisfy","feasible":false,"budgetMs":1000}""")
@@ -377,7 +376,7 @@ class TrendTest {
 
     @Test
     fun `a run's solved problems are counted by theme, a problem of several themes in each`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         run(store, "sweep@aaa", listOf(true, false))
         store.references.putFeatures(listOf(ProblemFeatures("", "p0", listOf("sat", "pb")), ProblemFeatures("", "p1", listOf("sat"))))
 
@@ -389,7 +388,7 @@ class TrendTest {
     }
     @Test
     fun `bench workload identities retain themes and reference disagreements in completed chart points`() {
-        val store = Store(Files.createTempDirectory("bench-trend-identity").resolve("lab.db"))
+        val store = Store(testDir("bench-trend-identity").resolve("lab.db"))
         val benchCase = com.eignex.lab.bench.BenchCase("hakank/model/default/1/0", attributes = mapOf(
             "suite" to "hakank", "collection" to "hakank", "problem" to "model"))
         val problem = BenchRuns.problem(benchCase)

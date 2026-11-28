@@ -158,7 +158,7 @@ class InputSignerTest {
     }
 
     @Test fun `credentials come from the named profile as the AWS SDKs read it`() {
-        val home = Files.createTempDirectory("aws-home")
+        val home = testDir("aws-home")
         try {
             Files.createDirectories(home.resolve(".aws"))
             Files.writeString(home.resolve(".aws/credentials"), """

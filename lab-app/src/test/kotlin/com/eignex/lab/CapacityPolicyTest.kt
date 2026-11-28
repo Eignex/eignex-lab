@@ -164,7 +164,7 @@ class CapacityPolicyTest {
     }
 
     @Test fun `a settings file still naming a retired setting is refused with the key and the file`() {
-        val root = java.nio.file.Files.createTempDirectory("capacity-settings")
+        val root = testDir("capacity-settings")
         try {
             val poolJson = """{"id": "general", "nodeClass": "general", "vcpus": 16, "memoryMiB": 65536, "maxNodes": 4, "tags": ["arch:x86_64"]"""
             val current = root.resolve("current.json").also { java.nio.file.Files.writeString(it, """{"maxVcpus": 64, "pools": [$poolJson}]}""") }

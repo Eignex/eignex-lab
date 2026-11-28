@@ -45,7 +45,7 @@ class WorkerRefillTest {
         override fun close() = server.stop(0)
     }
 
-    private val root = Files.createTempDirectory("worker-refill")
+    private val root = testDir("worker-refill")
     private fun worker(coordinator: Coordinator) = WorkerSession(coordinator.api, "session", "token", "allocation",
         root.resolve("identity").also { Files.writeString(it, "fixture") }, "release", root, root.resolve("unused.sock"), "unused")
 

@@ -24,7 +24,7 @@ import kotlin.test.assertFalse
 class ProfileRunsTest {
     @Test
     fun `a generic JVM main runs on its prepared classpath and records JFR`() {
-        val root = Files.createTempDirectory("generic jvm")
+        val root = testDir("generic jvm")
         try {
             val source = root.resolve("Main.java")
             source.writeText("""
@@ -88,7 +88,7 @@ class ProfileRunsTest {
 
     @Test
     fun `a committed capture script retains its report and receives literal arguments`() {
-        val root = Files.createTempDirectory("profile run ")
+        val root = testDir("profile run ")
         try {
             val repo = root.resolve("repo").createDirectories()
             val job = root.resolve("job").createDirectories()
@@ -115,7 +115,7 @@ class ProfileRunsTest {
 
     @Test
     fun `untracked executables and symlinks outside the repository do not run`() {
-        val root = Files.createTempDirectory("profile source")
+        val root = testDir("profile source")
         try {
             val repo = root.resolve("repo").createDirectories()
             val job = root.resolve("job").createDirectories()

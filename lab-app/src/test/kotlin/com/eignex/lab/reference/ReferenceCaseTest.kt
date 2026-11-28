@@ -1,5 +1,6 @@
 package com.eignex.lab.reference
 
+import com.eignex.lab.testDir
 import com.eignex.lab.util.*
 import com.eignex.lab.domain.*
 import com.eignex.lab.store.*
@@ -12,7 +13,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -20,7 +20,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class ReferenceCaseTest {
-    private val directory = Files.createTempDirectory("reference-case").toFile()
+    private val directory = testDir("reference-case").toFile()
     private val model = File(directory, "p.smt2").apply { writeText("(assert false)\n(check-sat)\n") }
     private val instance = Instance("family/p", Format.SMTLIB, model)
 

@@ -6,7 +6,6 @@ import com.eignex.lab.domain.*
 import com.eignex.lab.util.sha256Hex
 import com.eignex.lab.store.*
 import kotlinx.serialization.json.*
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -326,7 +325,7 @@ class OptimumClaimsTest {
 
     @Test
     fun `unscoped or unvalued claims stay unverified without reading retained witnesses`() {
-        Store(Files.createTempDirectory("unscoped-claims").resolve("lab.db")).let { store ->
+        Store(testDir("unscoped-claims").resolve("lab.db")).let { store ->
             val claim = point("7", proven = true)
             val cases = listOf(
                 claim.copy(problem = problem.copy(format = "MINIZINC")),
@@ -342,7 +341,7 @@ class OptimumClaimsTest {
 
     @Test
     fun `an unscoped claim does not hide a comparable claim for the same problem`() {
-        Store(Files.createTempDirectory("mixed-claims").resolve("lab.db")).let { store ->
+        Store(testDir("mixed-claims").resolve("lab.db")).let { store ->
             val claim = point("7", proven = true)
             val unscoped = edit(claim) { remove("sourceHashes") }
             val evidence = retain(store, point("6"))
@@ -362,7 +361,7 @@ class OptimumClaimsTest {
 
     @Test
     fun `retained evidence from another job automatically withdraws proof credit`() {
-        val store = Store(Files.createTempDirectory("optimum-claims").resolve("lab.db"))
+        val store = Store(testDir("optimum-claims").resolve("lab.db"))
         val claim = retain(store, point("45650", proven = true))
         val evidence = retain(store, point("43000").copy(seed = 3))
         val guarded = OptimumClaims.qualify(store, store.plans.scoringCases(claim)).single()
@@ -377,7 +376,7 @@ class OptimumClaimsTest {
 
     @Test
     fun `trend scoring shares retained evidence but sees evidence a later job retains`() {
-        val store = Store(Files.createTempDirectory("optimum-trend-evidence").resolve("lab.db"))
+        val store = Store(testDir("optimum-trend-evidence").resolve("lab.db"))
         val claim = retain(store, point("45650", proven = true))
         val data = TrendData.of(store)
         val before = OptimumClaims.assessment(data.scoringCases(claim).single().record)
@@ -390,7 +389,7 @@ class OptimumClaimsTest {
 
     @Test
     fun `a witness rechecked through another store refreshes a cached historical claim`() {
-        val database = Files.createTempDirectory("optimum-evidence-cache").resolve("lab.db")
+        val database = testDir("optimum-evidence-cache").resolve("lab.db")
         val writer = Store(database)
         retain(writer, point("7", proven = true), "sweep@claim")
         val evidence = retain(writer, point("6", state = LabCheck.UNKNOWN), "witness@point")
@@ -409,7 +408,7 @@ class OptimumClaimsTest {
 
     @Test
     fun `a check from another store invalidates cached scoring records`() {
-        val database = Files.createTempDirectory("point-check-cache").resolve("lab.db")
+        val database = testDir("point-check-cache").resolve("lab.db")
         val writer = Store(database)
         val claim = retain(writer, point("7", proven = true, state = LabCheck.UNKNOWN))
         val reader = Store(database)

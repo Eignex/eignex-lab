@@ -19,7 +19,7 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 
 class JournalCompactionTest {
-    private val root = Files.createTempDirectory("journal-compaction")
+    private val root = testDir("journal-compaction")
     private val path = root.resolve("journal")
     private val external = LocalArtifactStore(root.resolve("external"))
     private fun add(store: ResultJournal, value: String, job: Long = 1) = store.putAll(job, mapOf(ExecutionStore.digest(value) to value.toByteArray()))

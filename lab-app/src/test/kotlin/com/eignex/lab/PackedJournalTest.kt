@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.*
 
 class PackedJournalTest {
-    private val root = Files.createTempDirectory("packed-journal")
+    private val root = testDir("packed-journal")
     private val external = LocalArtifactStore(root.resolve("external"))
     private val bytes = ByteArray(3 * 1024 * 1024) { (it % 251).toByte() }
     private val sha = sha256Hex(bytes)

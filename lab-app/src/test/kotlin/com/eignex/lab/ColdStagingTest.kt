@@ -28,7 +28,7 @@ class ColdStagingTest {
     }
 
     @Test fun `local probes including path aliases preserve the actual process lock`() {
-        val root = Files.createTempDirectory("process-pin")
+        val root = testDir("process-pin")
         try {
             val file = root.resolve("owner.lock")
             val alias = Files.createSymbolicLink(root.resolve("alias"), root).resolve("owner.lock")
@@ -45,7 +45,7 @@ class ColdStagingTest {
     }
 
     @Test fun `input maintenance preserves process pins visible to other allocations`() {
-        val root = Files.createTempDirectory("input-process-pin")
+        val root = testDir("input-process-pin")
         try {
             val tree = Files.createDirectory(root.resolve("source")); Files.writeString(tree.resolve("file"), "hello")
             val zip = root.resolve("input.zip")
@@ -66,7 +66,7 @@ class ColdStagingTest {
     }
 
     @Test fun `trusted copy seals unchanged bytes without reading them and hashes setup changes`() {
-        val root = Files.createTempDirectory("copy-proof")
+        val root = testDir("copy-proof")
         try {
             val source = Files.createDirectory(root.resolve("source"))
             Files.writeString(source.resolve("code"), "hello")
@@ -90,7 +90,7 @@ class ColdStagingTest {
 
     @Test fun `copy proof rejects source changes before and during copy including restored mtime`() {
         for (during in listOf(false, true)) {
-            val root = Files.createTempDirectory("copy-race")
+            val root = testDir("copy-race")
             try {
                 val source = Files.createDirectory(root.resolve("source")); val file = source.resolve("code")
                 Files.writeString(file, "hello"); val receipt = root.resolve("source.json")
@@ -109,7 +109,7 @@ class ColdStagingTest {
     }
 
     @Test fun `missing copy receipts fall back to hashing and written receipts detect late corruption`() {
-        val root = Files.createTempDirectory("copy-fallback")
+        val root = testDir("copy-fallback")
         try {
             val source = Files.createDirectory(root.resolve("source")); Files.writeString(source.resolve("code"), "hello")
             val target = root.resolve("target"); val receipt = root.resolve("target.json"); var reads = 0
@@ -124,7 +124,7 @@ class ColdStagingTest {
     }
 
     @Test fun `stream extraction checks trailer and per-file hashes without retaining an archive`() {
-        val root = Files.createTempDirectory("stream-extract")
+        val root = testDir("stream-extract")
         try {
             val payload = "hello"
             val bytes = ByteArrayOutputStream().also { output -> ZipOutputStream(output).use { zip ->
@@ -147,7 +147,7 @@ class ColdStagingTest {
     }
 
     @Test fun `cold input cache clones only identical verified local builds and falls back after corruption`() {
-        val root = Files.createTempDirectory("local-build-inputs")
+        val root = testDir("local-build-inputs")
         try {
             val buildRoot = Files.createDirectory(root.resolve("builds")); val key = "a".repeat(64)
             val candidate = Files.createDirectory(buildRoot.resolve(key)); val tree = Files.createDirectory(candidate.resolve("tree"))
@@ -191,7 +191,7 @@ class ColdStagingTest {
     }
 
     @Test fun `external workspace lifetime protects active sessions reaps crashes and removes normal exits`() {
-        val root = Files.createTempDirectory("workspace-storage")
+        val root = testDir("workspace-storage")
         try {
             val stale = Files.createDirectory(root.resolve("session-stale")); Files.writeString(stale.resolve("owner.lock"), "")
             Files.writeString(stale.resolve("abandoned"), "old state")

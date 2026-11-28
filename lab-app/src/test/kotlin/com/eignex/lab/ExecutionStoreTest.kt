@@ -11,7 +11,6 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import org.junit.jupiter.params.ParameterizedTest
@@ -363,7 +362,7 @@ class ExecutionStoreTest {
         assertNotNull(store.execution.claim("s", token, "alloc-s", 1002))
     }
 
-    private val file = Files.createTempDirectory("execution-state").resolve("lab.db")
+    private val file = testDir("execution-state").resolve("lab.db")
     private val store = Store(file)
     private val token = ExecutionStore.token()
     private val budget = ResourceBudget(2000, 2048, 2)

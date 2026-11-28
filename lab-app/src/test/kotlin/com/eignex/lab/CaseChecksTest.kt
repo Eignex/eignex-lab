@@ -37,7 +37,7 @@ class CaseChecksTest {
     @ParameterizedTest
     @ValueSource(strings = ["MINIZINC", "MPS", "WBO"])
     fun `formats without a checker retain their native record through ordinary checks and rechecks`(format: String) {
-        val root = Files.createTempDirectory("native-checks")
+        val root = testDir("native-checks")
         try {
             val store = Store(root.resolve("lab.db"))
             val spec = ExperimentSpec("native", bench = BenchSpec("bench.json", sourceValidation = true))
@@ -63,7 +63,7 @@ class CaseChecksTest {
     }
 
     @Test fun `saved SDK cases report unsupported formats and check supported witnesses without changing producer records`() {
-        val root = Files.createTempDirectory("sdk-recheck")
+        val root = testDir("sdk-recheck")
         try {
             val store = Store(root.resolve("lab.db"))
             val model = root.resolve("model.cnf").also { Files.writeString(it, "p cnf 1 1\n1 0\n") }
@@ -114,7 +114,7 @@ class CaseChecksTest {
     }
 
     @Test fun `saved rechecks report absent records and claims and exclude unfinished or failed cases`() {
-        val root = Files.createTempDirectory("recheck-outcomes")
+        val root = testDir("recheck-outcomes")
         try {
             val store = Store(root.resolve("lab.db"))
             val id = store.create("saved", "main", emptyList(), experiment = ExperimentSpec("saved", bench = BenchSpec("bench.json")))
@@ -146,7 +146,7 @@ class CaseChecksTest {
     }
 
     @Test fun `recheck setup failures are explicit and historical reports remain readable`() {
-        val root = Files.createTempDirectory("recheck-failure")
+        val root = testDir("recheck-failure")
         try {
             val store = Store(root.resolve("lab.db"))
             val id = store.create("saved", "main", emptyList(), experiment = ExperimentSpec("saved", bench = BenchSpec("bench.json")))
@@ -166,7 +166,7 @@ class CaseChecksTest {
     }
 
     @Test fun `historical source checks retain the original mirror after repository defaults change`() {
-        val root = Files.createTempDirectory("checker-history")
+        val root = testDir("checker-history")
         try {
             val config = Config(dataDir = root)
             val historical = Json.decodeFromString<ExperimentSpec>("""{"name":"old","problems":[{"suite":"s"}]}""")
@@ -183,7 +183,7 @@ class CaseChecksTest {
     }
 
     @Test fun `bench source check requests dispatch the preserved solver record and keep its envelope`() {
-        val root = Files.createTempDirectory("bench-checks-")
+        val root = testDir("bench-checks-")
         try {
             val model = root.resolve("model.txt").also { Files.writeString(it, "source") }
             val store = Store(root.resolve("lab.db"))

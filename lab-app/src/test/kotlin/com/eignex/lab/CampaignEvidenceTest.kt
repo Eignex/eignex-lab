@@ -34,7 +34,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 
 class CampaignEvidenceTest {
-    private val temp: Path = Files.createTempDirectory("evidence")
+    private val temp: Path = testDir("evidence")
     private val root: Path = Files.createDirectories(temp.resolve("input"))
     private val output: Path = temp.resolve("output")
     private var catalog = mutableMapOf<String, JsonElement>(

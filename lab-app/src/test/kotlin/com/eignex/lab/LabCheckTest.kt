@@ -23,7 +23,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -129,7 +128,7 @@ class LabCheckTest {
 
     @Test
     fun `the store shows a case's lab verdict as its record's labCheck until a new record replaces it`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val problems = listOf(Problem("xcsp3-cop", "VRP_LC-09-05-10-s3_c24", format = "XCSP3"))
         val id = store.create("j", "sha", emptyList(), experiment = ExperimentSpec("j", listOf(mapOf("suite" to "s"))))
         store.startForTest()
@@ -153,8 +152,8 @@ class LabCheckTest {
 
     @Test
     fun `a recheck job checks an ended job's XCSP3 claims with the official checker, solving nothing`() {
-        val corpus = Files.createTempDirectory("corpus")
-        val config = Config(dataDir = Files.createTempDirectory("lab"), corpusDir = corpus, auth = Auth.Disabled)
+        val corpus = testDir("corpus")
+        val config = Config(dataDir = testDir("lab"), corpusDir = corpus, auth = Auth.Disabled)
         val store = Store(config.dataDir.resolve("lab.db"))
         val model = File(corpus.toFile(), "xcsp3-test/COP/Circuit-4.xml").apply {
             parentFile.mkdirs()

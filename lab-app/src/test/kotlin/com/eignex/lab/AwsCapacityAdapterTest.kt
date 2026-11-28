@@ -30,7 +30,7 @@ import kotlin.test.*
 
 /** The AWS inventory and renewal adapter (the Python adapter's test_aws_adapter and its inventory cases). */
 class AwsCapacityAdapterTest {
-    private val root = Files.createTempDirectory("aws-adapter").also { Files.writeString(it.resolve("key"), "fixture-key-".repeat(4)) }
+    private val root = testDir("aws-adapter").also { Files.writeString(it.resolve("key"), "fixture-key-".repeat(4)) }
     private val inventoryFile = root.resolve("inventory.json")
     private val config = Json.parseToJsonElement("""{"deployment": "lab", "inventoryFile": "$inventoryFile",
         "capacityTokenFile": "${root.resolve("key")}", "coordinator": "http://coordinator",

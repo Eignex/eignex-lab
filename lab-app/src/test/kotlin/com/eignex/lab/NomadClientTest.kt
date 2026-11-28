@@ -74,7 +74,7 @@ class NomadClientTest {
     }
 
     @Test fun `startup stderr uses a finite tail read and caps even an oversized HTTP response`() {
-        val root = Files.createTempDirectory("nomad-startup-logs")
+        val root = testDir("nomad-startup-logs")
         val token = root.resolve("token").also { Files.writeString(it, "fixture-token") }
         var status = 200
         var oversized = false
@@ -140,7 +140,7 @@ class NomadClientTest {
     }
 
     @Test fun `client GC handles already removed allocations without hiding other server failures`() {
-        val root = Files.createTempDirectory("nomad-client")
+        val root = testDir("nomad-client")
         val token = root.resolve("token").also { Files.writeString(it, "fixture-token") }
         var status = 500
         var body = "No such allocation on client, or allocation not eligible for GC"

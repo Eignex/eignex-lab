@@ -16,7 +16,7 @@ import kotlin.test.*
 
 class WarmBuildSourceTest {
     @Test fun `verified warm build bypasses missing source cache and download while corrupt output reacquires pinned source`() {
-        val root = Files.createTempDirectory("lazy-build-inputs")
+        val root = testDir("lazy-build-inputs")
         val caches = mutableListOf<WorkerBuildCache>()
         fun cache() = WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(root.resolve("unused.sock"))).also { caches += it }
         try {

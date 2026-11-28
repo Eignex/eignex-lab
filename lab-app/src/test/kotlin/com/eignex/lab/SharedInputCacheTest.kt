@@ -17,7 +17,7 @@ import kotlin.test.*
 
 class SharedInputCacheTest {
     @Test fun `unchanged idle views reuse inode inventories and a touched view is inventoried again`() {
-        val root = Files.createTempDirectory("input-inventory-reuse")
+        val root = testDir("input-inventory-reuse")
         val view = Files.createDirectories(root.resolve("views/${ExecutionStore.digest("cached")}"))
         Files.writeString(view.resolve("model"), "model")
         var scans = 0
@@ -34,7 +34,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `slow cache inventory never blocks acquiring or releasing a reader`() {
-        val root = Files.createTempDirectory("input-background-inventory")
+        val root = testDir("input-background-inventory")
         val entered = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
         var maintenance: Thread? = null
@@ -62,7 +62,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `a reader acquired after inventory discovery remains protected from eviction`() {
-        val root = Files.createTempDirectory("input-concurrent-pin")
+        val root = testDir("input-concurrent-pin")
         val view = Files.createDirectories(root.resolve("views/${ExecutionStore.digest("late-reader")}"))
         Files.writeString(view.resolve("model"), "model")
         val entered = java.util.concurrent.CountDownLatch(1)
@@ -82,7 +82,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `evicting an old blob and view stops when enough space has been reclaimed`() {
-        val root = Files.createTempDirectory("input-blob-lru")
+        val root = testDir("input-blob-lru")
         val blobs = Files.createDirectories(root.resolve("blobs"))
         val at = now()
         val views = listOf("old", "recent").mapIndexed { index, name ->
@@ -100,7 +100,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `old transfers are removed only after their writer releases its blob lock`() {
-        val root = Files.createTempDirectory("input-transfer-retention")
+        val root = testDir("input-transfer-retention")
         val blobs = Files.createDirectories(root.resolve("blobs"))
         val sha = ExecutionStore.digest("model")
         val partial = Files.writeString(blobs.resolve(".$sha-input-orphan.partial"), "partial")
@@ -117,7 +117,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `all concurrent readers remain pinned while idle views are evicted`() {
-        val root = Files.createTempDirectory("input-retention")
+        val root = testDir("input-retention")
         val cache = SharedInputCache(root, maxBytes = 0)
         val view = Files.createDirectories(root.resolve("views/${ExecutionStore.digest("active")}"))
         Files.writeString(view.resolve("model"), "model")
@@ -132,7 +132,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `hard links count once and eviction preserves the original consumer corpus`() {
-        val consumer = Files.createTempDirectory("consumer-inputs")
+        val consumer = testDir("consumer-inputs")
         val original = Files.writeString(consumer.resolve("original"), "12345")
         val root = consumer.resolve(".lab-inputs")
         val blobs = Files.createDirectories(root.resolve("blobs"))
@@ -149,7 +149,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `least recently used idle view is removed before the recent one`() {
-        val root = Files.createTempDirectory("input-lru")
+        val root = testDir("input-lru")
         val old = Files.createDirectories(root.resolve("views/${ExecutionStore.digest("old")}"))
         val recent = Files.createDirectories(root.resolve("views/${ExecutionStore.digest("recent")}"))
         Files.writeString(old.resolve("model"), "old"); Files.writeString(recent.resolve("model"), "recent")
@@ -162,7 +162,7 @@ class SharedInputCacheTest {
     }
 
     @Test fun `abandoned process pins do not preserve expired inputs`() {
-        val root = Files.createTempDirectory("input-abandoned")
+        val root = testDir("input-abandoned")
         val name = ExecutionStore.digest("abandoned")
         val view = Files.createDirectories(root.resolve("views/$name"))
         Files.writeString(view.resolve("model"), "model")

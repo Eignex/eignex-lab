@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 class WorkerConsoleTest {
     @Test
     fun `a worker's console is kept as a job file, appended at offsets and capped`() {
-        val root = Files.createTempDirectory("worker-console-job")
+        val root = testDir("worker-console-job")
         val logs = WorkerLogs(Store(root.resolve("lab.db"))) { root }
         val session = ExecutionSession("session-1", 7, 1, ExecutionClass.SOLVE, "release", ResourceBudget(1000, 512),
             "nomad-solve", Desired.STOP, null, null)
@@ -28,7 +28,7 @@ class WorkerConsoleTest {
 
     @Test
     fun `a retry whose reply was lost may carry what the file gained since`() {
-        val root = Files.createTempDirectory("worker-console-retry")
+        val root = testDir("worker-console-retry")
         val logs = WorkerLogs(Store(root.resolve("lab.db"))) { root }
         val session = ExecutionSession("session-1", 7, 1, ExecutionClass.SOLVE, "release", ResourceBudget(1000, 512),
             "nomad-solve", Desired.STOP, null, null)
@@ -41,7 +41,7 @@ class WorkerConsoleTest {
 
     @Test
     fun `the console is copied to its file without changing what it prints, up to its cap`() {
-        val file = Files.createTempDirectory("worker-console").resolve("worker-console.log")
+        val file = testDir("worker-console").resolve("worker-console.log")
         val printed = java.io.ByteArrayOutputStream()
         val original = System.out
         System.setOut(java.io.PrintStream(printed, true))

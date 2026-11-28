@@ -61,7 +61,7 @@ class CapacityCollectorTest {
         com.eignex.lab.cloud.CapacityGrants.verify(Json.encodeToJsonElement(grant), token, pool.id, pool.maxNodes, at)
     }
 
-    private val root = Files.createTempDirectory("capacity-collector")
+    private val root = testDir("capacity-collector")
     private val store = Store(root.resolve("lab.db"))
     private val token = "capacity-secret-".repeat(4)
     private val tokenFile = root.resolve("token").also { Files.writeString(it, token) }

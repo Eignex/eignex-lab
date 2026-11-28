@@ -149,7 +149,7 @@ class NodeTagsTest {
 
     @Test
     fun `native targets take the local machine's detected family and refuse a contradicting declaration`() {
-        val root = Files.createTempDirectory("native family")
+        val root = testDir("native family")
         val m4 = arm.copy(family = "apple-m4")
         val settings = Config(dataDir = root, cpuCapabilities = m4, nomadQueueSettings = cloudQueue(root)).nomadQueue!!
         assertEquals(setOf("arch:arm64", "simd:neon", "cpu:apple-m4"), settings.targets.single { it.native }.tags)
@@ -169,7 +169,7 @@ class NodeTagsTest {
 
     @Test
     fun `a cpu tag places a job only on targets declaring that family`() {
-        val root = Files.createTempDirectory("family placement")
+        val root = testDir("family placement")
         val queue = writeExampleQueue(root.resolve("queue.json")) { it.replace("\"simd:avx2\"]", "\"simd:avx2\", \"cpu:zen2\"]") }
         val config = Config(dataDir = root, cpuCapabilities = arm.copy(family = "apple-m4"), nomadQueueSettings = queue)
         val spec = ExperimentSpec("profile", profile = ProfileMain(script = "run.sh"), nodeTags = NodeSelector(require = setOf("cpu:zen2")))
@@ -189,7 +189,7 @@ class NodeTagsTest {
 
     /** node-capabilities.sh on a stub host: uname says [system] and [machine], [cpuinfo] is /proc/cpuinfo and sysctl answers [sysctl]. */
     private fun probe(system: String, machine: String, cpuinfo: String = "", sysctl: Map<String, String> = emptyMap()): CpuCapabilities {
-        val root = Files.createTempDirectory("probe")
+        val root = testDir("probe")
         try {
             val bin = Files.createDirectories(root.resolve("bin"))
             Files.createDirectories(root.resolve("proc")).resolve("cpuinfo").writeText(cpuinfo)
@@ -214,7 +214,7 @@ class NodeTagsTest {
 
     @Test
     fun `placement chooses cloud only when the local node does not match and refuses unsatisfied selectors`() {
-        val root = Files.createTempDirectory("tag placement")
+        val root = testDir("tag placement")
         val config = Config(dataDir = root, cpuCapabilities = arm, nomadQueueSettings = cloudQueue(root))
         val spec = ExperimentSpec("profile", profile = ProfileMain(script = "run.sh"), nodeTags = NodeSelector(require = setOf("simd:avx512")))
 
@@ -225,7 +225,7 @@ class NodeTagsTest {
 
     @Test
     fun `submission allows cloud only core capacity and refuses unavailable tags`() = testApplication {
-        val root = Files.createTempDirectory("tag api")
+        val root = testDir("tag api")
         val config = Config(dataDir = root, cpuCapabilities = arm, cores = 2, maxParallel = 2, auth = Auth.Disabled, nomadQueueSettings = cloudQueue(root))
         val store = Store(config.database)
         application { api(config, store, HostReport("test", 2, "java")) }
@@ -245,7 +245,7 @@ class NodeTagsTest {
 
     @Test
     fun `macOS probing detects SME independently from ordinary SVE`() {
-        val root = Files.createTempDirectory("mac probe")
+        val root = testDir("mac probe")
         try {
             root.resolve("uname").apply { writeText("#!/bin/sh\nif [ \"\$1\" = -m ]; then echo arm64; else echo Darwin; fi\n"); toFile().setExecutable(true) }
             root.resolve("sysctl").apply {

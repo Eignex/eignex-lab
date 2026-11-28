@@ -17,7 +17,6 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
-import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 import kotlin.io.path.readText
@@ -36,7 +35,7 @@ import kotlinx.serialization.json.jsonPrimitive
 class RepositoryRunsTest {
     @Test
     fun `the runner rejects an outside repository even if submission validation was bypassed`() {
-        val root = Files.createTempDirectory("rejected source")
+        val root = testDir("rejected source")
         try {
             val config = Config(dataDir = root, retry = Backoff(1, 1, 1), updateCheckSec = 0)
             val store = Store(config.database)
@@ -57,7 +56,7 @@ class RepositoryRunsTest {
 
     @Test
     fun `the client preserves repository bench requests and generic profile settings`() {
-        val root = Files.createTempDirectory("lab client")
+        val root = testDir("lab client")
         try {
             root.resolve("curl").apply { writeText("#!/bin/sh\ncat\n"); toFile().setExecutable(true) }
             fun payload(vararg args: String) = labClient("http://example.invalid", "fixture-password", args.toList())
@@ -90,7 +89,7 @@ class RepositoryRunsTest {
 
     @Test
     fun `submission rejects a non Eignex repository before any source is fetched`() = testApplication {
-        val config = Config(dataDir = Files.createTempDirectory("repository api"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("repository api"), auth = Auth.Disabled)
         val store = Store(config.database)
         application { api(config, store, HostReport("test", 4, "java")) }
 

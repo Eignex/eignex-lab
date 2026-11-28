@@ -5,12 +5,11 @@ import com.eignex.lab.store.*
 import com.eignex.lab.web.api
 import io.ktor.client.request.*
 import io.ktor.http.*
-import java.nio.file.Files
 import kotlin.test.*
 
 class ScheduleRenameTest {
     @Test fun `HTTP schedule update accepts a rename without changing its experiment controls`() = io.ktor.server.testing.testApplication {
-        val config = Config(dataDir = Files.createTempDirectory("rename-api"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("rename-api"), auth = Auth.Disabled)
         val store = Store(config.database)
         val spec = ExperimentSpec("koblas-status-sweep", priority = 98, bench = BenchSpec("bench.json", runTimeoutSec = 600))
         val id = store.schedules.create(spec.name, "main", spec, 120)
@@ -24,7 +23,7 @@ class ScheduleRenameTest {
     }
 
     @Test fun `rename keeps schedule identity cadence and the complete run and confirmation history`() {
-        val store = Store(Files.createTempDirectory("schedule-rename").resolve("lab.db"))
+        val store = Store(testDir("schedule-rename").resolve("lab.db"))
         val spec = ExperimentSpec("status-sweep", priority = 100, bench = BenchSpec("bench.json"))
         val schedule = store.schedules.create(spec.name, "main", spec, 120)
         val runName = "status-sweep@abc"
@@ -50,7 +49,7 @@ class ScheduleRenameTest {
     }
 
     @Test fun `conflicting and reserved names leave both schedules unchanged`() {
-        val store = Store(Files.createTempDirectory("schedule-rename").resolve("lab.db"))
+        val store = Store(testDir("schedule-rename").resolve("lab.db"))
         val first = store.schedules.create("first", "main", ExperimentSpec("first"), 120)
         store.schedules.create("second", "main", ExperimentSpec("second"), 120)
         val before = store.schedules.all()
@@ -62,7 +61,7 @@ class ScheduleRenameTest {
     }
 
     @Test fun `sweeps appear first and second by priority regardless of their creation order`() {
-        val store = Store(Files.createTempDirectory("schedule-order").resolve("lab.db"))
+        val store = Store(testDir("schedule-order").resolve("lab.db"))
         val klause = store.schedules.create("klause-sweep", "main", ExperimentSpec("klause-sweep", priority = 100), 120)
         val reference = store.schedules.create("reference", "main", ExperimentSpec("reference", priority = -2), 86400)
         val koblas = store.schedules.create("koblas-sweep", "main", ExperimentSpec("koblas-sweep", priority = 98), 120)

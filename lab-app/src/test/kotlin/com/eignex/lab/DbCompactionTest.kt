@@ -182,7 +182,7 @@ class DbCompactionTest {
 
     @Test
     fun `a record reads back whole, its provenance kept once, in the pages and every export`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = experiment(store, problems = 6, arms = 2)
         val records = records(store, id)
@@ -215,7 +215,7 @@ class DbCompactionTest {
 
     @Test
     fun `page records keep outcomes witnesses and bench metrics without expanding duplicate details`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = experiment(store, problems = 1, arms = 1)
         val domain = Json.parseToJsonElement(record(0, 0)).jsonObject
@@ -243,7 +243,7 @@ class DbCompactionTest {
 
     @Test
     fun `the producer record is cut to its time to best, which a withdrawn claim still gets back`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val id = experiment(store, problems = 1, arms = 1)
         store.caseRecord(id, 0, record(0, 0, withdrawn = true, producer = producer(7000)))
 
@@ -257,7 +257,7 @@ class DbCompactionTest {
 
     @Test
     fun `the migration compacts old records, resumes mid-way, and changes nothing done again`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         var store = Store(file)
         val id = experiment(store, problems = 10, arms = 3)
         val records = records(store, id)
@@ -299,7 +299,7 @@ class DbCompactionTest {
 
     @Test
     fun `a newer compaction version goes over records an earlier pass finished`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val id = experiment(store, problems = 3, arms = 1)
         val written = solverRecord()
@@ -321,7 +321,7 @@ class DbCompactionTest {
 
     @Test
     fun `provenances keep their shared harness and runtime once and read back whole`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val id = experiment(store, problems = 2, arms = 1)
         val harness = """{"klause":"${"h".repeat(4096)}","tool":"v1"}"""
@@ -357,7 +357,7 @@ class DbCompactionTest {
 
     @Test
     fun `a record written during the migration is left as its writer stored it`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val id = experiment(store, problems = 2, arms = 1)
         val records = records(store, id)
@@ -371,7 +371,7 @@ class DbCompactionTest {
 
     @Test
     fun `new records are written compacted and imports too`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val spec = ExperimentSpec("imported", listOf(mapOf("suite" to "s")))
         val id = store.importExperiment("imported", "main", "abc", spec, listOf(PlannedArm(Arm("a0", emptyMap()), "abc")),
@@ -384,7 +384,7 @@ class DbCompactionTest {
 
     @Test
     fun `a synthetic database shrinks to a fraction once compacted and vacuumed`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val id = experiment(store, problems = 100, arms = 4)
         val records = records(store, id, kib = 40)
@@ -409,7 +409,7 @@ class DbCompactionTest {
 
     @Test
     fun `a write waits for a vacuum in another process, and only for it`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file, busyTimeoutMs = 100)
         val id = store.create("j", "main", listOf("true" to 1L), experiment = ExperimentSpec("j"))
         fun holdLock(ms: Long) = DriverManager.getConnection("jdbc:sqlite:$file").let { c ->

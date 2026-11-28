@@ -20,7 +20,7 @@ import kotlin.test.*
 
 class WorkerCacheCleanupTest {
     @Test fun `cold input publication does not wait for unrelated garbage deletion`() {
-        val root = Files.createTempDirectory("input-publication-garbage")
+        val root = testDir("input-publication-garbage")
         val queued = mutableListOf<Runnable>()
         val cacheRoot = Files.createDirectory(root.resolve("cache"))
         val garbage = Files.createDirectory(cacheRoot.resolve(".evict-old"))
@@ -47,7 +47,7 @@ class WorkerCacheCleanupTest {
     }
 
     @Test fun `cold archive publication does not wait for unrelated garbage deletion`() {
-        val root = Files.createTempDirectory("archive-publication-garbage")
+        val root = testDir("archive-publication-garbage")
         val queued = mutableListOf<Runnable>()
         val cacheRoot = Files.createDirectory(root.resolve("cache"))
         val garbage = Files.createDirectory(cacheRoot.resolve(".evict-old")); Files.writeString(garbage.resolve("data"), "old")
@@ -69,7 +69,7 @@ class WorkerCacheCleanupTest {
     }
 
     @Test fun `another cleanup owner never blocks the publishing thread`() {
-        val root = Files.createTempDirectory("serialized-cache-garbage")
+        val root = testDir("serialized-cache-garbage")
         val garbage = Files.createDirectory(root.resolve(".evict-old")); Files.writeString(garbage.resolve("data"), "old")
         val pool = Executors.newSingleThreadExecutor()
         val entered = CountDownLatch(1)
@@ -87,7 +87,7 @@ class WorkerCacheCleanupTest {
     }
 
     @Test fun `concurrent tree deletion tolerates disappearing entries and preserves link targets`() {
-        val parent = Files.createTempDirectory("concurrent-tree-deletion")
+        val parent = testDir("concurrent-tree-deletion")
         val outside = Files.writeString(parent.resolve("outside"), "keep")
         val pool = Executors.newFixedThreadPool(2)
         try {
@@ -103,7 +103,7 @@ class WorkerCacheCleanupTest {
         } finally { pool.shutdownNow(); deleteTree(parent) }
     }
     @Test fun `tree deletion honors interruption before changing files`() {
-        val root = Files.createTempDirectory("interrupted-tree-deletion")
+        val root = testDir("interrupted-tree-deletion")
         val file = Files.writeString(root.resolve("data"), "keep")
         try {
             Thread.currentThread().interrupt()

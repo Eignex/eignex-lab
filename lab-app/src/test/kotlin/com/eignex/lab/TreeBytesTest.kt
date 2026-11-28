@@ -6,7 +6,7 @@ import kotlin.test.*
 
 class TreeBytesTest {
     @Test fun `fallback counts regular files once and never follows links`() {
-        val root = Files.createTempDirectory("tree-byte-fallback")
+        val root = testDir("tree-byte-fallback")
         try {
             Files.write(root.resolve("one"), ByteArray(7))
             val child = Files.createDirectory(root.resolve("nested"))
@@ -20,7 +20,7 @@ class TreeBytesTest {
     }
 
     @Test fun `bulk size accounting does not stat individual regular files`() {
-        val root = Files.createTempDirectory("tree-byte-batch")
+        val root = testDir("tree-byte-batch")
         try {
             val child = Files.createDirectory(root.resolve("nested"))
             val visited = mutableListOf<java.nio.file.Path>()
@@ -37,7 +37,7 @@ class TreeBytesTest {
     }
 
     @Test fun `accounting propagates cancellation and metadata failures`() {
-        val root = Files.createTempDirectory("tree-byte-failure")
+        val root = testDir("tree-byte-failure")
         try {
             assertFailsWith<InterruptedException> { treeBytes(root, checkActive = { throw InterruptedException() }) }
             assertFailsWith<java.io.IOException> { treeBytes(root, entries = { _, _ -> throw java.io.IOException("disk") }) }

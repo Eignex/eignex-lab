@@ -133,9 +133,9 @@ class VolumesTest {
 
     @Test
     fun `a missing volume creates nothing at its mount point, not even a folder left there by hand`() {
-        val root = Files.createTempDirectory("volumes")
+        val root = testDir("volumes")
         val config = external(root)
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
 
         assertEquals("job files volume ${root.resolve("Ros")} is not mounted", Volumes.missing(config.paths))
         assertFailsWith<IllegalStateException> { config.createJobDir(1) }
@@ -152,7 +152,7 @@ class VolumesTest {
 
     @Test
     fun `a mounted volume gets its directories made, and the corpus's volume counts too`() {
-        val root = Files.createTempDirectory("volumes")
+        val root = testDir("volumes")
         Files.createDirectories(root.resolve("Ros"))
         val config = external(root).copy(corpusDir = root.resolve("Other/corpus"))
 
@@ -165,8 +165,8 @@ class VolumesTest {
 
     @Test
     fun `a directory elsewhere needs no volume, only to be writable when it exists`() {
-        val dir = Files.createTempDirectory("jobs")
-        val file = Files.createTempFile("jobs", ".txt")
+        val dir = testDir("jobs")
+        val file = testFile("jobs", ".txt")
 
         assertNull(VolumeProbes.problem(Volumes.JOB_FILES, dir, Path("/Volumes"), VolumeAccess()))
         assertNull(VolumeProbes.problem(Volumes.JOB_FILES, dir.resolve("not-yet"), Path("/Volumes"), VolumeAccess()))
@@ -175,7 +175,7 @@ class VolumesTest {
 
     @Test
     fun `the real space of a path not made yet is read at its nearest existing directory`() {
-        val dir = Files.createTempDirectory("lab")
+        val dir = testDir("lab")
 
         val space = Volumes.space(dir.resolve("a/b/c"))
 
@@ -189,7 +189,7 @@ class VolumesTest {
      */
     private class Blocked(freshMs: Long = VolumeAccess.FRESH_MS, corpusRefused: Boolean = false) {
         val gate = CountDownLatch(1)
-        val base: Path = Files.createTempDirectory("lab")
+        val base: Path = testDir("lab")
         val jobs: Path = base.resolve("drive/jobs")
         val corpus: Path = base.resolve("corpus")
         val access = VolumeAccess(TIMEOUT_MS, freshMs, JAVA) { label, dir ->
@@ -239,7 +239,7 @@ class VolumesTest {
 
     @Test
     fun `a directory's own permissions refusing the probe still names the fix`() {
-        val dir = Files.createTempDirectory("refused")
+        val dir = testDir("refused")
         val access = VolumeAccess(TIMEOUT_MS, 0, JAVA) { _, path -> throw java.nio.file.AccessDeniedException(path.toString()) }
 
         val problem = access.check(Volumes.CORPUS, dir)!!

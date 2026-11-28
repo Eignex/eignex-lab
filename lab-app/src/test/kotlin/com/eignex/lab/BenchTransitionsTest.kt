@@ -5,7 +5,6 @@ import com.eignex.lab.bench.*
 import com.eignex.lab.domain.*
 import com.eignex.lab.execution.*
 import com.eignex.lab.store.*
-import java.nio.file.Files
 import kotlinx.serialization.json.*
 import kotlin.test.*
 
@@ -78,7 +77,7 @@ class BenchTransitionsTest {
     }
 
     @Test fun `failed scheduled benchmarks reach completion and queue one retained confirmation`() {
-        val config = Config(dataDir = Files.createTempDirectory("benchmark-confirmation"))
+        val config = Config(dataDir = testDir("benchmark-confirmation"))
         val store = Store(config.database)
         val original = ExperimentSpec("bench-sweep", priority = 98, repository = "Eignex/koblas",
             bench = BenchSpec("bench.json", runTimeoutSec = 600))

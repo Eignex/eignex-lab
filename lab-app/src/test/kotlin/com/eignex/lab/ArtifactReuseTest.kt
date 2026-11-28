@@ -17,7 +17,7 @@ import java.nio.file.attribute.FileTime
 import kotlin.test.*
 
 class ArtifactReuseTest {
-    private val root = Files.createTempDirectory("artifact-reuse")
+    private val root = testDir("artifact-reuse")
     private val bytes = "verified prepared distribution".toByteArray()
     private val sha = ExecutionStore.digest(String(bytes))
     private fun store() = LocalArtifactStore(root)

@@ -20,7 +20,7 @@ import kotlin.test.assertTrue
 class ConfigTest {
     @Test
     fun `the environment's settings are read with their defaults`() {
-        val data = Files.createTempDirectory("lab")
+        val data = testDir("lab")
         val config = Config.fromEnv(mapOf("LAB_DATA" to data.toString(), "LAB_REQUIRE_DOCKER" to "yes", "LAB_TRIM_AGE_DAYS" to "7"))
         assertEquals(data, config.dataDir)
         assertEquals(data.resolve("jobs"), config.jobsDir)
@@ -59,7 +59,7 @@ class ConfigTest {
 
     @Test
     fun `a Nomad queue file that does not parse stops startup, not a submission`() {
-        val data = Files.createTempDirectory("lab")
+        val data = testDir("lab")
         val queue = data.resolve("queue.json").also { Files.writeString(it, "{ not json") }
         val failure = assertFailsWith<ConfigException> {
             Config.fromEnv(mapOf("LAB_DATA" to data.toString(), "LAB_NOMAD_QUEUE_SETTINGS" to queue.toString()))

@@ -18,7 +18,7 @@ import kotlin.test.*
 
 class BenchInputDigestsTest {
     @Test fun `large compiler inventories keep pinned and selection identities with batched metadata`() {
-        val source = Files.createTempDirectory("bench-bulk-compiler")
+        val source = testDir("bench-bulk-compiler")
         try {
             val compiler = Files.createDirectories(source.resolve("compiler/nested"))
             Files.createDirectories(source.resolve("compiler/empty/deep"))
@@ -43,7 +43,7 @@ class BenchInputDigestsTest {
 
     @Test fun `compiler pinning rejects changes while an earlier directory batch is being hashed`() {
         org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("os.name").lowercase().contains("mac"))
-        val source = Files.createTempDirectory("bench-bulk-mutation")
+        val source = testDir("bench-bulk-mutation")
         try {
             val compiler = Files.createDirectory(source.resolve("compiler"))
             Files.writeString(compiler.resolve("a-source"), "first")
@@ -67,7 +67,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `verified private copy receipts avoid byte reads across fresh digest instances`() {
-        val parent = Files.createTempDirectory("bench-proof")
+        val parent = testDir("bench-proof")
         val source = Files.createDirectory(parent.resolve("source"))
         Files.writeString(source.resolve("model"), "original")
         val proof = parent.resolve("source.json")
@@ -92,7 +92,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `missing corrupt wrong root and unreliable receipts fall back to byte verification`() {
-        val parent = Files.createTempDirectory("bench-proof-fallback")
+        val parent = testDir("bench-proof-fallback")
         val source = Files.createDirectory(parent.resolve("source"))
         val file = source.resolve("model"); Files.writeString(file, "model")
         val proof = parent.resolve("proof.json"); TreeVerification().capture(source, proof)
@@ -109,7 +109,7 @@ class BenchInputDigestsTest {
         }
     }
     @Test fun `shared compiler and include bytes are hashed once without changing pinned identities`() {
-        val root = Files.createTempDirectory("bench-shared-digests")
+        val root = testDir("bench-shared-digests")
         try {
             Files.createDirectories(root.resolve("compiler/nested"))
             Files.writeString(root.resolve("compiler/nested/tool"), "compiler")
@@ -127,7 +127,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `trusted declared checksums pin the same digest without reading or requiring files`() {
-        val root = Files.createTempDirectory("bench-declared-digests")
+        val root = testDir("bench-declared-digests")
         try {
             Files.writeString(root.resolve("model"), "model")
             val case = BenchCase("fixture", inputs = listOf(BenchInput("model", BenchInputRoot.CORPUS, "model", ExecutionStore.digest("model"))))
@@ -142,7 +142,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `a corpus directory declared by its files pins the digest of exactly those files without reading them`() {
-        val root = Files.createTempDirectory("bench-declared-trees")
+        val root = testDir("bench-declared-trees")
         try {
             val texts = mapOf("p/model.mzn" to "include \"lib/g.mzn\";", "p/lib/g.mzn" to "predicate g();", "p/d1.dzn" to "n = 1;")
             for ((path, text) in texts) { Files.createDirectories(root.resolve(path).parent); Files.writeString(root.resolve(path), text) }
@@ -161,7 +161,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `a declared tree must match its files and a read directory must hold no others`() {
-        val root = Files.createTempDirectory("bench-mismatched-trees")
+        val root = testDir("bench-mismatched-trees")
         try {
             Files.createDirectories(root.resolve("p"))
             Files.writeString(root.resolve("p/a.mzn"), "a"); Files.writeString(root.resolve("p/b.mzn"), "b")
@@ -181,7 +181,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `restored mtimes replacements and nested changes invalidate reused checksums`() {
-        val root = Files.createTempDirectory("bench-changed-digests")
+        val root = testDir("bench-changed-digests")
         try {
             Files.createDirectories(root.resolve("include/nested"))
             val file = root.resolve("include/nested/file")
@@ -209,7 +209,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `unreliable metadata falls back to hashing and cancellation still interrupts reuse`() {
-        val root = Files.createTempDirectory("bench-portable-digests")
+        val root = testDir("bench-portable-digests")
         try {
             val file = root.resolve("model"); Files.writeString(file, "model")
             val digests = BenchInputDigests(reliableRoot = { false })
@@ -223,7 +223,7 @@ class BenchInputDigestsTest {
     }
 
     @Test fun `declared checksums and concurrent mutation are checked even with digest reuse`() {
-        val root = Files.createTempDirectory("bench-checksum-digests")
+        val root = testDir("bench-checksum-digests")
         try {
             val file = root.resolve("model"); Files.writeString(file, "model")
             val digests = BenchInputDigests()

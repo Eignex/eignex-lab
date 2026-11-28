@@ -17,7 +17,7 @@ import kotlinx.serialization.json.Json
 
 class PreparationTraceTest {
     @Test fun `last child keeps its arm and checkout identity after the next arm unwinds`() {
-        val root = java.nio.file.Files.createTempDirectory("preparation-child-evidence")
+        val root = testDir("preparation-child-evidence")
         val out = root.resolve("build.out"); val err = root.resolve("build.err")
         java.nio.file.Files.writeString(out, "x".repeat(5000) + "first arm compiled")
         java.nio.file.Files.writeString(err, "")

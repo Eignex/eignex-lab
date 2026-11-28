@@ -12,7 +12,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import kotlinx.serialization.json.Json
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -106,7 +105,7 @@ class ValidationTest {
 
     @Test
     fun `saving the committed spec over a schedule that already runs it queues no extra run`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val spec = committed("status-sweep.json")
         val id = store.schedules.create("status-sweep", "main", spec.copy(base = spec.base - ValidationRequest.SCHEDULED.keys), 120)
         store.schedules.ran(id, "abc", 1)
@@ -165,7 +164,7 @@ class ValidationTest {
         assertTrue(mixesValidation(mixed.arms))
         assertFalse(mixesValidation(alike.arms))
 
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val arms = listOf(PlannedArm(Arm("6991", emptyMap()), "abc"), PlannedArm(Arm("7004", emptyMap()), "def"))
         val page = comparePage(config.repoUrl, emptyList(), arms, before + after)
 

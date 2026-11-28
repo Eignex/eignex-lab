@@ -6,7 +6,6 @@ import com.eignex.lab.domain.*
 import com.eignex.lab.execution.*
 import com.eignex.lab.store.*
 import com.eignex.lab.web.*
-import java.nio.file.Files
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
@@ -42,7 +41,7 @@ class BenchmarkTrendTest {
     }
 
     @Test fun `stored benchmark history remains visible after rename with per workload timings and transitions`() {
-        val store = Store(Files.createTempDirectory("benchmark-trend").resolve("lab.db"))
+        val store = Store(testDir("benchmark-trend").resolve("lab.db"))
         val schedule = store.schedules.create(spec.name, "main", spec, 120)
         val first = run(store, "a".repeat(40))
         val second = run(store, "b".repeat(40), value = 120.0, failed = true)
@@ -87,7 +86,7 @@ class BenchmarkTrendTest {
     }
 
     @Test fun `changed benchmark controls do not produce an overview comparison`() {
-        val store = Store(Files.createTempDirectory("benchmark-overview-controls").resolve("lab.db"))
+        val store = Store(testDir("benchmark-overview-controls").resolve("lab.db"))
         run(store, "a".repeat(40))
         run(store, "b".repeat(40), value = 200.0, cpu = "another cpu")
 
@@ -99,7 +98,7 @@ class BenchmarkTrendTest {
     }
 
     @Test fun `unfinished cases remain pending and failed cases do not fabricate timings`() {
-        val store = Store(Files.createTempDirectory("benchmark-live").resolve("lab.db"))
+        val store = Store(testDir("benchmark-live").resolve("lab.db"))
         val pending = run(store, "a".repeat(40), finish = false)
         val first = Trend.runs(TrendData.of(store), spec.name).single()
         assertEquals(pending, first.job)
@@ -149,7 +148,7 @@ class BenchmarkTrendTest {
     }
 
     @Test fun `native completion migration refreshes both benchmark and solver points`() {
-        val store = Store(Files.createTempDirectory("benchmark-overview-upgrade").resolve("lab.db"))
+        val store = Store(testDir("benchmark-overview-upgrade").resolve("lab.db"))
         val benchmark = store.job(run(store, "a".repeat(40)))!!
         val solver = store.job(store.create("solver", "main", emptyList(), experiment = ExperimentSpec("solver")))!!
         val oldBenchmark = TrendPoints.Point(TrendCache.version(benchmark).replace("format-9", "format-8"),
@@ -166,7 +165,7 @@ class BenchmarkTrendTest {
     }
 
     @Test fun `old empty benchmark points are invalidated after deploying benchmark trends`() {
-        val store = Store(Files.createTempDirectory("benchmark-upgrade").resolve("lab.db"))
+        val store = Store(testDir("benchmark-upgrade").resolve("lab.db"))
         val job = run(store, "a".repeat(40))
         val points = TrendPoints.memory()
         val old = TrendPoints.Point("DONE/null/format-2", null, System.currentTimeMillis(), null, emptySet())
@@ -182,7 +181,7 @@ class BenchmarkTrendTest {
     }
 
     @Test fun `launching a sweep keeps polling while its plan is still empty`() {
-        val store = Store(Files.createTempDirectory("benchmark-launch").resolve("lab.db"))
+        val store = Store(testDir("benchmark-launch").resolve("lab.db"))
         val experiment = spec.copy(name = "${spec.name}@aaa")
         val job = store.create(experiment.name, "aaa", emptyList(), experiment = experiment)
         TrendCache().use { cache ->
@@ -196,7 +195,7 @@ class BenchmarkTrendTest {
     }
 
     @Test fun `renamed sweep HTTP page lists actual benchmark runs and launch action is accepted`() = io.ktor.server.testing.testApplication {
-        val config = Config(dataDir = Files.createTempDirectory("benchmark-page"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("benchmark-page"), auth = Auth.Disabled)
         val store = Store(config.database)
         val schedule = store.schedules.create(spec.name, "main", spec, 120)
         val job = run(store, "a".repeat(40))

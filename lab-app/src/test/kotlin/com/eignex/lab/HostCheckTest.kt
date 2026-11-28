@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
 
 class HostCheckTest {
     @Test fun `host check starts without benchmark JVM flags or loading a benchmark backend`() {
-        val output = Files.createTempFile("host-check-", ".log")
+        val output = testFile("host-check-", ".log")
         try {
             val process = ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),

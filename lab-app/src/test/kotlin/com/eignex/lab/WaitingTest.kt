@@ -11,12 +11,11 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import kotlin.test.*
 
 class WaitingTest {
     @Test fun `placement reports Nomad waiting and paused work without legacy pool configuration`() {
-        val config = Config(dataDir = Files.createTempDirectory("waiting"), minFreeBytes = 0)
+        val config = Config(dataDir = testDir("waiting"), minFreeBytes = 0)
         val store = Store(config.database)
         val id = store.create("queued", "main", emptyList(), experiment = ExperimentSpec("queued"))
         val report = Waiting.report(config.status, store, { null })
@@ -25,7 +24,7 @@ class WaitingTest {
         assertContains(Waiting.report(config.status, store, { null }).jobs.single().waiting!!, "paused")
     }
     @Test fun `maintenance admission excludes ordinary jobs and resumes capture analysis`() {
-        val config = Config(dataDir = Files.createTempDirectory("analysis"))
+        val config = Config(dataDir = testDir("analysis"))
         val store = Store(config.database)
         store.create("solve", "main", emptyList(), experiment = ExperimentSpec("solve"))
         assertNull(store.nextAnalysis())

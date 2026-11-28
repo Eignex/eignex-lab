@@ -23,7 +23,7 @@ import kotlin.io.path.writeText
 import kotlin.test.*
 
 class CorpusIndexesTest {
-    private val root = Files.createTempDirectory("corpus-indexes")
+    private val root = testDir("corpus-indexes")
     private val sha = "a".repeat(64)
     private fun index(id: String, path: String = "PB24/family/model.opb.xz") =
         """{"version":1,"collection":"$id","files":[{"path":"$path","sha256":"$sha","bytes":42}]}"""
@@ -103,7 +103,7 @@ class CorpusIndexesTest {
         assertNull(indexes.get("absent"))
         sidecar.writeText("broken")
         assertFailsWith<ApiError.Unavailable> { indexes.get("sample") }
-        val outside = Files.createTempFile("outside-index", ".json").apply { writeText(index("linked")) }
+        val outside = testFile("outside-index", ".json").apply { writeText(index("linked")) }
         Files.createSymbolicLink(root.resolve(".index/linked.json"), outside)
         assertFailsWith<ApiError.Unavailable> { indexes.get("linked") }
         assertFailsWith<ApiError.Unavailable> { CorpusIndexes(root.resolve("missing"), emptyMap()).get("sample") }
@@ -133,7 +133,7 @@ class CorpusIndexesTest {
 
     @Test
     fun `API wires metadata routing behind the existing password gate`() = testApplication {
-        val config = Config(dataDir = Files.createTempDirectory("index-api"), corpusDir = root)
+        val config = Config(dataDir = testDir("index-api"), corpusDir = root)
         val store = Store(config.database)
         application { api(config, store, HostReport("Test/arm64", 4, "java")) }
         assertEquals(HttpStatusCode.Unauthorized, client.get("/corpus/indexes/sample").status)

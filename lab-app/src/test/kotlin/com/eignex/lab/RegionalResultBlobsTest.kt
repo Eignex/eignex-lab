@@ -28,7 +28,7 @@ class RegionalResultBlobsTest {
 
 
     @Test fun `the coordinator reads a regional result only when it first opens it and checks its hash`() {
-        val root = Files.createTempDirectory("regional-results")
+        val root = testDir("regional-results")
         try {
             val results = Blobs()
             val bytes = "recorded flight".toByteArray(); val sha = sha256Hex(bytes)
@@ -51,7 +51,7 @@ class RegionalResultBlobsTest {
     }
 
     @Test fun `a coordinator without a regional result store refuses regional results`() {
-        val root = Files.createTempDirectory("regional-none")
+        val root = testDir("regional-none")
         try {
             val local = LocalArtifactStore(root.resolve("artifacts"))
             assertFailsWith<RegionalResultRefused> { local.regionalResult("a".repeat(64)) }
@@ -76,7 +76,7 @@ class RegionalResultBlobsTest {
     }
 
     @Test fun `regional outputs list with their declared size and read lazily or as unavailable once expired`() {
-        val config = Config(dataDir = Files.createTempDirectory("regional-listing"))
+        val config = Config(dataDir = testDir("regional-listing"))
         try {
             val store = Store(config.database)
             val job = store.create("regional", "main", emptyList(), experiment = ExperimentSpec("regional"))
@@ -124,7 +124,7 @@ class RegionalResultBlobsTest {
     }
 
     @Test fun `a cloud worker uploads large outputs directly and commits only their hash and size`() {
-        val root = Files.createTempDirectory("worker-regional")
+        val root = testDir("worker-regional")
         val large = root.resolve("cli.jfr").also { Files.write(it, ByteArray(4096) { (it % 7).toByte() }) }
         val small = root.resolve("0.out").also { Files.writeString(it, "small") }
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -157,7 +157,7 @@ class RegionalResultBlobsTest {
     }
 
     @Test fun `a refused regional result or signature sends every output to the coordinator`() {
-        val root = Files.createTempDirectory("worker-regional-refused")
+        val root = testDir("worker-regional-refused")
         val large = root.resolve("cli.jfr").also { Files.write(it, ByteArray(4096) { 3 }) }
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val signatures = AtomicInteger()

@@ -79,7 +79,7 @@ class CompilationReportsTest {
 
     @Test
     fun `an in-process recording with no compilation threshold reads back every recorded compilation and the JVM`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         val file = record(dir)
 
         val capture = JfrCompilations.read(file)
@@ -97,7 +97,7 @@ class CompilationReportsTest {
 
     @Test
     fun `a report of a recording totals its compilations by tier, kind and status and keeps its provenance`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         val file = record(dir)
         manifest(dir, Experiments.COMPILATION_JFR)
         val source = SourceProvenance(7, 3, "s/p", "candidate", "feature", "f".repeat(40))
@@ -131,7 +131,7 @@ class CompilationReportsTest {
 
     @Test
     fun `a recording with the profile threshold says shorter compilations are missing`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         record(dir, Duration.ofMillis(100))
 
         val report = CompilationReports.analyze(dir, null, worker)
@@ -144,7 +144,7 @@ class CompilationReportsTest {
 
     @Test
     fun `the HotSpot log parser reads tasks, tiers, failures and each root's inlined callees`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         val path = dir.resolve(CliMeasurements.COMPILATION_LOG).apply { writeText(sample) }
 
         val log = HotSpotLog.read(path)
@@ -171,7 +171,7 @@ class CompilationReportsTest {
 
     @Test
     fun `a report from a HotSpot log alone fills tiers from it and summarises inlining per root`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         GZIPOutputStream(Files.newOutputStream(dir.resolve(CliMeasurements.COMPILATION_LOG_GZ))).use { it.write(sample.toByteArray()) }
         manifest(dir, Experiments.COMPILATION_JFR_LOG)
 
@@ -200,7 +200,7 @@ class CompilationReportsTest {
 
     @Test
     fun `a log cut short and a case stopped at its limit are marked incomplete, an unmerged log as missing inlining`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         // As a JVM killed mid-run leaves it: its tty section, and none of the compiler threads' logs.
         dir.resolve(CliMeasurements.COMPILATION_LOG).writeText(sample.substringBefore("<tty_done"))
         manifest(dir, Experiments.COMPILATION_JFR_LOG, exit = 143)
@@ -219,7 +219,7 @@ class CompilationReportsTest {
 
     @Test
     fun `the report's JSON keeps its schema fields, the empty marker lists included`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         dir.resolve(CliMeasurements.COMPILATION_LOG).writeText(sample)
         manifest(dir, Experiments.COMPILATION_JFR_LOG)
         CompilationReports.analyzeAndWrite(dir, SourceProvenance(1, 3), worker)
@@ -234,7 +234,7 @@ class CompilationReportsTest {
 
     @Test
     fun `an analysis is refused for a trimmed, missing, running or unprofiled job`() {
-        val jobDir = Files.createTempDirectory("job")
+        val jobDir = testDir("job")
         val spec = ExperimentSpec("x", measurement = Measurement.COMPILATION)
         fun job(status: Status, experiment: ExperimentSpec = spec) = Job(5, "x", "main", status = status, cancelRequested = false,
             setupDone = true, createdAt = 0, experiment = experiment)
@@ -287,7 +287,7 @@ class CompilationReportsTest {
                 it.inlinedBytes, it.startMs) },
             fixture.failures.mapKeys { it.key.toInt() }, JvmCompilerStatistics(7, 1, 0, 1, 6, 66.0, 40.0), JvmProvenance(name = "test"),
             "0 ms", true, "No remaining non-daemon Java threads", 0, 100, null)
-        val dir = Files.createTempDirectory("tasks")
+        val dir = testDir("tasks")
         val text = checkNotNull(javaClass.getResource("/compilation/tasks.log")).readText()
         val log = dir.resolve(CliMeasurements.COMPILATION_LOG).apply { writeText(text) }
         manifest(dir, Experiments.COMPILATION_JFR_LOG)
@@ -382,7 +382,7 @@ class CompilationReportsTest {
 
     @Test
     fun `the task records go to their own gzipped file, which the report names with its hash`() {
-        val dir = Files.createTempDirectory("compilation")
+        val dir = testDir("compilation")
         dir.resolve(CliMeasurements.COMPILATION_LOG).writeText(checkNotNull(javaClass.getResource("/compilation/tasks.log")).readText())
         manifest(dir, Experiments.COMPILATION_JFR_LOG)
 
@@ -405,7 +405,7 @@ class CompilationReportsTest {
 
     @Test
     fun `a schema 1 report still reads, the fields schema 2 added at their defaults`() {
-        val dir = Files.createTempDirectory("v1")
+        val dir = testDir("v1")
         val path = dir.resolve(CompilationReports.REPORT)
         Files.writeString(path, checkNotNull(javaClass.getResource("/compilation/report-v1.json")).readText())
 

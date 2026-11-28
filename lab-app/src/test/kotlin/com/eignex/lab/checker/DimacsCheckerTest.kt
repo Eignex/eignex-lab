@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
 import com.eignex.lab.util.*
 import com.eignex.lab.domain.*
 import com.eignex.lab.store.*
@@ -12,13 +13,12 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import com.eignex.lab.bench.BenchRequest
-import java.nio.file.Files
 import kotlinx.serialization.json.*
 import kotlin.test.*
 
 class DimacsCheckerTest {
     @Test fun `production registry covers DIMACS with its own versioned complete point policy`() {
-        val root = Files.createTempDirectory("dimacs-registry")
+        val root = testDir("dimacs-registry")
         try {
             assertEquals(setOf("DIMACS", "XCSP3", "SMTLIB", "OPB", "WCNF"), Checkers.of(Config(dataDir = root).paths).formats)
             assertEquals(Checkers.formats, Checkers.of(Config(dataDir = root).paths).formats)
@@ -30,7 +30,7 @@ class DimacsCheckerTest {
     }
 
     @Test fun `missing and changed source identity remain not run before child launch`() {
-        val root = Files.createTempDirectory("dimacs-identity").toFile()
+        val root = testDir("dimacs-identity").toFile()
         try {
             val source = root.resolve("original.cnf").apply { writeText("p cnf 1 1\n1 0") }
             for (record in listOf(buildJsonObject {}, buildJsonObject { putJsonObject("sourceHashes") { put("model", "0".repeat(64)) } })) {
@@ -47,7 +47,7 @@ class DimacsCheckerTest {
     }
 
     @Test fun `UNSAT native terminal flags and absent witnesses cannot create SAT checks`() {
-        val root = Files.createTempDirectory("dimacs-claims").toFile()
+        val root = testDir("dimacs-claims").toFile()
         try {
             val source = root.resolve("original.cnf").apply { writeText("p cnf 1 1\n1 0") }
             val checker = SourceChecker(listOf(DimacsChecker()), SourceLocator(root), root.resolve("scratch"))

@@ -9,7 +9,7 @@ import kotlin.test.assertTrue
 class DeleteTreeTest {
     @Test
     fun `a tree is removed without following its links, tolerating a root already gone`() {
-        val base = Files.createTempDirectory("delete-tree")
+        val base = testDir("delete-tree")
         try {
             val outside = Files.createDirectories(base.resolve("outside")).also { Files.writeString(it.resolve("kept"), "kept") }
             for (ignoreMissing in listOf(false, true)) {

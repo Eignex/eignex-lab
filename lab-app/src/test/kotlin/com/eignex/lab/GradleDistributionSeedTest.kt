@@ -26,7 +26,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `a pinned distribution is verified before the normal wrapper cache is populated`() {
-        val root = Files.createTempDirectory("gradle-seed")
+        val root = testDir("gradle-seed")
         try {
             wrapper(root); val seen = mutableListOf<Pair<URI, String>>()
             val receipt = source(seen = seen).stage(root, root.resolve("home")) { 10_000L }
@@ -38,7 +38,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `a verified staged archive requires no further download`() {
-        val root = Files.createTempDirectory("gradle-seed-cached")
+        val root = testDir("gradle-seed-cached")
         try {
             wrapper(root); val zip = target(root); Files.createDirectories(zip.parent); Files.write(zip, bytes)
             val seed = GradleDistributionSeed { _, _, _, _, _ -> error("download") }
@@ -47,7 +47,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `a published digest mismatch cannot replace an existing archive`() {
-        val root = Files.createTempDirectory("gradle-seed-digest")
+        val root = testDir("gradle-seed-digest")
         try {
             wrapper(root); val zip = target(root); Files.createDirectories(zip.parent); Files.writeString(zip, "old")
             assertFailsWith<IllegalArgumentException> {
@@ -59,7 +59,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `corrupt downloaded bytes cannot be published`() {
-        val root = Files.createTempDirectory("gradle-seed-corrupt")
+        val root = testDir("gradle-seed-corrupt")
         try {
             wrapper(root)
             assertFailsWith<IllegalArgumentException> { source(content = ByteArray(bytes.size)).stage(root, root.resolve("home")) { 10_000L } }
@@ -69,7 +69,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `an expired preparation cannot start a distribution download`() {
-        val root = Files.createTempDirectory("gradle-seed-expired")
+        val root = testDir("gradle-seed-expired")
         try {
             wrapper(root)
             val seed = GradleDistributionSeed { _, _, _, _, _ -> error("download") }
@@ -79,7 +79,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `custom distribution URLs retain the wrapper download path`() {
-        val root = Files.createTempDirectory("gradle-seed-custom")
+        val root = testDir("gradle-seed-custom")
         try {
             wrapper(root); val properties = root.resolve("gradle/wrapper/gradle-wrapper.properties")
             Files.writeString(properties, Files.readString(properties).replace("services.gradle.org", "example.invalid"))
@@ -88,7 +88,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `a wrapper without a pinned checksum is not seeded`() {
-        val root = Files.createTempDirectory("gradle-seed-unpinned")
+        val root = testDir("gradle-seed-unpinned")
         try {
             wrapper(root)
             val properties = root.resolve("gradle/wrapper/gradle-wrapper.properties")
@@ -98,7 +98,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `an unavailable release leaves the original wrapper path usable`() {
-        val root = Files.createTempDirectory("gradle-seed-unavailable")
+        val root = testDir("gradle-seed-unavailable")
         try {
             wrapper(root)
             assertNull(GradleDistributionSeed { _, _, _, _, _ -> false }.stage(root, root.resolve("home")) { 10_000L })
@@ -108,7 +108,7 @@ class GradleDistributionSeedTest {
     }
 
     @Test fun `malformed release metadata leaves the original wrapper path usable`() {
-        val root = Files.createTempDirectory("gradle-seed-malformed")
+        val root = testDir("gradle-seed-malformed")
         try {
             wrapper(root)
             for (bad in listOf("not json", "[]", """{"assets":[{"name":"$name","id":{}}]}""")) {

@@ -12,7 +12,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import kotlinx.serialization.json.Json
-import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.exists
 import kotlin.io.path.writeText
@@ -58,7 +57,7 @@ class DockerCleanupTest {
         fun commands(): List<String> = calls.map { it.joinToString(" ") }
     }
 
-    private fun dir(): Path = Files.createTempDirectory("docker-cleanup")
+    private fun dir(): Path = testDir("docker-cleanup")
 
     private fun cleanup(
         docker: FakeDocker,

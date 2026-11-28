@@ -14,7 +14,7 @@ import java.util.zip.ZipOutputStream
 import kotlin.test.*
 
 class CheckSourceCacheTest {
-    private val root = Files.createTempDirectory("check-sources")
+    private val root = testDir("check-sources")
 
     private fun bundle(commit: Char, files: Map<String, String>): Pair<WorkerBundle, ByteArray> {
         val bytes = ByteArrayOutputStream().also { output -> ZipOutputStream(output).use { zip ->

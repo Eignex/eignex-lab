@@ -17,7 +17,7 @@ import kotlin.test.*
 
 class WorkerBuildPolicyTest {
     @Test fun `explicit native CLI builds retain executable configuration while JVM builds omit it`() {
-        val root = Files.createTempDirectory("worker-native-build-policy")
+        val root = testDir("worker-native-build-policy")
         try {
             Files.writeString(root.resolve("settings.gradle"), "rootProject.name = 'fixture'")
             val plugin = root.resolve("buildSrc/src/main/groovy/com.eignex.cli.gradle")
@@ -59,7 +59,7 @@ class WorkerBuildPolicyTest {
     }
 
     @Test fun `runtime builds omit standard and custom tests and their compilation dependencies`() {
-        val root = Files.createTempDirectory("worker-build-policy")
+        val root = testDir("worker-build-policy")
         try {
             Files.createDirectory(root.resolve("subproject"))
             Files.writeString(root.resolve("settings.gradle"), "rootProject.name = 'fixture'; include 'subproject'")

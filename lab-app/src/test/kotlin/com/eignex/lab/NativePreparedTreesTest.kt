@@ -10,7 +10,7 @@ import java.nio.file.Path
 import kotlin.test.*
 
 class NativePreparedTreesTest {
-    private val root = Files.createTempDirectory("native-trees-")
+    private val root = testDir("native-trees-")
     private val jobs = root.resolve("jobs")
     private val store = NativePreparedTrees(jobs)
     private fun publish(job: Long = 1): Pair<Path, WorkerBundle> {

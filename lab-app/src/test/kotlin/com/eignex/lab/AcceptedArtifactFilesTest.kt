@@ -21,7 +21,7 @@ import kotlin.test.*
 class AcceptedArtifactFilesTest {
     private class Lab(initialCommit: Boolean = true, auth: Auth = Auth.Disabled,
                       val contents: List<String> = listOf("first retained bytes", "second retained bytes", "{\"ok\":true}")) {
-        val config = Config(dataDir = Files.createTempDirectory("logical-artifacts"), auth = auth)
+        val config = Config(dataDir = testDir("logical-artifacts"), auth = auth)
         val store = Store(config.database)
         val blobs = LocalArtifactStore(config.dataDir.resolve("nomad/artifacts"))
         val job = store.create("accepted", "main", emptyList(), experiment = ExperimentSpec("accepted"))

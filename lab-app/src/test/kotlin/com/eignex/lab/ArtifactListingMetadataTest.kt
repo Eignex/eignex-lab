@@ -28,7 +28,7 @@ class ArtifactListingMetadataTest {
     }
 
     @Test fun `CAS metadata batches exclude unknown names and links without verifying or opening payloads`() {
-        val root = Files.createTempDirectory("artifact-metadata")
+        val root = testDir("artifact-metadata")
         val store = LocalArtifactStore(root)
         val sha = "a".repeat(64); val link = "b".repeat(64)
         var calls = 0
@@ -44,7 +44,7 @@ class ArtifactListingMetadataTest {
     }
 
     @Test fun `unsupported listing metadata falls back without losing legacy files or following links`() {
-        val root = Files.createTempDirectory("listing-fallback")
+        val root = testDir("listing-fallback")
         try {
             Files.createDirectories(root.resolve("cases/0/out"))
             Files.writeString(root.resolve("cases/0/out/legacy.txt"), "legacy")
@@ -63,7 +63,7 @@ class ArtifactListingMetadataTest {
     }
 
     @Test fun `exact logical replacements avoid physical lengths while legacy directories and changed links remain visible safely`() {
-        val root = Files.createTempDirectory("logical-size-selection")
+        val root = testDir("logical-size-selection")
         try {
             Files.createDirectory(root.resolve("accepted-dir"))
             Files.createDirectory(root.resolve("legacy-dir"))
@@ -100,7 +100,7 @@ class ArtifactListingMetadataTest {
     }
 
     @Test fun `unknown physical metadata failures stay visible and unsupported narrow listings retain ordinary sizes`() {
-        val root = Files.createTempDirectory("logical-size-fallback")
+        val root = testDir("logical-size-fallback")
         try {
             Files.writeString(root.resolve("accepted"), "projection")
             Files.writeString(root.resolve("legacy"), "legacy")
@@ -120,7 +120,7 @@ class ArtifactListingMetadataTest {
     }
 
     @Test fun `ordinary file inventory reuses directory batches and excludes links and private trees`() {
-        val root = Files.createTempDirectory("job-metadata")
+        val root = testDir("job-metadata")
         Files.createDirectories(root.resolve("cases"))
         Files.createDirectories(root.resolve("nomad"))
         val visited = mutableListOf<String>()

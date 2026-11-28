@@ -12,7 +12,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -33,7 +32,7 @@ class SelfUpdaterTest {
     private var restarts = 0
 
     private fun updater(git: FakeGit, now: () -> Long = { 0L }) = SelfUpdater(
-        Files.createTempDirectory("src"), 300_000, File.createTempFile("update", ".log"), now, git::exec, { restarts++ },
+        testDir("src"), 300_000, testFile("update", ".log").toFile(), now, git::exec, { restarts++ },
     )
 
     @Test
@@ -70,9 +69,9 @@ class SelfUpdaterTest {
     @Test
     fun `with periodic checks off only a request fetches`() {
         val git = FakeGit(head = "aaa", upstream = "bbb")
-        val request = File.createTempFile("update", ".requested").apply { delete() }
+        val request = testFile("update", ".requested").toFile().apply { delete() }
         val updater = SelfUpdater(
-            Files.createTempDirectory("src"), 0, File.createTempFile("update", ".log"), { 0L }, git::exec, { restarts++ },
+            testDir("src"), 0, testFile("update", ".log").toFile(), { 0L }, git::exec, { restarts++ },
             requestFile = request,
         )
 
@@ -104,10 +103,10 @@ class SelfUpdaterTest {
                 else -> ""
             }
         }
-        val request = File.createTempFile("update", ".requested").apply { delete() }
+        val request = testFile("update", ".requested").toFile().apply { delete() }
         var now = 0L
         val updater = SelfUpdater(
-            Files.createTempDirectory("src"), 300_000, File.createTempFile("update", ".log"), { now }, exec, { restarts++ },
+            testDir("src"), 300_000, testFile("update", ".log").toFile(), { now }, exec, { restarts++ },
             requestFile = request,
         )
         val before = updater.due()
@@ -135,7 +134,7 @@ class SelfUpdaterTest {
                 else -> 0 to ""
             }
         }
-        val updater = SelfUpdater(Files.createTempDirectory("src"), 300_000, File.createTempFile("update", ".log"), { 0L }, exec, { restarts++ })
+        val updater = SelfUpdater(testDir("src"), 300_000, testFile("update", ".log").toFile(), { 0L }, exec, { restarts++ })
 
         assertEquals(false, updater.due())
         updater.maybeUpdate()

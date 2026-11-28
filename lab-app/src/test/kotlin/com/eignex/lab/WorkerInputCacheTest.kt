@@ -16,7 +16,7 @@ import java.nio.file.Path
 import kotlin.test.*
 
 class WorkerInputCacheTest {
-    private val root = Files.createTempDirectory("worker-inputs")
+    private val root = testDir("worker-inputs")
     private var downloads = 0
     private fun bundle(name: String): Pair<WorkerBundle, Path> {
         val tree = Files.createDirectory(root.resolve(name)); Files.writeString(tree.resolve("file"), name)

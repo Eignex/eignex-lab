@@ -12,7 +12,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import kotlinx.serialization.json.Json
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -24,7 +23,7 @@ class PlacementTest {
     private val spec = ExperimentSpec("e", listOf(mapOf("suite" to "s")), description = "d")
 
     private fun config(cloud: Boolean = true): Config {
-        val dir = Files.createTempDirectory("lab")
+        val dir = testDir("lab")
         val queue = dir.resolve("queue.json")
         if (cloud) writeWideExampleQueue(queue)
         return Config(dataDir = dir, cores = 8, maxParallel = 6, nomadQueueSettings = queue.takeIf { cloud })
@@ -160,7 +159,7 @@ class PlacementTest {
 
     @Test
     fun `a reschedule that changes only the host is saved without queueing an extra run`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val local = committed("klause-reference.json").copy(host = Experiments.LAB_HOST)
         val id = store.schedules.create("klause-reference", "main", local, 86400)
         store.schedules.ran(id, "abc", 1)

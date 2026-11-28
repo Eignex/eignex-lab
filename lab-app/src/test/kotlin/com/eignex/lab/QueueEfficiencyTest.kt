@@ -12,14 +12,13 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import kotlinx.serialization.json.*
-import java.nio.file.Files
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import kotlin.test.*
 
 class QueueEfficiencyTest {
     @Test fun `racing native admissions cannot exceed the shared CPU budget`() {
-        val store = Store(Files.createTempDirectory("native-budgets").resolve("lab.db"))
+        val store = Store(testDir("native-budgets").resolve("lab.db"))
         val spec = ExperimentSpec("native", profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
         val jobs = (1..3).map { store.create("native-$it", "main", emptyList(), experiment = spec) }
         val limit = ResourceBudget(4000, 4096)
@@ -42,7 +41,7 @@ class QueueEfficiencyTest {
     }
 
     @Test fun `native memory budget is enforced even when CPU is available`() {
-        val store = Store(Files.createTempDirectory("native-memory").resolve("lab.db"))
+        val store = Store(testDir("native-memory").resolve("lab.db"))
         val spec = ExperimentSpec("native", profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
         val jobs = (1..2).map { store.create("native-$it", "main", emptyList(), experiment = spec) }
         val budget = ResourceBudget(1000, 3072)

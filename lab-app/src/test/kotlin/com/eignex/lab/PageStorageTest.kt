@@ -22,7 +22,7 @@ class PageStorageTest {
     @Test fun `queue queries return while an external volume probe is blocked`() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val root = Files.createTempDirectory("page-storage")
+        val root = testDir("page-storage")
         val jobs = Files.createDirectory(root.resolve("jobs"))
         val config = Config(dataDir = root, jobsDir = jobs, corpusDir = root, minFreeBytes = 0, auth = Auth.Disabled,
             volumeAccess = VolumeAccess(timeoutMs = 60_000) { _, dir ->

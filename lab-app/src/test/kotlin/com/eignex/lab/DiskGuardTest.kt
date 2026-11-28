@@ -40,7 +40,7 @@ class DiskGuardTest {
 
     @Test
     fun `disk usage measures the lab's data part by part, largest first`() {
-        val data = java.nio.file.Files.createTempDirectory("lab")
+        val data = testDir("lab")
         data.resolve("jobs/1").toFile().mkdirs()
         data.resolve("jobs/1/big").toFile().writeBytes(ByteArray(200_000))
         data.resolve("work").toFile().mkdirs()
@@ -75,8 +75,8 @@ class DiskGuardTest {
 
     @Test
     fun `disk usage measures the job files where LAB_JOBS puts them, and shows a jobs directory left behind on its own`() {
-        val data = java.nio.file.Files.createTempDirectory("lab")
-        val jobs = java.nio.file.Files.createTempDirectory("jobs")
+        val data = testDir("lab")
+        val jobs = testDir("jobs")
         jobs.resolve("7").toFile().mkdirs()
         jobs.resolve("7/big").toFile().writeBytes(ByteArray(100_000))
         data.resolve("jobs/1").toFile().mkdirs()
