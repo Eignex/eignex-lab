@@ -8,12 +8,9 @@ import com.eignex.lab.reference.*
 import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption.CREATE
-import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.util.UUID
@@ -200,9 +197,9 @@ internal class SharedInputCache(private val root: Path, private val maxBytes: Lo
         }
     }
 
-    private fun <T> locked(block: () -> T): T = synchronized(sharedCacheMaintenance) {
+    private fun <T> locked(block: () -> T): T {
         Files.createDirectories(root)
-        FileChannel.open(root.resolve("maintenance.lock"), CREATE, WRITE).use { channel -> channel.lock().use { block() } }
+        return withFileLock(root.resolve("maintenance.lock"), sharedCacheMaintenance, block)
     }
 }
 

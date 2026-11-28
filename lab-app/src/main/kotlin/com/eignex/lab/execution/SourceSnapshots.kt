@@ -2,16 +2,13 @@ package com.eignex.lab.execution
 
 import com.eignex.lab.domain.*
 import com.eignex.lab.store.*
-import com.eignex.lab.util.fileLockFor
+import com.eignex.lab.util.withFileLock
 import com.eignex.lab.util.deleteTree
 import java.io.InputStream
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.CREATE_NEW
-import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.TimeUnit
 
@@ -65,15 +62,13 @@ internal object SourceSnapshots {
                     precomposeunicode = true
                     logallrefupdates = false
             """.trimIndent() + "\n")
-            synchronized(fileLockFor(mirror.resolve("lab-source.lock"))) {
-                FileChannel.open(mirror.resolve("lab-source.lock"), CREATE, WRITE).use { channel -> channel.lock().use {
-                    val ref = "refs/lab-source/$commit"
-                    git(mirror, "update-ref", ref, commit)
-                    try {
-                        // file:// negotiates depth; a local clone/fetch optimization must not copy all objects.
-                        git(tree, "-c", "fetch.unpackLimit=1", "fetch", "--depth=1", "--no-tags", "--no-write-fetch-head", mirror.toUri().toString(), ref)
-                    } finally { git(mirror, "update-ref", "-d", ref, commit) }
-                } }
+            withFileLock(mirror.resolve("lab-source.lock")) {
+                val ref = "refs/lab-source/$commit"
+                git(mirror, "update-ref", ref, commit)
+                try {
+                    // file:// negotiates depth; a local clone/fetch optimization must not copy all objects.
+                    git(tree, "-c", "fetch.unpackLimit=1", "fetch", "--depth=1", "--no-tags", "--no-write-fetch-head", mirror.toUri().toString(), ref)
+                } finally { git(mirror, "update-ref", "-d", ref, commit) }
             }
             // Set Git authority without materializing thousands of working files on the coordinator's disk.
             // Current blobs stream from one cat-file process straight into the verified worker ZIP below.
