@@ -163,6 +163,22 @@ class CapacityPolicyTest {
         assertEquals(2, next.desired[p.id]); assertTrue(next.waiting.isEmpty())
     }
 
+    @Test fun `a settings file still naming a retired setting is refused with the key and the file`() {
+        val root = java.nio.file.Files.createTempDirectory("capacity-settings")
+        try {
+            val poolJson = """{"id": "general", "nodeClass": "general", "vcpus": 16, "memoryMiB": 65536, "maxNodes": 4, "tags": ["arch:x86_64"]"""
+            val current = root.resolve("current.json").also { java.nio.file.Files.writeString(it, """{"maxVcpus": 64, "pools": [$poolJson}]}""") }
+            assertEquals(64, CapacitySettings.read(current).maxVcpus)
+            val top = root.resolve("top.json").also { java.nio.file.Files.writeString(it, """{"maxVcpus": 64, "localCores": 8, "pools": [$poolJson}]}""") }
+            assertEquals("remove retired capacity setting localCores from $top",
+                assertFailsWith<IllegalArgumentException> { CapacitySettings.read(top) }.message)
+            val both = root.resolve("both.json").also { java.nio.file.Files.writeString(it,
+                """{"maxVcpus": 64, "localPressureHours": 0.25, "pools": [$poolJson, "reserveCpuMillis": 2000}]}""") }
+            assertEquals("remove retired capacity settings localPressureHours, reserveCpuMillis from $both",
+                assertFailsWith<IllegalArgumentException> { CapacitySettings.read(both) }.message)
+        } finally { deleteTree(root) }
+    }
+
     @Test fun `logical CPU packing matches Nomad hard quotas without subtracting a second host reserve`() {
         val p = pool
         val asks = (1..8).map { demand("build-$it", 2000, 4096, work = CapacityWork.BUILD) }

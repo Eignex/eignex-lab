@@ -5,6 +5,8 @@ import com.eignex.lab.util.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -96,7 +98,19 @@ data class CapacitySettings(val pools: List<CapacityPool>, val maxVcpus: Int) {
     }
 
     companion object {
-        fun read(path: Path): CapacitySettings = Json.decodeFromString(serializer(), Files.readString(path))
+        /** Settings an older lab read that decide nothing now: a file still naming one is refused, saying which. */
+        private val RETIRED = setOf("localCores", "localPressureHours")
+        private val RETIRED_POOL = setOf("reserveCpuMillis")
+
+        fun read(path: Path): CapacitySettings {
+            val body = Json.parseToJsonElement(Files.readString(path))
+            val retired = (body as? JsonObject)?.let { settings ->
+                settings.keys.intersect(RETIRED) + (settings["pools"] as? JsonArray).orEmpty()
+                    .flatMap { pool -> (pool as? JsonObject)?.keys?.intersect(RETIRED_POOL).orEmpty() }
+            }.orEmpty().toSortedSet()
+            require(retired.isEmpty()) { "remove retired capacity setting${if (retired.size > 1) "s" else ""} ${retired.joinToString()} from $path" }
+            return Json.decodeFromJsonElement(serializer(), body)
+        }
     }
 }
 
