@@ -175,6 +175,7 @@ class PbChecker(
             return out
         }
 
+        // Mirrors VeriPB's variable-name rule: a letter followed by at least one more name character.
         private val NAME = Regex("[A-Za-z][A-Za-z0-9_\\[\\]{}^-]+")
         private val BITS = Regex("[01]+")
         private val LITERAL = Regex("-?[1-9][0-9]*")

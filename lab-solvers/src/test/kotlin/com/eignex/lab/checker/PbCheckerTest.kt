@@ -150,6 +150,12 @@ class PbCheckerTest {
     }
 
     @Test
+    fun `a one-letter variable name is not a VeriPB name, so the witness yields no solution`() {
+        assertNull(PbChecker.solution("v x", "OPB"))
+        assertNull(PbChecker.solution("v x1 -y", "OPB"))
+    }
+
+    @Test
     fun `satisfied soft clauses of several literals are numbered as VeriPB numbers them`() {
         fun blocking(source: String, solution: String) = PbChecker.blocking(file("pb-test/b.wcnf", source), solution)
         val source = "c c h 0\nh 1 2 0\n3 0\n1 1 0\n2 -1 3 0 4 -2 3\n0\n5 1 +3 0\n"
