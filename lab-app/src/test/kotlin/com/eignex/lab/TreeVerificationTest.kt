@@ -19,7 +19,7 @@ import java.util.concurrent.CancellationException
 import kotlin.test.*
 
 class TreeVerificationTest {
-    private val root = Files.createTempDirectory("tree-verification")
+    private val root = testDir("tree-verification")
     private val tree = Files.createDirectory(root.resolve("tree"))
     private val file = tree.resolve("tool").also { Files.writeString(it, "hello") }
     private val expected = listOf(InputFile("tool", ExecutionStore.digest("hello"), 5))

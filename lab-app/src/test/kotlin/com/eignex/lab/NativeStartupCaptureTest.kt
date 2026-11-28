@@ -33,7 +33,7 @@ class NativeStartupCaptureTest {
     }
 
     @Test fun `unsupported workers retain explicit unavailability without wrapping the command`() {
-        val root = Files.createTempDirectory("native-startup")
+        val root = testDir("native-startup")
         val command = listOf("bash", "-c", "exit 7")
         val output = root.resolve("output")
         NativeStartupCapture(command, root, output, root,
@@ -48,7 +48,7 @@ class NativeStartupCaptureTest {
     }
 
     @Test fun `an absent sampler is explicit and does not start a supervisor request`() {
-        val root = Files.createTempDirectory("native-startup")
+        val root = testDir("native-startup")
         val output = root.resolve("output")
         NativeStartupCapture(listOf("true"), root, output, root,
             NativeStartupCapture.Binding("session", 0, 1, "worker", "source"),
@@ -66,7 +66,7 @@ class NativeStartupCaptureTest {
         assertEquals(1, spec.vcpus)
         Experiments.validate(spec, 4)
         assertNotEquals(Experiments.fingerprint(spec.copy(measurement = Measurement.NONE)), Experiments.fingerprint(spec))
-        val store = Store(Files.createTempDirectory("native-startup-store").resolve("lab.db"))
+        val store = Store(testDir("native-startup-store").resolve("lab.db"))
         val id = store.create(spec.name, "main", emptyList(), experiment = spec)
         store.plan(id, Experiments.arms(spec).map { PlannedArm(it, "sha") }, listOf(Problem("bench", "p")),
             Experiments.cases(1, 1, emptyList()), listOf("true" to 1L))

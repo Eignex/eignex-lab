@@ -133,7 +133,7 @@ class MacDirectoryEntriesTest {
 
     @Test fun `native minimal listings match ordinary no-follow attributes across multiple buffers`() {
         assumeTrue(System.getProperty("os.name").lowercase().contains("mac"))
-        val root = Files.createTempDirectory("mac-listing-metadata")
+        val root = testDir("mac-listing-metadata")
         try {
             repeat(1400) { Files.writeString(root.resolve("file-$it"), "value-$it") }
             Files.writeString(root.resolve("é-雪"), "unicode")
@@ -217,7 +217,7 @@ class MacDirectoryEntriesTest {
 
     @Test fun `native batches exactly match no-follow Java metadata and reuse existing receipts`() {
         assumeTrue(System.getProperty("os.name").lowercase().contains("mac"))
-        val root = Files.createTempDirectory("mac-bulk-metadata")
+        val root = testDir("mac-bulk-metadata")
         try {
             repeat(800) { Files.writeString(root.resolve("file-$it"), "value-$it") }
             Files.writeString(root.resolve("é-雪"), "unicode")

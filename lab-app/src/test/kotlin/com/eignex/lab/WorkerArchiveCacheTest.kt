@@ -16,7 +16,7 @@ import java.nio.file.Path
 import kotlin.test.*
 
 class WorkerArchiveCacheTest {
-    private val root = Files.createTempDirectory("worker-archive-cache")
+    private val root = testDir("worker-archive-cache")
     private val source = Files.createDirectory(root.resolve("source"))
     private val file = Files.writeString(source.resolve("code"), "hello")
     private val cacheRoot = root.resolve("archives")

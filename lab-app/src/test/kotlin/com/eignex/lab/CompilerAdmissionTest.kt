@@ -8,7 +8,7 @@ import kotlin.test.*
 
 class CompilerAdmissionTest {
     @Test fun `later compilers cannot overtake the oldest live ticket`() {
-        val root = Files.createTempDirectory("compiler-order")
+        val root = testDir("compiler-order")
         val first = CompilerAdmission(root)
         val second = CompilerAdmission(root)
         val third = CompilerAdmission(root)
@@ -23,7 +23,7 @@ class CompilerAdmissionTest {
     }
 
     @Test fun `cancelled and dead waiters do not poison the queue`() {
-        val root = Files.createTempDirectory("compiler-cancel")
+        val root = testDir("compiler-cancel")
         val admission = CompilerAdmission(root)
         val dead = Files.createDirectories(root.resolve("compile-waiters"))
             .resolve("00000000000000000001-00000000-0000-0000-0000-000000000000.wait")
@@ -38,7 +38,7 @@ class CompilerAdmissionTest {
     }
 
     @Test fun `legacy slot owners remain bounded and deadline exits release tickets`() {
-        val root = Files.createTempDirectory("compiler-limit")
+        val root = testDir("compiler-limit")
         val admission = CompilerAdmission(root)
         ProcessFilePin.tryLock(root.resolve("compile-0.lock"))!!.use {
             admission.register().use { ticket -> assertNull(admission.acquire(ticket, 1)) }

@@ -340,7 +340,7 @@ class PortableWorkerTest {
         }
     }
 
-    private val root = Files.createTempDirectory("portable-worker").toAbsolutePath()
+    private val root = testDir("portable-worker").toAbsolutePath()
     private fun bundle(files: Map<String, String>): Pair<WorkerBundle, ByteArray> {
         val bytes = ByteArrayOutputStream().also { output -> ZipOutputStream(output).use { zip ->
             files.forEach { (name, text) -> zip.putNextEntry(ZipEntry(name)); zip.write(text.toByteArray()); zip.closeEntry() }

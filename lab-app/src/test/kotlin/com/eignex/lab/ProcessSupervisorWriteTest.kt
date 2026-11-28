@@ -1,13 +1,12 @@
 package com.eignex.lab
 
 import com.eignex.lab.util.ProcessSupervisor
-import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 class ProcessSupervisorWriteTest {
     @Test fun `lease callback work is not mistaken for a blocked socket write`() {
-        val root = Files.createTempDirectory("sup-write")
+        val root = testDir("sup-write")
         val socket = root.resolve("supervisor.sock")
         val service = SupervisorProcess.start(socket, root.resolve("service.err"))
         try {

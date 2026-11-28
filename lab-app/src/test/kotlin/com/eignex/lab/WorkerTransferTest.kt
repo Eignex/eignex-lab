@@ -30,7 +30,7 @@ class WorkerTransferTest {
         root.resolve("identity").also { Files.writeString(it, identity) }, "release", root, root.resolve("unused.sock"), "unused")
 
     @Test fun `packed data batches also split at the byte limit without buffering their payloads`() {
-        val root = Files.createTempDirectory("worker-byte-batches")
+        val root = testDir("worker-byte-batches")
         val files = (0 until 17).associate { index -> "cases/$index/capture" to root.resolve("capture-$index").also {
             Files.write(it, ByteArray(4 * 1024 * 1024).apply { this[0] = index.toByte() })
         } }
@@ -67,7 +67,7 @@ class WorkerTransferTest {
 
     @ParameterizedTest @ValueSource(booleans = [false, true])
     fun `many artifact aliases still use one bounded acceptance request`(large: Boolean) {
-        val root = Files.createTempDirectory("worker-aliases")
+        val root = testDir("worker-aliases")
         val file = root.resolve("capture").also { Files.write(it, ByteArray(if (large) 2 * 1024 * 1024 else 32) { 7 }) }
         val files = (0 until 200).associate { "cases/$it/capture" to file }
         val calls = AtomicInteger()
@@ -98,7 +98,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `many distinct outputs stream bounded retryable batches before one complete acceptance`() {
-        val root = Files.createTempDirectory("worker-batches")
+        val root = testDir("worker-batches")
         val distinct = (0 until 257).associate { index -> "cases/$index/capture" to root.resolve("capture-$index").also { Files.writeString(it, "capture-$index") } }
         val files = distinct + (0 until 100).associate { "aliases/$it" to distinct.values.first() }
         val uploaded = mutableMapOf<String, ByteArray>(); val counts = mutableListOf<Int>(); var commits = 0
@@ -137,7 +137,7 @@ class WorkerTransferTest {
 
     @ParameterizedTest @ValueSource(ints = [404, 405])
     fun `older coordinators fall back once per distinct blob and retain all aliases`(unsupported: Int) {
-        val root = Files.createTempDirectory("worker-batch-fallback")
+        val root = testDir("worker-batch-fallback")
         val distinct = (0 until 129).associate { index -> "cases/$index/capture" to root.resolve("capture-$index").also { Files.writeString(it, "capture-$index") } }
         val files = distinct + (0 until 100).associate { "aliases/$it" to distinct.values.first() }
         val batchCalls = AtomicInteger(); val offsets = AtomicInteger(); val commits = AtomicInteger()
@@ -169,7 +169,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `request timeouts preserve the same completed row for idempotent publication`() {
-        val root = Files.createTempDirectory("worker-publication-timeout")
+        val root = testDir("worker-publication-timeout")
         val calls = AtomicInteger()
         val owners = mutableListOf<AttemptOwner>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -190,7 +190,7 @@ class WorkerTransferTest {
 
     @ParameterizedTest @ValueSource(booleans = [false, true])
     fun `large records skip small inline requests with or without captures`(captures: Boolean) {
-        val root = Files.createTempDirectory("worker-large-record")
+        val root = testDir("worker-large-record")
         val file = root.resolve("capture").also { Files.writeString(it, "small capture") }
         val record = "{\"assignment\":\"" + "λ".repeat(PACKED_HEADER_BYTES / 2 + 100) + "\"}"
         val calls = AtomicInteger()
@@ -224,7 +224,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `cold input streams retry only the failed range and retain no download file`() {
-        val root = Files.createTempDirectory("worker-input-stream")
+        val root = testDir("worker-input-stream")
         val bytes = ByteArray(128 * 1024) { (it % 251).toByte() }
         val hash = sha256Hex(bytes)
         val offsets = mutableListOf<Int>(); var failed = false
@@ -252,7 +252,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `large results use one raw streaming request and survive a brief coordinator outage`() {
-        val root = Files.createTempDirectory("worker-packed")
+        val root = testDir("worker-packed")
         val bytes = ByteArray(2 * 1024 * 1024) { (it % 251).toByte() }
         val file = root.resolve("capture").also { Files.write(it, bytes) }
         val calls = AtomicInteger()
@@ -275,7 +275,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `small result files use one acceptance request including empty and duplicate blobs`() {
-        val root = Files.createTempDirectory("worker-inline")
+        val root = testDir("worker-inline")
         val one = root.resolve("one").also { Files.writeString(it, "capture") }
         val empty = root.resolve("empty").also { Files.write(it, byteArrayOf()) }
         val requests = AtomicInteger()
@@ -300,7 +300,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `successful chunk acknowledgements eliminate redundant progress requests`() {
-        val root = Files.createTempDirectory("worker-ack")
+        val root = testDir("worker-ack")
         val file = root.resolve("capture").also { Files.write(it, ByteArray(9 * 1024 * 1024) { (it % 251).toByte() }) }
         val hash = hashFile(file); val artifacts = LocalArtifactStore(root.resolve("artifacts"))
         val gets = AtomicInteger(); val puts = AtomicInteger()
@@ -334,7 +334,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `preparation upload evidence retains rejected offsets and retry responses without credentials`() {
-        val root = Files.createTempDirectory("upload-evidence")
+        val root = testDir("upload-evidence")
         val file = root.resolve("capture").also { Files.writeString(it, "prepared artifact") }
         val hash = hashFile(file)
         val puts = AtomicInteger()
@@ -371,7 +371,7 @@ class WorkerTransferTest {
     }
 
     @Test fun `upload resumes stored bytes after a nonfinal chunk acknowledgement is lost`() {
-        val root = Files.createTempDirectory("worker-transfer")
+        val root = testDir("worker-transfer")
         val file = root.resolve("capture")
         Files.write(file, ByteArray(9 * 1024 * 1024) { (it % 251).toByte() })
         val hash = hashFile(file)
@@ -400,7 +400,7 @@ class WorkerTransferTest {
         } finally { server.stop(0) }
     }
     @Test fun `repeated preparation bundles skip all upload bytes across jobs and coordinator restarts`() {
-        val root = Files.createTempDirectory("worker-reuse")
+        val root = testDir("worker-reuse")
         val file = root.resolve("prepared.zip").also { Files.writeString(it, "prepared distribution") }
         val hash = hashFile(file); var job = 1L
         val puts = AtomicInteger(); val gets = AtomicInteger()

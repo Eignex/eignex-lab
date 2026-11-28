@@ -34,7 +34,7 @@ class PreparationPerformanceTest {
         require(Files.getFileStore(parent).usableSpace >= 4L * 1024 * 1024 * 1024) { "performance fixture requires 4 GiB free" }
         val root = Files.createTempDirectory(parent, "preparation-perf-")
         // java.io.tmpdir is internal storage even when the representative data/cache root is external.
-        val journalRoot = Files.createTempDirectory("preparation-perf-journal-")
+        val journalRoot = testDir("preparation-perf-journal-")
         val snapshots = linkedMapOf<String, PreparationProgress>()
         val buildCaches = mutableListOf<WorkerBuildCache>()
         val inputCaches = mutableListOf<WorkerInputCache>()

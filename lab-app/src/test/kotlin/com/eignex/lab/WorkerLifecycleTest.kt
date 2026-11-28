@@ -12,7 +12,7 @@ class WorkerLifecycleTest {
         "100000 100000", "536870912", "25", "Linux", "amd64", emptyMap())
 
     @Test fun `preclaim retirement retains startup and final lower bounds in the uploaded console`() {
-        val root = Files.createTempDirectory("worker-lifecycle")
+        val root = testDir("worker-lifecycle")
         try {
             val file = root.resolve("worker-console.log")
             var at = 0L; var cpu = 10L

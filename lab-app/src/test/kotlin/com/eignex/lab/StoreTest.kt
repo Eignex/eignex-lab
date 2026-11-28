@@ -11,7 +11,6 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import java.sql.DriverManager
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -23,7 +22,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class StoreTest {
-    private fun store() = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+    private fun store() = Store(testDir("lab").resolve("lab.db"))
 
     @Test
     fun `source classification updates invalidate only dependent trend points`() {
@@ -41,7 +40,7 @@ class StoreTest {
 
     @Test
     fun `activity guards ignore paused work without decoding recipes or commands`() {
-        val file = Files.createTempDirectory("activity-store").resolve("lab.db")
+        val file = testDir("activity-store").resolve("lab.db")
         val store = Store(file)
         val first = store.create("first", "main", listOf("true" to 10L), experiment = ExperimentSpec("first"))
         val second = store.create("second", "main", emptyList(), experiment = ExperimentSpec("second"))
@@ -138,7 +137,7 @@ class StoreTest {
     @Test
     fun `each case carries its native stdout files with their hashes, read from the job directory`() {
         val store = store()
-        val dir = Files.createTempDirectory("job")
+        val dir = testDir("job")
         val id = store.create("e", "main", emptyList(), experiment = ExperimentSpec("e", listOf(mapOf("suite" to "s"))))
         store.plan(id, listOf(PlannedArm(Arm("a", emptyMap()), "sha")), listOf(Problem("s", "p")), Experiments.cases(1, 1, listOf(1, 2)),
             List(2) { "true" to 1L })
@@ -187,7 +186,7 @@ class StoreTest {
 
     @Test
     fun `a cancel from a second process lands while the other one keeps writing`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val runner = Store(file)
         val api = Store(file)
         val id = runner.create("a", "main", List(200) { "true" to 10L }, experiment = ExperimentSpec("a"))
@@ -262,7 +261,7 @@ class StoreTest {
 
     @Test
     fun `a launch asked for lasts until its run is queued and keeps the schedule's check time`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val id = store.schedules.create("sweep", "main", ExperimentSpec("sweep", listOf(mapOf("suite" to "s")), description = "d"), 3600)
         store.schedules.checked(id, 1_000)
 

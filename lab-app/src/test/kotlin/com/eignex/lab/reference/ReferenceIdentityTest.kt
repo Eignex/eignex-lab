@@ -1,8 +1,8 @@
 package com.eignex.lab.reference
 
+import com.eignex.lab.testDir
 import com.eignex.lab.analysis.References
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -12,7 +12,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class ReferenceIdentityTest {
-    private val directory = Files.createTempDirectory("reference-identity-test").toFile()
+    private val directory = testDir("reference-identity-test").toFile()
 
     @AfterTest
     fun cleanup() { directory.deleteRecursively() }

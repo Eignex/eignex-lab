@@ -12,11 +12,10 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import kotlinx.serialization.json.*
-import java.nio.file.Files
 import kotlin.test.*
 
 class NomadAllocationCleanupTest {
-    private val root = Files.createTempDirectory("allocation-cleanup")
+    private val root = testDir("allocation-cleanup")
     private val store = Store(root.resolve("lab.db"))
     private val at = 10_000_000L
     private val target = NomadQueueTarget(NomadBatchJob("template", NomadPlatform.MAC, "native",

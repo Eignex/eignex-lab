@@ -23,7 +23,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
-import java.nio.file.Files
 
 class ExperimentsTest {
     @Test
@@ -334,7 +333,7 @@ class ExperimentsTest {
 
     @Test
     fun `a profile runs its main under JFR in its worktree, each argument passed as it is, with OUT made`() {
-        val root = Files.createTempDirectory("profile job").toFile()
+        val root = testDir("profile job").toFile()
         try {
             val worktree = root.resolve("work").apply { mkdirs() }
             val jobDir = root.resolve("job").apply { mkdirs() }

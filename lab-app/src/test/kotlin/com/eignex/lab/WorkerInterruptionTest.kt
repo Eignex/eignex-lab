@@ -9,7 +9,7 @@ import kotlin.test.*
 
 class WorkerInterruptionTest {
     @Test fun `warning stops new claims immediately and bounds active work without resetting its deadline`() {
-        val root = Files.createTempDirectory("worker-interruption")
+        val root = testDir("worker-interruption")
         try {
             val file = root.resolve("draining"); var at = 1_000_000_000L
             val interruption = WorkerInterruption(file) { at }

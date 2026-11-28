@@ -22,7 +22,7 @@ import kotlin.test.assertTrue
 class ProcessGroupsTest {
     @Test
     fun `a command past its time limit is killed with its children and reported as timed out`() {
-        val pidFile = Files.createTempFile("child", ".pid")
+        val pidFile = testFile("child", ".pid")
         val started = System.nanoTime()
         val (exit, _) = runProcess(listOf("bash", "-c", "sleep 60 & echo \$! > $pidFile; wait"), timeout = Duration.ofMillis(500))
 
@@ -41,7 +41,7 @@ class ProcessGroupsTest {
 
     @Test
     fun `mirror fetches take turns`() {
-        val mirror = Files.createTempDirectory("mirrors").resolve("repo.git")
+        val mirror = testDir("mirrors").resolve("repo.git")
         var inside = 0
         var most = 0
         val threads = List(4) {

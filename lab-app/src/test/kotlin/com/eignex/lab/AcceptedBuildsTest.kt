@@ -5,11 +5,10 @@ import com.eignex.lab.domain.*
 import com.eignex.lab.worker.*
 import com.eignex.lab.nomad.*
 
-import java.nio.file.Files
 import kotlin.test.*
 
 class AcceptedBuildsTest {
-    private val root = Files.createTempDirectory("accepted-builds")
+    private val root = testDir("accepted-builds")
     private val commit = "a".repeat(40)
     private val source = WorkerBundle("b".repeat(64), listOf(InputFile("fixture", "c".repeat(64), 1)), Repositories.DEFAULT, commit,
         "linux", "amd64", "jdk25", build = WorkerBuild(benchManifest = "bench.json"))

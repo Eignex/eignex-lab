@@ -21,7 +21,7 @@ class RegionalBuildArchivesTest {
 
 
     @Test fun `the coordinator checks a regional build archive without fetching it and fetches once to read it`() {
-        val root = Files.createTempDirectory("regional-artifacts")
+        val root = testDir("regional-artifacts")
         try {
             val archives = Archives()
             val bytes = "built workspace".toByteArray(); val sha = sha256Hex(bytes)
@@ -44,7 +44,7 @@ class RegionalBuildArchivesTest {
     }
 
     @Test fun `a corrupt regional archive is never published locally`() {
-        val root = Files.createTempDirectory("regional-corrupt")
+        val root = testDir("regional-corrupt")
         try {
             val archives = Archives()
             val sha = sha256Hex("expected".toByteArray())
@@ -56,7 +56,7 @@ class RegionalBuildArchivesTest {
     }
 
     @Test fun `an unreachable regional store holds nothing`() {
-        val root = Files.createTempDirectory("regional-unreachable")
+        val root = testDir("regional-unreachable")
         try {
             val unreachable = object : BuildArchives {
                 override fun size(sha: String): Long? = error("input signing unavailable")

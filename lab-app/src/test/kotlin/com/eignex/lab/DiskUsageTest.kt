@@ -35,7 +35,7 @@ class DiskUsageTest {
 
     @Test
     fun `a du that hangs is killed at its timeout with everything it started`() {
-        val dir = Files.createTempDirectory("du")
+        val dir = testDir("du")
         val child = dir.resolve("child")
         val pids = dir.resolve("pids")
         val runner = DuRunner(pids, timeoutMs = 1500, command = listOf("bash", "-c", "sleep 600 & echo \$! > $child; wait", "du"))
@@ -51,7 +51,7 @@ class DiskUsageTest {
 
     @Test
     fun `a measurement asked for while one runs does not start a second`() {
-        val dir = Files.createTempDirectory("lab")
+        val dir = testDir("lab")
         val gate = dir.resolve("gate")
         val calls = dir.resolve("calls")
         val script = "echo x >> $calls; while [ ! -e $gate ]; do sleep 0.05; done; for p in \"\$@\"; do printf '4\\t%s\\n' \"\$p\"; done"
@@ -74,7 +74,7 @@ class DiskUsageTest {
 
     @Test
     fun `only the recorded walks of a lab process that is gone are killed at startup`() {
-        val pids = Files.createTempDirectory("du").resolve(DuRunner.PID_DIR).createDirectories()
+        val pids = testDir("du").resolve(DuRunner.PID_DIR).createDirectories()
         fun sleeper() = ProcessBuilder(inSession("sleep", "600")).start().toHandle()
         val gone = ProcessBuilder("true").start().also { it.waitFor() }.toHandle()
         val self = ProcessHandle.current()
@@ -101,7 +101,7 @@ class DiskUsageTest {
 
     @Test
     fun `job directories are measured again only when new, active or changed, across a restart too`() {
-        val dir = Files.createTempDirectory("lab")
+        val dir = testDir("lab")
         val log = dir.resolve("log")
         val script = "for p in \"\$@\"; do echo \"\$p\" >> $log; printf '4\\t%s\\n' \"\$p\"; done"
         val data = dir.resolve("data").createDirectories()
@@ -143,7 +143,7 @@ class DiskUsageTest {
 
     @Test
     fun `busy accounting preserves the cached report and retries without another full interval`() {
-        val dir = Files.createTempDirectory("disk-idle")
+        val dir = testDir("disk-idle")
         val calls = dir.resolve("calls")
         val data = dir.resolve("data").createDirectories()
         val jobs = dir.resolve("jobs").createDirectories()
@@ -176,7 +176,7 @@ class DiskUsageTest {
 
     @Test
     fun `work starting during a du cancels its process group and keeps the previous report`() {
-        val dir = Files.createTempDirectory("disk-yield")
+        val dir = testDir("disk-yield")
         val data = dir.resolve("data").createDirectories()
         val jobs = data.resolve("jobs").createDirectories()
         jobs.resolve("1").createDirectories()
@@ -204,7 +204,7 @@ class DiskUsageTest {
 
     @Test
     fun `completed job chunks survive a cooperative deferral and restart`() {
-        val dir = Files.createTempDirectory("disk-chunks")
+        val dir = testDir("disk-chunks")
         val data = dir.resolve("data").createDirectories()
         val jobs = dir.resolve("jobs").createDirectories()
         val calls = dir.resolve("calls")
@@ -236,7 +236,7 @@ class DiskUsageTest {
 
     @Test
     fun `an unavailable activity read defers rather than treating work as idle`() {
-        val dir = Files.createTempDirectory("disk-activity")
+        val dir = testDir("disk-activity")
         val config = Config(dataDir = dir, corpusDir = dir.resolve("corpus"), auth = Auth.Disabled)
         val usage = DiskUsage(config.paths, config.docker, busy = { error("activity unavailable") })
         assertNull(usage.measure())

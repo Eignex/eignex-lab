@@ -13,7 +13,7 @@ import kotlin.test.*
 
 class ColdBuildVerificationTest {
     @Test fun `checkout verification retains nested source and git files unchanged`() {
-        val root = Files.createTempDirectory("checkout-metadata")
+        val root = testDir("checkout-metadata")
         try {
             for (name in listOf("source/main.kt", ".git/objects/pack/approved.pack")) {
                 val path = root.resolve(name); Files.createDirectories(path.parent); Files.writeString(path, name)
@@ -25,8 +25,8 @@ class ColdBuildVerificationTest {
     }
 
     @Test fun `checkout verification rejects source git directory and broken links without following them`() {
-        val root = Files.createTempDirectory("checkout-links")
-        val outside = Files.createTempDirectory("checkout-outside")
+        val root = testDir("checkout-links")
+        val outside = testDir("checkout-outside")
         try {
             Files.writeString(outside.resolve("keep"), "safe")
             for ((name, target) in listOf("source-link" to outside.resolve("keep"), ".git/objects/linked" to outside.resolve("keep"),
@@ -41,7 +41,7 @@ class ColdBuildVerificationTest {
 
     @Test fun `checkout verification checks cancellation at directories and files`() {
         for (directories in listOf(false, true)) {
-            val root = Files.createTempDirectory("checkout-cancel")
+            val root = testDir("checkout-cancel")
             try {
                 if (directories) Files.createDirectories(root.resolve("one/two/three"))
                 else repeat(5) { Files.writeString(root.resolve("file-$it"), "source") }
@@ -55,7 +55,7 @@ class ColdBuildVerificationTest {
     }
 
     @Test fun `checkout verification propagates missing root instead of accepting partial input`() {
-        val root = Files.createTempDirectory("checkout-missing")
+        val root = testDir("checkout-missing")
         try {
             assertFailsWith<java.nio.file.NoSuchFileException> { verifyCheckoutTree(root.resolve("missing")) {} }
         } finally { deleteTree(root) }
@@ -74,7 +74,7 @@ class ColdBuildVerificationTest {
         "Eignex/example", "c".repeat(40), "linux", "amd64", "fixture", build = WorkerBuild(benchManifest = "bench.json"))
 
     @Test fun `cold declared build seals only runtime and planner inputs and drains discarded files`() {
-        val root = Files.createTempDirectory("cold-build-scope")
+        val root = testDir("cold-build-scope")
         val cache = WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(root.resolve("unused")), maxBytes = 512)
         try {
             val source = source(root)
@@ -100,7 +100,7 @@ class ColdBuildVerificationTest {
 
     @Test fun `changed retained planner runtime and manifest bytes rebuild instead of reusing stale proof`() {
         for (name in listOf("planner/code.kt", "runtime/code.jar", "bench.json")) {
-            val root = Files.createTempDirectory("cold-build-corruption")
+            val root = testDir("cold-build-corruption")
             val cache = WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(root.resolve("unused")))
             try {
                 val source = source(root); var acquisitions = 0
@@ -115,7 +115,7 @@ class ColdBuildVerificationTest {
     }
 
     @Test fun `full checkout consumers rebuild scoped entries and undeclared benches keep all files`() {
-        val root = Files.createTempDirectory("cold-build-full")
+        val root = testDir("cold-build-full")
         val cache = WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(root.resolve("unused")))
         try {
             val source = source(root); var acquisitions = 0
@@ -133,7 +133,7 @@ class ColdBuildVerificationTest {
     }
 
     @Test fun `retention moves declared roots without copying and a crashed cleanup remains discoverable`() {
-        val root = Files.createTempDirectory("cold-build-move")
+        val root = testDir("cold-build-move")
         val storage = WorkerBuildStaging(root); val lease = storage.create {}
         try {
             val tree = Files.createDirectory(lease.directory.resolve("tree"))

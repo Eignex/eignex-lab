@@ -18,7 +18,7 @@ import kotlin.test.*
 
 /** The Mac capacity adapter's shared inventory, contract and publication, and the GCP adapter's inventory. */
 class CapacityAdapterTest {
-    private val root = Files.createTempDirectory("capacity-adapter")
+    private val root = testDir("capacity-adapter")
 
     private fun ids(value: JsonObject) = value.getValue("instances").jsonArray.map { it.jsonObject.getValue("id").jsonPrimitive.content }
 

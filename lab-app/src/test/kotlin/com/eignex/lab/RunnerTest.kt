@@ -30,7 +30,7 @@ import kotlin.test.assertEquals
 
 class RunnerTest {
     @Test fun `retired schedules remain editable and show the reason without fetching or creating jobs`() = io.ktor.server.testing.testApplication {
-        val config = Config(dataDir = Files.createTempDirectory("retired-schedules"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("retired-schedules"), auth = Auth.Disabled)
         val store = Store(config.database)
         val spec = ExperimentSpec("old-reference", problems = listOf(mapOf("set" to "sweep")))
         val id = store.schedules.create(spec.name, "main", spec, 120)
@@ -57,7 +57,7 @@ class RunnerTest {
     @Test
     fun `confirmations inherit a changed schedule priority even when the original run used an older priority`() {
         for (priority in listOf(0, 100)) {
-            val config = Config(dataDir = Files.createTempDirectory("confirmation-priority"))
+            val config = Config(dataDir = testDir("confirmation-priority"))
             val store = Store(config.database)
             val original = ExperimentSpec("status-sweep", bench = BenchSpec("bench.json"), priority = -2)
             val schedule = store.schedules.create("status-sweep", "main", original, 120)
@@ -82,7 +82,7 @@ class RunnerTest {
     }
 
     @Test fun `checked benchmark proof loss queues one frozen two revision confirmation with retained input identities`() {
-        val config = Config(dataDir = Files.createTempDirectory("bench-completion"))
+        val config = Config(dataDir = testDir("bench-completion"))
         val store = Store(config.database)
         val request = com.eignex.lab.bench.BenchRequest(mapOf("selection" to "frozen", "solver-seeds" to "1,3"))
         val original = ExperimentSpec("checked-sweep", bench = BenchSpec("bench.json", request, sourceValidation = true), priority = -2)
@@ -135,7 +135,7 @@ class RunnerTest {
 
     @Test
     fun `a launch asked for while the last run is still queued stays due instead of waiting out the interval`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"))
+        val config = Config(dataDir = testDir("lab"))
         val store = Store(config.dataDir.resolve("lab.db"))
         val spec = ExperimentSpec("ref", listOf(mapOf("suite" to "s")))
         val id = store.schedules.create("ref", "main", spec, 3 * 86400)
@@ -179,7 +179,7 @@ class RunnerTest {
 
     @Test
     fun `an analysis job writes its job's reports again from the retained captures, without a build`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"))
+        val config = Config(dataDir = testDir("lab"))
         val store = Store(config.dataDir.resolve("lab.db"))
         val target = profiledJob(config, store)
         // As an older analyser would have left it.
@@ -203,7 +203,7 @@ class RunnerTest {
 
     @Test
     fun `an analysis job of a trimmed job fails, saying its captures are gone`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"))
+        val config = Config(dataDir = testDir("lab"))
         val store = Store(config.dataDir.resolve("lab.db"))
         val target = profiledJob(config, store)
         val trim = JobTrim(config.dataDir.resolve("jobs"), { listOf(target to 0L) }, { Long.MAX_VALUE }, { _, _ -> }, clock = { JobTrim.MAX_AGE_MS })
@@ -221,7 +221,7 @@ class RunnerTest {
 
     @Test
     fun `deleting a worktree removes a shared link without touching what it points at`() {
-        val root = Files.createTempDirectory("lab")
+        val root = testDir("lab")
         val shared = root.resolve("shared").createDirectories()
         shared.resolve("result.json").writeText("{}")
         val worktree = root.resolve("work").resolve("build").createDirectories().parent

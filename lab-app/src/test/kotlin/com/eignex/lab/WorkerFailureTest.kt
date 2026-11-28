@@ -29,7 +29,7 @@ class WorkerFailureTest {
     }
 
     @Test fun `waiting past a lost build lease is a temporary loss, never a crash`() {
-        val root = kotlin.io.path.createTempDirectory("build-cache")
+        val root = testDir("build-cache")
         val cache = WorkerBuildCache(root, ProcessSupervisor(root.resolve("unused.sock")))
         val failure = assertFailsWith<LeaseLost> { cache.compilationSlot(run = { null }, lease = { 0 }) { error("must not build") } }
         assertEquals(WORKER_TEMPORARY_EXIT, workerProcessExit(failure))

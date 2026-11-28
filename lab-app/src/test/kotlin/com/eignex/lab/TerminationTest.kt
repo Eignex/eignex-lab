@@ -11,7 +11,6 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -20,7 +19,7 @@ import kotlin.test.assertTrue
 class TerminationTest {
     @Test
     fun `reasons append with when, oldest first, and a missing file reads as none`() {
-        val dir = Files.createTempDirectory("job")
+        val dir = testDir("job")
         assertTrue(Termination.read(dir, 4).isEmpty())
 
         Termination.record(Termination.file(dir, 4), "shutdown: the runner stopped, so the lab killed the case; it reruns when the runner is back", at = 1)

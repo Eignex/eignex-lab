@@ -17,7 +17,7 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class NomadCoordinatorTest {
-    private val root = Files.createTempDirectory("nomad-coordinator")
+    private val root = testDir("nomad-coordinator")
     private val target = NomadQueueTarget(NomadBatchJob("template", NomadPlatform.MAC, "native",
         NomadCpuCapacity(8000, 8), ResourceBudget(1000, 1024), listOf("/releases/fixture/worker")), setOf("arch:arm64"))
     private val config = Config(dataDir = root.resolve("data"), corpusDir = root.resolve("corpus"), minFreeBytes = 0,

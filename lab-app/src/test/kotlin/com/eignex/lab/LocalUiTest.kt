@@ -13,13 +13,12 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
-import java.nio.file.Files
 import kotlin.test.*
 
 class LocalUiTest {
     @Test
     fun `local preview serves populated real pages and sample artifacts without authentication`() = testApplication {
-        LocalUi(Files.createTempDirectory("local-ui")).use { lab ->
+        LocalUi(testDir("local-ui")).use { lab ->
             application { api(lab.services) }
             val queue = client.queuePage()
             assertContains(queue, "preview-comparison")
@@ -60,7 +59,7 @@ class LocalUiTest {
     @Test
     fun `capacity requests boot simulated nodes and releasing them retires idle nodes`() = testApplication {
         var at = System.currentTimeMillis()
-        LocalUi(Files.createTempDirectory("local-ui-capacity"), clock = { at }).use { lab ->
+        LocalUi(testDir("local-ui-capacity"), clock = { at }).use { lab ->
             application { api(lab.services) }
             // Keep this scenario about idle capacity rather than queued synthetic workloads.
             lab.store.active().forEach { lab.store.requestCancel(it.id) }
@@ -90,7 +89,7 @@ class LocalUiTest {
     @Test
     fun `job controls pause paired progress and cancel retry through the real API`() = testApplication {
         var at = System.currentTimeMillis()
-        LocalUi(Files.createTempDirectory("local-ui-controls"), clock = { at }).use { lab ->
+        LocalUi(testDir("local-ui-controls"), clock = { at }).use { lab ->
             application { api(lab.services) }
             val job = lab.store.active().first { it.status == Status.RUNNING }
             lab.store.active().filter { it.id != job.id }.forEach { lab.store.requestCancel(it.id) }

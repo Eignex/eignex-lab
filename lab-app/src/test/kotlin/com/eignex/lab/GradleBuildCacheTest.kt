@@ -11,7 +11,7 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class GradleBuildCacheTest {
-    private val root = Files.createTempDirectory("gradle-cache")
+    private val root = testDir("gradle-cache")
     private val key = "0123456789abcdef0123456789abcdef"
     private val other = "fedcba9876543210fedcba9876543210"
 

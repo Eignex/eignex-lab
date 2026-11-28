@@ -2,14 +2,13 @@ package com.eignex.lab
 
 import com.eignex.lab.domain.*
 import com.eignex.lab.store.*
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class KpiRepositoryTest {
     @Test fun `ended jobs count by day and failures group by cause`() {
-        val store = Store(Files.createTempDirectory("kpi").resolve("lab.db"))
+        val store = Store(testDir("kpi").resolve("lab.db"))
         val done = store.create("done", "main", emptyList(), experiment = ExperimentSpec("done"))
         val failed = store.create("failed", "main", emptyList(), experiment = ExperimentSpec("failed"))
         val outage = store.create("outage", "main", emptyList(), experiment = ExperimentSpec("outage"))

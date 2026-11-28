@@ -16,7 +16,6 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -82,7 +81,7 @@ class PageEscapingTest {
 
     @Test
     fun `hostile text in a job, its plan, its cases and its files never reaches a page as markup`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val spec = ExperimentSpec("e$hostile", description = "desc$hostile")
         val id = store.create("e$hostile", "ref$hostile", emptyList(), experiment = spec)
@@ -162,7 +161,7 @@ class PageEscapingTest {
 
     @Test
     fun `errors answer browsers with a page and API clients with JSON, escaped either way`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         testApplication {
             application { api(config, store, host) }

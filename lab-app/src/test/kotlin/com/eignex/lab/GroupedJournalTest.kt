@@ -16,7 +16,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 class GroupedJournalTest {
-    private val root = Files.createTempDirectory("grouped-journal")
+    private val root = testDir("grouped-journal")
     private val external = LocalArtifactStore(root.resolve("external"))
     private val path = root.resolve("journal")
     private fun blobs(text: String) = mapOf(ExecutionStore.digest(text) to text.toByteArray())

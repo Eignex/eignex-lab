@@ -9,7 +9,7 @@ import java.nio.file.Path
 import kotlin.test.*
 
 class ArtifactArchiverTest {
-    private val root = Files.createTempDirectory("archiver")
+    private val root = testDir("archiver")
     private val hot = Files.createDirectories(root.resolve("hot"))
     private val archive = Files.createDirectories(root.resolve("archive"))
     private val sha = "a".repeat(64)

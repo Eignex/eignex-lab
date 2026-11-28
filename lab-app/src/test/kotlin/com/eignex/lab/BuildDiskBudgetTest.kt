@@ -9,7 +9,7 @@ import kotlin.test.*
 
 class BuildDiskBudgetTest {
     @Test fun `blocked disk inventory does not block compiler lease polling`() {
-        val root = Files.createTempDirectory("build-disk-heartbeats")
+        val root = testDir("build-disk-heartbeats")
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
         var thread: Thread? = null
         val monitor = BuildDiskBudget(root, root, 10, available = { 2L * 1024 * 1024 * 1024 },
@@ -26,7 +26,7 @@ class BuildDiskBudgetTest {
     }
 
     @Test fun `asynchronous staging overflow is reported by the next lease poll`() {
-        val root = Files.createTempDirectory("build-disk-overflow")
+        val root = testDir("build-disk-overflow")
         var thread: Thread? = null
         val monitor = BuildDiskBudget(root, root, 10, available = { 2L * 1024 * 1024 * 1024 },
             inventory = { 11L }, start = { thread = it; it.start() })
@@ -39,7 +39,7 @@ class BuildDiskBudgetTest {
     }
 
     @Test fun `low free space prevents a new command before inventory starts`() {
-        val root = Files.createTempDirectory("build-disk-held")
+        val root = testDir("build-disk-held")
         val monitor = BuildDiskBudget(root, root, 10, available = { 1024 }, inventory = { error("must not start") })
         try {
             val failure = assertFailsWith<IllegalStateException> { monitor.check() }
@@ -48,7 +48,7 @@ class BuildDiskBudgetTest {
     }
 
     @Test fun `the real staging walk enforces its byte limit`() {
-        val root = Files.createTempDirectory("build-disk-real-inventory")
+        val root = testDir("build-disk-real-inventory")
         Files.writeString(root.resolve("output"), "too large")
         var thread: Thread? = null
         val monitor = BuildDiskBudget(root, root, 4, available = { 2L * 1024 * 1024 * 1024 },

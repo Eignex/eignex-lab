@@ -29,7 +29,7 @@ import kotlin.test.*
 
 class WorkerWorkspacesTest {
     @Test fun `the portable private copy keeps symbolic links as links`() {
-        val base = Files.createTempDirectory("portable-copy")
+        val base = testDir("portable-copy")
         try {
             val source = Files.createDirectories(base.resolve("source"))
             Files.createDirectories(source.resolve("lib")); Files.writeString(source.resolve("lib/file"), "bytes")
@@ -46,7 +46,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `distinct workspace keys with the same old stripe can enter copy callbacks concurrently`() {
-        val root = Files.createTempDirectory("workspace-lock-collision")
+        val root = testDir("workspace-lock-collision")
         val queued = ConcurrentLinkedQueue<Runnable>(); val cache = WorkerWorkspaces(root, Executor { queued.add(it) })
         val keys = (0..256).map { ExecutionStore.digest("collision-$it") }
             .groupBy { fileLockFor(root.resolve(it)) }.values.first { it.size > 1 }.take(2)
@@ -75,7 +75,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `normalized same workspace path remains exclusive across workspace instances`() {
-        val root = Files.createTempDirectory("workspace-lock-same-path"); val key = "9".repeat(64)
+        val root = testDir("workspace-lock-same-path"); val key = "9".repeat(64)
         Files.createDirectory(root.resolve("unused")) // Keep the noncanonical path resolvable by the filesystem too.
         val queued = ConcurrentLinkedQueue<Runnable>()
         val firstCache = WorkerWorkspaces(root, Executor { queued.add(it) })
@@ -283,7 +283,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `parallel replacements keep one tombstone without holding the eviction guard across copies`() {
-        val root = Files.createTempDirectory("parallel-workspaces"); val queued = ConcurrentLinkedQueue<Runnable>()
+        val root = testDir("parallel-workspaces"); val queued = ConcurrentLinkedQueue<Runnable>()
         val cache = WorkerWorkspaces(root, Executor { queued.add(it) })
         val keys = (0..512).map { ExecutionStore.digest("slot-$it") }.distinctBy { fileLockFor(root.resolve(it)) }.take(2)
         val executor = Executors.newFixedThreadPool(2); val copying = CountDownLatch(2)
@@ -306,7 +306,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `execution copy handoff is immediately reusable and still rejects mutations and prunes outputs`() {
-        val root = Files.createTempDirectory("execution-copy-handoff")
+        val root = testDir("execution-copy-handoff")
         val source = Files.createDirectory(root.resolve("source")); Files.writeString(source.resolve("code"), "fixture")
         TreeVerification().capture(source, root.resolve("source.verified.json"))
         val cache = WorkerWorkspaces(root.resolve("workspaces")); val key = "3".repeat(64)
@@ -325,7 +325,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `execution copies without usable source proof fall back to checksum sealing in memory`() {
-        val root = Files.createTempDirectory("execution-copy-fallback")
+        val root = testDir("execution-copy-fallback")
         val source = Files.createDirectory(root.resolve("source")); Files.writeString(source.resolve("code"), "fixture")
         val cache = WorkerWorkspaces(root.resolve("workspaces"))
         try {
@@ -342,7 +342,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `cancellation during execution copying cannot publish a ready workspace`() {
-        val root = Files.createTempDirectory("execution-copy-cancel")
+        val root = testDir("execution-copy-cancel")
         val source = Files.createDirectory(root.resolve("source")); Files.writeString(source.resolve("code"), "fixture")
         TreeVerification().capture(source, root.resolve("source.verified.json"))
         val workspace = root.resolve("workspaces"); val cache = WorkerWorkspaces(workspace); val key = "6".repeat(64)
@@ -359,7 +359,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `execution memory receipts cannot survive a workspace owner restart`() {
-        val root = Files.createTempDirectory("execution-copy-restart")
+        val root = testDir("execution-copy-restart")
         val source = Files.createDirectory(root.resolve("source")); Files.writeString(source.resolve("code"), "fixture")
         TreeVerification().capture(source, root.resolve("source.verified.json"))
         val workspace = root.resolve("workspaces"); val cache = WorkerWorkspaces(workspace); val key = "8".repeat(64)
@@ -378,7 +378,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `preparation copies remain unsealed until trusted setup has finished`() {
-        val root = Files.createTempDirectory("preparation-copy-setup")
+        val root = testDir("preparation-copy-setup")
         val source = Files.createDirectory(root.resolve("source")); Files.writeString(source.resolve("code"), "fixture")
         TreeVerification().capture(source, root.resolve("source.verified.json"))
         val cache = WorkerWorkspaces(root.resolve("workspaces")); val key = "7".repeat(64)
@@ -395,7 +395,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `ordinary Git status preserves sealed workspaces while detecting dirt and allowing required writes`() {
-        val root = Files.createTempDirectory("workspace-git-status")
+        val root = testDir("workspace-git-status")
         val source = Files.createDirectory(root.resolve("source"))
         val home = Files.createDirectory(root.resolve("home"))
         val base = mapOf("PATH" to System.getenv("PATH").orEmpty(), "HOME" to home.toString())
@@ -465,7 +465,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `invalid workspace replacement detaches one tree without waiting for deletion`() {
-        val root = Files.createTempDirectory("workspace-detachment")
+        val root = testDir("workspace-detachment")
         val queued = mutableListOf<Runnable>()
         val cache = WorkerWorkspaces(root, Executor { queued += it }); val key = "c".repeat(64)
         fun create() = cache.create(key, {}) { Files.createDirectory(it); Files.writeString(it.resolve("code"), "trusted") }
@@ -495,7 +495,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `failed cleanup remains bounded and a later worker can reap retained garbage`() {
-        val root = Files.createTempDirectory("workspace-cleanup-rejected")
+        val root = testDir("workspace-cleanup-rejected")
         val key = "d".repeat(64)
         val cache = WorkerWorkspaces(root, Executor { throw RejectedExecutionException("fixture") })
         val outside = Files.writeString(root.resolve("outside"), "keep")
@@ -519,7 +519,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `unsupported atomic detachment keeps synchronous replacement and failed copies unsealed`() {
-        val root = Files.createTempDirectory("workspace-detach-fallback")
+        val root = testDir("workspace-detach-fallback")
         val queued = mutableListOf<Runnable>(); val key = "f".repeat(64)
         val cache = WorkerWorkspaces(root, Executor { queued += it }, { from, to ->
             throw java.nio.file.AtomicMoveNotSupportedException(from.toString(), to.toString(), "fixture")
@@ -545,7 +545,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `workspace cancellation preserves ownership before and after atomic detachment`() {
-        val root = Files.createTempDirectory("workspace-detach-cancellation")
+        val root = testDir("workspace-detach-cancellation")
         val queued = mutableListOf<Runnable>()
         val cache = WorkerWorkspaces(root, Executor { queued += it }); val key = "e".repeat(64)
         val tree = cache.create(key, {}) { Files.createDirectory(it); Files.writeString(it.resolve("code"), "fixture") }
@@ -575,7 +575,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `sealed private workspaces retain setup reject changed files and remove generated outputs`() {
-        val root = Files.createTempDirectory("private-workspaces")
+        val root = testDir("private-workspaces")
         val cache = WorkerWorkspaces(root)
         try {
             val key = "a".repeat(64)
@@ -604,7 +604,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `unsealed setup cannot be reused after failure or a worker restart`() {
-        val root = Files.createTempDirectory("unsealed-workspaces")
+        val root = testDir("unsealed-workspaces")
         val cache = WorkerWorkspaces(root)
         var restarted: WorkerWorkspaces? = null
         try {

@@ -25,7 +25,7 @@ import kotlin.test.*
 
 class PreparedArchiveFilesTest {
     @Test fun `native snapshots export only on explicit request and use the ZIP checksum`() {
-        val config = Config(dataDir = Files.createTempDirectory("native-export"))
+        val config = Config(dataDir = testDir("native-export"))
         val store = Store(config.database)
         val job = store.create("native", "main", emptyList(), experiment = ExperimentSpec("native"))
         val snapshots = NativePreparedTrees(config.jobsDir)
@@ -62,7 +62,7 @@ class PreparedArchiveFilesTest {
     }
 
     private class Lab(auth: Auth = Auth.Disabled) {
-        val config = Config(dataDir = Files.createTempDirectory("job-archives"), auth = auth)
+        val config = Config(dataDir = testDir("job-archives"), auth = auth)
         val store = Store(config.database)
         val archives = Archives()
         val local = LocalArtifactStore(config.dataDir.resolve("nomad/artifacts"))

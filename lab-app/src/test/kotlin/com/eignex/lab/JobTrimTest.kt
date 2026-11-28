@@ -46,7 +46,7 @@ class JobTrimTest {
 
     @Test
     fun `a job a week ended is trimmed once, a recent one is not, and the log says so`() {
-        val jobs = Files.createTempDirectory("jobs")
+        val jobs = testDir("jobs")
         val old = job(jobs, 1, 1000)
         val recent = job(jobs, 2, 1000)
         val now = 30 * day
@@ -65,7 +65,7 @@ class JobTrimTest {
 
     @Test
     fun `on a short disk the largest ended jobs go first, until enough is free`() {
-        val jobs = Files.createTempDirectory("jobs")
+        val jobs = testDir("jobs")
         job(jobs, 1, 100)
         val big = job(jobs, 2, 5000)
         val small = job(jobs, 3, 10)
@@ -82,7 +82,7 @@ class JobTrimTest {
 
     @Test
     fun `a held job is not trimmed by age, and is once its hold ends, the trim's log naming it while held`() {
-        val jobs = Files.createTempDirectory("jobs")
+        val jobs = testDir("jobs")
         val old = job(jobs, 1, 1000)
         val now = 30 * day
         var held = setOf(1L)
@@ -100,7 +100,7 @@ class JobTrimTest {
 
     @Test
     fun `a low disk leaves a held job and one within its grace alone, and trims them once the hold ends or the grace passes`() {
-        val jobs = Files.createTempDirectory("jobs")
+        val jobs = testDir("jobs")
         val heldJob = job(jobs, 1, 5000)
         val recent = job(jobs, 2, 4000)
         val past = job(jobs, 3, 10)
@@ -132,7 +132,7 @@ class JobTrimTest {
 
     @Test
     fun `a critically low disk trims a job within its grace, but never a held one`() {
-        val jobs = Files.createTempDirectory("jobs")
+        val jobs = testDir("jobs")
         val heldJob = job(jobs, 1, 5000)
         val recent = job(jobs, 2, 4000)
         val now = 30 * day
@@ -152,7 +152,7 @@ class JobTrimTest {
 
     @Test
     fun `LAB_TRIM_AGE_DAYS and LAB_JOBS_TARGET_FREE_GB set when a job is old and when the job files' volume is short`() {
-        val jobs = Files.createTempDirectory("jobs")
+        val jobs = testDir("jobs")
         val month = job(jobs, 1, 1000)
         val now = 100 * day
         val ended = { listOf(1L to now - 30 * day) }
@@ -175,7 +175,7 @@ class JobTrimTest {
 
     @Test
     fun `the trim's settings come from the environment's defaults, the job files from LAB_JOBS`() {
-        val data = Files.createTempDirectory("lab")
+        val data = testDir("lab")
         val config = Config(dataDir = data, auth = Auth.Disabled)
 
         assertEquals(JobTrim.MAX_AGE_MS, config.trimAgeMs)
@@ -185,7 +185,7 @@ class JobTrimTest {
 
     @Test
     fun `a jobs directory that is not there is left alone, not made`() {
-        val jobs = Files.createTempDirectory("lab").resolve("gone/jobs")
+        val jobs = testDir("lab").resolve("gone/jobs")
 
         assertEquals(0L, JobTrim(jobs, { listOf(1L to 0L) }, { 0L }, { _, _ -> }, { 100 * day }).run())
         assertFalse(Files.exists(jobs.parent))
@@ -193,9 +193,9 @@ class JobTrimTest {
 
     @Test
     fun `the critical floor defaults to the queue's, so a held queue never waits on a grace`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled, minFreeBytes = 12 * BYTES_PER_GB)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled, minFreeBytes = 12 * BYTES_PER_GB)
         assertEquals(config.minFreeBytes, config.trimCriticalFreeBytes)
-        assertEquals(JobTrim.DEFAULT_CRITICAL_FREE_BYTES, Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled).trimCriticalFreeBytes)
-        assertEquals(JobTrim.DEFAULT_GRACE_MS, Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled).trimGraceMs)
+        assertEquals(JobTrim.DEFAULT_CRITICAL_FREE_BYTES, Config(dataDir = testDir("lab"), auth = Auth.Disabled).trimCriticalFreeBytes)
+        assertEquals(JobTrim.DEFAULT_GRACE_MS, Config(dataDir = testDir("lab"), auth = Auth.Disabled).trimGraceMs)
     }
 }

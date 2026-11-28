@@ -218,7 +218,7 @@ class JobFileInventoryTest {
     }
 
     @Test fun `terminal log metadata failures return unavailable instead of a retained complete snapshot`() {
-        val root = Files.createTempDirectory("terminal-log-probe")
+        val root = testDir("terminal-log-probe")
         Files.writeString(root.resolve("job.log"), "done")
         var fail = false; var now = 0L
         val reads = AtomicInteger()
@@ -240,7 +240,7 @@ class JobFileInventoryTest {
     }
 
     @Test fun `terminal log stamps observe creation replacement and removal using only four nofollow metadata reads`() {
-        val root = Files.createTempDirectory("terminal-log-stamp")
+        val root = testDir("terminal-log-stamp")
         val log = root.resolve("job.log")
         var probes = 0
         fun stamp() = jobLogStamp(root) { path ->

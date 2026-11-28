@@ -12,7 +12,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import kotlinx.serialization.json.Json
-import java.nio.file.Files
 import java.sql.DriverManager
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -52,7 +51,7 @@ class StoredExperimentTest {
     }
 
     @Test fun `history and schedules load recording settings from older database records`() {
-        val file = Files.createTempDirectory("historical measurements").resolve("lab.db")
+        val file = testDir("historical measurements").resolve("lab.db")
         val store = Store(file)
         val spec = ExperimentSpec("historical")
         val job = store.create(spec.name, "main", emptyList(), experiment = spec)

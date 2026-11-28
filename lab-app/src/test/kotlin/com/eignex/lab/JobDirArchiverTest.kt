@@ -8,7 +8,7 @@ import java.nio.file.Path
 import kotlin.test.*
 
 class JobDirArchiverTest {
-    private val root = Files.createTempDirectory("job-archiver")
+    private val root = testDir("job-archiver")
     private val hot = Files.createDirectories(root.resolve("hot"))
     private val archive = Files.createDirectories(root.resolve("archive"))
     private val paths = DataPaths(root, hot, root.resolve("corpus"), volumesRoot = root.resolve("volumes"), jobsArchive = archive)

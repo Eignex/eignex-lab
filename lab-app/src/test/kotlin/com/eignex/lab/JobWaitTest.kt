@@ -15,11 +15,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
-import java.nio.file.Files
 import kotlin.test.*
 
 class JobWaitTest {
-    private val config = Config(dataDir = Files.createTempDirectory("job-wait"), auth = Auth.Disabled, minFreeBytes = 0)
+    private val config = Config(dataDir = testDir("job-wait"), auth = Auth.Disabled, minFreeBytes = 0)
     private val store = Store(config.database)
     private val host = HostReport("Test/Arm64", 4, "java")
     private fun job() = store.create("waiting", "main", listOf("full command retained" to 17L), experiment = ExperimentSpec("waiting"))

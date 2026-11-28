@@ -20,7 +20,7 @@ import kotlin.test.*
 
 class SharedInputsTest {
     @Test fun `publication retries only a failed presence check and preserves the verified inventory`() {
-        val root = Files.createTempDirectory("retry-input-presence")
+        val root = testDir("retry-input-presence")
         try {
             val failing = ExecutionStore.digest("reset")
             val healthy = ExecutionStore.digest("healthy")
@@ -44,7 +44,7 @@ class SharedInputsTest {
     }
 
     @Test fun `publication overlaps at most eight distinct presence checks and preserves canonical inventories`() {
-        val root = Files.createTempDirectory("parallel-input-presence")
+        val root = testDir("parallel-input-presence")
         try {
             val active = java.util.concurrent.atomic.AtomicInteger()
             val peak = java.util.concurrent.atomic.AtomicInteger()
@@ -74,7 +74,7 @@ class SharedInputsTest {
     }
 
     @Test fun `cancelled publication interrupts pending presence checks without uploading bytes`() {
-        val root = Files.createTempDirectory("cancel-input-presence")
+        val root = testDir("cancel-input-presence")
         try {
             val cancelled = java.util.concurrent.atomic.AtomicBoolean()
             val entered = java.util.concurrent.CountDownLatch(2)
@@ -101,7 +101,7 @@ class SharedInputsTest {
     }
 
     @Test fun `evicted local inputs can be restored from the immutable remote inventory`() {
-        val root = Files.createTempDirectory("evicted-inputs")
+        val root = testDir("evicted-inputs")
         val transport = Transport()
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         transport.objects[key] = "model".toByteArray()
@@ -118,7 +118,7 @@ class SharedInputsTest {
     }
 
     @Test fun `a transient download failure is retried before the input is given up`() {
-        val root = Files.createTempDirectory("retried-input")
+        val root = testDir("retried-input")
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         var gets = 0
         val transport = object : InputTransport by Transport() {
@@ -149,7 +149,7 @@ class SharedInputsTest {
     }
 
     @Test fun `declared inputs already stored by content hash publish without local bytes`() {
-        val root = Files.createTempDirectory("declared-inputs")
+        val root = testDir("declared-inputs")
         val transport = Transport()
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         transport.objects[key] = "model".toByteArray()
@@ -159,13 +159,13 @@ class SharedInputsTest {
         assertFalse(Files.exists(root.resolve(path)), "publication must not materialize a stored input")
         assertEquals(emptyList(), transport.puts)
         assertEquals(emptyList(), transport.gets)
-        SharedInputs(Files.createTempDirectory("declared-fetch"), transport).acquire(published).use { lease ->
+        SharedInputs(testDir("declared-fetch"), transport).acquire(published).use { lease ->
             assertEquals("model", Files.readString(lease.directory.resolve(path)))
         }
     }
 
     @Test fun `unstored declared inputs upload verified local bytes or name every missing path`() {
-        val root = Files.createTempDirectory("declared-local")
+        val root = testDir("declared-local")
         val transport = Transport()
         Files.createDirectories(root.resolve("collection"))
         Files.writeString(root.resolve("collection/local"), "local")
@@ -197,7 +197,7 @@ class SharedInputsTest {
             transport.objects[key] = name.toByteArray()
             SharedInput(InputFile("collection/$name", sha, name.length.toLong()), key)
         }
-        val cache = SharedInputs(Files.createTempDirectory("planned-inputs"), transport)
+        val cache = SharedInputs(testDir("planned-inputs"), transport)
         val planned = cache.view(inputs)
         assertEquals(emptyList(), transport.gets)
         assertEquals(planned, cache.resolve(inputs, required = listOf("collection/first")))
@@ -216,7 +216,7 @@ class SharedInputsTest {
             includeDirs = listOf("lab-corpus/suite/includes", "lab-source/other/includes"))
         val paths = iterationInputPaths(listOf(WorkCase(0, 0, problem, 1, 0, 5), WorkCase(1, 1, problem, 1, 0, 5)))
         assertEquals(listOf("suite/model", "suite/data", "suite/includes"), paths)
-        SharedInputs(Files.createTempDirectory("iteration-inputs"), transport).acquire(inputs, required = paths).use { lease ->
+        SharedInputs(testDir("iteration-inputs"), transport).acquire(inputs, required = paths).use { lease ->
             for (input in inputs.dropLast(1)) assertEquals(input.file.path, Files.readString(lease.directory.resolve(input.file.path)))
             assertFalse(Files.exists(lease.directory.resolve(inputs.last().file.path)))
         }
@@ -233,7 +233,7 @@ class SharedInputsTest {
     }
 
     @Test fun `existing regional objects and native files are reused without uploading or copying data`() {
-        val root = Files.createTempDirectory("shared-inputs")
+        val root = testDir("shared-inputs")
         val model = root.resolve("collection/model.opb"); Files.createDirectories(model.parent); Files.writeString(model, "model")
         val transport = Transport().also { it.objects["corpus/collection/model.opb"] = "model".toByteArray() }
         val cache = SharedInputs(root, transport)
@@ -252,7 +252,7 @@ class SharedInputsTest {
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         transport.objects[key] = "model".toByteArray()
         val input = SharedInput(InputFile("collection/model.opb", sha, 5), key)
-        val cache = SharedInputs(Files.createTempDirectory("cold-inputs"), transport)
+        val cache = SharedInputs(testDir("cold-inputs"), transport)
         val first = cache.resolve(listOf(input))
         assertEquals(first, cache.resolve(listOf(input)))
         assertEquals("model", Files.readString(first.resolve(input.file.path)))
@@ -261,7 +261,7 @@ class SharedInputsTest {
     }
 
     @Test fun `a newly fetched input is published once under its content hash`() {
-        val root = Files.createTempDirectory("new-inputs")
+        val root = testDir("new-inputs")
         Files.writeString(root.resolve("model"), "new")
         val transport = Transport(); val cache = SharedInputs(root, transport)
         val first = cache.publish(listOf("model"))
@@ -271,7 +271,7 @@ class SharedInputsTest {
     }
 
     @Test fun `an existing compressed object is reused and decoded once by a replacement node`() {
-        val root = Files.createTempDirectory("packed-inputs"); val plain = root.resolve("model.opb")
+        val root = testDir("packed-inputs"); val plain = root.resolve("model.opb")
         Files.writeString(plain, "model")
         val packed = root.resolve("model.opb.zst")
         com.github.luben.zstd.ZstdOutputStreamNoFinalizer(Files.newOutputStream(packed)).use { it.write("model".toByteArray()) }
@@ -280,13 +280,13 @@ class SharedInputsTest {
         assertEquals("zstd", input.encoding)
         assertEquals("corpus/model.opb.zst", input.key)
         assertEquals(emptyList(), transport.puts)
-        val nativeRoot = Files.createTempDirectory("native-packed-inputs")
+        val nativeRoot = testDir("native-packed-inputs")
         Files.write(nativeRoot.resolve("model.opb.zst"), Files.readAllBytes(packed))
         val nativeView = SharedInputs(nativeRoot, transport).resolve(listOf(input))
         assertEquals("model", Files.readString(nativeView.resolve("model.opb")))
         assertTrue(Files.isSameFile(nativeRoot.resolve("model.opb"), nativeView.resolve("model.opb")))
         assertEquals(emptyList(), transport.gets)
-        val replacement = SharedInputs(Files.createTempDirectory("replacement-inputs"), transport)
+        val replacement = SharedInputs(testDir("replacement-inputs"), transport)
         val view = replacement.resolve(listOf(input))
         assertEquals("model", Files.readString(view.resolve("model.opb")))
         assertEquals(view, replacement.resolve(listOf(input)))
@@ -294,7 +294,7 @@ class SharedInputsTest {
     }
 
     @Test fun `corrupt remote bytes are never exposed to a job`() {
-        val root = Files.createTempDirectory("corrupt-inputs"); val transport = Transport()
+        val root = testDir("corrupt-inputs"); val transport = Transport()
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         transport.objects[key] = "wrong".toByteArray()
         assertFailsWith<IllegalStateException> { SharedInputs(root, transport).resolve(listOf(SharedInput(InputFile("model", sha, 5), key))) }
@@ -302,7 +302,7 @@ class SharedInputsTest {
     }
 
     @Test fun `different input versions keep independent immutable views`() {
-        val root = Files.createTempDirectory("versioned-inputs"); val transport = Transport()
+        val root = testDir("versioned-inputs"); val transport = Transport()
         fun input(text: String): SharedInput {
             val sha = ExecutionStore.digest(text); val key = "input-blobs/$sha"
             transport.objects[key] = text.toByteArray()
@@ -316,8 +316,8 @@ class SharedInputsTest {
     }
 
     @Test fun `input aliases cannot publish files outside the configured cache`() {
-        val root = Files.createTempDirectory("confined-inputs")
-        val outside = Files.createTempFile("outside-input", ".txt"); Files.writeString(outside, "private")
+        val root = testDir("confined-inputs")
+        val outside = testFile("outside-input", ".txt"); Files.writeString(outside, "private")
         Files.createSymbolicLink(root.resolve("link"), outside)
         assertFailsWith<IllegalArgumentException> { SharedInputs(root, Transport()).publish(listOf("link")) }
     }

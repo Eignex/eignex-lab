@@ -124,7 +124,7 @@ class WorkerTreesTest {
     }
 
     @Test fun `declared workspaces copy only named roots and preserve private bytes and empty directories`() {
-        val root = Files.createTempDirectory("declared-copy")
+        val root = testDir("declared-copy")
         try {
             val source = Files.createDirectory(root.resolve("source"))
             val runtime = Files.createDirectories(source.resolve("module/runtime/empty/deep"))
@@ -150,7 +150,7 @@ class WorkerTreesTest {
     }
 
     @Test fun `prepared archives are deterministic and stage every declared file through the input cache`() {
-        val root = Files.createTempDirectory("prepared-archive")
+        val root = testDir("prepared-archive")
         try {
             val source = Files.createDirectory(root.resolve("source"))
             val names = listOf("module/build/install/app/lib/app.jar", "module/build/classes/Main.class", "module/src/Main.kt", ".git/objects/pack/commit.pack")

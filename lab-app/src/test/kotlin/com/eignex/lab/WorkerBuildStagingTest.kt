@@ -17,7 +17,7 @@ import kotlin.test.*
 
 class WorkerBuildStagingTest {
     @Test fun `cleanup protects live local and foreign pins and reclaims crash and legacy staging`() {
-        val root = Files.createTempDirectory("build-staging")
+        val root = testDir("build-staging")
         val storage = WorkerBuildStaging(root)
         val live = storage.create({})
         val crashed = storage.create({}).also { it.close() }
@@ -53,8 +53,8 @@ class WorkerBuildStagingTest {
     }
 
     @Test fun `cleanup ignores symlinks and resumes deletion of abandoned tombstones`() {
-        val root = Files.createTempDirectory("staging-links")
-        val outside = Files.createTempDirectory("staging-outside")
+        val root = testDir("staging-links")
+        val outside = testDir("staging-outside")
         try {
             Files.writeString(outside.resolve("keep"), "safe")
             Files.createSymbolicLink(root.resolve(".build-1"), outside)

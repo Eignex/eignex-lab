@@ -26,7 +26,7 @@ class BenchAdapterIntegrationTest {
     @Test fun `prepared repository adapters plan execute transfer and ingest their real reports`() {
         val scenarios = BenchProtocol.json.decodeFromString<List<Scenario>>(Files.readString(Path.of(
             requireNotNull(System.getenv("LAB_BENCH_ADAPTER_MATRIX")) { "Set LAB_BENCH_ADAPTER_MATRIX to a scenario JSON file" })))
-        val root = Files.createTempDirectory("bench-adapters-")
+        val root = testDir("bench-adapters-")
         println("Integration outputs: $root")
         val socket = root.resolve("supervisor.sock")
         val process = SupervisorProcess.start(socket, root.resolve("supervisor.err"))

@@ -25,7 +25,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.readText
@@ -61,7 +60,7 @@ class CaseExportTest {
 
     @Test
     fun `the export has each case whole, its final witness and lab check included`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = experiment(config, store, 2)
         testApplication {
@@ -84,7 +83,7 @@ class CaseExportTest {
 
     @Test
     fun `the default cases response stays one JSON array of the same cases`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = experiment(config, store, 3)
         testApplication {
@@ -100,7 +99,7 @@ class CaseExportTest {
 
     @Test
     fun `many cases stream out across pages, each once and in order`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = experiment(config, store, 250)
         testApplication {
@@ -116,7 +115,7 @@ class CaseExportTest {
 
     @Test
     fun `a job with no cases exports nothing`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = store.create("plain", "main", listOf("true" to 1L), experiment = ExperimentSpec("plain"))
         testApplication {
@@ -128,7 +127,7 @@ class CaseExportTest {
 
     @Test
     fun `the client prints the export and fetch saves it beside the job's files`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = experiment(config, store, 40)
         config.jobDir(id).resolve("job.log").toFile().writeText("log\n")
@@ -136,7 +135,7 @@ class CaseExportTest {
         try {
             val port = runBlocking { server.engine.resolvedConnectors().first().port }
             val printed = lab(port, "cases", "$id", "--json")
-            val dest = Files.createTempDirectory("fetched")
+            val dest = testDir("fetched")
             lab(port, "fetch", "$id", dest.toString())
 
             val cases = lines(printed)
@@ -152,7 +151,7 @@ class CaseExportTest {
 
     /** What `deploy/lab <args>` printed against the lab on [port]; it must succeed. */
     private fun lab(port: Int, vararg args: String): String {
-        val out = Files.createTempFile("lab", ".out")
+        val out = testFile("lab", ".out")
         val process = labClient("http://127.0.0.1:$port", "test", args.toList())
             .redirectOutput(out.toFile()).redirectError(ProcessBuilder.Redirect.INHERIT)
             .start()

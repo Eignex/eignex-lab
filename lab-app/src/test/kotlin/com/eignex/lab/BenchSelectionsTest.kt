@@ -58,7 +58,7 @@ class BenchSelectionsTest {
         assertNotEquals(expected, observed)
         assertEquals(1, changed.hashedFiles)
     }
-    private val root = Files.createTempDirectory("bench-selections").toAbsolutePath()
+    private val root = testDir("bench-selections").toAbsolutePath()
     private val commit = "a".repeat(40)
     private fun tree(name: String, manifest: String, files: Map<String, String> = emptyMap()): Path =
         Files.createDirectories(root.resolve(name)).also { tree ->

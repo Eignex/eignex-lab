@@ -24,7 +24,7 @@ import kotlin.test.*
 class WorkerBuildAccountingTest {
     @ParameterizedTest @ValueSource(booleans = [false, true])
     fun `dependency accounting uses background disk priority and restores its caller on success or failure`(fail: Boolean) {
-        val root = Files.createTempDirectory("background-dependency-accounting")
+        val root = testDir("background-dependency-accounting")
         val home = Files.createDirectories(root.resolve("dependencies/${"d".repeat(64)}"))
         Files.writeString(home.resolve("dependency"), "data")
         val original = WorkerCacheIo.currentPolicy()
@@ -45,7 +45,7 @@ class WorkerBuildAccountingTest {
     }
 
     @Test fun `legacy dependency accounting never holds the staging lock and unchanged homes skip recursive scans`() {
-        val root = Files.createTempDirectory("dependency-accounting")
+        val root = testDir("dependency-accounting")
         val home = Files.createDirectories(root.resolve("dependencies/${"a".repeat(64)}"))
         Files.writeString(home.resolve("dependency"), "ten bytes!")
         val entered = CountDownLatch(1); val release = CountDownLatch(1); val scans = AtomicInteger()
@@ -73,7 +73,7 @@ class WorkerBuildAccountingTest {
     }
 
     @Test fun `failed dependency writers invalidate size records before mutation and budget eviction uses refreshed bytes`() {
-        val root = Files.createTempDirectory("dependency-dirty")
+        val root = testDir("dependency-dirty")
         try {
             val key = "b".repeat(64)
             val home = Files.createDirectories(root.resolve("dependencies/$key"))
@@ -99,7 +99,7 @@ class WorkerBuildAccountingTest {
     }
 
     @Test fun `published manifests account build bytes without scanning build file contents`() {
-        val root = Files.createTempDirectory("build-accounting-manifest")
+        val root = testDir("build-accounting-manifest")
         try {
             val key = "c".repeat(64); val build = Files.createDirectory(root.resolve(key))
             Files.createDirectory(build.resolve("tree")); Files.writeString(build.resolve("tree/data"), "bytes")
@@ -114,7 +114,7 @@ class WorkerBuildAccountingTest {
         } finally { deleteTree(root) }
     }
     @Test fun `foreign dirty dependency pin prevents eviction until the writer releases it`() {
-        val root = Files.createTempDirectory("foreign-dependency-accounting")
+        val root = testDir("foreign-dependency-accounting")
         val key = "e".repeat(64)
         val home = Files.createDirectories(root.resolve("dependencies/$key"))
         Files.writeString(home.resolve("old"), "small")
@@ -142,7 +142,7 @@ class WorkerBuildAccountingTest {
     }
 
     @Test fun `cancelled accounting releases sweep and dependency pins without publishing a partial size`() {
-        val root = Files.createTempDirectory("cancelled-dependency-accounting")
+        val root = testDir("cancelled-dependency-accounting")
         val key = "f".repeat(64)
         Files.createDirectories(root.resolve("dependencies/$key"))
         val entered = CountDownLatch(1); val stopped = CountDownLatch(1)
@@ -163,7 +163,7 @@ class WorkerBuildAccountingTest {
 
     @Test fun `active dirty homes do not suspend eviction of known excess or evict warm data within budget`() {
         for ((knownBytes, retained) in listOf(8 to true, 12 to false)) {
-            val root = Files.createTempDirectory("active-dependency-budget")
+            val root = testDir("active-dependency-budget")
             val activeKey = "1".repeat(64); val inactiveKey = "2".repeat(64)
             val active = Files.createDirectories(root.resolve("dependencies/$activeKey"))
             Files.writeString(active.resolve("data"), "active data with unknown size")
@@ -183,7 +183,7 @@ class WorkerBuildAccountingTest {
     }
 
     @Test fun `synchronous maintenance drains a request that has not started before returning to fixture teardown`() {
-        val root = Files.createTempDirectory("pending-dependency-cleanup")
+        val root = testDir("pending-dependency-cleanup")
         val pending = java.util.concurrent.atomic.AtomicReference<Thread>()
         val executor = Executors.newSingleThreadExecutor()
         val cache = WorkerBuildCache(root, ProcessSupervisor(root.resolve("unused")), startMaintenance = { pending.set(it) })
@@ -210,7 +210,7 @@ class WorkerBuildAccountingTest {
     }
 
     @Test fun `a cold build pins staging before requesting background maintenance`() {
-        val root = Files.createTempDirectory("build-before-maintenance")
+        val root = testDir("build-before-maintenance")
         val source = Files.createDirectory(root.resolve("source"))
         Files.writeString(source.resolve("data"), "source")
         val cacheRoot = root.resolve("cache")
@@ -233,7 +233,7 @@ class WorkerBuildAccountingTest {
     }
 
     @Test fun `failure to start cleanup releases and removes the new build staging`() {
-        val root = Files.createTempDirectory("build-maintenance-start-failure")
+        val root = testDir("build-maintenance-start-failure")
         try {
             val source = Files.createDirectory(root.resolve("source"))
             Files.writeString(source.resolve("data"), "source")

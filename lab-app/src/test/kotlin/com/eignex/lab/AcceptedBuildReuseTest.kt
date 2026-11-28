@@ -20,7 +20,7 @@ import kotlin.test.*
 
 /** A cloud preparation reuses another job's accepted archive of the same build, and builds whenever it cannot. */
 class AcceptedBuildReuseTest {
-    private val root = Files.createTempDirectory("accepted-build-reuse").toAbsolutePath()
+    private val root = testDir("accepted-build-reuse").toAbsolutePath()
 
     @AfterTest fun cleanup() = deleteTree(root)
 

@@ -13,12 +13,12 @@ import kotlin.test.assertTrue
 
 class JobDirViewTest {
     @Test fun `large command views use one archive-directory batch and preserve output links`() {
-        val config = Config(dataDir = Files.createTempDirectory("batched-job-dir"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("batched-job-dir"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = store.create("files", "main", List(64) { "true" to 1L }, experiment = ExperimentSpec("files"))
         val dir = config.jobDir(id)
         Files.createDirectories(dir.parent)
-        val archive = Files.createTempDirectory("archived-job-dir")
+        val archive = testDir("archived-job-dir")
         Files.createSymbolicLink(dir, archive)
         Files.writeString(archive.resolve("linked.out"), "linked")
         Files.createSymbolicLink(archive.resolve("1.out"), archive.resolve("linked.out"))
@@ -47,7 +47,7 @@ class JobDirViewTest {
     }
 
     @Test fun `unsupported directory batches retain ordinary files and overviews never enumerate`() {
-        val config = Config(dataDir = Files.createTempDirectory("fallback-job-dir"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("fallback-job-dir"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = store.create("files", "main", List(64) { "true" to 1L }, experiment = ExperimentSpec("files"))
         val dir = Files.createDirectories(config.jobDir(id))
@@ -67,7 +67,7 @@ class JobDirViewTest {
     }
 
     @Test fun `overview skips command files and failed view reads only failed commands`() {
-        val config = Config(dataDir = Files.createTempDirectory("job-dir-view"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("job-dir-view"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = store.create("files", "main", List(3) { "true" to 1L }, experiment = ExperimentSpec("files"))
         store.commandFinished(id, 0, 0)
@@ -99,7 +99,7 @@ class JobDirViewTest {
     }
 
     @Test fun `profile overview retains exit termination and produced files without command rows`() {
-        val config = Config(dataDir = Files.createTempDirectory("profile-dir-view"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("profile-dir-view"), auth = Auth.Disabled)
         val store = Store(config.database)
         val spec = ExperimentSpec("profile", profile = ProfileMain("com.eignex.tools.Main", classpath = listOf("lib/*")))
         val id = store.create("profile", "main", listOf("true" to 1L), experiment = spec)

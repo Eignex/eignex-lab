@@ -3,7 +3,6 @@ package com.eignex.lab
 import com.eignex.lab.analysis.Outcome
 import com.eignex.lab.domain.*
 import com.eignex.lab.store.*
-import java.nio.file.Files
 import kotlin.test.*
 
 class PageCasesCacheTest {
@@ -17,7 +16,7 @@ class PageCasesCacheTest {
     private fun record(time: Int) = """{"kind":"satisfy","feasible":true,"timeToBestMs":$time,"budgetMs":1000}"""
 
     @Test fun `active pages see new records and completed pages reuse them`() {
-        val store = Store(Files.createTempDirectory("page-cases").resolve("lab.db"))
+        val store = Store(testDir("page-cases").resolve("lab.db"))
         val id = planned(store)
         assertNull(store.plans.pageCases(id).single().record)
         store.caseRecord(id, 0, record(10))
@@ -31,7 +30,7 @@ class PageCasesCacheTest {
     }
 
     @Test fun `another store rechecks retries and deletes without leaving a stale page`() {
-        val file = Files.createTempDirectory("page-cases").resolve("lab.db")
+        val file = testDir("page-cases").resolve("lab.db")
         val writer = Store(file)
         val id = planned(writer)
         writer.caseRecord(id, 0, record(10))
@@ -59,7 +58,7 @@ class PageCasesCacheTest {
     }
 
     @Test fun `the finished job cache evicts the least recently used job`() {
-        val store = Store(Files.createTempDirectory("page-cases").resolve("lab.db"))
+        val store = Store(testDir("page-cases").resolve("lab.db"))
         val ids = List(9) { planned(store).also { store.finish(it, Status.DONE) } }
         val first = store.plans.pageCases(ids[0])
         val second = store.plans.pageCases(ids[1])
@@ -71,7 +70,7 @@ class PageCasesCacheTest {
     }
 
     @Test fun `oversized witnesses are read without retaining them in the cache`() {
-        val store = Store(Files.createTempDirectory("page-cases").resolve("lab.db"))
+        val store = Store(testDir("page-cases").resolve("lab.db"))
         val id = planned(store)
         store.caseRecord(id, 0, """{"finalWitness":"${"x".repeat(16 * 1024 * 1024)}"}""")
         store.finish(id, Status.DONE)
@@ -81,7 +80,7 @@ class PageCasesCacheTest {
         assertNotSame(first, second)
     }
     @Test fun `combined retained records stay within the cache size budget`() {
-        val store = Store(Files.createTempDirectory("page-cases").resolve("lab.db"))
+        val store = Store(testDir("page-cases").resolve("lab.db"))
         val ids = List(2) { planned(store).also { id ->
             store.caseRecord(id, 0, """{"finalWitness":"${"x".repeat(8 * 1024 * 1024)}"}""")
             store.finish(id, Status.DONE)

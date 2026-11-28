@@ -23,7 +23,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -35,8 +34,8 @@ import kotlin.test.assertTrue
  * and only adds a mark.
  */
 class CheckerInvariantTest {
-    private val corpus = Files.createTempDirectory("corpus").toFile()
-    private val work = Files.createTempDirectory("checks").toFile()
+    private val corpus = testDir("corpus").toFile()
+    private val work = testDir("checks").toFile()
     private val source = File(corpus, "smt-test/QF_LIA/p.smt2").apply {
         parentFile.mkdirs()
         writeText("(set-logic QF_LIA)\n(declare-fun x () Int)\n(assert (> x 4))\n(check-sat)\n(exit)\n")
@@ -273,7 +272,7 @@ class CheckerInvariantTest {
 
     @Test
     fun `a checker that throws, in the dispatcher or an adapter, is not-run and changes neither the case nor its result`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val text = record(claims[1], Bench.NONE)
         val logged = mutableListOf<String>()
         val errors = listOf<() -> Throwable>({ RuntimeException("adapter crashed") }, { NoClassDefFoundError("org/missing/Tool") },
@@ -307,13 +306,13 @@ class CheckerInvariantTest {
 
     @Test
     fun `a checker process that hangs past its time is killed and not-run, and the claim counts as reported`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         // A satisfiable claim, the one Dolmen checks.
         val text = """{"problem":"p","solver":"klause","kind":"satisfy","maximize":false,"feasible":true,"objective":null,
             "proven":false,"timeToBestMs":$TIME_TO_BEST,"budgetMs":10000,"command":"klause-cli","validationPolicy":"reported-result-v1",
             "finalWitness":"(\n(define-fun x () Int 5)\n)","sourceHashes":{"model":"${sha256(source)}"},"stats":{}}"""
         val id = job(store, text)
-        val dolmen = Files.createTempFile("dolmen", "").toFile().apply { writeText("#!/bin/sh\nexec sleep 60\n"); setExecutable(true) }
+        val dolmen = testFile("dolmen", "").toFile().apply { writeText("#!/bin/sh\nexec sleep 60\n"); setExecutable(true) }
         val checks = CaseChecks(store, { dispatcher(SmtChecker({ dolmen }, timeoutMs = 300)) }) { _, _ -> }
         val started = System.nanoTime()
 
@@ -331,11 +330,11 @@ class CheckerInvariantTest {
 
     @Test
     fun `an algebraic model Dolmen cannot check stays undecided without running a solver`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val text = """{"problem":"p","solver":"klause","kind":"satisfy","maximize":false,"feasible":true,"objective":null,
             "proven":false,"timeToBestMs":$TIME_TO_BEST,"budgetMs":10000,"command":"klause-cli","validationPolicy":"reported-result-v1",
             "finalWitness":"(\n(define-fun x () Real (root-obj (+ (- 50) (* 2 (^ x 2))) 2))\n)","sourceHashes":{"model":"${sha256(source)}"},"stats":{}}"""
-        val dolmen = Files.createTempFile("dolmen", "").toFile().apply {
+        val dolmen = testFile("dolmen", "").toFile().apply {
             writeText("#!/bin/sh\ncat > /dev/null; echo E:unbound-id >&2; exit 4\n")
             setExecutable(true)
         }

@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.*
 
 class ArtifactFileVerificationTest {
-    private val root = Files.createTempDirectory("artifact-file-verification")
+    private val root = testDir("artifact-file-verification")
     private fun bytes() = ByteArray(70_000) { (it % 251).toByte() }
     private fun file(name: String, content: String = "hello") = root.resolve(name).also { Files.writeString(it, content) }
     @AfterTest fun close() { deleteTree(root) }

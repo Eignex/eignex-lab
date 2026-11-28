@@ -14,7 +14,7 @@ import kotlin.test.*
 
 class WorkerDiagnosticsTest {
     @Test fun `diagnostic snapshots bound bytes and time while excluding worktrees other cases and links`() {
-        val root = Files.createTempDirectory("deadline-diagnostics")
+        val root = testDir("deadline-diagnostics")
         try {
             Files.createDirectories(root.resolve("cases/0/out"))
             Files.writeString(root.resolve("cases/0/out/result.json"), "{\"status\":\"partial\"}")
@@ -37,7 +37,7 @@ class WorkerDiagnosticsTest {
     }
 
     @Test fun `the aggregate snapshot stops at its byte and file ceilings`() {
-        val root = Files.createTempDirectory("deadline-limits")
+        val root = testDir("deadline-limits")
         try {
             val output = Files.createDirectories(root.resolve("cases/0"))
             repeat(17) { Files.write(output.resolve("large-$it"), ByteArray(WorkerDiagnostics.FILE_BYTES)) }
@@ -52,7 +52,7 @@ class WorkerDiagnosticsTest {
     }
 
     @Test fun `only diagnostic requests bypass expired worker allowances`() {
-        val root = Files.createTempDirectory("deadline-client")
+        val root = testDir("deadline-client")
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         var received = false
         val owner = AttemptOwner("session", "allocation", "0:none:0", 1, "attempt-secret")
@@ -73,7 +73,7 @@ class WorkerDiagnosticsTest {
     }
 
     @Test fun `the worker console still uploads once the run deadline and lease are spent`() {
-        val root = Files.createTempDirectory("console-client")
+        val root = testDir("console-client")
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/worker/v1/sessions/session/worker-log") { exchange ->
             val reply = """{"offset":${exchange.requestBody.readAllBytes().size}}""".toByteArray()

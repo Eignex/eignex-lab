@@ -11,11 +11,10 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import kotlin.test.*
 
 class NativePriorityTest {
-    private val store = Store(Files.createTempDirectory("native-priority").resolve("lab.db"))
+    private val store = Store(testDir("native-priority").resolve("lab.db"))
     private val priority = NativePriority(store)
     private val tags = setOf("local", "arch:arm64", "platform:mac")
     private fun job(name: String, value: Int = 0, host: HostPlacement = Experiments.AUTO_HOST, selector: NodeSelector? = null): Long =

@@ -92,7 +92,7 @@ class BenchRunsTest {
     }
 
     @Test fun `adapter resource mode encloses runtime preflight and the frozen SDK invocation`() {
-        val root = Files.createTempDirectory("bench-adapter-resources")
+        val root = testDir("bench-adapter-resources")
         try {
             val entry = BenchEntryPoint("com.eignex.tools.AdapterKt", listOf("build/lib/*"), listOf(":tools:prepare"), listOf("-Xmx256m"))
             Files.writeString(root.resolve("bench.json"), BenchProtocol.json.encodeToString(entry))
@@ -147,7 +147,7 @@ class BenchRunsTest {
     }
 
     @Test fun `bench command preserves frozen parameters and uses only repository runtime flags`() {
-        val root = Files.createTempDirectory("bench-runs")
+        val root = testDir("bench-runs")
         try {
             val entry = BenchEntryPoint("com.eignex.tools.AdapterKt", listOf("build/lib/*"), listOf(":tools:prepare"), listOf("-Xmx256m"))
             Files.writeString(root.resolve("bench.json"), BenchProtocol.json.encodeToString(entry))
@@ -224,7 +224,7 @@ class BenchRunsTest {
     }
 
     @Test fun `resolved corpus inputs stay pinned after relocation`() {
-        val root = Files.createTempDirectory("bench-inputs")
+        val root = testDir("bench-inputs")
         try {
             val source = Files.createDirectories(root.resolve("source"))
             val corpus = Files.createDirectories(root.resolve("corpus"))
@@ -248,7 +248,7 @@ class BenchRunsTest {
     }
 
     @Test fun `generic metrics and artifact links appear without solver verdicts`() {
-        val root = Files.createTempDirectory("bench-page")
+        val root = testDir("bench-page")
         try {
             val config = Config(dataDir = root, auth = Auth.Disabled)
             val store = Store(config.database)
@@ -268,7 +268,7 @@ class BenchRunsTest {
     }
 
     @Test fun `placement reserves declared CPUs and memory and rejects incompatible targets`() {
-        val root = Files.createTempDirectory("bench-budget")
+        val root = testDir("bench-budget")
         try {
             val store = Store(root.resolve("lab.db"))
             val spec = ExperimentSpec("bench", bench = BenchSpec("bench.json"))

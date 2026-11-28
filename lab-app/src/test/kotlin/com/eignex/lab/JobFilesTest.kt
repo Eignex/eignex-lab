@@ -34,7 +34,7 @@ class JobFilesTest {
 
     /** A job whose directory holds a log and a record, a secret beside it, and links into and out of the directory. */
     private class Lab {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Disabled)
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
         val id = store.create("job", "main", emptyList(), experiment = ExperimentSpec("job"))
         val other = store.create("other", "main", emptyList(), experiment = ExperimentSpec("other"))
@@ -70,7 +70,7 @@ class JobFilesTest {
 
     @Test
     fun `a tail read while the file changes returns what it can`() {
-        val file = Files.createTempFile("tail", ".log").toFile()
+        val file = testFile("tail", ".log").toFile()
         fun reset() = file.writeText("0123456789")
         reset()
         // Truncated after its length was read: what is left of the tail, or nothing, instead of a failure.
@@ -166,8 +166,8 @@ class JobFilesTest {
 
     @Test
     fun `a job's files are served from LAB_JOBS when it is set`() {
-        val jobs = Files.createTempDirectory("jobs")
-        val config = Config(dataDir = Files.createTempDirectory("lab"), jobsDir = jobs, auth = Auth.Disabled)
+        val jobs = testDir("jobs")
+        val config = Config(dataDir = testDir("lab"), jobsDir = jobs, auth = Auth.Disabled)
         val store = Store(config.database)
         val id = store.create("job", "main", emptyList(), experiment = ExperimentSpec("job"))
         jobs.resolve("$id").createDirectories().resolve("job.log").writeText("from the jobs volume\n")
@@ -182,8 +182,8 @@ class JobFilesTest {
 
     @Test
     fun `while the job files' volume is not mounted, a job's files are unavailable and say why`() {
-        val root = Files.createTempDirectory("volumes")
-        val config = Config(dataDir = Files.createTempDirectory("lab"), jobsDir = root.resolve("Ros/jobs"), auth = Auth.Disabled, volumesRoot = root)
+        val root = testDir("volumes")
+        val config = Config(dataDir = testDir("lab"), jobsDir = root.resolve("Ros/jobs"), auth = Auth.Disabled, volumesRoot = root)
         val store = Store(config.database)
         val id = store.create("job", "main", emptyList(), experiment = ExperimentSpec("job"))
         testApplication {
@@ -204,7 +204,7 @@ class JobFilesTest {
     @Test
     fun `while the job files do not answer, a job's files are refused at once and say why`() {
         val gate = CountDownLatch(1)
-        val data = Files.createTempDirectory("lab")
+        val data = testDir("lab")
         val jobs = data.resolve("jobs")
         val java = "/Library/Java/JavaVirtualMachines/test.jdk/Contents/Home/bin/java"
         // A probe of the job files blocks, as a call on a volume macOS keeps the lab from does; kept for no time at all,

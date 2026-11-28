@@ -792,7 +792,7 @@ class NomadQueueTest {
         assertEquals(ResourceBudget(3000, 1536), preparation(first).budget)
     }
 
-    private val root = Files.createTempDirectory("nomad-queue")
+    private val root = testDir("nomad-queue")
     private val store = Store(root.resolve("lab.db"))
     private val artifacts = LocalArtifactStore(root.resolve("artifacts"))
     private val control = RecordingNomad()

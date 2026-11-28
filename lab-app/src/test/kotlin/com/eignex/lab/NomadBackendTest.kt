@@ -1209,7 +1209,7 @@ class NomadBackendTest {
         assertEquals(RepeatOrder.PASS, store.execution.manifest(session.id).experiment.repeatOrder)
     }
 
-    private val root = Files.createTempDirectory("nomad-backend")
+    private val root = testDir("nomad-backend")
     private val file = root.resolve("lab.db")
     private val store = Store(file)
     private val artifacts = LocalArtifactStore(root.resolve("artifacts"))

@@ -11,7 +11,6 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -36,7 +35,7 @@ class RepositoriesTest {
 
     @Test
     fun `mirrors and fingerprints distinguish repositories`() {
-        val config = Config(dataDir = Files.createTempDirectory("repos"))
+        val config = Config(dataDir = testDir("repos"))
         val profile = ProfileMain(script = "profile.sh")
         val koblas = ExperimentSpec("p", repository = "Eignex/koblas", profile = profile)
         val skema = koblas.copy(repository = "Eignex/skema")

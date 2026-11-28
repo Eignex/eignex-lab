@@ -11,7 +11,6 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
-import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
 import kotlin.test.Test
@@ -111,7 +110,7 @@ class EstimatesTest {
 
     @Test
     fun `an unplanned run learns from the last done run of the same experiment at another ref, its schedule's first`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val scheduled = spec.copy(name = "ref@aaaaaaaaa", base = spec.base + ("ref" to "a".repeat(40)))
         val first = doneRun(store, file, "ref@aaaaaaaaa", scheduled, cases = 30, caseMs = 120_000)
@@ -139,7 +138,7 @@ class EstimatesTest {
 
     @Test
     fun `a scheduled run whose experiment changed learns from its schedule's last run, marked as another experiment`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val old = spec.copy(name = "ref@aaaaaaaaa", base = spec.base + ("ref" to "a".repeat(40)))
         val last = doneRun(store, file, "ref@aaaaaaaaa", old, cases = 30, caseMs = 120_000)
@@ -155,7 +154,7 @@ class EstimatesTest {
 
     @Test
     fun `the history is reread at most once a minute`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         var clock = 0L
         val history = EstimateHistory(EstimateData.of(store), cores = 8, clock = { clock })

@@ -130,7 +130,7 @@ class ResultJournalTest {
         }
     }
 
-    private val root = Files.createTempDirectory("result-journal")
+    private val root = testDir("result-journal")
     private val external = LocalArtifactStore(root.resolve("external"))
     private val journal = root.resolve("internal")
     private fun blobs(text: String) = mapOf(ExecutionStore.digest(text) to text.toByteArray())

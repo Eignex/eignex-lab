@@ -19,7 +19,7 @@ class FileLockTest {
     }
 
     private fun <T> inTemp(block: (Path) -> T): T {
-        val root = Files.createTempDirectory("file-lock")
+        val root = testDir("file-lock")
         try { return block(root) } finally { root.toFile().deleteRecursively() }
     }
 

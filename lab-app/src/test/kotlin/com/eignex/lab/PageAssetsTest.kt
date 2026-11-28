@@ -9,7 +9,7 @@ import kotlin.test.assertEquals
 class PageAssetsTest {
     @Test
     fun `development assets are reread so refresh picks up CSS and script edits`() {
-        val directory = Files.createTempDirectory("web-assets")
+        val directory = testDir("web-assets")
         Files.writeString(directory.resolve("lab.css"), "body { color: red; }")
         Files.writeString(directory.resolve("lab.js"), "window.preview = 1;")
         val assets = PageAssets(directory)

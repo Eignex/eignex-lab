@@ -17,7 +17,6 @@ import io.ktor.client.request.post
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
-import java.nio.file.Files
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -99,7 +98,7 @@ class PasswordTest {
 
     @Test
     fun `every page and call, health included, needs the password`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Required(Password.hash("secret")))
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Required(Password.hash("secret")))
         val store = Store(config.database)
         testApplication {
             application { api(config, store, host) }

@@ -21,7 +21,6 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
-import java.nio.file.Files
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -32,7 +31,7 @@ class ReferencesTest {
 
     @Test
     fun `a re-import keeps the stronger result already stored`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("c", "p")
         store.references.put(listOf(key to ref(true, 5.0, proven = true)), "a")
 
@@ -92,7 +91,7 @@ class ReferencesTest {
 
     @Test
     fun `a filter keeps the rows of its solver and verdict, and counts them all`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         store.references.put(
             listOf(
                 ProblemKey("c", "a") to ref(true, 1.0, proven = true),
@@ -110,7 +109,7 @@ class ReferencesTest {
 
     @Test
     fun `a problem's runs come from every experiment that ran it`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val problems = listOf(Problem("s", "p", collection = "c"), Problem("s", "q", collection = "c"))
         val id = store.create("e", "main", emptyList(), experiment = ExperimentSpec("e", listOf(mapOf("suite" to "s"))))
         store.plan(id, listOf(PlannedArm(Arm("base", emptyMap()), "sha")), problems, Experiments.cases(2, 1, emptyList()), listOf("true" to 1L, "true" to 1L))
@@ -138,7 +137,7 @@ class ReferencesTest {
 
     @Test
     fun `polynomial real references persist with their binary identity and enter ordinary comparisons`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("klause-bench/smoke-corpus/qfnra-v1/core/algebraic", "algebraic/irrational-tower")
         val record = Json.parseToJsonElement("""{"solver":"z3","kind":"satisfy","feasible":true,"proven":true,
             "budgetMs":10000,"command":"z3 -model input.smt2","stats":{"solveTime":"0.006",
@@ -166,7 +165,7 @@ class ReferencesTest {
 
     @Test
     fun `a checked rerun replaces an invalid stored proof, and an unchecked one never replaces a checked row`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("miplib2017", "neos4")
         store.references.put(listOf(key to mps("highs", true, -48454383704.3946, proven = true, version = "")), "old")
         val corrected = mps("highs", true, -48603440750.5895, proven = false)
@@ -196,7 +195,7 @@ class ReferencesTest {
 
     @Test
     fun `the lab's comparisons take neither stale rows nor disputed proofs`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("miplib2017", "neos-1603965")
         store.references.put(listOf(key to mps("scip", true, 637213553.1165, proven = false)), "scip")
         store.references.put(listOf(key to mps("highs", false, null, proven = true)), "highs")
@@ -225,7 +224,7 @@ class ReferencesTest {
 
     @Test
     fun `retired XCSP reference proofs cannot replace a registered undecided row`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("xcsp3-cop-22to25", "case")
         val image = "klause-xcsp3-cpsat:source-preserving-v2@sha256:${"0".repeat(64)}"
         val current = ref(null).copy(version = "$image|${References.XCSP_POLICY}")
@@ -240,7 +239,7 @@ class ReferencesTest {
 
     @Test
     fun `XCSP identities without a pinned image remain stale`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("xcsp3-csp-22to25", "case")
         val incomplete = ref(false, proven = true).copy(version = References.XCSP_POLICY)
 
@@ -252,7 +251,7 @@ class ReferencesTest {
 
     @Test
     fun `the runner retires legacy XCSP claims while preserving their facts`() {
-        val file = Files.createTempDirectory("lab").resolve("lab.db")
+        val file = testDir("lab").resolve("lab.db")
         val store = Store(file)
         val old = ProblemKey("xcsp3-cop-22to25", "legacy")
         val current = ProblemKey("xcsp3-cop-22to25", "current")
@@ -290,7 +289,7 @@ class ReferencesTest {
 
     @Test
     fun `a proof without a solve time is timed by the wall clock, and a rerun of it refreshes the stored row`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("hakank", "building_a_house_model")
         store.references.put(listOf(key to ref(false, proven = true).copy(elapsedMs = 1000)), "old")
         val record = Json.parseToJsonElement(
@@ -358,7 +357,7 @@ class ReferencesTest {
 
     @Test
     fun `the store keeps a row's source, compares by the run's source, and selects by the newest bound one`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("c", "bacp")
         val legacy = Reference("chuffed", false, 38.0, true, true, 5, 1000)
         val bound = Reference("cp-sat", false, 30.0, true, true, 5, 1000, version = "cp-sat-fixture", sourceIdentity = identity("bacp-24"))
@@ -374,7 +373,7 @@ class ReferencesTest {
 
     @Test
     fun `a row bound to new source files replaces a stronger one on others, and an unbound one never replaces a bound one`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("c", "bacp")
         val proven = Reference("chuffed", false, 38.0, true, true, 5, 1000)
         val rebound = proven.copy(objective = 30.0, proven = false, sourceIdentity = identity("bacp-24"))
@@ -411,7 +410,7 @@ class ReferencesTest {
 
     @Test
     fun `rows a lab run made learn the source files its cases recorded`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val problem = Problem("s", "p", collection = "c")
         val id = store.create("ref", "main", emptyList(), experiment = ExperimentSpec("ref", listOf(mapOf("suite" to "s"))))
         store.startForTest()
@@ -433,7 +432,7 @@ class ReferencesTest {
 
     @Test
     fun `retiring a solver's rows of one budget marks only those stale and keeps them as history`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val long = ProblemKey("satcomp", "a")
         val short = ProblemKey("satcomp", "b")
         val other = ProblemKey("satlib", "a")
@@ -453,7 +452,7 @@ class ReferencesTest {
 
     @Test
     fun `the scoreboard, coverage and comparisons leave retired rows out`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("satcomp", "a")
         store.references.put(listOf(key to kissat(true, 300_000), ProblemKey("satcomp", "b") to kissat(true, 60_000)), "lab:1")
 
@@ -467,7 +466,7 @@ class ReferencesTest {
 
     @Test
     fun `a later row of any budget or strength takes the place of a retired one`() {
-        val store = Store(Files.createTempDirectory("lab").resolve("lab.db"))
+        val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("satcomp", "a")
         val proof = kissat(true, 300_000)
         store.references.put(listOf(key to proof), "lab:1")
@@ -487,7 +486,7 @@ class ReferencesTest {
 
     @Test
     fun `retiring over HTTP needs the password and a same-site request, and says how many rows it marked`() {
-        val config = Config(dataDir = Files.createTempDirectory("lab"), auth = Auth.Required(Password.hash("secret")))
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Required(Password.hash("secret")))
         val store = Store(config.database)
         store.references.put(listOf(ProblemKey("satcomp", "a") to kissat(true, 300_000), ProblemKey("satcomp", "b") to kissat(true, 60_000)), "lab:1")
         val auth = "Basic " + Base64.getEncoder().encodeToString(":secret".toByteArray())

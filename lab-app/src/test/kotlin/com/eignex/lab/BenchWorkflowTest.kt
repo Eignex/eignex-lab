@@ -36,7 +36,7 @@ class BenchWorkflowTest {
     }
 
     @Test fun `directory inputs are pinned by content rather than only their path`() {
-        val root = Files.createTempDirectory("bench-pair")
+        val root = testDir("bench-pair")
         try {
             Files.createDirectories(root.resolve("include"))
             val file = root.resolve("include/data.inc")

@@ -10,7 +10,7 @@ import java.nio.file.attribute.FileTime
 import kotlin.test.*
 
 class SourceBundleCacheTest {
-    private val root = Files.createTempDirectory("approved-source-reuse")
+    private val root = testDir("approved-source-reuse")
     private val blobs = root.resolve("artifacts")
     private val hints = root.resolve("hints")
     private val artifacts = LocalArtifactStore(blobs)

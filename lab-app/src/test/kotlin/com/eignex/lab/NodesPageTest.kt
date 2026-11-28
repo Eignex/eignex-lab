@@ -26,7 +26,7 @@ class NodesPageTest {
     private val arm = CapacityPool("arm", "linux-arm-spot", 8, 32768, 8, setOf("arch:arm64", "simd:neon"))
     private val settings = CapacitySettings(listOf(pool, arm), 64)
     private fun config(): Config {
-        val root = Files.createTempDirectory("nodes-page")
+        val root = testDir("nodes-page")
         val path = root.resolve("capacity.json")
         Files.writeString(path, Json.encodeToString(settings))
         return Config(dataDir = root, auth = Auth.Disabled, nomadCapacitySettings = path)

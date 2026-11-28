@@ -24,7 +24,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.nio.file.Files
 import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -55,7 +54,7 @@ class SubmissionOptionsTest {
 
     @Test
     fun `schedule responses round trip through tags without changing pinned policy or measured identity`() = testApplication {
-        val root = Files.createTempDirectory("schedule tags")
+        val root = testDir("schedule tags")
         val queue = writeExampleQueue(root.resolve("queue.json"))
         val config = Config(dataDir = root, auth = Auth.Disabled, nomadQueueSettings = queue)
         val store = Store(config.database)
@@ -139,7 +138,7 @@ class SubmissionOptionsTest {
 
     @Test
     fun `opaque recording requests survive immediate submissions and schedule edits`() = testApplication {
-        val root = Files.createTempDirectory("measurement api")
+        val root = testDir("measurement api")
         val queue = writeExampleQueue(root.resolve("queue.json"))
         // vcpus are capped at the local cores; fix them so the assertion does not depend on the runner's size.
         val config = Config(dataDir = root, auth = Auth.Disabled, nomadQueueSettings = queue, cores = 8)
@@ -169,7 +168,7 @@ class SubmissionOptionsTest {
 
     @Test
     fun `client accepts only consolidated options and passes main arguments literally`() {
-        val root = Files.createTempDirectory("submission client")
+        val root = testDir("submission client")
         try {
             root.resolve("curl").apply { writeText("#!/bin/sh\ncat\n"); toFile().setExecutable(true) }
             fun command(vararg args: String): Pair<Int, String> = labClient("http://example.invalid", "fixture-password", (if (args.firstOrNull() == "profile") listOf("profile", "--repo", "Eignex/example", "--classpath", "tools/lib/*") + args.drop(1) else args.toList()))
