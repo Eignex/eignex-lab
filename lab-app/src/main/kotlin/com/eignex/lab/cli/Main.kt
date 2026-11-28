@@ -50,7 +50,8 @@ fun main(args: Array<String>) {
         println("hash:     ${Password.hash(password)}")
         return
     }
-    if (mode !in setOf("api", "runner", "check")) {
+    val checkConfig = mode in setOf("api", "runner") && args.drop(1) == listOf("--check-config")
+    if (mode !in setOf("api", "runner", "check") || args.size > 1 && !checkConfig) {
         System.err.println("usage: eignex-lab api|runner|check|password|campaign-evidence|docker-cleanup|reference|nomad-spec|worker-local|worker|nomad-coordinator|capacity-export|capacity-adapter|input-signer|process-supervisor")
         exitProcess(2)
     }
@@ -62,11 +63,12 @@ fun main(args: Array<String>) {
     }
     if (mode == "check") return
     val config = configOrExit(cpu)
-    config.dataDir.createDirectories()
     if (config.nomadQueue == null) {
         System.err.println("refusing to start: LAB_NOMAD_QUEUE_SETTINGS is required; experiment execution uses Nomad")
         exitProcess(EX_CONFIG)
     }
+    if (checkConfig) return
+    config.dataDir.createDirectories()
     val store = Store(config.database)
     // Every directory the lab uses is probed from here on, on a thread of its own: the pages and the runner only read.
     Volumes.watch(config.paths)

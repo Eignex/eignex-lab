@@ -10,11 +10,17 @@
 # Needs jq. Written for macOS's bash 3.2.
 # shellcheck disable=SC1091 # launchd.sh and hashicorp.sh are checked on their own
 set -uo pipefail
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$here/../launchd.sh"
-. "$here/hashicorp.sh"
+native_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$native_here/../launchd.sh"
+. "$native_here/hashicorp.sh"
 
 fail() { printf 'native-services: %s\n' "$*" >&2; exit 1; }
+
+load_native_settings() {
+  command -v jq >/dev/null || fail "native-services.sh needs jq"
+  settings="$(jq -e 'if type == "object" then . else error("settings must be an object") end' "$1")" ||
+    fail "cannot read settings $1"
+}
 
 # The process supervisor JVM's options; worker-entrypoint.sh gives the cloud workers' supervisor the same.
 supervisor_jvm="-Xms4m -Xmx48m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1"
@@ -174,7 +180,7 @@ render() {
   done
 }
 
-install_services() {
+check_install_services() {
   local restart_agents="$1" label running="" agent
   [[ "$(uname -s)" == Darwin ]] || fail "service installation requires macOS"
   for label in "${labels[@]}"; do
@@ -187,6 +193,12 @@ install_services() {
       fail "agent/supervisor changes require explicit --restart-agents maintenance"
     fi
   done
+  printf '%s\n' "$running"
+}
+
+install_services() {
+  local restart_agents="$1" label running
+  running="$(check_install_services "$restart_agents")" || return 1
   [[ -d "$data/logs" ]] || mkdir "$data/logs" || fail "cannot create $data/logs"
   for label in "${labels[@]}"; do
     # The signer and the capacity adapter hold no state: a changed one restarts here, an unchanged one keeps running.
@@ -274,9 +286,7 @@ main() {
   if [[ -z "$config" || ( -n "$output" && -n "$install" ) || ( -z "$output" && -z "$install" ) ]]; then
     usage "provide --config and exactly one of --output or --install"
   fi
-  command -v jq >/dev/null || fail "native-services.sh needs jq"
-  settings="$(jq -e 'if type == "object" then . else error("settings must be an object") end' "$config")" ||
-    fail "cannot read settings $config"
+  load_native_settings "$config"
   render "$output"
   if [[ -z "$install" ]]; then
     echo "Rendered native service files in $output; registered nothing"

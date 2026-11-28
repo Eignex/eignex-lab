@@ -39,7 +39,8 @@ internal class NomadCoordinator(
     internal val started: List<Thread> get() = synchronized(threads) { threads.toList() }
 
     // Settings.
-    private val queueSettings = requireNotNull(config.nomadQueue) { "Nomad requires LAB_NOMAD_QUEUE_SETTINGS" }
+    private val cluster = settings.clusterSettings(config)
+    private val queueSettings = cluster.queue
     private val nativeCapacity = nativeCapacity(config, queueSettings)
 
     // Volumes and the store: nothing starts on a volume that does not answer.
@@ -72,7 +73,6 @@ internal class NomadCoordinator(
     private val nomad = connect(settings)
     private val caseChecks = closing(CoordinatorCaseChecks(store, CaseChecks(store, { Checkers.of(config.paths) }, ::appendSetupLog),
         ::appendSetupLog, reconcileSignal::wake))
-    private val cluster = clusterSettings()
     private val capacity = capacityCollector()
     private val backend = backend()
 
@@ -87,6 +87,8 @@ internal class NomadCoordinator(
 
     // The maintenance loops.
     init {
+        // Such a target still runs every job, with part of each node idle.
+        cluster.memoryLimited.forEach { println("nomad queue settings: $it") }
         loop("nomad-admission", admissionSignal::await, ::admit)
         // Capacity freshness must not depend on worker reconciliation, source checks or cache maintenance.
         capacity?.let { capacity -> loop("nomad-capacity", 5_000) { capacity.collect() } }
@@ -160,21 +162,6 @@ internal class NomadCoordinator(
 
     /** Appends [line] to job [job]'s setup log. */
     private fun appendSetupLog(job: Long, line: String) = config.createJobDir(job).resolve("setup.log").toFile().appendText("$line\n")
-
-    /**
-     * The queue with its capacity pools. The pools the API placed jobs by must be the ones admission holds them to: one
-     * file, checked with the queue.
-     */
-    private fun clusterSettings(): ClusterSettings {
-        val capacityFile = settings.capacity?.let { Path.of(it.settingsFile) }
-        require(config.nomadCapacitySettings == null || capacityFile == null || config.nomadCapacitySettings == capacityFile) {
-            "LAB_NOMAD_CAPACITY_SETTINGS (${config.nomadCapacitySettings}) is not the coordinator's capacity settings file ($capacityFile)"
-        }
-        val cluster = ClusterSettings(queueSettings, capacityFile?.let(CapacitySettings::read))
-        // Not fatal: such a target still runs every job, only with part of each node idle.
-        cluster.memoryLimited.forEach { println("nomad queue settings: $it") }
-        return cluster
-    }
 
     private fun capacityCollector(): CapacityCollector? = settings.capacity?.let { integration ->
         CapacityCollector(checkNotNull(cluster.capacity), integration.inventoryFiles.map(Path::of),

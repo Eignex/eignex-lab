@@ -3,7 +3,7 @@
 This guide is for agents administering eignex-lab itself. Agents working in consuming repositories
 use the [HTTP client workflow](../docs/runs.md); SSH access and host discovery stay with the lab operator.
 
-Use macOS or Linux with Git and any JDK 17+ to launch Gradle; Gradle provisions the JDK 25 the services run on.
+Use macOS or Linux with Git, jq and any JDK 17+ to launch Gradle. Gradle provisions the JDK 25 the services run on.
 Benchmark runtimes and backend checks belong to each repository adapter.
 
 ```sh
@@ -12,8 +12,9 @@ cd eignex-lab
 deploy/install.sh
 ```
 
-The installer builds a release under `$LAB_DATA/releases` and registers the API and runner services (launchd
-daemons on macOS, systemd user units on Linux). Edit `~/.config/eignex-lab/lab.env` using the
+The installer builds a release under `$LAB_DATA/releases`, checks the service configuration with the staged launcher,
+then activates it and registers the API and runner services (launchd daemons on macOS, systemd user units on Linux).
+Edit `~/.config/eignex-lab/lab.env` using the
 [configuration example](lab.env.example), then rerun installation after setting changes.
 `LAB_INSTALL_DRY_RUN=1 deploy/install.sh` writes the service files to a temporary directory without registering them.
 
@@ -89,9 +90,11 @@ frozen worker recipes and saved job references, then restore scheduling and chec
 The runner keeps the lab on the newest commit of the checkout it was installed from (`SelfUpdater`); this is the
 only update channel. Every `LAB_UPDATE_CHECK_SEC` seconds (default 300; 0 turns the periodic check off) it fetches
 that checkout and, when its upstream is ahead, runs `deploy/update.sh` between cases, never during one: native workers
-yield after their current iteration first. The update pulls, builds a new release, checks the host and restarts the
-lab services (API, runner, coordinator) onto it; Nomad agents and accepted remote work keep running. `deploy/lab update`
-asks for the same update at once. Check `logs/update.log` if an update fails.
+yield after their current iteration first. The update pulls and stages a new release. It checks the host and the
+installed API, runner and coordinator configuration before changing `releases/current` and restarting the lab
+services. Nomad agents and accepted remote work keep running. Use `deploy/install.sh` to apply edits to `lab.env` or
+the native service configuration. `deploy/lab update` asks for an update at once. Check `logs/update.log` for a failed
+preflight, correct the settings it names, then rerun `deploy/update.sh` to retry the same commit.
 
 Worker images and native launchers follow separately: every five minutes the maintenance job runs
 `deploy/worker-rollout.sh`, which, once the release's commit has its worker images on public ECR (`<commit>-amd64`,
