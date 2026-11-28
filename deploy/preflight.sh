@@ -29,6 +29,28 @@ preflight_launchd() {
   fi
 }
 
+systemd_manager_property() {
+  busctl --user --json=short --no-pager get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+    org.freedesktop.systemd1.Manager "$1" | jq -ec .data
+}
+
+# An install replaces the main unit file. Startup overrides live in separate files whose prospective
+# merged properties are invisible until a daemon reload. Other drop-ins, such as restart policy, can stay.
+check_systemd_install_dropins() {
+  local role="$1" paths="$2" path directory file
+  while IFS= read -r -d '' path; do
+    for directory in service.d eignex-.service.d eignex-lab-.service.d "eignex-lab-$role.service.d"; do
+      for file in "$path/$directory/"*.conf; do
+        [[ -f "$file" ]] || continue
+        if [[ ! -r "$file" ]] || grep -Eq '^[[:space:]]*(Environment(File)?|UnsetEnvironment|WorkingDirectory|ExecStart|RootDirectory|RootImage|PAMName|User)[[:space:]]*=' "$file"; then
+          printf 'Cannot preflight the new eignex-lab-%s.service with startup overrides in %s\n' "$role" "$file" >&2
+          return 1
+        fi
+      done
+    done
+  done < <(jq -j '.[] | . + "\u0000"' <<< "$paths")
+}
+
 # preflight_systemd <candidate> <role>: use the user manager's decoded unit properties and environment.
 preflight_systemd() {
   local candidate="$1" role="$2" object properties inherited directory environment config
@@ -43,12 +65,12 @@ preflight_systemd() {
     printf 'Cannot preflight eignex-lab-%s.service with EnvironmentFile overrides\n' "$role" >&2
     return 1
   }
-  inherited="$("${bus[@]}" get-property "$manager" "$root" "$manager.Manager" Environment)" || return 1
-  directory="$(jq -ers '.[0].data[0] | if . == "" or . == "~" then env.HOME else . end' <<< "$properties")" || return 1
+  inherited="$(systemd_manager_property Environment)" || return 1
+  directory="$(jq -ers '.[0].data | if . == "" or . == "~" then env.HOME else . end' <<< "$properties")" || return 1
   environment="$(jq -ecs --argjson inherited "$inherited" '
     def key: split("=")[0];
     .[3].data as $unset |
-    reduce (($inherited.data + .[1].data)[]) as $entry ({}; .[($entry | key)] = $entry) |
+    reduce (($inherited + .[1].data)[]) as $entry ({}; .[($entry | key)] = $entry) |
     [.[] | select((. | key) as $key | . as $entry | ($unset | index($key) // index($entry)) == null)]
   ' <<< "$properties")" || return 1
   if [[ "$role" == nomad-coordinator ]]; then

@@ -17,6 +17,8 @@ then activates it and registers the API and runner services (launchd daemons on 
 Edit `~/.config/eignex-lab/lab.env` using the
 [configuration example](lab.env.example), then rerun installation after setting changes.
 `LAB_INSTALL_DRY_RUN=1 deploy/install.sh` writes the service files to a temporary directory without registering them.
+On Linux, keep API and runner startup settings in `lab.env`. The installer stops before activation if a systemd
+drop-in overrides startup settings. Updates read the installed systemd units and require their settings inline.
 
 ## Client
 
