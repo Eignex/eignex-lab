@@ -109,12 +109,22 @@ else
   candidate="$staged/bin/eignex-lab"
 fi
 check_api_and_runner() (
-  local directory="$LAB_DATA" environment role
+  local directory="$LAB_DATA" environment inherited unit_paths role
   if [[ ! -d "$directory" ]]; then
     directory="$(mktemp -d)"
     trap 'rm -rf "$directory"' EXIT
   fi
-  environment="$({ printf '%s\n' "PATH=$path" "HOME=$HOME" "JAVA_HOME=$JAVA_HOME"; service_settings; } | jq -Rsc 'split("\n")[:-1]')"
+  environment="$({
+    printf '%s\n' "PATH=$path" "JAVA_HOME=$JAVA_HOME"
+    [[ "$os" != Darwin ]] || printf '%s\n' "HOME=$HOME"
+    service_settings
+  } | jq -Rsc 'split("\n")[:-1]')"
+  if [[ "$os" == Linux && -z "$dry" ]]; then
+    inherited="$(systemd_manager_property Environment)"
+    unit_paths="$(systemd_manager_property UnitPath)"
+    environment="$(jq -cn --argjson inherited "$inherited" --argjson unit "$environment" '$inherited + $unit')"
+    for role in api runner; do check_systemd_install_dropins "$role" "$unit_paths"; done
+  fi
   for role in api runner; do preflight_service "$candidate" "$directory" "$environment" "$role"; done
 )
 check_api_and_runner

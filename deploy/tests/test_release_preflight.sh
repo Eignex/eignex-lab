@@ -47,6 +47,7 @@ GRADLE
     "$deploy/nomad/coordinator.example.json" > "$data/coordinator settings.json"
   printf 'LAB_DATA="%s"\nLAB_NOMAD_QUEUE_SETTINGS="%s"\nLAB_DOCKER=none\nLAB_HOST=192.0.2.1\n' \
     "$data" 'queue settings.json' > "$envfile"
+  printf '%s\n' '[]' > "$root/systemd-environment.json"
   : > "$root/hooks"
   cat > "$root/bin/systemctl" <<'SYSTEMCTL'
 #!/bin/bash
@@ -69,12 +70,17 @@ call:org.freedesktop.systemd1.Manager)
   [[ "$8" == LoadUnit && "$9" == s ]]
   jq -cn --arg unit "${10}" '{type:"o",data:[("/fixture/" + $unit)]}' ;;
 get-property:org.freedesktop.systemd1.Manager)
-  [[ "$8" == Environment ]]
-  printf '%s\n' '{"type":"as","data":["LAB_NOMAD_QUEUE_SETTINGS=unused-overridden.json","LAB_PORT=bad-unset"]}' ;;
+  case "$8" in
+  Environment)
+    jq -c '{type:"as",data:.}' "$LAB_TEST_ROOT/systemd-environment.json" ;;
+  UnitPath)
+    jq -cn --arg path "$LAB_TEST_ROOT/systemd-user" '{type:"as",data:[$path]}' ;;
+  *) exit 1 ;;
+  esac ;;
 get-property:org.freedesktop.systemd1.Service)
   [[ "${*:8}" == 'WorkingDirectory Environment EnvironmentFiles UnsetEnvironment ExecStart' ]]
   jq -cn --arg root "$LAB_TEST_ROOT" --arg java "$LAB_TEST_JDK" '
-    {type:"s",data:[($root + "/data")]},
+    {type:"s",data:($root + "/data")},
     {type:"as",data:[("LAB_DATA=" + $root + "/data"), ("JAVA_HOME=" + $java),
       "LAB_NOMAD_QUEUE_SETTINGS=queue settings.json", "LAB_HOST=192.0.2.1", "PATH=/usr/bin:/bin"]},
     {type:"a(sb)",data:[]},
@@ -115,6 +121,25 @@ test_install_rejects_retired_api_and_runner_capacity_settings() {
   check_refused_release
 }
 
+test_install_rejects_retired_capacity_settings_inherited_from_systemd() {
+  setup
+  printf '%s\n' '["LAB_NOMAD_CAPACITY_SETTINGS=retired capacity.json"]' > "$root/systemd-environment.json"
+  run_deployment install && { cat "$root/output"; echo '  failed: install succeeded' >&2; exit 1; }
+  check 'reports the inherited capacity settings error' grep -F \
+    'localCores, localPressureHours, reserveCpuMillis from retired capacity.json' "$root/output"
+  check_refused_release
+}
+
+test_install_refuses_unverified_systemd_startup_overrides() {
+  setup
+  local dropin="$root/systemd-user/eignex-lab-api.service.d/10-fixture.conf"
+  mkdir -p "$(dirname "$dropin")"
+  printf '[Service]\nEnvironment="LAB_NOMAD_CAPACITY_SETTINGS=retired capacity.json"\n' > "$dropin"
+  run_deployment install && { cat "$root/output"; echo '  failed: install succeeded' >&2; exit 1; }
+  check 'reports where the startup override lives' grep -F "$dropin" "$root/output"
+  check_refused_release
+}
+
 test_update_rejects_inconsistent_queue_and_capacity_pool() {
   setup
   jq '.pools[0].vcpus = 7' "$data/capacity settings.json" > "$data/capacity.new"
@@ -136,6 +161,7 @@ check_accepted_release() {
 
 test_valid_update_checks_every_service_then_activates_and_restarts() {
   setup
+  printf '%s\n' '["LAB_NOMAD_QUEUE_SETTINGS=unused-overridden.json","LAB_PORT=bad-unset"]' > "$root/systemd-environment.json"
   check 'update succeeds' run_deployment update
   check_accepted_release nomad-coordinator
   equal $'api\nrunner\nnomad-coordinator' "$(cut -d'|' -f1 "$root/checks")" 'checks all affected services'
@@ -146,6 +172,9 @@ test_valid_update_checks_every_service_then_activates_and_restarts() {
 
 test_valid_install_checks_every_service_then_activates_and_registers() {
   setup
+  local dropin="$root/systemd-user/service.d/10-fixture.conf"
+  mkdir -p "$(dirname "$dropin")"
+  printf '[Service]\nRestartSec=30\n' > "$dropin"
   printf 'LAB_NOMAD_CAPACITY_SETTINGS="capacity settings.json"\n' >> "$envfile"
   check 'install succeeds' run_deployment install
   check_accepted_release api
@@ -218,7 +247,8 @@ if (( $# )); then
 elif [[ "$(uname -s)" == Darwin ]]; then
   run_tests test_native_install_uses_the_rendered_coordinator_environment test_valid_native_install_keeps_pinned_services_running
 else
-  run_tests test_install_rejects_retired_api_and_runner_capacity_settings test_update_rejects_inconsistent_queue_and_capacity_pool \
+  run_tests test_install_rejects_retired_api_and_runner_capacity_settings test_install_rejects_retired_capacity_settings_inherited_from_systemd \
+    test_install_refuses_unverified_systemd_startup_overrides test_update_rejects_inconsistent_queue_and_capacity_pool \
     test_update_uses_installed_coordinator_capacity_settings test_valid_install_checks_every_service_then_activates_and_registers \
     test_valid_update_checks_every_service_then_activates_and_restarts
 fi
