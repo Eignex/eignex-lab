@@ -3,8 +3,6 @@ package com.eignex.lab.reference
 import com.eignex.lab.checker.*
 
 import java.io.File
-import java.io.InputStream
-import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -44,57 +42,6 @@ data class ReferenceResult(
     val elapsedMs: Long? = null,
     val exactObjective: String? = null,
 )
-
-/**
- * Corpus files, plain or zstd-compressed (`.zst`), decoded in process through [CorpusStreams], so a compressed and a
- * plain copy read and hash alike.
- */
-object CorpusFiles {
-    private const val SUFFIX = ".zst"
-    private const val BUFFER_BYTES = 1 shl 16
-
-    fun isCompressed(file: File): Boolean = CorpusStreams.isCompressed(file)
-
-    fun open(file: File): InputStream = CorpusStreams.open(file)
-
-    fun readText(file: File): String = open(file).bufferedReader().use { it.readText() }
-
-    /** Run [block] on a plain copy of [file] for a solver that needs a real path; a compressed one is staged and
-     *  deleted afterwards. Staging stays under `$HOME`, which a colima Docker VM mounts, and outside the corpus,
-     *  whose collections the bench walks to discover instances. */
-    fun <T> withPlainFile(file: File, block: (File) -> T): T {
-        if (!isCompressed(file)) return block(file)
-        val staging = File(System.getProperty("user.home"), ".cache/eignex-lab/plain").apply { mkdirs() }
-        val dir = Files.createTempDirectory(staging.toPath(), "plain-").toFile()
-        try {
-            val plain = File(dir, file.name.removeSuffix(SUFFIX))
-            open(file).use { input -> plain.outputStream().use { input.copyTo(it) } }
-            return block(plain)
-        } finally {
-            dir.deleteRecursively()
-        }
-    }
-
-    /** SHA-256 of the plain bytes of [file]. */
-    fun sha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        open(file).use { input ->
-            val buffer = ByteArray(BUFFER_BYTES)
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                digest.update(buffer, 0, count)
-            }
-        }
-        return hex(digest.digest())
-    }
-
-    /** The `model` and `data` digests a lab record binds its verdict to, as the suite computes them. */
-    fun sourceHashes(instance: Instance): Map<String, String> = buildMap {
-        put("model", sha256(instance.model))
-        instance.data?.let { put("data", sha256(it)) }
-    }
-}
 
 fun sha256(bytes: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
