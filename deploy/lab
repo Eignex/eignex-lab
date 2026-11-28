@@ -525,5 +525,5 @@ corpus-index)
   rm -f "$response"
   exit "$status" ;;
 health) curl -fsS "$url/health" | jq . ;;
-*) sed -n '2,/^set /{/^#/p}' "$0"; exit 2 ;;
+*) sed -n '2,/^set /{/^#/p;}' "$0"; exit 2 ;;
 esac
