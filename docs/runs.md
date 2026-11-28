@@ -127,7 +127,6 @@ what a running node leaves idle, up to that node's share per compiler slot, so a
 two vCPUs of an otherwise idle node; solves placed there, and work still waiting for a node, keep theirs. Jobs the local machine may run
 have `vcpus` capped at its cores. Without `vcpus` the lab's default (`LAB_DEFAULT_PARALLEL`, 4) applies; recording
 modes default to 1.
-`parallel` is its retired name and still means the same; a spec that gives both must give them equal.
 `lab vcpus <id> <n>` changes it for a running job.
 
 A session narrowed by remaining capacity can hold fewer slots than a row has arms; the row then still runs whole

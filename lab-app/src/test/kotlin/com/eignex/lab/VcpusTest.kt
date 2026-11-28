@@ -13,7 +13,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.*
 
-/** An experiment's `vcpus`: its input and retired alias, and the solve and preparation budgets it buys. */
+/** An experiment's `vcpus`: its input and stored key, and the solve and preparation budgets it buys. */
 class VcpusTest {
     private val spec = ExperimentSpec("e", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
     private fun job(vcpus: Int, experiment: ExperimentSpec = spec) =
@@ -24,14 +24,13 @@ class VcpusTest {
     private val settings = NomadQueueSettings("release", "http://localhost:8091", listOf(wide), caseMemoryMiB = 1024, sessionMemoryMiB = 512)
     private fun input(text: String) = Json.decodeFromJsonElement(ExperimentSpec.serializer(), experimentInput(Json.parseToJsonElement(text).jsonObject))
 
-    @Test fun `vcpus is the submitted field and parallel its alias with the same meaning`() {
+    @Test fun `vcpus is the submitted field and the stored key is not accepted as input`() {
         val base = """"name":"e","bench":{"manifest":"bench.json"}"""
         assertEquals(4, input("{$base,\"vcpus\":4}").vcpus)
-        assertEquals(4, input("{$base,\"parallel\":4}").vcpus)
-        assertEquals(4, input("{$base,\"vcpus\":4,\"parallel\":4}").vcpus)
         assertNull(input("{$base}").vcpus)
-        val conflict = assertFailsWith<IllegalArgumentException> { input("{$base,\"vcpus\":4,\"parallel\":2}") }
-        assertContains(conflict.message!!, "vcpus")
+        assertNull(input("{$base,\"vcpus\":null}").vcpus)
+        val stray = assertFailsWith<IllegalArgumentException> { input("{$base,\"parallel\":4}") }
+        assertContains(stray.message!!, "vcpus")
         // The stored recipe keeps its key, so pinned workers and recorded specs read it unchanged.
         val stored = Json.encodeToJsonElement(ExperimentSpec.serializer(), spec.copy(vcpus = 3)).jsonObject
         assertEquals(3, stored["parallel"]!!.jsonPrimitive.int)
