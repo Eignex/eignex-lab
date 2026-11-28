@@ -4,6 +4,7 @@ import com.eignex.lab.domain.*
 import com.eignex.lab.util.*
 import com.eignex.lab.cloud.aws.AwsCredentials
 import com.eignex.lab.cloud.aws.AwsProfileCredentials
+import com.eignex.lab.cloud.aws.SigV4
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -21,12 +22,8 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Clock
-import java.time.ZoneOffset
-import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.concurrent.Executors
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * `input-signer --config FILE`: the Mac's loopback signing service for the regional input store, which the coordinator
@@ -153,46 +150,29 @@ internal class S3Presigner(private val bucket: String, private val region: Strin
 
     fun presign(method: String, key: String, headers: Map<String, String>, expires: Int): String {
         val signing = credentials()
-        val timestamp = TIMESTAMP.format(clock.instant())
-        val scope = "${timestamp.take(8)}/$region/s3/aws4_request"
+        val timestamp = SigV4.TIMESTAMP.format(clock.instant())
+        val scope = SigV4.scope(timestamp, region, "s3")
         val signed = (headers.entries.associate { (name, value) -> name.lowercase() to value.trim().replace(Regex(" +"), " ") } +
             ("host" to host)).toSortedMap()
         val signedHeaders = signed.keys.joinToString(";")
         val query = sortedMapOf(
-            "X-Amz-Algorithm" to ALGORITHM,
+            "X-Amz-Algorithm" to SigV4.ALGORITHM,
             "X-Amz-Credential" to "${signing.accessKeyId}/$scope",
             "X-Amz-Date" to timestamp,
             "X-Amz-Expires" to expires.toString(),
             "X-Amz-SignedHeaders" to signedHeaders,
         )
         signing.sessionToken?.let { query["X-Amz-Security-Token"] = it }
-        val canonicalQuery = query.entries.joinToString("&") { (name, value) -> encode(name) + "=" + encode(value) }
-        val path = "/" + encode(key, slash = true)
+        val canonicalQuery = query.entries.joinToString("&") { (name, value) -> SigV4.encode(name) + "=" + SigV4.encode(value) }
+        val path = "/" + SigV4.encode(key, slash = true)
         val canonicalRequest = listOf(method, path, canonicalQuery, signed.entries.joinToString("") { (name, value) -> "$name:$value\n" },
             signedHeaders, "UNSIGNED-PAYLOAD").joinToString("\n")
-        val stringToSign = listOf(ALGORITHM, timestamp, scope, sha256Hex(canonicalRequest)).joinToString("\n")
-        val key = listOf(timestamp.take(8), region, "s3", "aws4_request")
-            .fold("AWS4${signing.secretAccessKey}".toByteArray()) { secret, part -> hmac(secret, part) }
-        return "https://$host$path?$canonicalQuery&X-Amz-Signature=${hmac(key, stringToSign).hex()}"
+        val signature = SigV4.signature(signing.secretAccessKey, timestamp, region, "s3", canonicalRequest)
+        return "https://$host$path?$canonicalQuery&X-Amz-Signature=$signature"
     }
 
     companion object {
-        private const val ALGORITHM = "AWS4-HMAC-SHA256"
-        private val TIMESTAMP = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
-
         /** The bucket's virtual-hosted endpoint; us-east-1 keeps the global one, as the SDKs do. */
         fun host(bucket: String, region: String) = if (region == "us-east-1") "$bucket.s3.amazonaws.com" else "$bucket.s3.$region.amazonaws.com"
-
-        /** RFC 3986 percent-encoding of every byte but the unreserved characters (and `/` when [slash]), as SigV4 requires. */
-        fun encode(value: String, slash: Boolean = false): String = buildString {
-            for (byte in value.toByteArray(Charsets.UTF_8)) {
-                val char = (byte.toInt() and 0xff).toChar()
-                if (char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' || char in "-_.~" || slash && char == '/') append(char)
-                else append('%').append("%02X".format(byte.toInt() and 0xff))
-            }
-        }
-
-        private fun hmac(key: ByteArray, text: String): ByteArray =
-            Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }.doFinal(text.toByteArray())
     }
 }

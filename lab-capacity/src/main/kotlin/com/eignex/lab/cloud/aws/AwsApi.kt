@@ -11,13 +11,8 @@ import org.w3c.dom.Element
 import org.xml.sax.InputSource
 import java.io.StringReader
 import java.net.URI
-import java.security.MessageDigest
 import java.time.Clock
 import java.time.Duration
-import java.time.ZoneOffset
-import java.time.format.DateTimeFormatter
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -34,7 +29,7 @@ class AwsApi(val region: String, private val credentials: () -> AwsCredentials, 
     /** A query-protocol [action] of [service]: its response document's root element. */
     fun query(service: String, action: String, version: String, parameters: Map<String, String>): Element {
         val body = (linkedMapOf("Action" to action, "Version" to version) + parameters).entries
-            .joinToString("&") { (name, value) -> encode(name) + "=" + encode(value) }.toByteArray()
+            .joinToString("&") { (name, value) -> SigV4.encode(name) + "=" + SigV4.encode(value) }.toByteArray()
         val response = send(service, "POST", "/", body, mapOf("content-type" to "application/x-www-form-urlencoded; charset=utf-8"))
         if (response.status !in 200..299) throw ProviderError(xmlErrorCode(response.text), response.status)
         return xml(response.text)
@@ -49,7 +44,7 @@ class AwsApi(val region: String, private val credentials: () -> AwsCredentials, 
 
     /** Lambda's synchronous invocation of [function] with [payload]: the function's error type, if it failed, and its output. */
     fun invoke(function: String, payload: ByteArray, timeout: Duration): Pair<String?, ByteArray> {
-        val response = send("lambda", "POST", "/2015-03-31/functions/${encode(function)}/invocations", payload,
+        val response = send("lambda", "POST", "/2015-03-31/functions/${SigV4.encode(function)}/invocations", payload,
             mapOf("content-type" to "application/json", "x-amz-invocation-type" to "RequestResponse"), timeout)
         if (response.status !in 200..299) throw ProviderError(response.header("x-amzn-ErrorType")?.substringBefore(':') ?: jsonErrorCode(response), response.status)
         return response.header("X-Amz-Function-Error") to response.body
@@ -98,51 +93,32 @@ class AwsApi(val region: String, private val credentials: () -> AwsCredentials, 
             val type = (value?.get("__type") ?: value?.get("code") ?: value?.get("Type")) as? JsonPrimitive
             return type?.content?.substringAfterLast('#')
         }
-
-        /** RFC 3986 percent-encoding of every byte but the unreserved characters, as SigV4 requires. */
-        fun encode(value: String): String = buildString {
-            for (byte in value.toByteArray(Charsets.UTF_8)) {
-                val char = (byte.toInt() and 0xff).toChar()
-                if (char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' || char in "-_.~") append(char)
-                else append('%').append("%02X".format(byte.toInt() and 0xff))
-            }
-        }
     }
 }
 
 /** AWS Signature Version 4 for a request whose headers carry the signature. */
 object AwsSigner {
-    private const val ALGORITHM = "AWS4-HMAC-SHA256"
-    private val TIMESTAMP = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
-
     /**
      * The headers to send with [method] `https://[host][path]` (already percent-encoded, without a query) and [body]:
      * [headers] and `x-amz-date`, the session token if any, and the `Authorization` that signs them all with `host`.
      */
     fun sign(credentials: AwsCredentials, region: String, service: String, method: String, host: String, path: String,
              headers: Map<String, String>, body: ByteArray, clock: Clock): Map<String, String> {
-        val timestamp = TIMESTAMP.format(clock.instant())
+        val timestamp = SigV4.TIMESTAMP.format(clock.instant())
         val sent = linkedMapOf<String, String>()
         headers.forEach { (name, value) -> sent[name.lowercase()] = value }
         sent["x-amz-date"] = timestamp
         credentials.sessionToken?.let { sent["x-amz-security-token"] = it }
         val signed = (sent + ("host" to host)).mapValues { (_, value) -> value.trim().replace(Regex(" +"), " ") }.toSortedMap()
         val signedHeaders = signed.keys.joinToString(";")
-        val scope = "${timestamp.take(8)}/$region/$service/aws4_request"
         // Every service but S3 signs each path segment encoded once more.
-        val canonicalPath = path.split('/').joinToString("/") { AwsApi.encode(it) }
+        val canonicalPath = path.split('/').joinToString("/") { SigV4.encode(it) }
         val canonicalRequest = listOf(method, canonicalPath, "", signed.entries.joinToString("") { (name, value) -> "$name:$value\n" },
-            signedHeaders, sha256(body)).joinToString("\n")
-        val stringToSign = listOf(ALGORITHM, timestamp, scope, sha256(canonicalRequest.toByteArray())).joinToString("\n")
-        val key = listOf(timestamp.take(8), region, service, "aws4_request")
-            .fold("AWS4${credentials.secretAccessKey}".toByteArray()) { secret, part -> hmac(secret, part) }
-        val signature = java.util.HexFormat.of().formatHex(hmac(key, stringToSign))
-        return sent + ("authorization" to "$ALGORITHM Credential=${credentials.accessKeyId}/$scope, SignedHeaders=$signedHeaders, Signature=$signature")
+            signedHeaders, SigV4.sha256Hex(body)).joinToString("\n")
+        val signature = SigV4.signature(credentials.secretAccessKey, timestamp, region, service, canonicalRequest)
+        val scope = SigV4.scope(timestamp, region, service)
+        return sent + ("authorization" to "${SigV4.ALGORITHM} Credential=${credentials.accessKeyId}/$scope, SignedHeaders=$signedHeaders, Signature=$signature")
     }
-
-    private fun sha256(bytes: ByteArray) = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
-    private fun hmac(key: ByteArray, text: String): ByteArray =
-        Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }.doFinal(text.toByteArray())
 }
 
 /** The direct child elements of this element named [name]. */
