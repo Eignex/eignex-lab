@@ -62,6 +62,24 @@ data class NomadQueueSettings(
             "workers sharing prepared binaries must use the same pinned image for each platform"
         }
     }
+    /**
+     * These settings with [cpu], the local machine's detected CPU, on its native targets, whose worker runs on the machine
+     * that probed it: a native target that declares no `cpu:` tag gets the detected family's ([CpuCapabilities.family]),
+     * and one that declares another family is refused. Without a detected family the declarations stand. Cloud targets
+     * keep their declared tags, which their pool's hosts are checked against when they boot.
+     */
+    fun withLocalCpu(cpu: CpuCapabilities): NomadQueueSettings {
+        val family = cpu.family?.takeIf { cpu.detected } ?: return this
+        return copy(targets = targets.map { target ->
+            if (!target.native) return@map target
+            val declared = NodeTags.family(target.tags)
+            require(declared == null || declared == family) {
+                "native queue target ${target.template.nodeClass} declares ${NodeTags.CPU}$declared, but this machine's CPU is ${NodeTags.CPU}$family"
+            }
+            target.copy(tags = target.tags + (NodeTags.CPU + family))
+        })
+    }
+
     fun matching(spec: ExperimentSpec, origin: JobOrigin, cloudSchedule: Boolean = false,
                  selector: NodeSelector? = spec.nodeTags): List<NomadQueueTarget> = targets.filter { target ->
         NodeTags.matches(selector, target.capabilities) &&
