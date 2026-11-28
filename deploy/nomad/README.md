@@ -327,7 +327,8 @@ decision's growth. Within that cooldown, nodes a decision added that the provide
 as booting, so the next five-second decision does not withdraw them before the autoscaler (every ten seconds) and the
 inventory (every ten seconds) have seen the new size; launches no remaining demand needs are still withdrawn.
 A small sustained backlog can grow capacity without a core-hour estimate. CPU packing uses all logical vCPU quota;
-Nomad's MHz conversion already incorporates its host reserve.
+Nomad's MHz conversion already incorporates its host reserve. A settings file that still names the retired
+`localCores`, `localPressureHours` or a pool's `reserveCpuMillis` is refused with the key and file to fix.
 Inventory and Nomad observations must remain within 30 seconds, including collection time. Missing/stale inventory,
 unavailable local volumes or an expired monotonic sample return no growth authorization. Capacity collectors never
 provision instances. Control credentials and purchasing-specific operations stay in provider adapters.
