@@ -1,6 +1,7 @@
 package com.eignex.lab.checker
 
 import com.eignex.lab.domain.*
+import com.eignex.lab.util.sha256Hex
 
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -22,8 +23,8 @@ class RepositoryFixturesTest {
     private val path = "klause-bench/smoke-corpus/qfnra-source-canonical-v1/degeneracy/degree-drop.smt2"
     private val pinnedText = "(set-logic QF_NRA)\n(declare-fun x () Real)\n(declare-fun y () Real)\n(assert (= y 1))\n(check-sat)\n"
     private val headText = "(set-logic QF_NRA)\n(declare-fun x () Real)\n(declare-fun y () Real)\n(assert (= y 2))\n(check-sat)\n"
-    private val pinnedHash = sha256(pinnedText.toByteArray())
-    private val headHash = sha256(headText.toByteArray())
+    private val pinnedHash = sha256Hex(pinnedText.toByteArray())
+    private val headHash = sha256Hex(headText.toByteArray())
 
     private val origin = Files.createTempDirectory("klause").toFile()
     private val pinned: String

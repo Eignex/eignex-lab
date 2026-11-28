@@ -1,10 +1,6 @@
 package com.eignex.lab.reference
 
-import com.eignex.lab.checker.*
-
 import java.io.File
-import java.security.MessageDigest
-import java.util.Locale
 
 /** The source formats a reference solver reads, named in solver-v1 records. */
 enum class Format { MINIZINC, XCSP3, DIMACS, OPB, WCNF, SMTLIB, MPS }
@@ -42,10 +38,6 @@ data class ReferenceResult(
     val elapsedMs: Long? = null,
     val exactObjective: String? = null,
 )
-
-fun sha256(bytes: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
-
-private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
 
 /** The `solveTime` stat in milliseconds, when a solver reported a usable one. */
 fun solveTimeMs(stats: Map<String, String>): Long? = stats["solveTime"]?.toDoubleOrNull()

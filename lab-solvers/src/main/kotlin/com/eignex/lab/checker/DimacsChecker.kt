@@ -1,6 +1,7 @@
 package com.eignex.lab.checker
 
 import com.eignex.lab.reference.CorpusFiles
+import com.eignex.lab.util.sha256Hex
 import java.io.File
 import java.io.InputStream
 import kotlinx.serialization.json.Json
@@ -76,7 +77,7 @@ object DimacsSourceCheckMain {
         val result = try {
             val file = File(args[0])
             val bytes = CorpusFiles.open(file, windowLog = 26).use { DimacsChecker.bounded(it) }
-            if (sha256(bytes) != field("sourceSha256")) DimacsEvaluation(LabCheck.NOT_RUN, "original source snapshot differs from recorded SHA-256")
+            if (sha256Hex(bytes) != field("sourceSha256")) DimacsEvaluation(LabCheck.NOT_RUN, "original source snapshot differs from recorded SHA-256")
             else DimacsSourceEvaluation.check(bytes.decodeToString(throwOnInvalidSequence = true), requireNotNull(field("witness")))
         } catch (e: DimacsChecker.Companion.InputLimit) {
             DimacsEvaluation(LabCheck.UNSUPPORTED, e.message.orEmpty())

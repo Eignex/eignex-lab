@@ -54,8 +54,6 @@ object ToolProcess {
     private fun read(file: File): String = if (!file.isFile) "" else file.inputStream().use { it.readNBytes(OUTPUT_CAP) }.decodeToString()
 }
 
-fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-
 fun sha256(file: File): String {
     val digest = MessageDigest.getInstance("SHA-256")
     file.inputStream().use { input ->

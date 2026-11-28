@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.util.sha256Hex
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.Serializable
@@ -24,7 +25,7 @@ data class ToolMemoryReceipt(
             ((samples == 0 && samplePeakBytes == null) ||
                 (samples > 0 && samplePeakBytes != null && samplePeakBytes in 1..limitBytes)) &&
             kernelTiming != null && kernelTiming.toByteArray().size <= 65_536 &&
-            timingSha256 == sha256(kernelTiming.toByteArray()) && timingPeak(kernelTiming) == kernelPeakBytes
+            timingSha256 == sha256Hex(kernelTiming.toByteArray()) && timingPeak(kernelTiming) == kernelPeakBytes
         else -> false
     }
 
@@ -121,7 +122,7 @@ class DarwinToolMemory(directory: File, private val limitBytes: Long) {
         val kernelPeak = text?.let { ToolMemoryReceipt.timingPeak(it) }
         return ToolMemoryReceipt(ToolMemoryReceipt.DARWIN, limitBytes, complete && kernelPeak != null,
             exceeded || (kernelPeak != null && kernelPeak > limitBytes), peak, kernelPeak, samples,
-            text?.toByteArray()?.let(::sha256), text)
+            text?.toByteArray()?.let(::sha256Hex), text)
     }
 
     private fun bounded(file: File): String? = if (!file.isFile) null else {

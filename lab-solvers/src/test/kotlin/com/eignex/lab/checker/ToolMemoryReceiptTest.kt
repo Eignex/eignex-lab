@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.util.sha256Hex
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -20,7 +21,7 @@ class ToolMemoryReceiptTest {
             assertTrue(receipt.qualified())
             assertEquals(32768L, receipt.kernelPeakBytes)
             assertEquals(text, receipt.kernelTiming)
-            assertEquals(sha256(text.toByteArray()), receipt.timingSha256)
+            assertEquals(sha256Hex(text.toByteArray()), receipt.timingSha256)
             assertFalse(receipt.copy(kernelTiming = text + " ").qualified())
         } finally {
             work.deleteRecursively()

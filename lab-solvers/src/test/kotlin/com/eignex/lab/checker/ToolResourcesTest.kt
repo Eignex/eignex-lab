@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.util.sha256Hex
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
@@ -56,8 +57,8 @@ class ToolResourcesTest {
             assertTrue(receipt.qualified(), receipt.toString())
             assertEquals(command, receipt.toolCommand)
             assertEquals(7, receipt.stdoutCapturedBytes)
-            assertEquals(sha256("checked".toByteArray()), receipt.stdoutSha256)
-            assertEquals(sha256("checked".toByteArray()), receipt.stdinSha256)
+            assertEquals(sha256Hex("checked".toByteArray()), receipt.stdoutSha256)
+            assertEquals(sha256Hex("checked".toByteArray()), receipt.stdinSha256)
             assertEquals(mapOf(input.canonicalPath to sha256(input)), receipt.inputFiles)
         } finally {
             work.deleteRecursively()
@@ -94,7 +95,7 @@ class ToolResourcesTest {
 
     @Test
     fun `incomplete or exceeded resource receipts should not qualify`() {
-        val hash = sha256(byteArrayOf())
+        val hash = sha256Hex(byteArrayOf())
         val command = BoundedToolProcess.command(listOf("tool"), ToolLimits(30, 35_000), "Linux", File("/unused"))
         val receipt = ToolResourceReceipt(command, listOf("tool"), 30, 35_000, 1_048_576, 0,
             1, false, true, ToolMemoryReceipt(ToolMemoryReceipt.LINUX, ToolMemoryReceipt.LIMIT, true, false),
@@ -112,7 +113,7 @@ class ToolResourcesTest {
 
     @Test
     fun `lab check storage should retain typed resource receipts`() {
-        val hash = sha256(byteArrayOf())
+        val hash = sha256Hex(byteArrayOf())
         val command = BoundedToolProcess.command(listOf("tool"), ToolLimits(30, 35_000), "Linux", File("/unused"))
         val receipt = ToolResourceReceipt(command, listOf("tool"), 30, 35_000, 1_048_576, 0,
             1, false, true, ToolMemoryReceipt(ToolMemoryReceipt.LINUX, ToolMemoryReceipt.LIMIT, true, false),

@@ -1,6 +1,7 @@
 package com.eignex.lab.checker
 
 import com.eignex.lab.domain.*
+import com.eignex.lab.util.sha256Hex
 
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -83,7 +84,7 @@ class SourceChecker(
         fun done(verdict: Verdict) = LabCheck(
             policy = verdict.policy ?: adapter.policy, state = verdict.state, reason = verdict.reason.take(REASON_CAP),
             checker = verdict.checker ?: adapter.checker, checkerVersion = verdict.version, checkerSha256 = verdict.sha256,
-            witnessSha256 = witness?.let { sha256(it.toByteArray()) }, sourceSha256 = hashes, checkedAt = started,
+            witnessSha256 = witness?.let { sha256Hex(it.toByteArray()) }, sourceSha256 = hashes, checkedAt = started,
             elapsedMs = clock() - started, diagnostic = verdict.diagnostic?.take(DIAGNOSTIC_CAP),
             resourceReceipts = verdict.resourceReceipts,
             inputs = verdict.inputs,

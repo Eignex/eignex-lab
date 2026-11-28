@@ -1,6 +1,7 @@
 package com.eignex.lab.checker
 
 import com.eignex.lab.domain.*
+import com.eignex.lab.util.sha256Hex
 
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -80,7 +81,7 @@ class Xcsp3CheckerTest {
         assertEquals(Policies.XCSP3, check.policy)
         assertEquals("2.5.1+ca58fc79a42374d080aac4d1410874e748cf0a05", check.checkerVersion)
         assertEquals(64, check.checkerSha256?.length)
-        assertEquals(sha256((record["finalWitness"] as JsonPrimitive).content.toByteArray()), check.witnessSha256)
+        assertEquals(sha256Hex((record["finalWitness"] as JsonPrimitive).content.toByteArray()), check.witnessSha256)
         assertEquals(mapOf("model" to sha256(model)), check.sourceSha256)
         assertTrue(work.listFiles().orEmpty().isEmpty(), "scratch inputs are deleted")
     }

@@ -12,7 +12,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 import com.eignex.lab.checker.LabCheck
 import com.eignex.lab.checker.ScopedPointEvidence
-import com.eignex.lab.checker.sha256
 import kotlinx.serialization.json.*
 
 import java.nio.file.Files
@@ -98,7 +97,7 @@ class RunnerTest {
         val witness = "v x=9007199254740993"
         val sources = mapOf("model" to "a".repeat(64))
         val check = LabCheck("fixture-v1", LabCheck.VALID, "fixture point and scope accepted", "fixture",
-            checkerSha256 = "b".repeat(64), witnessSha256 = sha256(witness.toByteArray()), sourceSha256 = sources,
+            checkerSha256 = "b".repeat(64), witnessSha256 = sha256Hex(witness.toByteArray()), sourceSha256 = sources,
             optimumEvidence = ScopedPointEvidence(scope, "9007199254740993"))
         fun completed(sha: String, proven: Boolean): Long {
             val spec = original.copy(name = "checked-sweep@$sha", base = mapOf("ref" to sha))
