@@ -67,9 +67,6 @@ internal fun Route.statusRoutes(services: ApiServices) {
         } ?: throw ApiError.NotFound("no such job $id")
         call.respond(placement)
     }
-    // Retired routes never launch infrastructure; capacity leases are the only manual control.
-    get("/cloud/nodes") { throw ApiError.Gone("Use /capacity and /nodes") }
-    post("/cloud/nodes") { throw ApiError.Gone("Use /capacity/leases") }
     // The runner fetches within seconds and, when the lab's upstream moved, updates between the running job's cases.
     post("/update") {
         io { services.signals.requestUpdate() }
