@@ -122,22 +122,20 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
         if (Files.isRegularFile(full)) { flushPublished(full); return Files.size(full) }
         check(writable()) { "artifact storage temporarily unavailable" }
         Files.createDirectories(full.parent)
-        synchronized(fileLockFor(full)) {
-            FileChannel.open(full.resolveSibling("$sha.lock"), CREATE, WRITE).use { channel -> channel.lock().use {
-                if (Files.isRegularFile(full)) { flushPublished(full); return Files.size(full) }
-                val source = try { reuseIndex.find(sha) } catch (_: java.io.IOException) { null } ?: return null
-                try {
-                    // Index entries are hints, never proof. Check the immutable bytes before sharing their inode.
-                    if (Files.size(source) > maxBytes) return null
-                    if (hashFile(source) != sha) { reuseIndex.forget(sha); return null }
-                    Files.createLink(full, source)
-                } catch (_: java.io.IOException) { return null } // Deleted source or unsupported hard links: ordinary upload.
-                Files.deleteIfExists(full.resolveSibling("$sha.partial"))
-                // Another publisher may still be within its volume batch; a shared inode must be durable now.
-                flushPublished(full)
-                remember(job, sha)
-                return Files.size(full)
-            } }
+        withFileLock(full.resolveSibling("$sha.lock"), fileLockFor(full)) {
+            if (Files.isRegularFile(full)) { flushPublished(full); return Files.size(full) }
+            val source = try { reuseIndex.find(sha) } catch (_: java.io.IOException) { null } ?: return null
+            try {
+                // Index entries are hints, never proof. Check the immutable bytes before sharing their inode.
+                if (Files.size(source) > maxBytes) return null
+                if (hashFile(source) != sha) { reuseIndex.forget(sha); return null }
+                Files.createLink(full, source)
+            } catch (_: java.io.IOException) { return null } // Deleted source or unsupported hard links: ordinary upload.
+            Files.deleteIfExists(full.resolveSibling("$sha.partial"))
+            // Another publisher may still be within its volume batch; a shared inode must be durable now.
+            flushPublished(full)
+            remember(job, sha)
+            return Files.size(full)
         }
     }
     override fun remember(job: Long, sha: String) {
@@ -180,8 +178,7 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
         require(bytes in 0..maxBytes && offset in 0..bytes) { "artifact size or offset limit exceeded" }
         val full = path(job, sha)
         if (createParent) Files.createDirectories(full.parent)
-        synchronized(fileLockFor(full)) {
-        FileChannel.open(full.resolveSibling("$sha.lock"), CREATE, WRITE).use { channel -> channel.lock().use {
+        withFileLock(full.resolveSibling("$sha.lock"), fileLockFor(full)) {
             val force = publishingJob.get() != job
             if (Files.exists(full)) {
                 require(Files.size(file(job, sha)) == bytes)
@@ -229,7 +226,6 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
             }
             return offset(job, sha)
             } finally { if (completeSource != null) contents.close() }
-        } }
         }
     }
 }
