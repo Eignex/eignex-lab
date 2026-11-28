@@ -3,7 +3,7 @@ package com.eignex.lab
 import com.eignex.lab.analysis.*
 import com.eignex.lab.checker.*
 import com.eignex.lab.domain.*
-import com.eignex.lab.reference.sha256
+import com.eignex.lab.util.sha256Hex
 import com.eignex.lab.store.*
 import kotlinx.serialization.json.*
 import java.nio.file.Files
@@ -29,7 +29,7 @@ class OptimumClaimsTest {
             put("finalWitness", witness)
             put("labCheck", buildJsonObject {
                 put("state", state); put("policy", Policies.XCSP3)
-                put("checkerSha256", "b".repeat(64)); put("witnessSha256", sha256(witness.toByteArray()))
+                put("checkerSha256", "b".repeat(64)); put("witnessSha256", sha256Hex(witness.toByteArray()))
                 put("sourceSha256", buildJsonObject { put("model", source) })
             })
         }
@@ -237,7 +237,7 @@ class OptimumClaimsTest {
     @Test
     fun `explicit objective maps share original source scope with ordinary checked points`() {
         val claim = scoped(point("-9", proven = true, maximize = true), scale = "-2", offset = "1", original = "19",
-            semantics = sha256("xcsp3-integer-source-v1".toByteArray()))
+            semantics = sha256Hex("xcsp3-integer-source-v1".toByteArray()))
         val assessment = assessed(claim, point("18"))
         assertEquals(OptimumAssessment.CONTRADICTED, assessment.state)
         assertEquals("declared-scope", assessment.scopeAuthority)

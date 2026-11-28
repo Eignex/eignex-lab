@@ -1,6 +1,7 @@
 package com.eignex.lab.checker
 
 import com.eignex.lab.domain.*
+import com.eignex.lab.util.sha256Hex
 
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -29,7 +30,7 @@ class SourcePairTest {
     private val later = "int: n;\nvar 1..n: x;\nconstraint x = n;\nsolve satisfy;\n"
     private val other = "int: n;\nvar 0..n: y;\nsolve satisfy;\n"
 
-    private fun hashes(model: String, data: String = this.data) = mapOf("model" to sha256(model.toByteArray()), "data" to sha256(data.toByteArray()))
+    private fun hashes(model: String, data: String = this.data) = mapOf("model" to sha256Hex(model.toByteArray()), "data" to sha256Hex(data.toByteArray()))
 
     /** The 7671 layout: the solved data twice, the earlier copy beside another model, and a third under another family. */
     private fun ghoulomb() {
@@ -88,9 +89,9 @@ class SourcePairTest {
 
         // A record that names only one of the two hashes is never paired with an unverified file.
         val modelOnly = locate(problem.copy(data = "/home/ubuntu/corpus/mzn-challenge/2013/ghoulomb/3-9-16.dzn"),
-            mapOf("model" to sha256(later.toByteArray()))).exceptionOrNull()?.message.orEmpty()
+            mapOf("model" to sha256Hex(later.toByteArray()))).exceptionOrNull()?.message.orEmpty()
         assertContains(modelOnly, "names no data hash")
-        val dataOnly = locate(problem, mapOf("data" to sha256(data.toByteArray()))).exceptionOrNull()?.message.orEmpty()
+        val dataOnly = locate(problem, mapOf("data" to sha256Hex(data.toByteArray()))).exceptionOrNull()?.message.orEmpty()
         assertContains(dataOnly, "names no model hash")
 
         val unnamed = locate(problem.copy(problem = "2013/ghoulomb/absent"), hashes(later)).exceptionOrNull()?.message.orEmpty()
@@ -210,7 +211,7 @@ class SourcePairTest {
         val noModel = fixtureLocator().locate(vendored, hashes("solve satisfy;\n"), revision, scratch).exceptionOrNull()?.message.orEmpty()
         assertContains(noModel, "has the solved model's SHA-256")
         val half = fixtureLocator().locate(vendored.copy(data = "${work.path}/7700/$collection/0-0.dzn"),
-            mapOf("model" to sha256(later.toByteArray())), revision, scratch).exceptionOrNull()?.message.orEmpty()
+            mapOf("model" to sha256Hex(later.toByteArray())), revision, scratch).exceptionOrNull()?.message.orEmpty()
         assertContains(half, "names no data hash")
         assertTrue(scratch.walkTopDown().none { it.isFile && it.name.endsWith(".dzn") }, "a data copy that failed its hash is deleted")
     }

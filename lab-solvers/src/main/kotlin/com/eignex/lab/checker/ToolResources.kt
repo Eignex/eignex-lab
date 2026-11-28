@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.util.sha256Hex
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.UUID
@@ -81,7 +82,7 @@ object BoundedToolProcess {
         val command = command(arguments, limits, host, memory?.timingFile ?: File(captures, "memory.time"))
         val out = File(captures, "tool.stdout")
         val err = File(captures, "tool.stderr")
-        val inputHash = stdin?.let(::sha256) ?: sha256(byteArrayOf())
+        val inputHash = stdin?.let(::sha256) ?: sha256Hex(byteArrayOf())
         val inputHashes = inputs.associate { it.canonicalPath to sha256(it) }
         val started = System.nanoTime()
         var process: Process? = null
@@ -133,7 +134,7 @@ object BoundedToolProcess {
             if (host == "Mac OS X") ToolProcess.OUTPUT_CAP / 2L else ToolProcess.OUTPUT_CAP.toLong(),
             exit, elapsed, timedOut, cleanupComplete,
             memory?.finish() ?: ToolMemoryReceipt(ToolMemoryReceipt.LINUX, limits.memoryBytes, complete = true, exceeded = false),
-            inputHash, out.length(), err.length(), stdout.size, stderr.size, sha256(stdout), sha256(stderr),
+            inputHash, out.length(), err.length(), stdout.size, stderr.size, sha256Hex(stdout), sha256Hex(stderr),
             outText != null && errText != null, inputHashes,
         )
         return ToolRun(if (timedOut) null else exit, outText.orEmpty(), errText.orEmpty(), timedOut, elapsed, receipt)

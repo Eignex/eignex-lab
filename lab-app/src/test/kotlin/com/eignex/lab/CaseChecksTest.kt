@@ -108,7 +108,7 @@ class CaseChecksTest {
             assertEquals(historical, LabCheck.parse(records[0].getValue("labCheck").toString()))
             val receipt = LabCheck.parse(records[1].getValue("labCheck").toString())!!
             assertEquals(mapOf("model" to hashFile(model)), receipt.sourceSha256)
-            assertEquals(sha256("v 1 0".toByteArray()), receipt.witnessSha256)
+            assertEquals(sha256Hex("v 1 0".toByteArray()), receipt.witnessSha256)
             assertTrue(receipt.elapsedMs >= 0)
             assertEquals(original, cases.indices.map { store.plans.caseRecordText(id, it) })
         } finally { root.toFile().deleteRecursively() }

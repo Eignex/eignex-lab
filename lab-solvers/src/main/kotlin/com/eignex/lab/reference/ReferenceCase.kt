@@ -1,6 +1,7 @@
 package com.eignex.lab.reference
 
 import com.eignex.lab.checker.*
+import com.eignex.lab.util.sha256Hex
 
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -43,7 +44,7 @@ class ReferenceCase(
                 solverId = run.solver, timestamp = timestamp, hashes = hashes,
                 kind = if (run.optimize) "optimize" else "satisfy", maximize = run.maximize, result = r,
                 finalWitness = if (r.feasible == true) Witness.final(instance.format, r.rawOutput) else null,
-                outputSha256 = sha256(r.rawOutput.toByteArray()),
+                outputSha256 = sha256Hex(r.rawOutput.toByteArray()),
             )
         }.getOrElse { failure ->
             System.err.println("reference ERROR [${instance.name}]: ${failure.message ?: failure::class.simpleName}")

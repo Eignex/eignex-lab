@@ -3,6 +3,7 @@ package com.eignex.lab.reference
 import com.eignex.lab.checker.*
 
 import com.eignex.lab.checker.sha256
+import com.eignex.lab.util.sha256Hex
 import java.io.File
 import java.nio.file.Files
 import kotlinx.serialization.json.Json
@@ -51,7 +52,7 @@ data class MiniZincIdentity(val binary: File, val solver: String, val stats: Map
             val backend = (extra?.get("executable") as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
                 ?: field("executable").takeIf { it.isNotBlank() }
             val backendHash = backend?.let { hash(ReferenceIdentity.executable(it)) } ?: compilerHash
-            val configHash = sha256(configuration.toString().toByteArray())
+            val configHash = sha256Hex(configuration.toString().toByteArray())
             return mapOf(
                 "referenceVersion" to "$version|sha256=$compilerHash|solver=$id|version=$solverVersion|sha256=$backendHash|config=$configHash|minizinc-reference-v1",
                 "referenceCompilerSha256" to compilerHash,

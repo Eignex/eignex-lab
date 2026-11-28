@@ -12,7 +12,6 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import kotlinx.serialization.json.*
-import com.eignex.lab.checker.sha256
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -70,7 +69,7 @@ class ConfirmTest {
             put("policy", "fixture-v1")
             put("state", if (record["stats"]?.jsonObject?.get("sourceValidation")?.jsonPrimitive?.content == "invalid") "invalid" else "valid")
             put("checkerSha256", "b".repeat(64)); put("sourceSha256", sources)
-            put("witnessSha256", sha256(witness.toByteArray()))
+            put("witnessSha256", sha256Hex(witness.toByteArray()))
             put("optimumEvidence", buildJsonObject { put("scope", scope); put("objective", value) })
         }
         case.copy(record = JsonObject(record + mapOf("optimalityScope" to scope, "sourceHashes" to sources,
