@@ -5,39 +5,6 @@ import com.eignex.lab.reference.*
 import java.io.File
 
 /**
- * Dolmen 0.10 (BSD-2-Clause, github.com/Gbury/dolmen), the pinned release binary for this platform, downloaded once
- * into `<dir>/dolmen-0.10/dolmen` and checked against its SHA-256. The release's macOS file is named `amd64` but is an
- * arm64 Mach-O, which is what the Mac runs.
- */
-class Dolmen(
-    dir: File,
-    private val os: String = System.getProperty("os.name"),
-    private val arch: String = System.getProperty("os.arch"),
-    clock: () -> Long = System::currentTimeMillis,
-) {
-    private val pinned = PinnedBinary(dir, "Dolmen", "dolmen", VERSION, clock)
-
-    /** The pinned release asset and its SHA-256 for this platform, or null when there is none. */
-    val artifact: Pair<String, String>? get() = when {
-        os == "Linux" && arch in setOf("amd64", "x86_64") -> "dolmen-linux-amd64" to LINUX_SHA256
-        os == "Mac OS X" && arch in setOf("aarch64", "arm64") -> "dolmen-macos-amd64" to MAC_SHA256
-        else -> null
-    }
-
-    fun binary(): File {
-        val (name, pin) = artifact ?: error("no pinned Dolmen $VERSION release for $os $arch")
-        return pinned.get("$RELEASE/$name", pin)
-    }
-
-    companion object {
-        const val VERSION = "0.10"
-        const val RELEASE = "https://github.com/Gbury/dolmen/releases/download/v0.10"
-        const val LINUX_SHA256 = "bab3e9a1007d5bf6fe5323195e98f95c812fbb108b95a9e02a693ebc4014b675"
-        const val MAC_SHA256 = "2141ed2e479f4a0fd97723f34f42cae66156a8c5a20d29da919b12b373da47a1"
-    }
-}
-
-/**
  * SMT-LIB witnesses, checked by Dolmen's model checking: the original problem with the response `sat` and the model
  * the record kept (its last `( … )` block) on standard input, `--check-model=true --strict=false --time=30s
  * --size=4G`. Exit 0 with no output is a valid model, exit 6 with `E:bad-model` an invalid one, anything else
