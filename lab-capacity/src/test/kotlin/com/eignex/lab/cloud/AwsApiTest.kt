@@ -225,7 +225,7 @@ class AwsApiTest {
     }
 
     @Test fun `a profile's role is assumed with its source profile's key`() {
-        val home = Files.createTempDirectory("aws-home")
+        val home = testDir("aws-home")
         try {
             Files.createDirectories(home.resolve(".aws"))
             Files.writeString(home.resolve(".aws/credentials"), "[base]\naws_access_key_id = AKIDBASE\naws_secret_access_key = base-secret\n")
@@ -283,7 +283,7 @@ class AwsApiTest {
     }
 
     @Test fun `a credential process that never exits fails at its timeout`() {
-        val home = Files.createTempDirectory("aws-home")
+        val home = testDir("aws-home")
         try {
             Files.createDirectories(home.resolve(".aws"))
             // The child keeps standard output open, as an interactive `aws login` waiting for a browser does.
