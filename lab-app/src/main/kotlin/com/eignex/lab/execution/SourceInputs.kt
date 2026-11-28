@@ -8,7 +8,6 @@ import com.eignex.lab.reference.*
 import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -34,8 +33,7 @@ class SourceInputs(private val requireTrusted: (repository: String, commit: Stri
         try {
             val gitBundle = staging.resolve(bundleName)
             // Export only the approved tip and its reachable history, not other branches, hooks, remotes or tokens.
-            synchronized(fileLockFor(mirror.resolve("lab-source.lock"))) {
-            FileChannel.open(mirror.resolve("lab-source.lock"), CREATE, WRITE).use { channel -> channel.lock().use {
+            withFileLock(mirror.resolve("lab-source.lock")) {
                 val ref = "refs/lab-source/$commit"
                 fun git(vararg args: String) {
                     val (code, _) = runProcess(listOf("git", "-C", mirror.toString()) + args, timeout = Duration.ofSeconds(120),
@@ -45,7 +43,6 @@ class SourceInputs(private val requireTrusted: (repository: String, commit: Stri
                 git("update-ref", ref, commit)
                 try { git("bundle", "create", gitBundle.toString(), ref) }
                 finally { git("update-ref", "-d", ref, commit) }
-            } }
             }
             val declared = (mapOf(bundleName to gitBundle) + files).map { (relative, path) ->
                 require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "source inputs must be regular files" }
