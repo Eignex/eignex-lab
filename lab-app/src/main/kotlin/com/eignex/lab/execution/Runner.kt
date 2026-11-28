@@ -41,8 +41,6 @@ class Runner(
     internal val disk = DiskGuard { Volumes.hold(config.paths, config.minFreeBytes) }
     @Volatile internal var recovered = false
         private set
-    @Volatile internal var recoveryWaits: String? = null
-        private set
 
     fun loop() {
         config.dataDir.createDirectories()
@@ -112,13 +110,12 @@ class Runner(
 
     internal fun recover(): Boolean {
         if (recovered) return true
-        Volumes.jobFiles(config.paths)?.let { recoveryWaits = it; return false }
+        if (Volumes.jobFiles(config.paths) != null) return false
         for (job in store.active(withCommands = false).filter { it.experiment.isAnalysis == true }) {
             if (job.cancelRequested) cancel(job.id)
             else if (job.status == Status.RUNNING) store.requeue(job.id)
         }
         recovered = true
-        recoveryWaits = null
         return true
     }
 
