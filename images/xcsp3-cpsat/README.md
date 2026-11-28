@@ -6,6 +6,9 @@ OR-Tools cp-sat, so no FlatZinc conversion is involved. The bench runs the image
 `solve.py` reports `VERSION`, which must match the bench's `Xcsp3CpSatReference.VERSION`; change both together
 and retag the image.
 
+The Python here is solver code that runs only inside this container: an accepted exception to the repository's
+no-Python rule for lab tooling.
+
 ```sh
 docker build -t eignex-lab-xcsp3-cpsat:source-preserving-v2 images/xcsp3-cpsat
 docker run --rm --entrypoint python -v "$PWD/images/xcsp3-cpsat:/tests:ro" -w /tests \
