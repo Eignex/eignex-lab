@@ -1,5 +1,7 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
+import com.eignex.lab.testFile
 import com.eignex.lab.domain.*
 
 import kotlinx.serialization.json.JsonObject
@@ -7,15 +9,14 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 
 /** Dolmen checks supplied SMT-LIB models; unsupported models never fall back to a solver. */
 class SmtCheckerTest {
-    private val corpus = Files.createTempDirectory("corpus").toFile()
-    private val work = Files.createTempDirectory("checks").toFile()
+    private val corpus = testDir("corpus").toFile()
+    private val work = testDir("checks").toFile()
     private val required = System.getenv("LAB_REQUIRE_CHECKERS") == "1"
 
     private fun <T> tool(get: () -> T): T {
@@ -51,7 +52,7 @@ class SmtCheckerTest {
 
     @Test
     fun `Dolmen accepts a satisfying model and rejects a bad one`() {
-        val dolmen = Dolmen(Files.createTempDirectory("checkers").toFile())
+        val dolmen = Dolmen(testDir("checkers").toFile())
         tool { dolmen.binary() }
         val problem = file("smt-test/QF_LIA/p.smt2", source)
         val valid = smtChecker(dolmen::binary).check(smt, record(model(1, 4), null, mapOf("model" to problem)))!!
@@ -65,7 +66,7 @@ class SmtCheckerTest {
     @Test
     fun `Dolmen's exit decides, an optimisation claim is unsupported, and a hang is not-run`() {
         val problem = file("smt-test/QF_LIA/p.smt2", source)
-        fun fake(script: String) = Files.createTempFile("dolmen", "").toFile().apply { writeText("#!/bin/sh\n$script\n"); setExecutable(true) }
+        fun fake(script: String) = testFile("dolmen", "").toFile().apply { writeText("#!/bin/sh\n$script\n"); setExecutable(true) }
         fun check(script: String, timeoutMs: Long = SmtChecker.TIMEOUT_MS) =
             smtChecker({ fake(script) }, timeoutMs).check(smt, record(model(1, 4), null, mapOf("model" to problem)))!!
 

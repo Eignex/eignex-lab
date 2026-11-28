@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
 import com.eignex.lab.domain.*
 import com.eignex.lab.util.sha256Hex
 
@@ -7,7 +8,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -20,8 +20,8 @@ import kotlin.test.assertTrue
  * another, and the first data file of the name was the only one whose directories were searched for the model.
  */
 class SourcePairTest {
-    private val corpus = Files.createTempDirectory("corpus").toFile()
-    private val scratch = Files.createTempDirectory("scratch").toFile()
+    private val corpus = testDir("corpus").toFile()
+    private val scratch = testDir("scratch").toFile()
 
     private fun file(path: String, text: String) = File(corpus, path).apply { parentFile.mkdirs(); writeText(text) }
 
@@ -130,7 +130,7 @@ class SourcePairTest {
                 return Verdict(LabCheck.VALID, "accepted")
             }
         }
-        val checker = SourceChecker(listOf(adapter), SourceLocator(corpus, hash = ::sha256), Files.createTempDirectory("checks").toFile())
+        val checker = SourceChecker(listOf(adapter), SourceLocator(corpus, hash = ::sha256), testDir("checks").toFile())
         fun record(hashes: Map<String, String>): JsonObject = buildJsonObject {
             put("solver", "klause")
             put("kind", "satisfy")
@@ -149,9 +149,9 @@ class SourcePairTest {
 
     // Repository fixtures: the pair at the case's pinned commit.
 
-    private val origin = Files.createTempDirectory("klause").toFile()
-    private val mirror = Files.createTempDirectory("mirror").toFile().resolve("repo.git")
-    private val work = Files.createTempDirectory("work").toFile()
+    private val origin = testDir("klause").toFile()
+    private val mirror = testDir("mirror").toFile().resolve("repo.git")
+    private val work = testDir("work").toFile()
     private val collection = "klause-bench/smoke-corpus/exact-globals"
 
     private fun git(dir: File, vararg args: String): String =

@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
 import com.eignex.lab.domain.*
 import com.eignex.lab.util.sha256Hex
 
@@ -9,7 +10,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.xcsp.parser.callbacks.SolutionChecker
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -48,8 +48,8 @@ class Xcsp3CheckerTest {
         </instance>
     """.trimIndent()
 
-    private val corpus = Files.createTempDirectory("corpus").toFile()
-    private val work = Files.createTempDirectory("checks").toFile()
+    private val corpus = testDir("corpus").toFile()
+    private val work = testDir("checks").toFile()
 
     private fun source(name: String, text: String): File =
         File(corpus, "xcsp3-test/COP/$name.xml").apply { parentFile.mkdirs(); writeText(text) }

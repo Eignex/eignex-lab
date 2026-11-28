@@ -1,7 +1,7 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
 import com.eignex.lab.util.sha256Hex
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 class ToolMemoryReceiptTest {
     @Test
     fun `kernel observations should bind their positive peak and timing bytes`() {
-        val work = Files.createTempDirectory("tool-memory").toFile()
+        val work = testDir("tool-memory").toFile()
         try {
             val memory = DarwinToolMemory(work, 1_000_000)
             val text = "  32768  maximum resident set size\n"
@@ -30,7 +30,7 @@ class ToolMemoryReceiptTest {
 
     @Test
     fun `missing duplicate and nonpositive kernel peaks should decline`() {
-        val work = Files.createTempDirectory("tool-memory").toFile()
+        val work = testDir("tool-memory").toFile()
         try {
             for (text in listOf("", "0 maximum resident set size\n", "1 maximum resident set size\n2 maximum resident set size\n")) {
                 val memory = DarwinToolMemory(work, 1_000_000)
@@ -45,7 +45,7 @@ class ToolMemoryReceiptTest {
 
     @Test
     fun `resident samples should include every live descendant`() {
-        val work = Files.createTempDirectory("tool-memory").toFile()
+        val work = testDir("tool-memory").toFile()
         try {
             val memory = DarwinToolMemory(work, 1_000_000)
             memory.timingFile.writeText("32768 maximum resident set size\n")
@@ -63,7 +63,7 @@ class ToolMemoryReceiptTest {
 
     @Test
     fun `incomplete ambiguous and overflowing resident samples should decline`() {
-        val work = Files.createTempDirectory("tool-memory").toFile()
+        val work = testDir("tool-memory").toFile()
         try {
             for (text in listOf("1 10\n", "1 10\n1 20\n", "1 10\n3 20\n", "1 -1\n2 2\n", "1 9223372036854775807\n2 1\n")) {
                 val memory = DarwinToolMemory(work, 1_000_000)
@@ -79,7 +79,7 @@ class ToolMemoryReceiptTest {
 
     @Test
     fun `a sample excess should stay recorded after a later sample within the limit`() {
-        val work = Files.createTempDirectory("tool-memory").toFile()
+        val work = testDir("tool-memory").toFile()
         try {
             val memory = DarwinToolMemory(work, 4_096)
             memory.timingFile.writeText("512 maximum resident set size\n")
@@ -97,7 +97,7 @@ class ToolMemoryReceiptTest {
 
     @Test
     fun `sample or kernel memory excess should reject the envelope`() {
-        val work = Files.createTempDirectory("tool-memory").toFile()
+        val work = testDir("tool-memory").toFile()
         try {
             for (sampled in listOf(false, true)) {
                 val memory = DarwinToolMemory(work, 1_000)

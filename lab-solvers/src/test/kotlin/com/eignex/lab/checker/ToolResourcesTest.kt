@@ -1,8 +1,8 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
 import com.eignex.lab.util.sha256Hex
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -44,7 +44,7 @@ class ToolResourcesTest {
 
     @Test
     fun `native tools should retain complete output and the applied resource envelope`() {
-        val work = Files.createTempDirectory("tool-resources").toFile()
+        val work = testDir("tool-resources").toFile()
         try {
             val input = File(work, "input.smt2").apply { writeText("checked") }
             val command = listOf("/bin/cat")
@@ -67,7 +67,7 @@ class ToolResourcesTest {
 
     @Test
     fun `output at the file limit should not qualify`() {
-        val work = Files.createTempDirectory("tool-resources").toFile()
+        val work = testDir("tool-resources").toFile()
         try {
             val result = BoundedToolProcess.run(listOf("/bin/sh", "-c", "head -c 1048576 /dev/zero"), work, ToolLimits(2, 5000))
 
@@ -81,7 +81,7 @@ class ToolResourcesTest {
 
     @Test
     fun `a hanging tool should lose verdict credit at its deadline`() {
-        val work = Files.createTempDirectory("tool-resources").toFile()
+        val work = testDir("tool-resources").toFile()
         try {
             val result = BoundedToolProcess.run(listOf("/bin/sh", "-c", "exec sleep 30"), work, ToolLimits(2, 100))
 
