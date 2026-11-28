@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Sourced by install.sh and nomad/native-services.sh: the lab's one launchd plist writer and job reloader. Written for
-# macOS's bash 3.2.
+# Sourced by install.sh, nomad/native-services.sh and proxy/install-proxy.sh: the lab's one launchd plist writer and job
+# reloader. Written for macOS's bash 3.2.
 
 # plist_escape <text>: <text> with &, < and > escaped as plistlib escapes them.
 plist_escape() {
