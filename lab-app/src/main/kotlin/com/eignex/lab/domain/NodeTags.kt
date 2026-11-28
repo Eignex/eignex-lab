@@ -9,11 +9,17 @@ import java.util.concurrent.TimeUnit
 @Serializable
 data class NodeSelector(val require: Set<String> = emptySet(), val exclude: Set<String> = emptySet())
 
-/** OS-visible CPU facts, kept separately from operator labels. */
+/**
+ * OS-visible CPU facts, kept separately from operator labels. [family] is the one CPU family the probe derives from the
+ * model and CPU identity the machine reports (`node-capabilities.sh`), such as `apple-m4`, `graviton3` or `zen2`, and
+ * tags as `cpu:<family>`; null for a CPU the probe does not know, and from an older probe.
+ */
 @Serializable
-data class CpuCapabilities(val arch: String = "unknown", val features: Set<String> = emptySet(), val model: String? = null, val detected: Boolean = false) {
+data class CpuCapabilities(val arch: String = "unknown", val features: Set<String> = emptySet(), val model: String? = null, val detected: Boolean = false,
+                           val family: String? = null) {
     val tags: Set<String> get() = buildSet {
         add("arch:$arch")
+        if (detected) family?.let { add(NodeTags.CPU + it) }
         features.forEach { add("simd:$it") }
         if ("avx512f" in features) add("simd:avx512")
         if ("asimd" in features) add("simd:neon")
@@ -23,6 +29,9 @@ data class CpuCapabilities(val arch: String = "unknown", val features: Set<Strin
 
 object NodeTags {
     private val TAG = Regex("[a-z0-9][a-z0-9:._/-]*")
+    private val FAMILY = Regex("[a-z0-9][a-z0-9.-]*")
+    /** The prefix of the detected CPU family tag ([CpuCapabilities.family]), which holds one microarchitecture fixed. */
+    const val CPU = "cpu:"
     /** The public selector syntax: ordinary labels are required; !label excludes a node capability. */
     fun selector(tags: List<String>): NodeSelector = NodeSelector(
         tags.filterNot { it.startsWith('!') }.toSet(),
@@ -64,16 +73,23 @@ object NodeTags {
         require(selector.require.intersect(selector.exclude).isEmpty()) { "a node tag cannot be both required and excluded" }
         require(!("spot" in selector.require && "on-demand" in selector.require)) { "a node cannot be both spot and on-demand" }
         require(selector.require.count { it.startsWith("arch:") } <= 1) { "a node can have only one architecture" }
+        require(selector.require.count { it.startsWith(CPU) } <= 1) { "a node can have only one CPU family" }
     }
 
     fun matches(selector: NodeSelector?, tags: Set<String>): Boolean {
         if (selector == null) return true
-        if ("hardware:unknown" in tags && (selector.require + selector.exclude).any { it.startsWith("arch:") || it.startsWith("simd:") }) return false
+        if ("hardware:unknown" in tags && (selector.require + selector.exclude).any(::detected)) return false
         return tags.containsAll(selector.require) && selector.exclude.none { it in tags }
     }
 
+    /** The CPU family [tags] name (`cpu:<family>`), null when they name none. */
+    fun family(tags: Set<String>): String? = tags.singleOrNull { it.startsWith(CPU) }?.removePrefix(CPU)
+
+    /** Tags the probe detects ([CpuCapabilities.tags]), which an undetected machine cannot be shown to have or lack. */
+    private fun detected(tag: String) = tag.startsWith("arch:") || tag.startsWith("simd:") || tag.startsWith(CPU)
+
     private fun reserved(tag: String) = tag in setOf("local", "cloud", "spot", "on-demand", "hardware:unknown") ||
-        tag.startsWith("arch:") || tag.startsWith("simd:") || tag.startsWith("instance:")
+        detected(tag) || tag.startsWith("instance:")
 
     fun observed(capabilities: CpuCapabilities, labels: Set<String>, cloud: Boolean = false, spot: Boolean = false, type: String? = null): Set<String> =
         labels.filterNot(::reserved).toSet() + capabilities.tags + if (cloud)
@@ -91,6 +107,7 @@ object NodeTags {
         val values = output.lineSequence().filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
         val arch = when (values["arch"]?.lowercase()) { "x86_64", "amd64" -> "x86_64"; "aarch64", "arm64" -> "arm64"; else -> "unknown" }
         val features = values["features"].orEmpty().lowercase().split(Regex("\\s+")).filter { TAG.matches(it) }.toSortedSet()
-        return CpuCapabilities(arch, features, values["model"]?.takeIf { it.isNotBlank() }, values["detected"] == "1" && arch != "unknown")
+        return CpuCapabilities(arch, features, values["model"]?.takeIf { it.isNotBlank() }, values["detected"] == "1" && arch != "unknown",
+            values["family"]?.trim()?.takeIf(FAMILY::matches))
     }
 }

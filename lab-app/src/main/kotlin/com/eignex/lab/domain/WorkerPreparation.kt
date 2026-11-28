@@ -29,7 +29,7 @@ data class WorkerPreparation(val requiredTags: Set<String>, val target: WorkerBu
 
     companion object {
         private val PLACEMENT = setOf("local", "cloud", "spot", "on-demand")
-        private fun hardware(tag: String) = tag.startsWith("arch:") || tag.startsWith("simd:") ||
+        private fun hardware(tag: String) = tag.startsWith("arch:") || tag.startsWith("simd:") || tag.startsWith(NodeTags.CPU) ||
             tag.startsWith("platform:") || tag.startsWith("instance:") || tag == "hardware:unknown"
         /** Candidate discovery may inspect other host hardware; only an explicit committed contract can admit it. */
         fun capabilities(execution: NodeSelector?, required: Set<String> = emptySet()): NodeSelector = NodeSelector(
