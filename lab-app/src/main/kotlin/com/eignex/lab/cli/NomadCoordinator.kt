@@ -1,0 +1,266 @@
+package com.eignex.lab.cli
+
+import com.eignex.lab.capacity.*
+import com.eignex.lab.domain.*
+import com.eignex.lab.execution.*
+import com.eignex.lab.nomad.*
+import com.eignex.lab.store.*
+import com.eignex.lab.util.*
+import com.eignex.lab.web.*
+import com.eignex.lab.worker.*
+
+import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.EngineConnectorBuilder
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.ktor.server.netty.NettyApplicationEngine
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+
+/**
+ * The coordinator's parts, built in startup order as this class reads. Each maintenance loop starts as soon as the
+ * parts it drives exist, so volume health stays fresh while the result journal recovers; [serve] then opens the worker
+ * listener. [close] stops the listener and the loops and closes the executors and the journal, in reverse. The service
+ * never calls it: it ends with its process, the listener's wait ([serve]) never returning.
+ */
+internal class NomadCoordinator(
+    private val settings: NomadCoordinatorSettings,
+    private val config: Config,
+    /** Connects to Nomad ([NomadCoordinatorSettings.client]); called once, after the store and the journal are open. */
+    connect: (NomadCoordinatorSettings) -> NomadControl,
+) : AutoCloseable {
+    private val threads = mutableListOf<Thread>()
+    private val closeables = mutableListOf<AutoCloseable>()
+    @Volatile private var server: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
+
+    /** The background threads this coordinator started, in the order it started them. */
+    internal val started: List<Thread> get() = synchronized(threads) { threads.toList() }
+
+    // Settings.
+    private val queueSettings = requireNotNull(config.nomadQueue) { "Nomad requires LAB_NOMAD_QUEUE_SETTINGS" }
+    private val nativeCapacity = nativeCapacity(config, queueSettings)
+
+    // Volumes and the store: nothing starts on a volume that does not answer.
+    private val volumeHealth = watchVolumes()
+    private val store = openStore()
+    private val disk = DiskGuard(volumeHealth::problem)
+    init {
+        loop("nomad-volume-health", 5_000) {
+            volumeHealth.refresh()
+            disk.allowsWork()
+        }
+    }
+
+    // Results and artifacts.
+    private val admissionSignal = CoordinatorSignal()
+    private val reconcileSignal = CoordinatorSignal()
+    private val artifacts = closing(openResultJournal())
+    init { archiveEndedJobs() }
+    // Preparations on any node share task outputs through this bounded cache on the internal volume.
+    private val gradleCache = config.gradleCacheBytes.takeIf { it > 0 }?.let { GradleBuildCache(config.dataDir.resolve("nomad/gradle-cache"), it) }
+    init {
+        loop("nomad-result-journal-status", 5_000) {
+            writeResultJournalReport(config.dataDir.resolve("nomad/result-journal-status.json"), artifacts)
+        }
+    }
+    private val projections = closing(CoordinatorWork<Pair<Long, String>, Unit>("nomad-result-files", completed = reconcileSignal::wake))
+    private val logWrites = closing(CoordinatorWork<Long, Unit>("nomad-job-logs"))
+
+    // Nomad, case checks, the cluster's pools and the backend that reconciles sessions.
+    private val nomad = connect(settings)
+    private val caseChecks = closing(CoordinatorCaseChecks(store, CaseChecks(store, { Checkers.of(config.paths) }, ::appendSetupLog),
+        ::appendSetupLog, reconcileSignal::wake))
+    private val cluster = clusterSettings()
+    private val capacity = capacityCollector()
+    private val backend = backend()
+
+    // Admission.
+    // Git mirror publication stays serial; it must not block admission of already prepared experiments.
+    private val sourceWork = closing(CoordinatorWork<QueueSourceKey, Pair<List<PlannedArm>, List<WorkerBundle>>>("nomad-source-publication", 1, admissionSignal::wake))
+    private val planWork = closing(CoordinatorWork<Long, Unit>("nomad-preparation-plan", completed = admissionSignal::wake))
+    private val sources = SourcePublication(sourceWork, TrustedQueueSources(config, artifacts, store))
+    private val queue = NomadQueue(config, store, backend, artifacts, queueSettings, disk::allowsWork,
+        source = sources::poll, preparationPlan = { job, work -> planWork.poll(job, work) != null }, capacitySettings = cluster.capacity)
+    private val buildVolumes = NomadBuildVolumes(nomad, queueSettings)
+
+    // The maintenance loops.
+    init {
+        loop("nomad-admission", admissionSignal::await, ::admit)
+        // Capacity freshness must not depend on worker reconciliation, source checks or cache maintenance.
+        capacity?.let { capacity -> loop("nomad-capacity", 5_000) { capacity.collect() } }
+        val cleanup = NomadAllocationCleanup(nomad, store, queueSettings)
+        loop("nomad-allocation-cleanup", 300_000) { cleanup.reconcile() }
+        loop("nomad-reconcile", reconcileSignal::await, ::reconcile)
+    }
+
+    /** Serve the worker protocol, and the capacity API when capacity is integrated; with [wait], until the server stops. */
+    fun serve(wait: Boolean) {
+        val server = embeddedServer(Netty, configure = { workerListeners(settings) }) {
+            workerApi(store, backend, artifacts, gradleCache = gradleCache, workAllowed = disk::allowsWork)
+            capacity?.let { capacityApi(it, artifacts::status) }
+        }
+        this.server = server
+        server.start(wait = wait)
+    }
+
+    /** Stop the listener, then the loops, then the executors and the journal: the reverse of their start. */
+    override fun close() {
+        server?.stop(0, 1_000)
+        started.asReversed().forEach(::stop)
+        synchronized(closeables) { closeables.toList() }.asReversed().forEach { runCatching { it.close() } }
+    }
+
+    private fun watchVolumes(): VolumeHealth {
+        synchronized(threads) { threads += Volumes.watch(config.paths) }
+        val health = VolumeHealth(reason = { Volumes.hold(config.paths, config.minFreeBytes) })
+        health.refresh()
+        require(health.problem() == null) { "coordinator volumes unavailable" }
+        return health
+    }
+
+    private fun openStore(): Store {
+        Files.createDirectories(config.dataDir)
+        return Store(config.database)
+    }
+
+    /**
+     * The result journal over the hot artifact store. Actual writes retain synchronous mount/free-space validation, on
+     * the background/IO workers only. Cloud preparations leave their build archives in the regional store, and cloud
+     * solves their large outputs; this machine fetches one only to read it.
+     */
+    private fun openResultJournal(): ResultJournal {
+        val journalRoot = config.dataDir.resolve("nomad/result-journal")
+        Files.createDirectories(journalRoot.parent)
+        FileChannel.open(config.dataDir, StandardOpenOption.READ).use { it.force(true) }
+        val localArtifacts = LocalArtifactStore(config.dataDir.resolve("nomad/artifacts"), writable = { Volumes.hold(config.paths, config.minFreeBytes) == null })
+        return ResultJournal(journalRoot,
+            BuildArchives.coordinator()?.let { RegionalArtifactStore(localArtifacts, it, config.dataDir.resolve("nomad/build-fetches"), ResultBlobs.coordinator()) } ?: localArtifacts,
+            maxBytes = config.resultJournalBytes,
+            writable = { Files.getFileStore(journalRoot).usableSpace >= config.minFreeBytes },
+            solveAdmissionChanged = { admissionSignal.wake(); reconcileSignal.wake() })
+    }
+
+    /** Ended jobs' artifacts and directories leave the internal SSD for the archive volumes; active jobs stay hot. */
+    private fun archiveEndedJobs() {
+        config.artifactArchive?.let { archive ->
+            val archiver = ArtifactArchiver(config.dataDir.resolve("nomad/artifacts"), archive, store::ended, artifacts::pending, config.artifactArchiveGraceMs,
+                urgent = { freeBytes(config.dataDir) < config.hotTargetFreeBytes })
+            if (MacRenameSwap.supported) loop("nomad-artifact-archive", 300_000) { if (Files.isDirectory(archive)) archiver.pass() }
+            else System.err.println("artifact archive: atomic rename swap unsupported on this host; archiving off")
+        }
+        config.jobsArchive?.let { archive ->
+            // The same grace as artifacts.
+            val archiver = JobDirArchiver(config.jobsDir, archive, store::ended, config.artifactArchiveGraceMs,
+                urgent = { freeBytes(config.jobsDir) < config.hotTargetFreeBytes })
+            loop("nomad-job-archive", 300_000) { if (Files.isDirectory(archive) && Files.isDirectory(config.jobsDir)) archiver.pass() }
+        }
+    }
+
+    /** Appends [line] to job [job]'s setup log. */
+    private fun appendSetupLog(job: Long, line: String) = config.createJobDir(job).resolve("setup.log").toFile().appendText("$line\n")
+
+    /**
+     * The queue with its capacity pools. The pools the API placed jobs by must be the ones admission holds them to: one
+     * file, checked with the queue.
+     */
+    private fun clusterSettings(): ClusterSettings {
+        val capacityFile = settings.capacity?.let { Path.of(it.settingsFile) }
+        require(config.nomadCapacitySettings == null || capacityFile == null || config.nomadCapacitySettings == capacityFile) {
+            "LAB_NOMAD_CAPACITY_SETTINGS (${config.nomadCapacitySettings}) is not the coordinator's capacity settings file ($capacityFile)"
+        }
+        val cluster = ClusterSettings(queueSettings, capacityFile?.let(CapacitySettings::read))
+        // Not fatal: such a target still runs every job, only with part of each node idle.
+        cluster.memoryLimited.forEach { println("nomad queue settings: $it") }
+        return cluster
+    }
+
+    private fun capacityCollector(): CapacityCollector? = settings.capacity?.let { integration ->
+        CapacityCollector(checkNotNull(cluster.capacity), integration.inventoryFiles.map(Path::of),
+            Path.of(integration.healthTokenFile), config.dataDir.resolve("nomad/capacity-state.json"), store, nomad, disk::allowsWork, config.localNodeTags)
+    }
+
+    private fun backend(): NomadBackend {
+        val spotFallback = NomadSpotFallback(cluster, { runCatching { capacity?.snapshot() }.getOrNull() },
+            { store.job(it)?.experiment }, store.execution::preparationInterruptions)
+        return NomadBackend(store, nomad, artifacts, config::createJobDir, disk::allowsWork,
+            pendingPlacement = spotFallback::apply,
+            changed = { admissionSignal.wake(); reconcileSignal.wake() }, solveAllowed = artifacts::allowsNewSolve,
+            projectResult = { job, iteration, work -> projections.poll(job to iteration, work) != null },
+            writeLog = { job, work -> logWrites.submit(job, work) }, checkCase = caseChecks::check,
+            placementPolicy = NomadPlacementPolicy(queueSettings)::apply, workerRuntime = NomadWorkerRuntime(queueSettings)::replace,
+            nativeMayClaim = { _ -> !Files.exists(config.nativeYield) }, nativeCapacity = nativeCapacity,
+            admit = { manifest, template -> Placement.admit(cluster, manifest, template, config.cores, config.maxParallel) },
+            nativeNodeTags = config.localNodeTags)
+    }
+
+    /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */
+    private fun admit() {
+        queue.reconcile()
+        val active = store.active(withCommands = false)
+        sources.retain(active)
+        planWork.retain(active.filter { !it.setupDone }.map { it.id }.toSet())
+    }
+
+    /** One reconciliation pass over the workers' sessions, then the build cache volumes, whose failure is only logged. */
+    private fun reconcile() {
+        backend.reconcile()
+        runCatching { buildVolumes.reconcile() }.onFailure { System.err.println("nomad build cache: ${describeFailure(it)}") }
+    }
+
+    private fun loop(name: String, everyMs: Long, work: () -> Unit) = loop(name, { Thread.sleep(everyMs) }, work)
+
+    private fun loop(name: String, wait: () -> Unit, work: () -> Unit) {
+        val thread = periodic(name, wait, work)
+        synchronized(threads) { threads += thread }
+    }
+
+    private fun <T : AutoCloseable> closing(closeable: T): T = closeable.also { synchronized(closeables) { closeables += it } }
+
+    /** Interrupt [thread] until it ends: a round that swallows one interrupt meets the next. */
+    private fun stop(thread: Thread) {
+        val deadline = System.nanoTime() + STOP_TIMEOUT_NS
+        while (thread.isAlive && System.nanoTime() < deadline) {
+            thread.interrupt()
+            thread.join(100)
+        }
+    }
+
+    private companion object {
+        const val STOP_TIMEOUT_NS = 10_000_000_000L
+    }
+}
+
+/**
+ * Each admitted job's sources, published on one serial worker so that admission never waits on a Git mirror: a job's
+ * publication is polled each pass until it is done, and one for inputs the job no longer has is dropped.
+ */
+internal class SourcePublication(
+    private val work: CoordinatorWork<QueueSourceKey, Pair<List<PlannedArm>, List<WorkerBundle>>>,
+    private val sources: TrustedQueueSources,
+) {
+    /** [job]'s published sources for [targets] under [settings], or null while their publication runs. */
+    fun poll(job: Job, targets: List<NomadQueueTarget>, settings: NomadQueueSettings): Pair<List<PlannedArm>, List<WorkerBundle>>? {
+        val key = QueueSourceKey(job.id, checkNotNull(job.experiment), targets, settings)
+        work.retainWhere { it.job != job.id || it == key }
+        return work.poll(key) { sources.publish(job, targets, settings) }
+    }
+
+    /** Keep only publications of [active] jobs that are neither paused nor cancelled, for the experiment each has now. */
+    fun retain(active: List<Job>) {
+        val jobs = active.filter { !it.paused && !it.cancelRequested }.associateBy { it.id }
+        work.retainWhere { key -> jobs[key.job]?.experiment == key.experiment }
+    }
+}
+
+/** What the Mac's native worker may hold: all of this machine's cores and the smallest native target's memory, if any. */
+internal fun nativeCapacity(config: Config, queue: NomadQueueSettings): ResourceBudget? =
+    queue.targets.filter { it.native }.minOfOrNull { it.template.budget.memoryMiB }?.let { ResourceBudget(config.cores * 1000, it) }
+
+/** The worker listener: its address, and the private interface's beside it when set; 30-second request and response timeouts. */
+internal fun NettyApplicationEngine.Configuration.workerListeners(settings: NomadCoordinatorSettings) {
+    connectors.add(EngineConnectorBuilder().apply { host = settings.bindAddress; port = settings.workerPort })
+    settings.privateBindAddress?.let { address -> connectors.add(EngineConnectorBuilder().apply { host = address; port = settings.workerPort }) }
+    requestReadTimeoutSeconds = 30; responseWriteTimeoutSeconds = 30
+}
