@@ -1,5 +1,6 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
 import com.eignex.lab.domain.*
 import com.eignex.lab.util.sha256Hex
 
@@ -7,7 +8,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -26,12 +26,12 @@ class RepositoryFixturesTest {
     private val pinnedHash = sha256Hex(pinnedText.toByteArray())
     private val headHash = sha256Hex(headText.toByteArray())
 
-    private val origin = Files.createTempDirectory("klause").toFile()
+    private val origin = testDir("klause").toFile()
     private val pinned: String
     private val head: String
-    private val mirror = Files.createTempDirectory("mirror").toFile().resolve("repo.git")
-    private val work = Files.createTempDirectory("work").toFile()
-    private val scratch = Files.createTempDirectory("scratch").toFile()
+    private val mirror = testDir("mirror").toFile().resolve("repo.git")
+    private val work = testDir("work").toFile()
+    private val scratch = testDir("scratch").toFile()
 
     init {
         git(origin, "init", "-q")
@@ -59,7 +59,7 @@ class RepositoryFixturesTest {
     private val problem = Problem("smtlib-qfnra-source-canonical-v1", "degeneracy/degree-drop",
         collection = "klause-bench/smoke-corpus/qfnra-source-canonical-v1/degeneracy", format = "SMTLIB")
 
-    private fun locate(problem: Problem, hash: String, sha: String = pinned, corpus: File = Files.createTempDirectory("corpus").toFile()) =
+    private fun locate(problem: Problem, hash: String, sha: String = pinned, corpus: File = testDir("corpus").toFile()) =
         SourceLocator(corpus, fixtures = fixtures()).locate(problem, mapOf("model" to hash), Revision(7407, sha), scratch)
 
     @Test
@@ -136,7 +136,7 @@ class RepositoryFixturesTest {
 
     @Test
     fun `corpus sources are found in the corpus as before`() {
-        val corpus = Files.createTempDirectory("corpus").toFile()
+        val corpus = testDir("corpus").toFile()
         val source = File(corpus, "smt-test/QF_NRA/circle.smt2").apply { parentFile.mkdirs(); writeText(pinnedText) }
         val corpusProblem = Problem("smt-test", "QF_NRA/circle", collection = "smt-test", format = "SMTLIB")
 
@@ -158,7 +158,7 @@ class RepositoryFixturesTest {
                 return Verdict(LabCheck.VALID, "accepted")
             }
         }
-        val workRoot = Files.createTempDirectory("checks").toFile()
+        val workRoot = testDir("checks").toFile()
         val checker = SourceChecker(listOf(adapter), SourceLocator(work, fixtures = fixtures()), workRoot)
         fun record(hash: String): JsonObject = buildJsonObject {
             put("solver", "klause")

@@ -1,12 +1,13 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.testDir
+import com.eignex.lab.testFile
 import com.eignex.lab.domain.Problem
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.io.File
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -19,8 +20,8 @@ class PbCheckerTest {
         val downloaded = runCatching { VeriPb(File("build/tmp/checkers").absoluteFile).binary() }
     }
 
-    private val corpus = Files.createTempDirectory("corpus").toFile()
-    private val work = Files.createTempDirectory("checks").toFile()
+    private val corpus = testDir("corpus").toFile()
+    private val work = testDir("checks").toFile()
     private val required = System.getenv("LAB_REQUIRE_CHECKERS") == "1"
 
     private val veripb: File by lazy {
@@ -125,7 +126,7 @@ class PbCheckerTest {
 
     @Test
     fun `VeriPB's output decides, and a hang is not-run`() {
-        fun fake(script: String) = Files.createTempFile("veripb", "").toFile().apply { writeText("#!/bin/sh\n$script\n"); setExecutable(true) }
+        fun fake(script: String) = testFile("veripb", "").toFile().apply { writeText("#!/bin/sh\n$script\n"); setExecutable(true) }
         fun run(script: String, timeoutMs: Long = PbChecker.TIMEOUT_MS) =
             check("OPB", "pb-test/p.opb", opb, "v -x1 x2 -x3", "3", binary = { fake(script) }, timeoutMs = timeoutMs)
         assertEquals(LabCheck.VALID, run("echo 's VERIFIED BOUNDS ${PbChecker.LOWER} <= obj <= 3'").state)

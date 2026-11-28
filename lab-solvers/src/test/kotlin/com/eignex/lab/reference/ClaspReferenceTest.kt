@@ -1,5 +1,6 @@
 package com.eignex.lab.reference
 
+import com.eignex.lab.testDir
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -34,7 +35,7 @@ class ClaspReferenceTest {
 
     @Test
     fun `corpus files decode zstd in process and fail loudly on a corrupt frame`() {
-        val dir = java.nio.file.Files.createTempDirectory("corpus").toFile()
+        val dir = testDir("corpus").toFile()
         val plain = java.io.File(dir, "m.opb").apply { writeText("* #variable= 1 #constraint= 0\n") }
         val packed = java.io.File(dir, "m.opb.zst").apply { writeBytes(com.github.luben.zstd.Zstd.compress(plain.readBytes())) }
         assertEquals(CorpusFiles.sha256(plain), CorpusFiles.sha256(packed))
