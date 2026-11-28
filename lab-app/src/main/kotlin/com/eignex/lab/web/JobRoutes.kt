@@ -107,10 +107,9 @@ internal fun Route.jobRoutes(services: ApiServices) {
     post("/jobs/{id}/retry") { call.respondAction(jobs.retry(call.longParam())) }
     // Its directory goes too, and any worktree a failed setup left; the mirror forgets those at its next prune.
     post("/jobs/{id}/delete") { call.respondAction(jobs.delete(call.longParam())) }
-    // `parallel` is the retired name of `vcpus`, kept for older clients.
-    for (path in listOf("/jobs/{id}/vcpus", "/jobs/{id}/parallel")) post(path) {
+    post("/jobs/{id}/vcpus") {
         val id = call.longParam()
-        call.respondAction(io { jobs.setVcpus(id, call.receive<VcpusSpec>().value) })
+        call.respondAction(io { jobs.setVcpus(id, call.receive<VcpusSpec>().vcpus) })
     }
     post("/jobs/{id}/tags") {
         val id = call.longParam()
