@@ -1,10 +1,8 @@
 package com.eignex.lab.util
 
 import java.io.File
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -116,10 +114,8 @@ internal val GIT_TIMEOUT: Duration = Duration.ofMinutes(10)
  * Run [block] holding the lock on git mirror [mirror]: one fetch or clone at a time across this JVM's threads and
  * across the lab's processes (the runner and the Nomad coordinator share mirrors), by a `<mirror>.lock` file beside it.
  */
-internal fun <T> withMirrorLock(mirror: Path, block: () -> T): T = synchronized(fileLockFor(mirror)) {
+internal fun <T> withMirrorLock(mirror: Path, block: () -> T): T {
     val lock = mirror.resolveSibling("${mirror.fileName}.lock")
     Files.createDirectories(lock.parent)
-    FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
-        channel.lock().use { block() }
-    }
+    return withFileLock(lock, fileLockFor(mirror), block)
 }
