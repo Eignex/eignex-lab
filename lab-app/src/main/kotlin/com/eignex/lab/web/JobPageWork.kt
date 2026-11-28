@@ -6,11 +6,63 @@ import com.eignex.lab.domain.*
 import com.eignex.lab.execution.*
 import kotlinx.html.*
 
+/** A note when source validation was requested for formats no lab checker covers. */
+internal fun FlowContent.validationNote(model: JobPageModel) {
+    val spec = model.spec
+    val requestedArms = model.arms.filter {
+        it.arm.values["backend"] != REFERENCE_BACKEND && ValidationRequest.requested(spec, it.arm.values)
+    }.map { it.arm.label }.toSet()
+    val uncheckedFormats = model.cases.filter { it.arm in requestedArms && !Checkers.covers(it.problem.format) }
+        .map { it.problem.format.uppercase().ifBlank { "an unspecified format" } }.distinct().sorted()
+    if (uncheckedFormats.isNotEmpty()) {
+        p(classes = "note") {
+            text("Source validation was requested, but no lab checker is available for ${uncheckedFormats.joinToString()}. ")
+            text("Checker availability is optional; native solver results still count.")
+        }
+    }
+}
+
+/** What the job's kind of work produced: its bench results, analysis, profile or problems. */
+internal fun FlowContent.workSection(model: JobPageModel) {
+    val job = model.job
+    val spec = model.spec
+    when (spec.work) {
+        is Work.Analysis -> emit(analysisSection(job, spec, model.files))
+        is Work.Bench -> {
+            confirmedTransitions(model)
+            if (model.solverRecords)
+                emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references))
+            emit(benchSection(job, model.cases, model.arms))
+        }
+        is Work.Profile,
+        is Work.Script -> emit(singleCaseSection(job, spec, model.files))
+        Work.Recipe -> emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references))
+    }
+}
+
+/** An ended confirmation job's confirmed benchmark transitions, when its bench opted into them. */
+private fun FlowContent.confirmedTransitions(model: JobPageModel) {
+    val job = model.job
+    if (job.origin !is JobOrigin.Confirmation || !job.status.isTerminal || !BenchTransitions.enabled(model.cases)) return
+    val transitions = Confirm.confirmed(model.cases)
+    p {
+        text("Confirmed benchmark transitions: ")
+        emit(transitions.benchmarkFailed.size)
+        text(" failures, ")
+        emit(transitions.benchmarkRecovered.size)
+        text(" recoveries; ")
+        emit(transitions.metricLost.size)
+        text(" metric regressions, ")
+        emit(transitions.metricGained.size)
+        text(" improvements.")
+    }
+}
+
 /**
  * A profile job, or a retired script job: what it ran, its exit, and what it left in `$OUT`, each
  * readable with the job's files.
  */
-internal fun singleCaseSection(job: Job, spec: ExperimentSpec, files: JobDirView): Html = buildHtml {
+private fun singleCaseSection(job: Job, spec: ExperimentSpec, files: JobDirView): Html = buildHtml {
     val profile = spec.work.profile
     if (profile != null) {
         h2 { text("Profile") }
@@ -146,7 +198,7 @@ internal fun singleCaseSection(job: Job, spec: ExperimentSpec, files: JobDirView
 }
 
 /** An analysis job: the job whose captures it analysed, and the reports it wrote, once it has. */
-internal fun analysisSection(job: Job, spec: ExperimentSpec, files: JobDirView): Html = buildHtml {
+private fun analysisSection(job: Job, spec: ExperimentSpec, files: JobDirView): Html = buildHtml {
     val analyze = spec.work.analysis ?: return@buildHtml
     if (analyze.kind == AnalyzeSpec.CHECK) {
         h2 { text("Recheck") }
@@ -325,7 +377,7 @@ internal fun analysisSection(job: Job, spec: ExperimentSpec, files: JobDirView):
     }
 }
 
-internal fun benchSection(job: Job, cases: List<CaseResult>, arms: List<PlannedArm>): Html =
+private fun benchSection(job: Job, cases: List<CaseResult>, arms: List<PlannedArm>): Html =
     buildHtml {
         h2 { text("Bench results") }
         p {
