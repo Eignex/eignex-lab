@@ -25,7 +25,7 @@ install() {
   setup
   local project="$root/checkout" home="$root/home" name launcher expected units role unit plist
   mkdir -p "$project/deploy" "$home/.config/eignex-lab"
-  for name in install.sh release.sh launchd.sh lab.env.example host-maintenance.sh public-address.sh; do
+  for name in install.sh release.sh preflight.sh launchd.sh lab.env.example host-maintenance.sh public-address.sh; do
     cp -p "$deploy/$name" "$project/deploy/$name"
   done
   # An indented comment with a setting in it stays a comment.
@@ -77,20 +77,26 @@ test_default_data_is_exported_to_host_check_and_services() { install no; }
 
 test_explicit_data_is_preserved_without_duplicate_environment() { install yes; }
 
-test_queue_settings_retain_immutable_releases_even_without_native_service_files() {
+test_release_activation_retains_immutable_releases() {
   setup
   local project="$root/checkout" data="$root/data" index release
   check "creates a repository" git init -q "$project"
   check "commits" git -C "$project" -c user.name=Fixture -c user.email=fixture@example.com commit --allow-empty -qm "test: fixture"
   mkdir -p "$project/lab-app/build/install/eignex-lab/bin"
   printf fixture > "$project/lab-app/build/install/eignex-lab/bin/eignex-lab"
+  chmod +x "$project/lab-app/build/install/eignex-lab/bin/eignex-lab"
   for index in 0 1 2 3; do
     mkdir -p "$data/releases/previous-$index"
     TZ=UTC touch -t "20000101000$index" "$data/releases/previous-$index"
   done
-  release="$(without_lab LAB_NOMAD_QUEUE_SETTINGS="$root/queue.json" bash -c '. "$1"; release "$2" "$3"' fixture \
-    "$deploy/release.sh" "$project" "$data")" || { echo "  failed: release" >&2; exit 1; }
-  check "the release is a file" test -f "$release"
+  ln -s previous-3 "$data/releases/current"
+  # shellcheck source=/dev/null
+  . "$deploy/release.sh"
+  release="$(stage_release "$project" "$data")" || { echo "  failed: staging" >&2; exit 1; }
+  equal previous-3 "$(readlink "$data/releases/current")" "staging keeps the previous release active"
+  check "the staged launcher is a file" test -f "$release/bin/eignex-lab"
+  check "activates the release" activate_release "$release"
+  equal "${release##*/}" "$(readlink "$data/releases/current")" "current points at the staged release"
   for index in 0 1 2 3; do check "keeps previous-$index" test -d "$data/releases/previous-$index"; done
 }
 

@@ -28,15 +28,31 @@ data class NomadCoordinatorSettings(
     /** The Nomad API over mutual TLS, with this coordinator's token, in its namespace. */
     fun client(): NomadClient = NomadClient(URI.create(address), Path.of(tokenFile),
         NomadClient.tlsClient(Path.of(keyStore), Path.of(trustStore), Path.of(passwordFile)), namespace)
+
+    /** Check that the coordinator admits jobs against the same capacity file the API uses, when both specify one. */
+    internal fun clusterSettings(config: Config): ClusterSettings {
+        val queue = requireNotNull(config.nomadQueue) { "Nomad requires LAB_NOMAD_QUEUE_SETTINGS" }
+        val capacityFile = capacity?.let { Path.of(it.settingsFile) }
+        require(config.nomadCapacitySettings == null || capacityFile == null || config.nomadCapacitySettings == capacityFile) {
+            "LAB_NOMAD_CAPACITY_SETTINGS (${config.nomadCapacitySettings}) is not the coordinator's capacity settings file ($capacityFile)"
+        }
+        if (capacityFile == config.nomadCapacitySettings) return checkNotNull(config.cluster)
+        return ClusterSettings(queue, capacityFile?.let(CapacitySettings::read))
+    }
 }
 
 /** Reconciles the lab's Nomad sessions and capacity: a [NomadCoordinator] from its settings file and the environment. */
 object NomadCoordinatorCli {
     fun main(args: List<String>): Int = runCatching {
-        require(args.size == 1) { "usage: nomad-coordinator SETTINGS.json" }
-        val settings = Json.decodeFromString<NomadCoordinatorSettings>(Files.readString(Path.of(args.single())))
+        val checkConfig = args.size == 2 && args[1] == "--check-config"
+        require(args.size == 1 || checkConfig) { "usage: nomad-coordinator SETTINGS.json [--check-config]" }
+        val file = Path.of(args[0])
+        val settings = runCatching { Json.decodeFromString<NomadCoordinatorSettings>(Files.readString(file)) }.getOrElse {
+            throw IllegalArgumentException("$file does not parse: ${it.message?.lineSequence()?.first()}", it)
+        }
         val config = Config.fromEnv(cpu = NodeTags.probeLocal())
-        NomadCoordinator(settings, config, NomadCoordinatorSettings::client).serve(wait = true)
+        if (checkConfig) settings.clusterSettings(config)
+        else NomadCoordinator(settings, config, NomadCoordinatorSettings::client).serve(wait = true)
         0
     }.getOrElse { System.err.println("nomad-coordinator: ${it.message}"); 2 }
 }

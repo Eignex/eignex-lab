@@ -7,6 +7,7 @@ set -euo pipefail
 dry="${LAB_INSTALL_DRY_RUN:-}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 . "$here/deploy/release.sh"
+. "$here/deploy/preflight.sh"
 . "$here/deploy/launchd.sh"
 envfile="$HOME/.config/eignex-lab/lab.env"
 if [[ ! -f "$envfile" ]]; then
@@ -89,29 +90,67 @@ if [[ -n "$external" && "$os" == Darwin ]]; then
   echo "  in System Settings → Privacy & Security → Full Disk Access: click +, press Cmd-Shift-G, paste the path above," >&2
   echo "  click Open and switch it on. Do it again whenever the JDK above changes." >&2
 fi
-if [[ -n "$dry" ]]; then bin="$here/lab-app/build/install/eignex-lab/bin/eignex-lab"; else bin="$(release "$here" "$LAB_DATA")"; fi
-"$bin" check   # fails here, before anything is registered, on a host without SIMD
-
 # lab.env with comments, blanks and the keys set above removed, quotes stripped. macOS ships bash 3.2, where an
 # empty array is unbound under `set -u`, hence the guarded expansion.
 owned='JAVA_HOME|PATH|LAB_DOCKER|LAB_PATH|LAB_SOURCE|LAB_DATA'
 owned="$owned|LAB_EXECUTION_BACKEND"
 [[ "$docker_mode" == system ]] && owned="$owned|LAB_REQUIRE_DOCKER"
-settings() {
+service_settings() {
   # grep exits 1 on a lab.env with nothing set, which pipefail would turn into a silent exit.
   { grep -v '^[[:space:]]*#' "$envfile" | grep '=' | grep -vE "^($owned)=" || true; } |
     while IFS='=' read -r key value; do value="${value%\"}"; value="${value#\"}"; echo "$key=$value"; done
   for entry in ${service_env[@]+"${service_env[@]}"}; do echo "$entry"; done
 }
 
+if [[ -n "$dry" ]]; then
+  candidate="$here/lab-app/build/install/eignex-lab/bin/eignex-lab"
+else
+  staged="$(stage_release "$here" "$LAB_DATA")"
+  candidate="$staged/bin/eignex-lab"
+fi
+check_api_and_runner() (
+  local directory="$LAB_DATA" environment role
+  if [[ ! -d "$directory" ]]; then
+    directory="$(mktemp -d)"
+    trap 'rm -rf "$directory"' EXIT
+  fi
+  environment="$({ printf '%s\n' "PATH=$path" "HOME=$HOME" "JAVA_HOME=$JAVA_HOME"; service_settings; } | jq -Rsc 'split("\n")[:-1]')"
+  for role in api runner; do preflight_service "$candidate" "$directory" "$environment" "$role"; done
+)
+check_api_and_runner
+
 # Nomad's server/client/supervisor have independent lifetimes. Existing agents require an explicit maintenance
 # command to change or restart; ordinary installs/updates may restart only the coordinator.
 if [[ -n "${LAB_NOMAD_NATIVE_CONFIG:-}" ]]; then
-  native_args=(--config "$LAB_NOMAD_NATIVE_CONFIG")
-  if [[ -n "$dry" ]]; then native_args+=(--output "$(mktemp -d)")
-  else native_args+=(--install)
+  . "$here/deploy/nomad/native-services.sh"
+  native_stage="$(mktemp -d)"
+  trap 'rm -rf "$native_stage"' EXIT
+  PATH="$path" load_native_settings "$LAB_NOMAD_NATIVE_CONFIG"
+  PATH="$path" render "$native_stage"
+  PATH="$path" preflight_launchd "$candidate" nomad-coordinator "$native_stage/com.eignex.lab.nomad-coordinator.plist"
+  if [[ -n "$dry" ]]; then
+    echo "Rendered native service files in $native_stage; registered nothing"
+    trap - EXIT
+  else
+    PATH="$path" check_install_services "" >/dev/null
   fi
-  PATH="$path" bash "$here/deploy/nomad/native-services.sh" "${native_args[@]}"
+elif [[ -z "$dry" ]]; then
+  preflight_installed_coordinator "$candidate"
+fi
+
+bin="$candidate"
+if [[ -z "$dry" ]]; then
+  activate_release "$staged"
+  bin="$LAB_DATA/releases/current/bin/eignex-lab"
+  if [[ -n "${LAB_NOMAD_NATIVE_CONFIG:-}" ]]; then
+    # Install the same service files that preflight checked.
+    # shellcheck disable=SC2174 # only the destination itself is private
+    mkdir -p -m 700 "$data/nomad/service-files"
+    for label in "${labels[@]}"; do
+      cp "$native_stage/$label.plist" "$data/nomad/service-files/$label.plist"
+    done
+    PATH="$path" install_services ""
+  fi
 fi
 
 # plist <label> <keep alive: true, false or on-failure> <working dir> <log> <program args...>
@@ -119,7 +158,7 @@ plist() {
   local label="$1" keepalive="$2" workdir="$3" log="$4" interval=""
   shift 4
   [[ "$label" != com.eignex.lab.gradle-maintenance ]] || interval=300
-  { echo "PATH=$path"; echo "HOME=$HOME"; echo "JAVA_HOME=$JAVA_HOME"; settings; } |
+  { echo "PATH=$path"; echo "HOME=$HOME"; echo "JAVA_HOME=$JAVA_HOME"; service_settings; } |
     launchd_plist "$label" "$(id -un)" "$workdir" "$log" "$keepalive" "$interval" "$@"
 }
 
@@ -183,7 +222,7 @@ After=network-online.target
 Environment=PATH=$path
 Environment=JAVA_HOME=$JAVA_HOME
 UNIT
-      settings | while IFS= read -r line; do echo "Environment=\"$line\""; done
+      service_settings | while IFS= read -r line; do echo "Environment=\"$line\""; done
       cat <<UNIT
 WorkingDirectory=$LAB_DATA
 ExecStart=$bin $role

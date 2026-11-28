@@ -9,6 +9,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 . "$here/deploy/release.sh"
+. "$here/deploy/preflight.sh"
 envfile="$HOME/.config/eignex-lab/lab.env"
 unset JAVA_HOME
 if [[ -f "$envfile" ]]; then set -a; . "$envfile"; set +a; fi
@@ -24,10 +25,9 @@ fi
 # avoids the overlap altogether.
 background=(nice -n 19); [[ "$(uname)" == Darwin ]] && background=(taskpolicy -b)
 (cd "$here" && "${background[@]}" ./gradlew --no-daemon clean installDist --max-workers="${LAB_GRADLE_WORKERS:-2}" -q)
-JAVA_HOME="${JAVA_HOME:-$(cd "$here" && ./gradlew -q :lab-app:printJavaHome)}"
-export JAVA_HOME
-bin="$(release "$here" "$LAB_DATA")"
-"$bin" check
+staged="$(stage_release "$here" "$LAB_DATA")"
+preflight_installed_services "$staged/bin/eignex-lab"
+activate_release "$staged"
 # The periodic maintenance runs copies outside the checkout; keep them on this checkout's version.
 if [[ -f "$LAB_DATA/maintenance/host-maintenance.sh" ]]; then
   for script in host-maintenance.sh public-address.sh worker-rollout.sh; do

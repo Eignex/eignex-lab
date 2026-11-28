@@ -297,7 +297,7 @@ Native sessions drain for a pause or an update; priority orders admission withou
 before updating or executing local work; remote Linux allocations continue. Ordinary updates restart only the
 API/runner/coordinator. They leave the Nomad agents and supervisor running. Changing those services requires the
 explicit `native-services.sh --install --restart-agents` maintenance option after draining native work. In-flight
-workers must use immutable release paths, so `deploy/release.sh` stops pruning old releases once Nomad is configured.
+workers use immutable release paths. Use the runtime pruner to remove releases after it checks their references.
 Remove them only with `prune-runtime.sh` (see
 [setup](../SETUP.md#runtime-pruning)), which keeps every release a process, service or job still uses. Keep server
 snapshots and manifests needed for rollback.

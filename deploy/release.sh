@@ -2,29 +2,35 @@
 # Sourced by install.sh, update.sh and proxy/install-proxy.sh. The services run releases/current, a copy of a build
 # that nothing rewrites: a rebuild changes the jars a running JVM still loads classes from, and breaks it until it restarts.
 
-# release <repo dir> <data dir>: copy the repo's built distribution into a new release, point current at it, keep
-# the three newest, and print the path of its start script.
-release() {
-  local here="$1" releases="$2/releases" id
-  id="$(git -C "$here" rev-parse --short HEAD)-$(date +%Y%m%d%H%M%S)"
+# stage_release <repo dir> <data dir>: copy the built distribution into a fresh immutable release directory.
+stage_release() {
+  local here="$1" releases="$2/releases" commit staged
   # Explicit returns: this runs inside $(...), where bash 3.2 does not carry set -e.
+  commit="$(git -C "$here" rev-parse HEAD)" || return 1
   mkdir -p "$releases" || return 1
-  cp -R "$here/lab-app/build/install/eignex-lab" "$releases/$id" || return 1
+  staged="$(mktemp -d "$releases/${commit:0:8}-$(date +%Y%m%d%H%M%S)-XXXXXX")" || return 1
   # The services report this commit in /health (RunningRelease), so a deploy can be checked without a host shell.
-  git -C "$here" rev-parse HEAD > "$releases/$id/COMMIT" || return 1
-  ln -sfn "$id" "$releases/current" || return 1
-  local old
-  # A raw_exec worker loads jars lazily from its pinned release. Retain releases while Nomad is configured;
-  # explicit GC must first reconcile allocations and prove that no worker still uses a release.
-  if [[ -n "${LAB_NOMAD_NATIVE_CONFIG:-}" || -n "${LAB_NOMAD_QUEUE_SETTINGS:-}" || -d "$2/nomad/service-files" ]]; then
-    echo "$releases/current/bin/eignex-lab"
-    return 0
+  if ! cp -R "$here/lab-app/build/install/eignex-lab/." "$staged" || ! chmod 755 "$staged" ||
+    ! printf '%s\n' "$commit" > "$staged/COMMIT"; then
+    rm -rf -- "$staged"
+    return 1
   fi
-  # shellcheck disable=SC2012 # release names are commit-timestamp words
-  for old in $(ls -1dt "$releases"/*/ | sed 's:/$::' | grep -v '/current$' | tail -n +4); do
-    [[ "$(basename "$old")" == "$id" ]] || rm -rf "$old"
-  done
-  echo "$releases/current/bin/eignex-lab"
+  printf '%s\n' "$staged"
+}
+
+# activate_release <staged dir>: replace current without a window where it is missing. Nomad's workers can still
+# be using an older release, so only the runtime pruner removes releases after checking their references.
+activate_release() {
+  local releases="${1%/*}" id="${1##*/}" switch
+  local -a replace=(-fT)
+  [[ -x "$1/bin/eignex-lab" ]] || { printf 'No staged launcher in %s\n' "$1" >&2; return 1; }
+  [[ "$(uname -s)" != Darwin ]] || replace=(-fh)
+  switch="$(mktemp -d "$releases/.activate-XXXXXX")" || return 1
+  if ! ln -s "$id" "$switch/current" || ! mv "${replace[@]}" "$switch/current" "$releases/current"; then
+    rm -rf -- "$switch"
+    return 1
+  fi
+  rmdir "$switch"
 }
 
 # restart_services: stop both services so their service manager starts them again on releases/current. A command

@@ -68,6 +68,8 @@ jobs:
         run: bash deploy/tests/test_host_maintenance.sh && bash deploy/tests/test_worker_rollout.sh
       - name: Build distribution for DIMACS controls
         run: ./gradlew installDist
+      - name: Verify staged release preflight
+        run: JAVA_HOME="$(./gradlew -q :lab-app:printJavaHome)" bash deploy/tests/test_release_preflight.sh
       - name: Verify DIMACS ordinary runner and recheck controls
         run: bash checker/verify-dimacs.sh
       - uses: actions/upload-artifact@v7
@@ -211,6 +213,10 @@ jobs:
           --tests com.eignex.lab.DiskUsageTest
           --tests com.eignex.lab.VolumesTest
           --tests com.eignex.lab.StoreTest
+      - name: Verify native staged release preflight
+        run: |
+          ./gradlew :lab-app:installDist
+          JAVA_HOME="$(./gradlew -q :lab-app:printJavaHome)" bash deploy/tests/test_release_preflight.sh
       - name: Verify representative native warm preparation work
         run: ./gradlew :lab-app:verifyPreparationPerformance
         env:
