@@ -83,7 +83,8 @@ The shared collector's vCPU budget applies across all pools, rather than separat
 Fleet scaler permissions combine the exact pool group ARNs in one managed policy, preserving each action and
 condition while avoiding AWS's aggregate inline-policy size limit as profiles and sizes are added.
 
-For each catalogue entry, inherit its source pool's pinned AMI, worker image, architecture and required features;
+For each catalogue entry, inherit its source pool's pinned AMI, worker image, architecture, required features and
+CPU family (`cpu_family`, unless the entry's Spot alternatives span families, as `general-small-spot`'s do);
 set the smaller shape, node class, CPU and memory values explicitly. Add the pool to capacity settings, adapter
 inventory, Autoscaler targets and queue templates together. Use a conservative memory reserve (at least 1536 MiB
 for an 8-GiB node), then verify the actual Nomad memory before admitting work. The queue reuses compatible running
@@ -181,7 +182,13 @@ bootstrap prechecks. The AWS user data calls `/opt/eignex-lab/bootstrap-aws.sh` 
 `/opt/eignex-lab/bootstrap-gcp.sh`; bake the image and apply the template from the same checkout.
 
 The image bootstrap checks the actual vCPU count, available memory, architecture and common SIMD flags before
-enabling the client. Templates provide an initial `attr.cpu.usablecompute` calibration. The coordinator reads
+enabling the client. It publishes the CPU family `node-capabilities.sh` derives (the `cpu:<family>` tag in
+[usage](../../docs/runs.md#optional-controls)) as node meta `lab_cpu_family`, empty for a CPU it does not know. A pool
+whose capacity and queue settings declare a `cpu:` tag sets its module's `cpu_family` (in `aws-fleet/`, the pool's
+`cpu_family`) to the same family, and bootstrap then refuses a host that reports another or none. Leave it unset for a
+pool whose Spot alternatives span families. The probe and bootstrap are baked into the image: an image baked before
+the family probe ignores `cpu_family` and publishes no family until the pool's AMI is rebaked. Templates provide an
+initial `attr.cpu.usablecompute` calibration. The coordinator reads
 ready, eligible clients and recalibrates the Nomad CPU request and exact frequency constraint together for each
 compatible shape. Architecture, vCPU count and memory remain pool requirements; GHz can vary among Spot choices.
 Blocked, unallocated sessions can be replaced with another shape's calibration without changing frozen inputs,

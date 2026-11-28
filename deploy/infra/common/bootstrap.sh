@@ -4,9 +4,10 @@
 # bootstrap.sh NODE_CONFIG INSTANCE_ID < SECRET_JSON
 #
 # A provider wrapper (bootstrap-aws.sh, bootstrap-gcp.sh) passes the host secret on stdin; it never appears in user
-# data, argv or logs. Checks the host against its homogeneous pool, writes the Nomad client's TLS identity and
-# configuration under /etc/eignex-lab, blocks container access to the metadata service and starts the client, the
-# interruption adapter and the lifetime timer. Needs jq. LAB_HOST_ROOT prefixes every host path (tests only).
+# data, argv or logs. Checks the host against its homogeneous pool (architecture, SIMD features, the optional
+# cpuFamily its cpu:<family> tag declares, shape), writes the Nomad client's TLS identity and configuration under
+# /etc/eignex-lab, blocks container access to the metadata service and starts the client, the interruption adapter
+# and the lifetime timer. Needs jq. LAB_HOST_ROOT prefixes every host path (tests only).
 
 # The node meta the coordinator finds a provider instance's Nomad node by (CapacityWire, deploy/capacity-wire.json).
 capacity_id_meta=lab_capacity_id
@@ -27,6 +28,8 @@ bootstrap_render() {
       then refuse("worker architecture or capability detection mismatch") else . end
     | if ($c.minimumFeatures - [($p.features // "") | splits("\\s+") | select(. != "")]) != []
       then refuse("worker SIMD capability mismatch") else . end
+    | if ($c | get("cpuFamily"; null)) != null and ($p | get("family"; "")) != $c.cpuFamily
+      then refuse("worker CPU family is not the declared pool family cpu:\($c.cpuFamily)") else . end
     | if $cpus != $c.vcpus or $memory < $c.memoryMiB * 0.95
       then refuse("worker shape differs from the homogeneous pool") else . end
     | if ($c.servers | length) == 0
@@ -43,7 +46,8 @@ bootstrap_render() {
           ca_file: "/etc/eignex-lab/ca.pem", cert_file: "/etc/eignex-lab/client.pem",
           key_file: "/etc/eignex-lab/client-key.pem"},
         client: {enabled: true, servers: $c.servers, node_class: $c.nodeClass,
-          meta: {($meta): $instance, lab_pool: $c.pool, lab_cpu_model: ($p | get("model"; ""))},
+          meta: {($meta): $instance, lab_pool: $c.pool, lab_cpu_model: ($p | get("model"; "")),
+            lab_cpu_family: ($p | get("family"; ""))},
           reserved: {cpu: ($c | get("reservedMHz"; 2000)), memory: 1024},
           host_volume: {"lab-status": {path: "/run/eignex-lab/status", read_only: true}},
           drain_on_shutdown: {deadline: "60s", force: false, ignore_system_jobs: false}},

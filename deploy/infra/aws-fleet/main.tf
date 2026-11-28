@@ -34,6 +34,7 @@ variable "pools" {
     node_class           = string
     architecture         = string
     minimum_features     = list(string)
+    cpu_family           = optional(string)
     worker_image         = string
   }))
 }
@@ -61,6 +62,7 @@ module "pool" {
   node_class            = each.value.node_class
   architecture          = each.value.architecture
   minimum_features      = each.value.minimum_features
+  cpu_family            = each.value.cpu_family
   worker_image          = each.value.worker_image
   functions_package     = var.functions_package
 }

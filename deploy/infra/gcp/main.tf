@@ -7,7 +7,7 @@ locals {
   node_config = {
     provider     = "gcp", pool = var.pool_id, nodeClass = var.node_class, datacenter = var.datacenter, servers = var.nomad_servers,
     workerImage  = var.worker_image, vcpus = var.vcpus, memoryMiB = var.memory_mib,
-    architecture = var.architecture, minimumFeatures = var.minimum_features
+    architecture = var.architecture, minimumFeatures = var.minimum_features, cpuFamily = var.cpu_family
   }
   function_env = {
     PROJECT       = var.project_id, ZONE = var.zone, GROUP = google_compute_instance_group_manager.workers.name,
