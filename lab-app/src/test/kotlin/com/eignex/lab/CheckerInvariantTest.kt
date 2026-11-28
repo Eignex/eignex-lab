@@ -283,8 +283,7 @@ class CheckerInvariantTest {
             val before = store.plans.cases(id).single()
             val checks = CaseChecks(store, { dispatcher(Throwing(error)) }) { _, line -> logged += line }
 
-            checks.afterCase(id, 0)
-            checks.await(id)
+            coordinatorCheck(store, checks, id, 0)
 
             val after = store.plans.cases(id).single()
             val check = labCheck(store, id)!!
@@ -296,14 +295,14 @@ class CheckerInvariantTest {
             assertEquals(WitnessCheck.UNCHECKED, Outcome.of(after.record)!!.witness)
             assertEquals(mapOf(LabCheck.NOT_RUN to 1), checks.recheck(id) { false }.states)
         }
-        // Checkers the lab cannot even set up leave the case unchecked, logged, and nothing thrown at the runner.
+        // Checkers the lab cannot even set up leave the case unchecked, logged, and nothing thrown at the reconciler.
         val id = job(store, text)
         val broken = CaseChecks(store, { error("no checkers here") }) { _, line -> logged += line }
-        broken.afterCase(id, 0)
-        broken.await(id)
+        val unchecked = "unchecked: source checker failed (IllegalStateException)"
+        assertEquals(unchecked, coordinatorCheck(store, broken, id, 0) { _, line -> logged += line })
         assertEquals(null, labCheck(store, id))
         assertEquals(Status.DONE, store.plans.cases(id).single().status)
-        assertTrue(logged.any { "no checkers here" in it }, logged.joinToString("\n"))
+        assertTrue(logged.any { "case 0: $unchecked" == it }, logged.joinToString("\n"))
     }
 
     @Test
@@ -318,8 +317,7 @@ class CheckerInvariantTest {
         val checks = CaseChecks(store, { dispatcher(SmtChecker({ dolmen }, timeoutMs = 300)) }) { _, _ -> }
         val started = System.nanoTime()
 
-        checks.afterCase(id, 0)
-        checks.await(id)
+        coordinatorCheck(store, checks, id, 0)
 
         assertTrue((System.nanoTime() - started) / 1_000_000 < 20_000, "the hang was not cut short")
         val check = labCheck(store, id)!!
@@ -343,8 +341,7 @@ class CheckerInvariantTest {
         }
         val id = job(store, text)
         val checks = CaseChecks(store, { dispatcher(SmtChecker({ dolmen })) }) { _, _ -> }
-        checks.afterCase(id, 0)
-        checks.await(id)
+        coordinatorCheck(store, checks, id, 0)
         val check = labCheck(store, id)!!
         assertEquals(LabCheck.UNKNOWN, check.state)
         assertEquals("dolmen", check.checker)

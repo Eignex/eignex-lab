@@ -50,8 +50,7 @@ class CaseChecksTest {
             store.commandFinished(id, 0, 0)
             val checks = CaseChecks(store, { Checkers.of(Config(dataDir = root).paths) }) { _, _ -> }
 
-            checks.afterCase(id, 0)
-            checks.await(id)
+            assertEquals("unchecked: no applicable source checker", coordinatorCheck(store, checks, id, 0))
             assertNull(checks.check(id, 0, problem))
             val recheck = checks.recheck(id) { false }
             assertEquals(1, recheck.cases)
@@ -213,13 +212,24 @@ class CaseChecksTest {
                     putJsonObject("sourceHashes") { put("model", hashFile(model)) }
                 })
                 store.caseRecord(id, 0, BenchRuns.record(BenchProtocol.json.encodeToString(BenchResult.serializer(), result), case, 0))
-                checks.afterCase(id, 0)
-                checks.await(id)
+                assertEquals(if (requested) LabCheck.VALID else "not-required",
+                    LabCheck.parse(coordinatorCheck(store, checks, id, 0))?.state ?: "not-required")
                 val record = store.plans.cases(id).single().record!!.jsonObject
                 assertEquals(requested, "labCheck" in record)
                 assertEquals(result, BenchRuns.result(record.toString()))
             }
             assertEquals(1, checked)
         } finally { root.toFile().deleteRecursively() }
+    }
+}
+
+/** Case [index] of [job] through the coordinator's check of a finished case ([CoordinatorCaseChecks]): its verdict, once done. */
+internal fun coordinatorCheck(store: Store, checks: CaseChecks, job: Long, index: Int, log: (Long, String) -> Unit = { _, _ -> }): String {
+    val done = java.util.concurrent.Semaphore(0)
+    CoordinatorCaseChecks(store, checks, log, done::release).use { coordinator ->
+        while (true) {
+            coordinator.check(job, index)?.let { return it }
+            assertTrue(done.tryAcquire(60, java.util.concurrent.TimeUnit.SECONDS), "case $index of job $job was not checked")
+        }
     }
 }
