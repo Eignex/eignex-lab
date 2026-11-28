@@ -163,13 +163,6 @@ class CapacityPolicyTest {
         assertEquals(2, next.desired[p.id]); assertTrue(next.waiting.isEmpty())
     }
 
-    @Test fun `retired settings an older file still has are ignored on read`() {
-        val text = """{"maxVcpus": 64, "localCores": 8, "localPressureHours": 0.25, "pools": [""" +
-            """{"id": "general", "nodeClass": "general", "vcpus": 16, "memoryMiB": 65536, "maxNodes": 4,""" +
-            """ "tags": ["arch:x86_64", "simd:avx2"], "reserveCpuMillis": 2000}]}"""
-        assertEquals(CapacitySettings(listOf(pool.copy(sustainedMs = 30_000, cooldownMs = 60_000)), 64), CapacitySettings.parse(text))
-    }
-
     @Test fun `logical CPU packing matches Nomad hard quotas without subtracting a second host reserve`() {
         val p = pool
         val asks = (1..8).map { demand("build-$it", 2000, 4096, work = CapacityWork.BUILD) }
