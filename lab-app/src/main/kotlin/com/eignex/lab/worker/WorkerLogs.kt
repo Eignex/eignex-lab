@@ -10,10 +10,8 @@ import com.eignex.lab.reference.*
 import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption.*
 
 /** Provisional output is isolated by attempt. It can never overwrite accepted case artifacts. */
 class WorkerLogs(private val store: Store, private val directory: (Long) -> Path) {
@@ -38,8 +36,7 @@ class WorkerLogs(private val store: Store, private val directory: (Long) -> Path
 
     private fun appendAt(file: Path, offset: Long, bytes: ByteArray, maxBytes: Long): Long {
         Files.createDirectories(file.parent)
-        synchronized(fileLockFor(file)) {
-        FileChannel.open(file.resolveSibling("${file.fileName}.lock"), CREATE, WRITE).use { lock -> lock.lock().use {
+        withFileLock(file.resolveSibling("${file.fileName}.lock"), fileLockFor(file)) {
             java.io.RandomAccessFile(file.toFile(), "rw").use { output ->
                 val length = output.length()
                 require(offset <= length) { "log offset gap" }
@@ -53,7 +50,6 @@ class WorkerLogs(private val store: Store, private val directory: (Long) -> Path
                 output.seek(length); output.write(bytes, stored, accepted)
                 return length + accepted
             }
-        } }
         }
     }
     companion object {
