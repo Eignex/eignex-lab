@@ -16,7 +16,7 @@
     "sourceValidation": true
   },
   "tags": [
-    "platform:mac"
+    "local"
   ],
   "vcpus": 1
 }

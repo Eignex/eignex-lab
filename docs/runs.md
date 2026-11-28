@@ -624,8 +624,10 @@ history are retained; the renamed series continues comparing with its existing b
 ### Klause sweep placement
 
 The committed recipe in `deploy/schedules/klause-sweep.json` runs the repository's sweep on the Mac, and its
-confirmations follow: a confirmation copies its run's node tags, and `platform:mac` matches only the native Mac
-worker, so no run or confirmation of this schedule goes to a cloud node. It uses `klause-bench/lab/bench.json`,
+confirmations follow: a confirmation copies its run's node tags, and `local` matches only the native Mac worker
+and pins a confirmation to it, so no run or confirmation of this schedule goes to a cloud node. Schedule
+validation checks tags against the local machine's observed tags, which carry `local`, `arch:` and `simd:` but no
+`platform:` tag. It uses `klause-bench/lab/bench.json`,
 which declares no platform, and requests `vcpus=1`, so the Mac runs one case at a time. The Mac's CPU limits are
 advisory (`advisory-native` frames), so adapter resources, which need Linux, stay off.
 

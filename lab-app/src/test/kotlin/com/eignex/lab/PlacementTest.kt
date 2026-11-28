@@ -60,13 +60,15 @@ class PlacementTest {
     }
 
     @Test
-    fun `a mac-tagged sweep and its bench confirmation match only the native mac worker`() {
-        val spec = ExperimentSpec("klause-sweep", bench = BenchSpec("bench.json"), nodeTags = NodeSelector(require = setOf("platform:mac")))
-        val queue = config().nomadQueue!!
+    fun `a local-tagged sweep schedule is accepted and its runs and bench confirmations match only the native mac worker`() {
+        val spec = ExperimentSpec("klause-sweep", bench = BenchSpec("bench.json"), nodeTags = NodeSelector(require = setOf("local")))
+        val config = config()
 
+        assertTrue(NodeTags.matches(spec.nodeTags, config.localNodeTags))
         for (name in listOf("klause-sweep@" + "a".repeat(40), Confirm.name("klause-sweep", "a".repeat(40), 1))) {
-            val targets = queue.matching(spec, name)
+            val targets = config.nomadQueue!!.matching(spec, name)
             assertTrue(targets.isNotEmpty() && targets.all { it.native }, name)
+            assertTrue(Placement.localOnly(spec, name), name)
         }
     }
 
