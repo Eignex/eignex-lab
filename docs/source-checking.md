@@ -125,7 +125,7 @@ state is mathematical rejection or acceptance. The parent requires a qualified e
 using any child verdict. Receipts bind source/witness hashes, full request text and its hash, policy/version, JAR,
 Java executable/classpath and source snapshot hashes, resource limits and completion/cleanup evidence.
 
-`CaseChecks.afterCase` uses this registry when ordinary runner source validation is requested. `CaseChecks.recheck`
+`CaseChecks.check` uses this registry when the coordinator checks a finished case that requested source validation. `CaseChecks.recheck`
 uses the same adapter on ended stored cases without solving. Its `recheck.json` counts every completed case and
 lists per-case `outcomes`, including `unsupported` formats, `not-run` failures and `skipped` records without a
 Klause solution claim. `checked` counts replacement lab receipts; `states` counts all reported outcomes. Unsupported

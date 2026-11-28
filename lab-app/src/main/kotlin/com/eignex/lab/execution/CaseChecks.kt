@@ -13,10 +13,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import java.io.File
-import java.util.Collections
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
 import com.eignex.lab.domain.REFERENCE_BACKEND
 import com.eignex.lab.execution.SharedCheckInputUnavailable
 import com.eignex.lab.execution.SharedInputs
@@ -95,9 +91,8 @@ data class RecheckCaseResult(val index: Int, val state: String, val reason: Stri
                              val receiptWritten: Boolean = false)
 
 /**
- * Runs the lab's checks for the runner: after each case of an arm that asked for validation, on one background thread
- * so cases go on solving meanwhile ([afterCase]); a job's dispatch waits for its own before it ends ([await]). A recheck
- * job runs them again over an ended job's records, solving nothing ([recheck]).
+ * Runs the lab's source checks: the coordinator's check of each finished case that asked for validation ([check]), and
+ * a recheck job's over an ended job's records, solving nothing ([recheck]).
  */
 class CaseChecks(
     private val store: Store,
@@ -105,36 +100,6 @@ class CaseChecks(
     private val log: (Long, String) -> Unit,
 ) {
     private val checker by lazy(checker)
-    private val pool = Executors.newSingleThreadExecutor { Thread(it, "source-checks").apply { isDaemon = true } }
-    private val pending = ConcurrentHashMap<Long, MutableList<Future<*>>>()
-
-    /**
-     * Case [index] of [jobId] has kept its record: check it later when its arm asked for validation and the lab checks
-     * its format. Nothing here fails the case or its job: a checker the lab cannot even set up is logged, and the case
-     * keeps the solver's claim, unchecked.
-     */
-    fun afterCase(jobId: Long, index: Int) {
-        runCatching {
-            val (problem, arm) = store.plans.caseOf(jobId, index) ?: return
-            if (arm.values["backend"] == REFERENCE_BACKEND || !ValidationRequest.requested(store.job(jobId)?.experiment, arm.values)) return
-            if (!checker.covers(problem.format)) return
-            val future = pool.submit {
-                runCatching { check(jobId, index, problem) }.onFailure { log(jobId, "case $index: source check failed: ${it.message}") }
-            }
-            pending.computeIfAbsent(jobId) { Collections.synchronizedList(mutableListOf()) }.add(future)
-        }.onFailure { log(jobId, "case $index: source check not queued: ${it.message}") }
-    }
-
-    /** Wait for [jobId]'s queued checks to end. */
-    fun await(jobId: Long) {
-        val futures = pending.remove(jobId)?.let { synchronized(it) { it.toList() } } ?: return
-        for (future in futures) runCatching { future.get() }
-    }
-
-    /** Stop waiting for [jobId]'s queued checks, as a cancelled job does: they still run and keep their verdicts. */
-    fun release(jobId: Long) {
-        pending.remove(jobId)
-    }
 
     /** Check case [index] of [jobId], a case of [problem], from its whole stored record, and keep the verdict. */
     fun check(jobId: Long, index: Int, problem: Problem): LabCheck? {

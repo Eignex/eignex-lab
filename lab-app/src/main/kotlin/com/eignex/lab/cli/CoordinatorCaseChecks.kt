@@ -25,7 +25,7 @@ internal class CoordinatorCaseChecks(
     /** Appends a line to a job's setup log. */
     private val log: (Long, String) -> Unit,
     private val checked: () -> Unit,
-) {
+) : AutoCloseable {
     private val pool = Executors.newSingleThreadExecutor { task -> Thread(task, "nomad-source-checks").apply { isDaemon = true } }
     private val pending = ConcurrentHashMap<Pair<Long, Int>, Future<String>>()
 
@@ -59,6 +59,9 @@ internal class CoordinatorCaseChecks(
             pending.remove(key, future)
         }
     }
+
+    /** Stop checking: a check under way is interrupted and none waiting starts. */
+    override fun close() { pool.shutdownNow() }
 
     /** A reference arm's case: its result becomes the problem's reference row. */
     private fun record(job: Long, index: Int, problem: Problem) {

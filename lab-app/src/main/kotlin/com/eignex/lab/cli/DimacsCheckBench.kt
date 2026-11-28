@@ -15,7 +15,7 @@ import com.eignex.lab.execution.CaseChecks
 import com.eignex.lab.execution.Checkers
 import com.eignex.lab.execution.RecheckResult
 
-/** Frozen original records through the ordinary runner's CaseChecks queue and its ended-case recheck path. */
+/** Frozen original records through the coordinator's case check ([CaseChecks.check]) and its ended-case recheck path. */
 object DimacsCheckBench : BenchSuite {
     override fun describe() = BenchDescriptor("dimacs-source-point", "Independent original DIMACS SAT point checking and recheck")
 
@@ -62,9 +62,9 @@ object DimacsCheckBench : BenchSuite {
         val before = store.plans.caseRecordText(id, 0)
         val checks = CaseChecks(store, { Checkers.of(config.paths) }) { _, line -> System.err.println(line) }
         fun receipt(): LabCheck? = store.plans.cases(id).single().record?.jsonObject?.get("labCheck")?.let { LabCheck.parse(it.toString()) }
-        checks.afterCase(id, 0)
-        checks.await(id)
-        val ordinary = requireNotNull(receipt()) { "ordinary runner produced no SAT point check" }
+        // As the coordinator's check does, a failing checker leaves the case unchecked and logged rather than failing it.
+        runCatching { checks.check(id, 0, problem) }.onFailure { System.err.println("case 0: source check failed: ${it.message}") }
+        val ordinary = requireNotNull(receipt()) { "ordinary check produced no SAT point check" }
         File(report, "ordinary-check.json").writeText(ordinary.json())
         val recheck = checks.recheck(id) { false }
         File(report, "recheck.json").writeText(Json.encodeToString(RecheckResult.serializer(), recheck))
