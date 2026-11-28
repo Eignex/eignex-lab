@@ -76,7 +76,7 @@ class RunnerTest {
             run("aaa", true)
             val current = run("bbb", false)
             store.schedules.update(schedule, original.copy(priority = priority), null)
-            Runner(config, store).queueConfirmation(store.job(current)!!)
+            Confirmations(config.local, config.paths, store).queue(store.job(current)!!)
             assertEquals(priority + 1, store.active().single().priority)
         }
     }
@@ -120,7 +120,7 @@ class RunnerTest {
         }
         val before = completed("a".repeat(40), true)
         val after = completed("b".repeat(40), false)
-        repeat(2) { Runner(config, Store(config.database)).queueConfirmation(store.job(after)!!) }
+        repeat(2) { Confirmations(config.local, config.paths, Store(config.database)).queue(store.job(after)!!) }
         val confirmation = store.active().single()
         assertEquals(JobOrigin.Confirmation(original.name), confirmation.origin)
         assertEquals(-1, confirmation.priority)
@@ -168,7 +168,7 @@ class RunnerTest {
             Experiments.cases(1, 1, emptyList()), listOf("recorded" to 60L))
         val profile = config.jobDir(id).resolve("cases/0/profile-fixture").createDirectories()
         profile.resolve("hotspot-compilation.log").writeText(log)
-        Runner(config, store).reportCompilation(id, 0, config.jobDir(id))
+        CompilationReports.analyzeAndWrite(profile, SourceProvenance(id, 0))
         store.commandFinished(id, 0, 0)
         store.finish(id, Status.DONE)
         return id

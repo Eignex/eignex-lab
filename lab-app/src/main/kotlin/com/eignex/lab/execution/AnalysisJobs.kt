@@ -9,13 +9,13 @@ import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
 import java.io.IOException
-import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.name
 
 /** Runs the lab's own analysis jobs: compilation reports over retained or archived captures, and source rechecks. */
 internal class AnalysisJobs(private val paths: DataPaths, private val archives: ArchiveLimits, private val store: Store, private val checks: CaseChecks) {
-    fun reportCompilation(jobId: Long, index: Int, dir: Path, analyzeJob: Long? = null): List<Pair<Path, CompilationReport>> =
+    /** Analysis job [analyzeJob]'s report of each profile of case [index] of job [jobId] that still has its captures. */
+    private fun reportCompilation(jobId: Long, index: Int, dir: Path, analyzeJob: Long): List<Pair<Path, CompilationReport>> =
         runCatching {
             val source = store.plans.caseOf(jobId, index)?.let { (problem, arm) ->
                 SourceProvenance(jobId, index, if (problem.suite.isEmpty()) problem.problem else "${problem.suite}/${problem.problem}",
@@ -23,7 +23,7 @@ internal class AnalysisJobs(private val paths: DataPaths, private val archives: 
             } ?: SourceProvenance(jobId, index)
             val worker = CompilationReports.worker(analyzeJob)
             CompilationReports.profileDirs(dir, index)
-                .filter { if (analyzeJob == null) !Files.exists(it.resolve(CompilationReports.REPORT)) else CompilationReports.hasCaptures(it) }
+                .filter(CompilationReports::hasCaptures)
                 .map { profile ->
                     val report = CompilationReports.analyzeAndWrite(profile, source, worker)
                     val gaps = (report.missing + report.incomplete).joinToString { it.what }
