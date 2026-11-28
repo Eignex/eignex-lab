@@ -41,9 +41,6 @@ sealed class ApiError(val status: HttpStatusCode, message: String) : RuntimeExce
 
     /** Something the call needs is unavailable now, such as the job files' volume; it may succeed later. */
     class Unavailable(message: String, val detail: String? = null) : ApiError(HttpStatusCode.ServiceUnavailable, message)
-
-    /** A retired route, with what replaced it. */
-    class Gone(message: String) : ApiError(HttpStatusCode.Gone, message)
 }
 
 /** Every error the API answers: [error] says what went wrong; [detail], when given, more about it. */
