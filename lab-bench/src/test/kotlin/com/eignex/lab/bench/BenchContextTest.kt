@@ -5,7 +5,7 @@ import kotlin.test.*
 
 class BenchContextTest {
     @Test fun `report destination stays absent until the harness creates it`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             val report = context.reportPath()
@@ -18,7 +18,7 @@ class BenchContextTest {
     }
 
     @Test fun `report trees reject files reached through escaping links`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             val report = Files.createDirectories(context.reportPath())
@@ -29,7 +29,7 @@ class BenchContextTest {
     }
 
     @Test fun `report trees include directories linked inside the output directory`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             val captures = Files.createDirectories(context.outputDirectory.resolve("captures"))
@@ -46,7 +46,7 @@ class BenchContextTest {
     }
 
     @Test fun `report trees reject escaping directory links even when empty`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             val report = Files.createDirectories(context.reportPath())
@@ -58,7 +58,7 @@ class BenchContextTest {
     }
 
     @Test fun `report directory link cycles fail instead of hanging`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             val report = Files.createDirectories(context.reportPath())
@@ -70,7 +70,7 @@ class BenchContextTest {
     }
 
     @Test fun `a dangling link is not an absent report destination`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             Files.createSymbolicLink(context.outputDirectory.resolve("report"), root.resolve("missing"))
@@ -80,7 +80,7 @@ class BenchContextTest {
     }
 
     @Test fun `a dangling report link cannot silently return an empty artifact list`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             Files.createSymbolicLink(context.outputDirectory.resolve("report"), root.resolve("missing"))
@@ -90,7 +90,7 @@ class BenchContextTest {
     }
 
     @Test fun `an escaping log parent is rejected before creating outside directories`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
             val outside = Files.createDirectories(root.resolve("outside"))
@@ -104,7 +104,7 @@ class BenchContextTest {
     }
 
     @Test fun `subprocesses receive EOF on stdin without waiting for a timeout`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"))
 
@@ -115,7 +115,7 @@ class BenchContextTest {
     }
 
     @Test fun `subprocess failures retain original argv output and partial reports`() {
-        val root = Files.createTempDirectory("bench-context")
+        val root = testDir("bench-context")
         try {
             val context = BenchContext(root.resolve("out"), worktree = root)
             val script = root.resolve("harness.sh")

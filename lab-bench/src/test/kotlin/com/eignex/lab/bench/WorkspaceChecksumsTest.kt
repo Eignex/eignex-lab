@@ -191,7 +191,7 @@ class WorkspaceChecksumsTest {
     }
 
     private fun fixture(unix: Boolean = true, block: (Path) -> Unit) {
-        val root = Files.createTempDirectory("lab-checksums")
+        val root = testDir("lab-checksums")
         try {
             if (!unix || Files.getFileStore(root).supportsFileAttributeView("unix")) block(root)
         } finally {
