@@ -383,7 +383,7 @@ class WorkerWorkspacesTest {
         TreeVerification().capture(source, root.resolve("source.verified.json"))
         val cache = WorkerWorkspaces(root.resolve("workspaces")); val key = "7".repeat(64)
         try {
-            val tree = cache.copy(key, source, {}, false)
+            val tree = cache.copy(key, source, {})
             assertTrue(Files.isRegularFile(root.resolve("workspaces/$key.verified.json")), "preparation copy proofs remain persistent")
             assertNull(cache.reuse(key) {})
             Files.writeString(tree.resolve("setup"), "prepared")

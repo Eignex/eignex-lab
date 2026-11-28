@@ -366,8 +366,8 @@ class PortableWorkerTest {
         val trace = PreparationTrace()
         val uploads = mutableMapOf<String, Path>()
         var archivesCreated = 0
-        val archiveCache = WorkerArchiveCache(root.resolve("archives")) { tree, zip, bundle, runtime, active ->
-            archivesCreated++; archive(tree, zip, bundle, runtime, active)
+        val archiveCache = WorkerArchiveCache(root.resolve("archives")) { tree, zip, bundle, active ->
+            archivesCreated++; archive(tree, zip, bundle, active)
         }
         val inputCache = WorkerInputCache(root.resolve("inputs"))
         val executor = PreparationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),
@@ -406,7 +406,7 @@ class PortableWorkerTest {
             com.eignex.lab.bench.BenchDescriptor("fixture", "accepted build replay"))
         val manifest = WorkManifest("replay", "release", spec, arms, emptyList(), listOf(bundle), ResourceBudget(1000, 2048),
             preparationTimeoutSec = 60, benchReplay = replay)
-        val archiveCache = WorkerArchiveCache(root.resolve("archives")) { _, _, _, _, _ -> error("must reuse accepted archive") }
+        val archiveCache = WorkerArchiveCache(root.resolve("archives")) { _, _, _, _ -> error("must reuse accepted archive") }
         val executor = PreparationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),
             WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)), { ByteArrayInputStream(bytes) },
             bundle.os, bundle.arch, shared = null, archives = archiveCache)

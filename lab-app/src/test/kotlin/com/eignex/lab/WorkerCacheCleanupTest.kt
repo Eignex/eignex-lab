@@ -56,7 +56,7 @@ class WorkerCacheCleanupTest {
             Repositories.DEFAULT, "a".repeat(40), "linux", "amd64", "fixture")
         val cache = WorkerArchiveCache(cacheRoot, maxBytes = 0, cleanupExecutor = Executor { queued += it })
         try {
-            cache.use(source, identity, false, {}) { zip, bundle ->
+            cache.use(source, identity, {}) { zip, bundle ->
                 assertEquals(bundle.sha256, hashFile(zip)); assertTrue(Files.exists(garbage))
             }
             assertFalse(cache.awaitCleanupIdle(0))

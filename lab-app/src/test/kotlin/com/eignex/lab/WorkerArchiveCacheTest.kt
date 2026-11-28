@@ -22,17 +22,17 @@ class WorkerArchiveCacheTest {
     private val cacheRoot = root.resolve("archives")
     private val identity = WorkerBundle("a".repeat(64), listOf(InputFile("placeholder", "b".repeat(64), 0)), "Eignex/klause", "a".repeat(40), "linux", "amd64", "fixture")
     private var created = 0
-    private fun cache(limit: Long = 1024 * 1024) = WorkerArchiveCache(cacheRoot, limit) { tree, output, bundle, runtime, check ->
-        created++; archive(tree, output, bundle, runtime, check)
+    private fun cache(limit: Long = 1024 * 1024) = WorkerArchiveCache(cacheRoot, limit) { tree, output, bundle, check ->
+        created++; archive(tree, output, bundle, check)
     }
-    private fun use(cache: WorkerArchiveCache = cache(), runtime: Boolean = false): WorkerBundle =
-        cache.use(source, identity, runtime, {}) { zip, bundle ->
+    private fun use(cache: WorkerArchiveCache = cache()): WorkerBundle =
+        cache.use(source, identity, {}) { zip, bundle ->
             assertEquals(bundle.sha256, hashFile(zip)); bundle
         }
 
     @Test fun `identical verified inventories reuse ZIPs across workers and preserve caller identities`() {
         val first = use()
-        val second = cache().use(source, identity.copy(os = "mac", arch = "arm64", toolchain = "other"), false, {}) { zip, bundle ->
+        val second = cache().use(source, identity.copy(os = "mac", arch = "arm64", toolchain = "other"), {}) { zip, bundle ->
             assertEquals(first.sha256, hashFile(zip)); bundle
         }
         assertEquals(1, created); assertEquals(first.files, second.files)
@@ -57,20 +57,9 @@ class WorkerArchiveCacheTest {
         assertEquals(first.sha256, use().sha256); assertEquals(2, created)
     }
 
-    @Test fun `runtime keys omit compiler changes while custom bundles preserve full contents`() {
-        val scratch = Files.createDirectories(source.resolve("module/build/classes"))
-        val compiled = Files.writeString(scratch.resolve("Main.class"), "compiled")
-        val first = use(runtime = true)
-        Files.writeString(compiled, "changed")
-        assertEquals(first.sha256, use(runtime = true).sha256); assertEquals(1, created)
-        val full = use(runtime = false)
-        assertNotEquals(first.sha256, full.sha256)
-        assertTrue(full.files.any { it.path.endsWith("Main.class") }); assertEquals(2, created)
-    }
-
     @Test fun `active archive pins survive eviction and unused entries obey the compressed byte limit`() {
         val cache = cache(limit = 0)
-        cache.use(source, identity, false, {}) { zip, _ ->
+        cache.use(source, identity, {}) { zip, _ ->
             cache.maintain(); assertTrue(Files.exists(zip))
             val pin = Files.list(cacheRoot.resolve("pins")).use { it.toList().single() }
             val process = ProcessBuilder(LockFixture.command("probe", pin.toString())).redirectErrorStream(true).start()
@@ -81,7 +70,7 @@ class WorkerArchiveCacheTest {
     }
 
     @Test fun `failed archive creation leaves no staging and abandoned staging follows crash grace`() {
-        val failing = WorkerArchiveCache(cacheRoot) { _, _, _, _, _ -> error("interrupted") }
+        val failing = WorkerArchiveCache(cacheRoot) { _, _, _, _ -> error("interrupted") }
         assertFailsWith<IllegalStateException> { use(failing) }
         assertFalse(Files.list(cacheRoot).use { paths -> paths.anyMatch { it.fileName.toString().startsWith(".build-") } })
         val staging = WorkerBuildStaging(cacheRoot).create({}); val directory = staging.directory; staging.close()
@@ -93,14 +82,14 @@ class WorkerArchiveCacheTest {
     @Test fun `concurrent identical private trees publish one archive and keep both readers pinned`() {
         val other = Files.createDirectory(root.resolve("other-source")); Files.writeString(other.resolve("code"), "hello")
         val count = java.util.concurrent.atomic.AtomicInteger()
-        val cache = WorkerArchiveCache(cacheRoot) { tree, output, bundle, runtime, check ->
-            count.incrementAndGet(); Thread.sleep(100); archive(tree, output, bundle, runtime, check)
+        val cache = WorkerArchiveCache(cacheRoot) { tree, output, bundle, check ->
+            count.incrementAndGet(); Thread.sleep(100); archive(tree, output, bundle, check)
         }
         val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
         val readers = java.util.concurrent.CountDownLatch(2)
         try {
             val futures = listOf(source, other).map { tree -> pool.submit<String> {
-                cache.use(tree, identity, false, {}) { zip, bundle ->
+                cache.use(tree, identity, {}) { zip, bundle ->
                     readers.countDown(); assertTrue(readers.await(10, java.util.concurrent.TimeUnit.SECONDS))
                     cache.maintain(); assertEquals(bundle.sha256, hashFile(zip)); bundle.sha256
                 }
@@ -118,7 +107,7 @@ class WorkerArchiveCacheTest {
         assertTrue(file.toFile().setExecutable(true, true))
         val cache = WorkerArchiveCache(cacheRoot)
         val trace = PreparationTrace()
-        val first = cache.use(source, identity, false, {}, trace) { zip, bundle ->
+        val first = cache.use(source, identity, {}, trace) { zip, bundle ->
             val extracted = VerifiedCache(root.resolve("unpacked")).stage(bundle) { Files.newInputStream(zip) }
             assertContentEquals(random, Files.readAllBytes(extracted.resolve("dependency.jar")))
             assertTrue(Files.isExecutable(extracted.resolve("code")))
@@ -129,7 +118,7 @@ class WorkerArchiveCacheTest {
         }
         assertEquals("miss", trace.snapshot().caches.getValue("archive").outcome)
         val hit = PreparationTrace()
-        cache.use(source, identity, false, {}, hit) { _, bundle -> assertEquals(first.sha256, bundle.sha256) }
+        cache.use(source, identity, {}, hit) { _, bundle -> assertEquals(first.sha256, bundle.sha256) }
         assertEquals("hit", hit.snapshot().caches.getValue("archive").outcome)
         assertEquals(0, hit.snapshot().caches.getValue("archive").hashedFiles)
         assertEquals(0L, hit.snapshot().caches.getValue("archive").hashedBytes)

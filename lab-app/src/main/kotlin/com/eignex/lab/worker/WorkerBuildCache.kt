@@ -308,19 +308,11 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
             val key = candidate.fileName.toString()
             ProcessFilePin.tryLock(root.resolve("$key.pin"))?.use candidatePin@ {
                 val entry = runCatching { Json.decodeFromString<Entry>(Files.readString(candidate.resolve("manifest.json"))) }.getOrNull() ?: return@candidatePin
-                val runtime = entry.files.filter { WorkerTrees.runtimePath(Path.of(it.path)) }.toSet()
-                val runtimeOnly = entry.files.toSet() != wanted
-                if (runtimeOnly && runtime != wanted || !runtimeOnly && entry.files.size != files.size) return@candidatePin
-                val sourceReceipt = candidate.resolve(if (runtimeOnly) "runtime-verified.json" else "verified.json")
-                if (runtimeOnly && !Files.exists(sourceReceipt) && Files.isRegularFile(candidate.resolve("verified.json"))) {
-                    Files.copy(candidate.resolve("verified.json"), sourceReceipt)
-                }
-                if (!TreeVerification().valid(candidate.resolve("tree"), files, sourceReceipt, checkActive,
-                        exactExecutables = true, allowUndeclared = runtimeOnly)) return@candidatePin
-                TreeVerification().copy(candidate.resolve("tree"), sourceReceipt, destination, receipt,
-                    checkActive, { !runtimeOnly || WorkerTrees.runtimePath(it) }) {
-                    if (runtimeOnly) WorkerTrees.copyRuntime(candidate.resolve("tree"), destination, checkActive)
-                    else WorkerTrees.copy(candidate.resolve("tree"), destination, checkActive)
+                if (entry.files.size != files.size || entry.files.toSet() != wanted) return@candidatePin
+                val sourceReceipt = candidate.resolve("verified.json")
+                if (!TreeVerification().valid(candidate.resolve("tree"), files, sourceReceipt, checkActive, exactExecutables = true)) return@candidatePin
+                TreeVerification().copy(candidate.resolve("tree"), sourceReceipt, destination, receipt, checkActive) {
+                    WorkerTrees.copy(candidate.resolve("tree"), destination, checkActive)
                 }
                 Files.setLastModifiedTime(candidate.resolve("manifest.json"), java.nio.file.attribute.FileTime.fromMillis(now()))
                 return true
