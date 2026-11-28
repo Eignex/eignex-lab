@@ -123,7 +123,8 @@ submissions are described in [usage](../docs/runs.md#experiments).
 
 Use shared vCPU and memory budgets, finite pool/global vCPU limits and Spot pools. Profiles and measurements share
 capacity within those budgets. On-demand requires an explicit selector. Local labels use `LAB_NODE_TAGS`; target
-architecture/SIMD capabilities must match worker hardware. Keep native Mac limits explicitly advisory.
+architecture/SIMD capabilities must match worker hardware, and the local machine's `cpu:<family>` tag is detected
+([usage](../docs/runs.md#optional-controls)). Keep native Mac limits explicitly advisory.
 macOS installation needs no Docker VM. Grant disk access to the configured Java and Nomad executables; the process
 supervisor runs on the same Java.
 
