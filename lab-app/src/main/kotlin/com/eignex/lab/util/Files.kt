@@ -78,3 +78,13 @@ internal fun hashFile(path: Path, checkActive: () -> Unit = {}): String = Files.
 /** A JVM-local monitor for [path], so threads of one process serialize before taking its file lock. */
 internal fun fileLockFor(path: Path): Any = localFileLocks[Math.floorMod(path.toAbsolutePath().normalize().toString().hashCode(), localFileLocks.size)]
 private val localFileLocks = Array(256) { Any() }
+
+/**
+ * Run [block] holding the exclusive lock on the file [lock], waiting for it: one holder at a time across processes
+ * (the whole-file POSIX record lock, as Gradle and flock-free scripts take it) and across this JVM's threads, which
+ * first serialize on [monitor] since a JVM that locks a file it already holds throws `OverlappingFileLockException`.
+ * The lock file is created if missing and left in place; the lock is released when [block] returns or throws.
+ */
+internal inline fun <T> withFileLock(lock: Path, monitor: Any = fileLockFor(lock), block: () -> T): T = synchronized(monitor) {
+    FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel -> channel.lock().use { block() } }
+}
