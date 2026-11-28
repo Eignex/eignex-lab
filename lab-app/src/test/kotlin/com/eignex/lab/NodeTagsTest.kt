@@ -25,6 +25,7 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class NodeTagsTest {
@@ -66,11 +67,106 @@ class NodeTagsTest {
 
     @Test
     fun `operator labels cannot fabricate CPU features or market facts`() {
-        val tags = NodeTags.observed(arm, setOf("simd:avx512", "spot", "arch:x86_64", "apple-m4"))
-        assertTrue(NodeTags.matches(NodeSelector(require = setOf("apple-m4", "simd:sme2")), tags))
-        assertFalse("spot" in tags || "arch:x86_64" in tags || "simd:avx512" in tags)
+        val tags = NodeTags.observed(arm, setOf("simd:avx512", "spot", "arch:x86_64", "cpu:graviton3", "dedicated-bench"))
+        assertTrue(NodeTags.matches(NodeSelector(require = setOf("dedicated-bench", "simd:sme2")), tags))
+        assertFalse("spot" in tags || "arch:x86_64" in tags || "simd:avx512" in tags || "cpu:graviton3" in tags)
         assertFalse("simd:sve" in tags)
         assertFalse(NodeTags.matches(NodeSelector(exclude = setOf("simd:avx512")), CpuCapabilities().tags))
+    }
+
+    @Test
+    fun `the detected CPU family is a cpu tag beside the architecture and SIMD tags`() {
+        val m4 = arm.copy(model = "Apple M4 Pro", family = "apple-m4")
+        val tags = NodeTags.observed(m4, setOf("apple-m4", "cpu:apple-m1"))
+        assertEquals(setOf("arch:arm64", "simd:neon", "simd:sme", "simd:sme2", "cpu:apple-m4", "apple-m4", "local"), tags)
+        assertTrue(NodeTags.matches(NodeSelector(require = setOf("cpu:apple-m4", "simd:sme2")), tags))
+        assertFalse(NodeTags.matches(NodeSelector(require = setOf("cpu:apple-m1")), tags))
+        assertEquals("apple-m4", NodeTags.family(tags))
+        // A hand-set bare label stays an ordinary operator label.
+        assertTrue(NodeTags.matches(NodeSelector(require = setOf("apple-m4")), tags))
+        // An unknown CPU, an older probe's output and an undetected machine have no family; the other tags are unchanged.
+        assertEquals(arm.tags, arm.copy(family = null).tags)
+        assertNull(NodeTags.family(arm.tags))
+        assertFalse(NodeTags.matches(NodeSelector(require = setOf("cpu:apple-m4")), arm.tags))
+        val undetected = CpuCapabilities(family = "apple-m4")
+        assertEquals(setOf("arch:unknown", "hardware:unknown"), undetected.tags)
+        assertFalse(NodeTags.matches(NodeSelector(exclude = setOf("cpu:apple-m4")), undetected.tags))
+        assertFailsWith<IllegalArgumentException> { NodeTags.validate(NodeSelector(setOf("cpu:icelake", "cpu:sapphirerapids"))) }
+    }
+
+    @Test
+    fun `parsing keeps a well-formed family and tolerates an older probe without one`() {
+        val old = NodeTags.parse("arch=aarch64\nmodel=\nfeatures=asimd sve\ndetected=1\n")
+        assertNull(old.family)
+        assertEquals(setOf("arch:arm64", "simd:asimd", "simd:neon", "simd:sve"), old.tags)
+        assertEquals("graviton3", NodeTags.parse("arch=aarch64\nfeatures=asimd sve\nfamily=graviton3\ndetected=1\n").family)
+        assertNull(NodeTags.parse("arch=aarch64\nfeatures=asimd\nfamily=\ndetected=1\n").family)
+        assertNull(NodeTags.parse("arch=aarch64\nfeatures=asimd\nfamily=Graviton 3\ndetected=1\n").family)
+    }
+
+    @Test
+    fun `Linux probing names the family from the CPU identity every core reports`() {
+        val graviton = "BogoMIPS\t: 243.75\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp ssbs\n" +
+            "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x3\nCPU part\t: 0xd0c\nCPU revision\t: 1\n"
+        fun intel(model: Int, name: String) = "vendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: $model\nmodel name\t: $name\n" +
+            "stepping\t: 6\nflags\t\t: fpu vme sse2 avx avx2 avx512f\n"
+        val zen2 = "vendor_id\t: AuthenticAMD\ncpu family\t: 23\nmodel\t\t: 49\nmodel name\t: AMD EPYC 7R32\nstepping\t: 0\nflags\t\t: fpu sse2 avx avx2\n"
+        val families = mapOf(
+            cpus(graviton) to "graviton2",
+            cpus(graviton.replace("0x3", "0x1").replace("0xd0c", "0xd40")) to "graviton3",
+            cpus(graviton.replace("0x3", "0x0").replace("0xd0c", "0xd4f")) to "graviton4",
+            cpus(intel(106, "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz")) to "icelake",
+            cpus(intel(143, "Intel(R) Xeon(R) Platinum 8488C")) to "sapphirerapids",
+            cpus(zen2) to "zen2",
+            cpus(zen2.replace("cpu family\t: 23\nmodel\t\t: 49", "cpu family\t: 25\nmodel\t\t: 1").replace("7R32", "7R13 Processor")) to "zen3",
+            // Cascade Lake, a client CPU and an Arm core it does not know: no family.
+            cpus(intel(85, "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz")) to null,
+            cpus(intel(154, "12th Gen Intel(R) Core(TM) i9-12900H")) to null,
+            cpus(graviton.replace("0xd0c", "0xd0b")) to null,
+            // Cores that disagree have no one family.
+            cpus(graviton) + cpus(graviton.replace("0xd0c", "0xd40"), from = 2) to null,
+        )
+        for ((cpuinfo, family) in families) {
+            val machine = if ("CPU part" in cpuinfo) "aarch64" else "x86_64"
+            val probed = probe("Linux", machine, cpuinfo = cpuinfo)
+            assertEquals(family, probed.family, cpuinfo.lineSequence().first { "CPU part" in it || "model name" in it })
+            assertTrue(probed.detected)
+            assertEquals(family?.let { "cpu:$it" }, probed.tags.singleOrNull { it.startsWith("cpu:") })
+        }
+        assertEquals("Intel(R) Xeon(R) Platinum 8488C", probe("Linux", "x86_64", cpuinfo = cpus(intel(143, "Intel(R) Xeon(R) Platinum 8488C"))).model)
+    }
+
+    @Test
+    fun `macOS probing names Apple M-series families from the brand string`() {
+        val families = mapOf("Apple M1" to "apple-m1", "Apple M2 Max" to "apple-m2", "Apple M3 Ultra" to "apple-m3",
+            "Apple M4 Pro" to "apple-m4", "Apple M4" to "apple-m4", "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz" to null)
+        for ((brand, family) in families) {
+            val probed = probe("Darwin", "arm64", sysctl = mapOf("machdep.cpu.brand_string" to brand, "hw.optional.neon" to "1"))
+            assertEquals(family, probed.family, brand)
+            assertEquals(brand, probed.model)
+        }
+    }
+
+    /** [block] as the /proc/cpuinfo entries of two CPUs numbered from [from]. */
+    private fun cpus(block: String, from: Int = 0) = (from until from + 2).joinToString("") { "processor\t: $it\n$block\n" }
+
+    /** node-capabilities.sh on a stub host: uname says [system] and [machine], [cpuinfo] is /proc/cpuinfo and sysctl answers [sysctl]. */
+    private fun probe(system: String, machine: String, cpuinfo: String = "", sysctl: Map<String, String> = emptyMap()): CpuCapabilities {
+        val root = Files.createTempDirectory("probe")
+        try {
+            val bin = Files.createDirectories(root.resolve("bin"))
+            Files.createDirectories(root.resolve("proc")).resolve("cpuinfo").writeText(cpuinfo)
+            bin.resolve("uname").apply { writeText("#!/bin/sh\nif [ \"\$1\" = -m ]; then echo $machine; else echo $system; fi\n"); toFile().setExecutable(true) }
+            val answers = sysctl.entries.joinToString("") { (key, value) -> "$key) printf '%s\\n' '$value' ;;\n" }
+            bin.resolve("sysctl").apply { writeText("#!/bin/sh\ncase \"\$2\" in\n$answers*) exit 1 ;;\nesac\n"); toFile().setExecutable(true) }
+            val process = ProcessBuilder("bash", "-c", NodeTags.probeScript).apply {
+                environment()["PATH"] = "$bin:${System.getenv("PATH")}"
+                environment()["LAB_HOST_ROOT"] = root.toString()
+            }.start()
+            val output = process.inputStream.bufferedReader().readText()
+            assertEquals(0, process.waitFor(), process.errorStream.bufferedReader().readText())
+            return NodeTags.parse(output)
+        } finally { root.toFile().deleteRecursively() }
     }
 
     @Test
