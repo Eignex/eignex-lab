@@ -4,41 +4,6 @@ import com.eignex.lab.reference.CorpusFiles
 import java.io.File
 
 /**
- * VeriPB 3.0.2 (MIT OR Apache-2.0, gitlab.com/MIAOresearch/software/VeriPB). Upstream publishes no binaries, so this
- * repository's `veripb` workflow builds them from the crates.io crate (SHA-256 [CRATE_SHA256]) with `cargo build
- * --locked` and publishes them as the `veripb-v3.0.2` release; the lab downloads the one for this platform into
- * `<dir>/veripb-3.0.2/veripb` and checks it against its pinned SHA-256.
- */
-class VeriPb(
-    dir: File,
-    private val os: String = System.getProperty("os.name"),
-    private val arch: String = System.getProperty("os.arch"),
-    clock: () -> Long = System::currentTimeMillis,
-) {
-    private val pinned = PinnedBinary(dir, "VeriPB", "veripb", VERSION, clock)
-
-    /** The pinned release asset and its SHA-256 for this platform, or null when there is none. */
-    val artifact: Pair<String, String>? get() = when {
-        os == "Linux" && arch in setOf("amd64", "x86_64") -> "veripb-linux-amd64" to LINUX_SHA256
-        os == "Mac OS X" && arch in setOf("aarch64", "arm64") -> "veripb-macos-arm64" to MAC_SHA256
-        else -> null
-    }
-
-    fun binary(): File {
-        val (name, pin) = artifact ?: error("no pinned VeriPB $VERSION build for $os $arch")
-        return pinned.get("$RELEASE/$name", pin)
-    }
-
-    companion object {
-        const val VERSION = "3.0.2"
-        const val CRATE_SHA256 = "c1b9da430bdf5fd6e7dee94bd920a60c5a5cdb7532ecb18e0918141e2c4e28b9"
-        const val RELEASE = "https://github.com/Eignex/eignex-lab/releases/download/veripb-v3.0.2"
-        const val LINUX_SHA256 = "c9aa07d224452e2ac99511c1dbb8791d4597e31c74d603b95f2a2af629b684da"
-        const val MAC_SHA256 = "dc336efe5bcadd348fd4dc6f0592d828581666f25aa45c8337f54ad15472e9c7"
-    }
-}
-
-/**
  * OPB and WCNF points, checked by VeriPB against the original source. The proof it is given logs the record's final
  * witness with the `sol` rule and concludes `SAT`, or for an optimisation claim `BOUNDS` with the claimed objective
  * as the upper bound: VeriPB then requires the witness, extended by unit propagation, to be a full assignment that
