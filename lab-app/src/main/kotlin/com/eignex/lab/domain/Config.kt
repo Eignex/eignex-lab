@@ -108,9 +108,10 @@ data class Config(
     /** The lock the native worker and the runner take turns on the local machine with. */
     val nativeExecutionLock: Path = dataDir.resolve("nomad/native.lock"),
 ) {
-    /** The Nomad queue's settings ([NomadQueueSettings]), parsed from [nomadQueueSettings] once, when first read. */
+    /** The Nomad queue's settings ([NomadQueueSettings]), parsed from [nomadQueueSettings] once, when first read, with this
+     *  machine's detected CPU family on its native targets ([NomadQueueSettings.withLocalCpu]). */
     val nomadQueue: NomadQueueSettings? by lazy {
-        nomadQueueSettings?.let { kotlinx.serialization.json.Json.decodeFromString<NomadQueueSettings>(Files.readString(it)) }
+        nomadQueueSettings?.let { kotlinx.serialization.json.Json.decodeFromString<NomadQueueSettings>(Files.readString(it)).withLocalCpu(cpuCapabilities) }
     }
     /** Where the lab keeps its files. */
     val paths: DataPaths get() = DataPaths(dataDir, jobsDir, corpusDir, volumesRoot, volumeAccess, jobsArchive)

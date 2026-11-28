@@ -147,6 +147,43 @@ class NodeTagsTest {
         }
     }
 
+    @Test
+    fun `native targets take the local machine's detected family and refuse a contradicting declaration`() {
+        val root = Files.createTempDirectory("native family")
+        val m4 = arm.copy(family = "apple-m4")
+        val settings = Config(dataDir = root, cpuCapabilities = m4, nomadQueueSettings = cloudQueue(root)).nomadQueue!!
+        assertEquals(setOf("arch:arm64", "simd:neon", "cpu:apple-m4"), settings.targets.single { it.native }.tags)
+        assertNull(NodeTags.family(settings.targets.single { !it.native }.tags))
+        // Undetected, or a CPU without a known family: the declarations stand.
+        val declared = Config(dataDir = root, cpuCapabilities = arm, nomadQueueSettings = cloudQueue(root)).nomadQueue!!
+        assertEquals(setOf("arch:arm64", "simd:neon"), declared.targets.single { it.native }.tags)
+        assertEquals(declared, declared.withLocalCpu(CpuCapabilities(family = "apple-m4")))
+        // A matching declaration is kept; another family is a settings error.
+        val pinned = writeExampleQueue(root.resolve("pinned.json")) { it.replaceFirst("\"simd:neon\"]", "\"simd:neon\", \"cpu:apple-m4\"]") }
+        assertEquals(settings.targets.single { it.native },
+            Config(dataDir = root, cpuCapabilities = m4, nomadQueueSettings = pinned).nomadQueue!!.targets.single { it.native })
+        val wrong = writeExampleQueue(root.resolve("wrong.json")) { it.replaceFirst("\"simd:neon\"]", "\"simd:neon\", \"cpu:apple-m1\"]") }
+        val refused = assertFailsWith<IllegalArgumentException> { Config(dataDir = root, cpuCapabilities = m4, nomadQueueSettings = wrong).nomadQueue }
+        assertContains(refused.message.orEmpty(), "declares cpu:apple-m1, but this machine's CPU is cpu:apple-m4")
+    }
+
+    @Test
+    fun `a cpu tag places a job only on targets declaring that family`() {
+        val root = Files.createTempDirectory("family placement")
+        val queue = writeExampleQueue(root.resolve("queue.json")) { it.replace("\"simd:avx2\"]", "\"simd:avx2\", \"cpu:zen2\"]") }
+        val config = Config(dataDir = root, cpuCapabilities = arm.copy(family = "apple-m4"), nomadQueueSettings = queue)
+        val spec = ExperimentSpec("profile", profile = ProfileMain(script = "run.sh"), nodeTags = NodeSelector(require = setOf("cpu:zen2")))
+        assertEquals(Experiments.AWS_HOST, Placement.host(spec, spec.name, config.workers))
+        assertEquals(listOf("linux-amd64-spot"), config.nomadQueue!!.matching(spec, spec.name).map { it.template.nodeClass })
+        val graviton = spec.copy(nodeTags = NodeSelector(require = setOf("cpu:graviton3")))
+        assertTrue(config.nomadQueue!!.matching(graviton, graviton.name).isEmpty())
+        assertFailsWith<IllegalArgumentException> { Placement.host(graviton, graviton.name, config.workers) }
+        // The local machine's family matches it, so a job that stays local may require it.
+        val local = spec.copy(nodeTags = NodeSelector(require = setOf("cpu:apple-m4")))
+        assertEquals(listOf("lab-native"), config.nomadQueue!!.matching(local, local.name).map { it.template.nodeClass })
+        assertTrue(Placement.localEligible(local, config.localNodeTags))
+    }
+
     /** [block] as the /proc/cpuinfo entries of two CPUs numbered from [from]. */
     private fun cpus(block: String, from: Int = 0) = (from until from + 2).joinToString("") { "processor\t: $it\n$block\n" }
 
