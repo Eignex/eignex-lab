@@ -5,10 +5,6 @@ import com.eignex.lab.util.*
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -100,18 +96,7 @@ data class CapacitySettings(val pools: List<CapacityPool>, val maxVcpus: Int) {
     }
 
     companion object {
-        /** Settings an older lab wrote that no longer decide anything; dropped on read, so its files keep loading. */
-        private val RETIRED = setOf("localCores", "localPressureHours")
-        private val RETIRED_POOL = setOf("reserveCpuMillis")
-
-        fun parse(text: String): CapacitySettings {
-            val body = Json.parseToJsonElement(text).jsonObject
-            val pools = body["pools"]?.jsonArray?.map { JsonObject(it.jsonObject - RETIRED_POOL) }
-            val current = JsonObject(body - RETIRED + (pools?.let { mapOf("pools" to JsonArray(it)) } ?: emptyMap()))
-            return Json.decodeFromJsonElement(serializer(), current)
-        }
-
-        fun read(path: Path): CapacitySettings = parse(Files.readString(path))
+        fun read(path: Path): CapacitySettings = Json.decodeFromString(serializer(), Files.readString(path))
     }
 }
 
