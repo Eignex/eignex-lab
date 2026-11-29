@@ -58,6 +58,9 @@ class NomadBatchJobTest {
         assertFalse("Cores" in resources)
         assertEquals("echo 'a b; $'", config.getValue("args").jsonArray.last().jsonPrimitive.content)
         assertEquals("0", group.getValue("RestartPolicy").jsonObject.getValue("Attempts").jsonPrimitive.content)
+        val disconnect = group.getValue("Disconnect").jsonObject
+        assertEquals("60000000000", disconnect.getValue("LostAfter").jsonPrimitive.content)
+        assertEquals("false", disconnect.getValue("Replace").jsonPrimitive.content)
         assertFalse(job.toString().contains("distinct_hosts"))
         assertFalse(job.toString().contains("affinity"))
         val constraints = job.getValue("Constraints").jsonArray.map { it.jsonObject }
@@ -80,7 +83,9 @@ class NomadBatchJobTest {
     @Test
     fun `native Mac uses raw execution and declares advisory enforcement`() {
         val job = spec.copy(platform = NomadPlatform.MAC, nodeClass = "lab-probe-mac", image = null).render()
-        val task = job.getValue("TaskGroups").jsonArray.single().jsonObject.getValue("Tasks").jsonArray.single().jsonObject
+        val group = job.getValue("TaskGroups").jsonArray.single().jsonObject
+        val task = group.getValue("Tasks").jsonArray.single().jsonObject
+        assertFalse("Disconnect" in group)
         assertEquals("raw_exec", task.getValue("Driver").jsonPrimitive.content)
         assertFalse("cpu_hard_limit" in task.getValue("Config").jsonObject)
         assertFalse("image" in task.getValue("Config").jsonObject)

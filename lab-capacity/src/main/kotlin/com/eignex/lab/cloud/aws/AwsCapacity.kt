@@ -112,25 +112,39 @@ class AwsPool(val group: String, val deployment: String, val pool: String, val m
         return retired
     }
 
-    /**
-     * Close the pool unless its lease is current: unprotect its members, clamp min, desired and max to zero, then
-     * terminate every remaining instance tagged as this pool's. A lease further ahead than one renewal can set is
-     * treated as expired.
-     */
-    fun expire(): JsonObject {
-        val at = clock() / 1000
+    private fun leaseCurrent(): Boolean {
         val until = leases.read(pool)?.trim()?.toLongOrNull() ?: 0
-        if (at < until && until <= at + CapacityGrants.LEASE_SECONDS) return buildJsonObject { put("expired", false) }
+        // A concurrent renewal may write the row while GetItem is in flight, and runs on a different clock.
+        val at = clock() / 1000
+        return at < until && until <= at + CapacityGrants.LEASE_SECONDS + CapacityWire.CLOCK_SKEW_MS / 1000
+    }
+
+    /** Close an expired pool before removing its tagged workers. A renewal observed during cleanup stops further changes. */
+    fun expire(): JsonObject {
+        var terminated = 0
+        fun result(expired: Boolean) = buildJsonObject {
+            put("expired", expired)
+            if (expired || terminated > 0) put("terminated", terminated)
+        }
+        if (leaseCurrent()) return result(false)
         val current = owned()
         if (current != null) {
-            current.instances.filter { it.protectedFromScaleIn == true }.map { it.id }.chunked(50).forEach { asg.unprotect(group, it) }
+            for (ids in current.instances.filter { it.protectedFromScaleIn == true }.map { it.id }.chunked(50)) {
+                if (leaseCurrent()) return result(false)
+                asg.unprotect(group, ids)
+            }
             // Killing instances alone would cause replacements. Clamp the complete capacity state first.
+            if (leaseCurrent()) return result(false)
             asg.update(group, minSize = 0, desiredCapacity = 0, maxSize = 0)
         }
         val ids = requireNotNull(ec2) { "expiry requires EC2" }
             .tagged(linkedMapOf("lab:deployment" to deployment, "lab:pool" to pool), listOf("pending", "running", "stopping", "stopped"))
             .map { it.id }
-        ids.chunked(100).forEach { ec2.terminate(it) }
-        return buildJsonObject { put("expired", true); put("terminated", ids.size) }
+        for (batch in ids.chunked(100)) {
+            if (leaseCurrent()) return result(false)
+            ec2.terminate(batch)
+            terminated += batch.size
+        }
+        return result(true)
     }
 }

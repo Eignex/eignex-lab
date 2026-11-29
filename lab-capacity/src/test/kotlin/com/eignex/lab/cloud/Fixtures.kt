@@ -47,6 +47,7 @@ class FakeAsg(val calls: Calls) : AutoScaling {
 class FakeEc2(val calls: Calls) : Ec2 {
     var instances: List<Ec2Instance> = listOf(Ec2Instance("i-1", 1000, "running", mapOf("lab:deployment" to "lab", "lab:pool" to "general")))
     var onDescribe: (List<String>) -> List<Ec2Instance> = { instances }
+    var onTagged: () -> Unit = {}
     val described = mutableListOf<List<String>>()
     val among = mutableListOf<List<String>>()
     val taggedQueries = mutableListOf<Pair<Map<String, String>, List<String>>>()
@@ -55,7 +56,7 @@ class FakeEc2(val calls: Calls) : Ec2 {
     override fun describe(ids: List<String>): List<Ec2Instance> { calls += "ec2.describe"; described += ids; return onDescribe(ids) }
     override fun describeAmong(ids: List<String>): List<Ec2Instance> { calls += "ec2.describeAmong"; among += ids; return instances.filter { it.id in ids } }
     override fun tagged(tags: Map<String, String>, states: List<String>): List<Ec2Instance> {
-        calls += "ec2.tagged"; taggedQueries += tags to states; return instances
+        calls += "ec2.tagged"; taggedQueries += tags to states; onTagged(); return instances
     }
     override fun terminate(ids: List<String>) { calls += "ec2.terminate"; terminated += ids }
 }
@@ -63,7 +64,8 @@ class FakeEc2(val calls: Calls) : Ec2 {
 class FakeLeases(val calls: Calls) : LeaseTable {
     var row: String? = null
     val written = mutableListOf<Long>()
-    override fun read(pool: String): String? { calls += "leases.read"; return row }
+    var onRead: () -> Unit = {}
+    override fun read(pool: String): String? { calls += "leases.read"; onRead(); return row }
     override fun write(pool: String, until: Long) { calls += "leases.write"; written += until; row = until.toString() }
 }
 

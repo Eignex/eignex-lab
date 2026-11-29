@@ -590,7 +590,10 @@ A solve worker runs several attempts at once, one whole paired row each, and ref
 row whose arms all fit, rather than waiting for every row of a multi-row attempt to finish. Each claim carries a name
 the worker chose, so a retried request returns the same attempt; the session's free slots are its budget's
 `parallel` less the slots of its running attempts. A lapsed lease, a lost allocation or a provider retirement ends
-the session and returns every row it was running, whole. A worker whose coordinator does not echo the claim name, and
+the session and returns every row it was running, whole. After a missed Nomad heartbeat, Linux allocations have 60
+seconds to reconnect on the same allocation before Nomad declares them lost. The worker must still keep its Lab
+attempt lease current. A drain continues to stop work at its own deadline.
+A worker whose coordinator does not echo the claim name, and
 an older worker that names none, keep one attempt at a time. Schema step 22 adds `claim_id` and relaxes the
 one-active-attempt-per-session index to unnamed claims. A controller that predates it refuses the upgraded database:
 to roll back past it, stop every solve session, then with the controller down run

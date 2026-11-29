@@ -420,6 +420,42 @@ class NomadBackendTest {
         assertFailsWith<ExecutionFenced> { store.execution.renew(claim.owner) }
     }
 
+    @Test fun `a reconnect keeps the original pair and its lease`() {
+        val id = setup(); register()
+        val original = control.allocations.getValue("allocation")
+        val coordinator = backend()
+        val claim = coordinator.claim(session.id, token, "allocation")!!
+        assertEquals(listOf(0, 1), claim.indices)
+        control.allocations["allocation"] = original.copy(client = "unknown")
+        coordinator.reconcile()
+        assertEquals(session.id, store.execution.sessions(id).single().id)
+        assertEquals(Desired.RUN, store.execution.session(session.id)!!.desired)
+        store.execution.renew(claim.owner)
+        control.allocations["allocation"] = original
+        coordinator.reconcile()
+        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) }, emptyMap())
+        store.execution.phase(claim.owner, "uploading")
+        assertTrue(coordinator.commit(claim.owner, result))
+        assertEquals(listOf(0, 1), store.execution.accepted(id).single().second.cases.map { it.index })
+    }
+
+    @Test fun `a disconnect without recovery still fences and replaces the complete pair`() {
+        val id = setup(); register()
+        val original = control.allocations.getValue("allocation")
+        val coordinator = backend()
+        val first = coordinator.claim(session.id, token, "allocation")!!
+        control.allocations["allocation"] = original.copy(client = "unknown")
+        coordinator.reconcile()
+        control.allocations["allocation"] = original.copy(client = "lost", desired = "stop")
+        coordinator.reconcile()
+        assertFailsWith<ExecutionFenced> { store.execution.renew(first.owner) }
+        assertTrue(store.execution.accepted(id).isEmpty())
+        useReplacement(id, "replacement", "replacement-node")
+        val second = coordinator.claim(session.id, token, "replacement")!!
+        assertEquals(first.indices, second.indices)
+        assertTrue(second.owner.generation > first.owner.generation)
+    }
+
     @Test fun `only registration itself skips worker authentication, not a route whose last segment is register`() = testApplication {
         setup(1); register()
         application { workerApi(store, backend(), artifacts) { true } }

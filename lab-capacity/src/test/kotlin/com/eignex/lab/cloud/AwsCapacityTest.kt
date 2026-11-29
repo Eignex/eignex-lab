@@ -81,6 +81,42 @@ class AwsCapacityTest {
         assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean, "a lease ending now has expired")
     }
 
+    @Test fun `renewal during a lease read does not make its deadline look too far ahead`() {
+        var now = 1_000_000L
+        leases.onRead = {
+            now = 1_001_000L
+            leases.row = "2801"
+        }
+        val expiry = AwsPool("group", "lab", "general", 4, asg, ec2, leases) { now }
+        assertFalse(expiry.expire().getValue("expired").jsonPrimitive.boolean)
+        assertTrue(asg.updates.isEmpty())
+        assertTrue(ec2.terminated.isEmpty())
+    }
+
+    @Test fun `lease validation tolerates bounded clock skew without extending an elapsed lease`() {
+        leases.row = "2805"
+        assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        leases.row = "2806"
+        assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        leases.row = "999"
+        assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
+    }
+
+    @Test fun `a renewal during provider inventory prevents the capacity clamp`() {
+        asg.onGroup = { leases.row = "2800" }
+        assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        assertTrue(asg.unprotected.isEmpty())
+        assertTrue(asg.updates.isEmpty())
+        assertTrue(ec2.terminated.isEmpty())
+    }
+
+    @Test fun `a renewal after clamping prevents direct termination of tagged instances`() {
+        ec2.onTagged = { leases.row = "2800" }
+        assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        assertEquals(listOf(Triple<Int?, Int?, Int?>(0, 0, 0)), asg.updates)
+        assertTrue(ec2.terminated.isEmpty())
+    }
+
     @Test fun `expiry without a group still removes tagged workers`() {
         asg.group = null
         assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
