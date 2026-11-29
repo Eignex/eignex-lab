@@ -1873,7 +1873,7 @@ class NomadBackendTest {
         assertEquals(HttpStatusCode.NoContent, commit(entry))
         assertEquals(HttpStatusCode.NoContent, commit(entry))
         assertEquals(plans, store.execution.acceptedPreparation(id)!!.armPlans)
-        assertEquals(mapOf(entry.key to 1), store.execution.acceptedSelectionCases(listOf(entry.key)))
+        assertTrue(store.execution.acceptedSelectionCases(listOf(entry.key)).isEmpty())
     }
 
     @ParameterizedTest

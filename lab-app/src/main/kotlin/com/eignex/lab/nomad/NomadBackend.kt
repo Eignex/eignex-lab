@@ -172,6 +172,7 @@ class NomadBackend(
     fun commit(owner: AttemptOwner, result: IterationResult): Boolean {
         check(workAllowed()) { "coordinator volumes unavailable" }
         var accepted = result
+        val reusableSelections = mutableListOf<BenchSelectionEntry>()
         val session = store.execution.session(owner.session) ?: throw ExecutionFenced("unknown session")
         require((session.executionClass == ExecutionClass.PREPARE) == (result.preparation != null))
         result.preparation?.let { preparation ->
@@ -241,6 +242,8 @@ class NomadBackend(
                 require(executionPlan == armPlan) { "selection cache differs from the accepted plan" }
                 require(retained.containsAll(entry.sharedInputs))
                 require(BenchSelections.covering(entry.sharedInputs, BenchSelections.corpusPaths(entry.plan)) != null)
+                // A reference-only planner can run on a different platform under the same key as a repository arm.
+                if (arm.values["backend"] != REFERENCE_BACKEND) reusableSelections += entry
             }
             require(preparation.corpus == null || preparation.sharedInputs.isEmpty())
             require(preparation.sharedInputs.map { it.file.path }.distinct().size == preparation.sharedInputs.size)
@@ -292,7 +295,7 @@ class NomadBackend(
         } else emptyMap()
         return store.execution.commit(owner, accepted, projectRecord = { case ->
             if (case.index in projected) projected[case.index] else case.record
-        }, benchSelections = result.preparation?.selectionCache.orEmpty()).also { changed() }
+        }, benchSelections = reusableSelections).also { changed() }
     }
 
     /**
