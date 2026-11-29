@@ -57,10 +57,12 @@ class NomadQueue(
         for (listed in active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
             .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })) {
             var job = listed
+            var evaluatedVcpus = job.vcpus
             try {
                 val settings = NomadWorkerRuntime(this.settings).queue(store.execution.queueRecipe(job.id, this.settings))
                 // A tags edit may have won before the admission transaction; read the frozen input afterwards.
                 job = store.job(job.id) ?: continue
+                evaluatedVcpus = job.vcpus
                 if (job.paused || job.cancelRequested || job.status.isTerminal) continue
                 val spec = checkNotNull(job.experiment)
                 // Persisted jobs predate submission validation; refuse retired recipes before publishing or allocating.
@@ -158,6 +160,7 @@ class NomadQueue(
                 }
                 if (!job.setupDone && !preparationPlan(job.id) { plan(job, recipe, preparation) }) continue
                 val current = store.job(job.id) ?: continue
+                evaluatedVcpus = current.vcpus
                 if (current.cancelRequested || current.paused || current.status.isTerminal) continue
                 if (store.unclaimed(job.id) == 0) continue
                 if (!backend.mayStartSolve()) continue
@@ -271,14 +274,15 @@ class NomadQueue(
                         .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
                             hosted.sumOf { it.budget.parallel.toLong() } + budget.parallel > this.settings.perHostParallel
                         }.keys
-                    backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target), excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())), settings.workerApi)
+                    backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target), excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
+                        settings.workerApi, expectedVcpus = current.vcpus)
                     sessions = store.execution.sessions(job.id)
                 }
             } catch (failure: Exception) {
                 if (failure is InterruptedException) throw failure
                 if (failure is IllegalArgumentException && failure.rejectsAdmission) {
-                    store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message?.take(1024)}")
-                    store.execution.sessions(job.id).filter { it.desired != Desired.STOP }.forEach { store.execution.loseSession(it.id, "admission-failed") }
+                    store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message?.take(1024)}",
+                        expectedVcpus = evaluatedVcpus)
                 } else System.err.println("nomad queue job ${job.id}: ${describeFailure(failure)}; will retry")
             }
         }

@@ -168,7 +168,8 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     /** The coordinator chooses the credential before persisting intent; a retry must supply identical inputs. */
     fun createSession(id: String, jobId: Long, executionClass: ExecutionClass, release: String, budget: ResourceBudget,
-                      token: String, payload: String, at: Long = now(), manifest: String? = null): ExecutionSession = store.executionTransaction { db ->
+                      token: String, payload: String, at: Long = now(), manifest: String? = null, expectedVcpus: Int? = null,
+                      replacingSolve: String? = null): ExecutionSession = store.executionTransaction { db ->
         require(id.matches(Regex("[a-z0-9-]{1,64}")))
         require(release.isNotBlank() && token.length >= 32)
         val job = store.job(jobId) ?: error("missing experiment")
@@ -180,6 +181,8 @@ class ExecutionStore internal constructor(private val store: Store) {
             require(db.sqlRows("SELECT payload FROM execution_outbox WHERE id = ?", "$id:submit") { it.getString(1) }.single() == payload)
             return@executionTransaction old
         }
+        check(expectedVcpus == null || job.vcpus == expectedVcpus) { "job width changed during admission" }
+        check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
         val placement = SessionPlacement.of(payload)
         val pool = placement.pool
         if (pool is WorkerPool.Native) {
@@ -498,7 +501,7 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     /** Retire this credential before allowing a replacement session. Completed attempts remain accepted. */
     fun loseSession(id: String, reason: String, at: Long = now(), termination: AllocationTerminationReceipt? = null) = store.executionTransaction { db ->
-        db.session(id)?.let { s ->
+        db.session(id)?.takeIf { it.desired != Desired.STOP }?.let { s ->
             termination?.let { db.event(s.jobId, id, "allocation-termination:${Json.encodeToString(it)}", it.observedAt) }
             db.sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = ? WHERE id = ?", reason.take(1024), id)
             db.sqlRows("SELECT * FROM iteration_attempts WHERE session_id = ? AND state IN $ACTIVE_ATTEMPTS", id, map = ::attemptRow)
@@ -511,10 +514,33 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun loseUnallocatedSession(id: String, reason: String, at: Long = now()): Boolean = store.executionTransaction { db ->
         val s = db.session(id) ?: return@executionTransaction false
         if (s.desired == Desired.STOP || s.allocation != null) return@executionTransaction false
-        db.sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = ? WHERE id = ?", reason.take(1024), id)
-        db.stopIntent(s)
-        db.event(s.jobId, id, "lost:${reason.take(1024)}", at)
+        db.retireUnbound(s, reason, at)
         true
+    }
+
+    internal fun resizeSolves(db: Tx, job: Long, at: Long) {
+        // Queue admission can rebuild solve manifests only for jobs with a committed preparation.
+        if (db.sqlRows("SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",
+                job, PREPARATION) { true }.isEmpty()) return
+        db.event(job, null, SOLVE_WIDTH_CHANGED, at)
+        val pending = db.sqlRows("""SELECT $SESSION_COLUMNS FROM execution_sessions
+            WHERE job_id = ? AND execution_class = 'solve' AND desired != 'stop' AND allocation_id IS NULL""", job, map = ::sessionRow)
+        for (session in pending) db.retireUnbound(session, SOLVE_WIDTH_CHANGED, at)
+    }
+
+    /** A stopped solve can also carry an old budget, even if it retired before the resize. */
+    internal fun solveWidthChanged(session: ExecutionSession): Boolean =
+        store.executionRead { it.solveWidthChanged(session.jobId, session.id) }
+
+    private fun Tx.solveWidthChanged(job: Long, session: String): Boolean =
+        sqlRows("""SELECT 1 FROM execution_events WHERE job_id = ? AND detail = ? AND id > COALESCE(
+            (SELECT MAX(id) FROM execution_events WHERE job_id = ? AND session_id = ? AND detail = 'session-created'), 0)
+            LIMIT 1""", job, SOLVE_WIDTH_CHANGED, job, session) { true }.isNotEmpty()
+
+    private fun Tx.retireUnbound(session: ExecutionSession, reason: String, at: Long) {
+        sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = ? WHERE id = ?", reason.take(1024), session.id)
+        stopIntent(session)
+        event(session.jobId, session.id, "lost:${reason.take(1024)}", at)
     }
 
     fun expire(at: Long = now()) = store.executionTransaction { db ->
@@ -635,7 +661,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun ingested(job: Long): Set<String> = store.executionRead { db -> db.sqlRows("SELECT iteration_id FROM execution_ingestion WHERE job_id = ?", job) { it.getString(1) }.toSet() }
     fun markIngested(job: Long, iteration: String) = store.executionTransaction { db -> db.sqlUpdate("INSERT OR IGNORE INTO execution_ingestion (job_id, iteration_id) VALUES (?, ?)", job, iteration) }
     fun observed(id: String, detail: String, at: Long = now()) = store.executionTransaction { db ->
-        db.sqlUpdate("UPDATE execution_sessions SET observation = ?, observed_at = ? WHERE id = ?", detail.take(2048), at, id)
+        db.sqlUpdate("UPDATE execution_sessions SET observation = ?, observed_at = ? WHERE id = ? AND desired != 'stop'", detail.take(2048), at, id)
     }
     fun checkComplete(job: Long, index: Int, detail: String) = store.executionTransaction { db ->
         db.sqlUpdate("INSERT OR REPLACE INTO execution_checks (job_id, idx, detail) VALUES (?, ?, ?)", job, index, detail.take(1024))
@@ -643,10 +669,14 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun pauseClock(job: Long) = store.executionTransaction { db ->
         db.sqlUpdate("UPDATE jobs SET run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL WHERE id = ? AND backend = 'nomad' AND status = 'RUNNING' AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND desired != 'stop')", now(), job, job)
     }
-    fun failIfActive(job: Long, error: String) = store.executionTransaction { db -> db.failActive(job, error, now()) }
+    fun failIfActive(job: Long, error: String, expectedVcpus: Int? = null) =
+        store.executionTransaction { db -> db.failActive(job, error, now(), expectedVcpus) }
 
-    private fun Tx.failActive(job: Long, error: String, at: Long) {
-        val changed = sqlUpdate("UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?, run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0 WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0", error, at, at, job)
+    private fun Tx.failActive(job: Long, error: String, at: Long, expectedVcpus: Int? = null) {
+        val changed = sqlUpdate("""UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?,
+            run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0
+            WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0
+            AND (? IS NULL OR parallel = ?)""", error, at, at, job, expectedVcpus, expectedVcpus)
         if (changed == 0) return
         stopWork(job, "failed", at)
         event(job, null, "failed:${error.take(1024)}", at)
@@ -803,6 +833,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     private fun Tx.event(job: Long, session: String?, detail: String, at: Long) =sqlUpdate("INSERT INTO execution_events (job_id, session_id, detail, at) VALUES (?, ?, ?, ?)", job, session, detail, at)
 
     companion object {
+        private const val SOLVE_WIDTH_CHANGED = "solve-width-changed"
         const val LEASE_MS = 90_000L
         /** The iteration id of a job's preparation: the one accepted result that carries a [PreparationResult]. */
         const val PREPARATION = "preparation"

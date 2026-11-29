@@ -726,6 +726,113 @@ class NomadQueueTest {
         assertTrue(store.execution.events(id).any { it.detail == "lost:placement-native-capacity" })
     }
 
+    @Test fun `resizing replaces pending solve requests while a bound worker finishes its whole row`() {
+        val policy = settings.copy(targets = settings.targets.filter { !it.native }.map { target ->
+            target.copy(template = target.template.copy(budget = ResourceBudget(8000, 64512, 7)))
+        }, sessionMemoryMiB = 512, maxVcpusPerJob = 9)
+        val id = job(ExperimentSpec("resize-pairs", host = HostPlacement.AUTO, vcpus = 3,
+            configs = listOf(mapOf("label" to "before"), mapOf("label" to "after"))))
+        val admission = queue(policy = policy)
+        admission.reconcile()
+        prepare(id, 8, caseMemoryMiB = 16384)
+        backend.reconcile()
+        admission.reconcile()
+        fun liveSolves() = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
+        val initial = liveSolves()
+        assertEquals(3, initial.size)
+        assertTrue(initial.all { it.budget == ResourceBudget(3000, 33280, 2) })
+        val worker = initial.first()
+        val token = solveToken(worker)
+        val allocation = "bound-solve"
+        val node = "compatible-worker"
+        control.allocations[allocation] = NomadAllocation(allocation, worker.nomadJobId, node, "running", "run")
+        store.execution.bind(worker.id, token, allocation, node, "release")
+        fun finish(claim: IterationClaim) {
+            assertEquals(2, claim.indices.size)
+            store.execution.phase(claim.owner, "uploading")
+            assertTrue(backend.commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now() - 1, now(), "{}") })))
+        }
+        finish(assertNotNull(store.execution.claim(worker.id, token, allocation)))
+        val activeRow = assertNotNull(store.execution.claim(worker.id, token, allocation))
+        val accepted = store.execution.accepted(id)
+        assertEquals(2, accepted.size)
+        assertTrue(store.setVcpus(id, 3))
+        assertEquals(initial.map { it.id }.toSet(), liveSolves().map { it.id }.toSet())
+
+        assertTrue(store.setVcpus(id, 2))
+        assertEquals(listOf(worker.id), liveSolves().map { it.id })
+        val retired = initial.drop(1)
+        for (pending in retired) {
+            assertFailsWith<ExecutionFenced> { store.execution.bind(pending.id, solveToken(pending), "late", node, "release") }
+            assertTrue(store.execution.intents().any { it.session == pending.id && it.operation == IntentOp.STOP })
+            // Observation may already be in flight on the coordinator's other loop.
+            store.execution.observed(pending.id, "obsolete allocation")
+            store.execution.loseSession(pending.id, "infrastructure:obsolete")
+        }
+        backend.reconcile()
+        admission.reconcile()
+        assertTrue(store.execution.reports(id).filter { it.session.id in retired.map { old -> old.id } }
+            .all { it.observation == "solve-width-changed" })
+        val fresh = liveSolves().filterNot { it.id == worker.id }
+        assertEquals(3, fresh.size)
+        assertTrue(fresh.all { it.allocation == null && it.budget == ResourceBudget(2000, 16896, 1) })
+        assertEquals(accepted, store.execution.accepted(id))
+        assertTrue(store.job(id)!!.setupDone)
+        assertEquals(0, store.job(id)!!.priority)
+        assertNull(store.job(id)!!.experiment.nodeTags)
+        assertEquals(1, publications)
+        store.execution.failIfActive(id, "rejection calculated from the previous width", expectedVcpus = 3)
+        assertEquals(Status.RUNNING, store.job(id)!!.status)
+        assertEquals(activeRow, store.execution.claim(worker.id, token, allocation))
+        finish(activeRow)
+        assertEquals(3, store.execution.accepted(id).size)
+        assertEquals(0, store.execution.failureCount(id))
+    }
+
+    @Test fun `reconciliation cannot resurrect the old grant of a stopped solve after resize`() {
+        val policy = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 1)
+        val id = job(ExperimentSpec("resize-stopped", host = HostPlacement.AUTO, vcpus = 2))
+        val admission = queue(policy = policy)
+        admission.reconcile()
+        prepare(id, 3)
+        backend.reconcile()
+        admission.reconcile()
+        val old = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
+        store.execution.loseSession(old.id, "infrastructure:lost")
+        assertTrue(store.setVcpus(id, 4))
+
+        val restarted = Store(root.resolve("lab.db"))
+        NomadBackend(restarted, control, artifacts, { root.resolve("jobs/$it") }).reconcile()
+        assertTrue(restarted.execution.sessions(id).all { it.desired == Desired.STOP })
+        admission.reconcile()
+        val fresh = restarted.execution.sessions(id).single { it.desired == Desired.RUN }
+        assertEquals(ResourceBudget(4000, 1792, 3), fresh.budget)
+        assertEquals("infrastructure:lost", restarted.execution.reports(id).single { it.session.id == old.id }.observation)
+        assertEquals(1, restarted.execution.failureCount(id))
+    }
+
+    @Test fun `resize fences a solve grant calculated by an in-flight admission pass`() {
+        val policy = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 1)
+        val id = job(ExperimentSpec("resize-in-flight", host = HostPlacement.AUTO, vcpus = 2))
+        var resize = true
+        val racingBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") }, admit = { candidate, _ ->
+            if (candidate.preparationTimeoutSec == null && resize) {
+                resize = false
+                assertTrue(store.setVcpus(id, 4))
+            }
+        })
+        val admission = queue(policy = policy, admitting = racingBackend)
+        admission.reconcile()
+        prepare(id, 3)
+        backend.reconcile()
+        admission.reconcile()
+        assertEquals(4, store.job(id)!!.vcpus)
+        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
+        admission.reconcile()
+        val fresh = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
+        assertEquals(ResourceBudget(4000, 1792, 3), fresh.budget)
+    }
+
     @Test fun `a cloud row that bound before native handoff keeps its owner and complete attempt`() {
         val id = job(ExperimentSpec("bound-cloud", vcpus = 8, priority = -2, host = HostPlacement.AUTO))
         store.setPriority(id, -2)
@@ -831,7 +938,7 @@ class NomadQueueTest {
             "a".repeat(40), os, arch, "fixture")
     }
     private fun queue(cores: Int = config.cores, policy: NomadQueueSettings = settings, capacity: CapacitySettings? = null,
-                      allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, backend, artifacts, policy, allowed,
+                      admitting: NomadBackend = backend, allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, admitting, artifacts, policy, allowed,
         completed = { completions++ }, nativeAllowed = { true }, capacitySettings = capacity, source = { job, targets, _ ->
             publications++
             Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
@@ -848,14 +955,14 @@ class NomadQueueTest {
         store.execution.bind(session.id, token, "prep-allocation-$id", "native", "release")
         return store.execution.claim(session.id, token, "prep-allocation-$id")!! to recipe
     }
-    private fun prepare(id: Long, count: Int = 3,
+    private fun prepare(id: Long, count: Int = 3, caseMemoryMiB: Long = 512,
                         selections: (WorkManifest, com.eignex.lab.bench.BenchPlan) -> List<BenchSelectionEntry> = { _, _ -> emptyList() }) {
         val (claim, recipe) = preparing(id)
         val bundle = recipe.bundles.first { it.os == "mac" || recipe.bundles.none { it.os == "mac" } }
         val outputs = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256)
         store.execution.phase(claim.owner, "preparing")
         val plan = com.eignex.lab.bench.BenchPlan(List(count) { com.eignex.lab.bench.BenchCase("p$it",
-            resources = com.eignex.lab.bench.BenchResources(recipe.arms.maxOf { it.arm.cores }, 512, 1)) })
+            resources = com.eignex.lab.bench.BenchResources(recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, 1)) })
         val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
         val result = PreparationResult(selected, listOf(bundle), artifacts = outputs, benchPlan = plan,
             benchDescriptor = com.eignex.lab.bench.BenchDescriptor("fixture", "generic queue fixture"),

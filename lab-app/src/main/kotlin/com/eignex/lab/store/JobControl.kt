@@ -11,6 +11,18 @@ import kotlinx.serialization.json.Json
  * the store's job tables know nothing of the execution tables, and the execution sees a job only through the store.
  */
 
+/** Change the width and fence unbound solves sized from the old value in the same transaction. */
+fun Store.setVcpus(jobId: Long, vcpus: Int): Boolean = executionTransaction { db ->
+    val (current, backend) = db.sqlRows("SELECT parallel, backend FROM jobs WHERE id = ?", jobId) {
+        it.getInt(1) to Backend.of(it.getString(2))
+    }.singleOrNull() ?: return@executionTransaction false
+    if (current != vcpus) {
+        db.sqlUpdate("UPDATE jobs SET parallel = ? WHERE id = ?", vcpus, jobId)
+        if (backend == Backend.NOMAD) execution.resizeSolves(db, jobId, now())
+    }
+    true
+}
+
 /** Cancel job [jobId]: one Nomad runs is cancelled with its execution; a legacy one queued is cancelled, a running one asked to stop. */
 fun Store.requestCancel(jobId: Long): CancelOutcome = executionTransaction { db ->
     val job = job(jobId) ?: return@executionTransaction CancelOutcome.MISSING

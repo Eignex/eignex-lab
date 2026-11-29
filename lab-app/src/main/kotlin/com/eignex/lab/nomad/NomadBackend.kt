@@ -62,7 +62,7 @@ class NomadBackend(
 
     /** Admission is operator-only until source preparation and the canary gates are connected to normal submissions. */
     @Synchronized
-    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String): ExecutionSession {
+    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String, expectedVcpus: Int? = null): ExecutionSession {
         check(workAllowed())
         if (manifest.preparationTimeoutSec != null && store.execution.session(manifest.session) == null)
             check(canPrepare(template)) { "waiting for preparation placement" }
@@ -102,7 +102,8 @@ class NomadBackend(
         val calibrated = placement(preparation, manifest.budget)
         val payload = authenticatedJob(JsonObject(calibrated + ("Namespace" to JsonPrimitive(nomad.namespace))), id, manifest.release)
         if (executionClass == ExecutionClass.SOLVE) check(mayStartSolve()) { "waiting for result journal drain" }
-        return store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(), manifest = Json.encodeToString(manifest)).also { changed() }
+        return store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(),
+            manifest = Json.encodeToString(manifest), expectedVcpus = expectedVcpus).also { changed() }
     }
 
     fun register(id: String, token: String, allocation: String, jwt: String, release: String): WorkManifest {
@@ -320,7 +321,9 @@ class NomadBackend(
 
     @Synchronized
     private fun replace(previous: ExecutionSession) {
-        if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
+        val replacingSolve = previous.id.takeIf { previous.executionClass == ExecutionClass.SOLVE }
+        // Queue admission recalculates the grant from the accepted plan and the new job width.
+        if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
         val submitted = Json.parseToJsonElement(store.execution.submission(previous.id)).jsonObject
         val priorPlacement = SessionPlacement.of(submitted)
         val limit = priorPlacement.preparationSlots ?: 2
@@ -347,7 +350,8 @@ class NomadBackend(
         val jobId = "lab-${previous.jobId}-${previous.executionClass}-$id-1"
         val job = authenticatedJob(JsonObject(original + mapOf("ID" to JsonPrimitive(jobId), "Name" to JsonPrimitive(jobId), "TaskGroups" to JsonArray(groups), "Meta" to JsonObject(originalMeta))), id, manifest.release)
         if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
-        store.execution.createSession(id, previous.jobId, previous.executionClass, manifest.release, previous.budget, token, job.toString(), manifest = Json.encodeToString(manifest))
+        store.execution.createSession(id, previous.jobId, previous.executionClass, manifest.release, previous.budget, token, job.toString(),
+            manifest = Json.encodeToString(manifest), replacingSolve = replacingSolve)
     }
 
     /**
