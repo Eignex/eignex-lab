@@ -310,12 +310,6 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         // One statement: a write to another field of the experiment, in this process or another, is never lost.
         update("UPDATE jobs SET experiment = json_set(experiment, '$.description', ?) WHERE id = ?", description, jobId) == 1
 
-    /** Set the vCPUs [jobId] holds ([Job.vcpus]); false when there is no such job. */
-    @Synchronized
-    fun setVcpus(jobId: Long, vcpus: Int): Boolean {
-        return update("UPDATE jobs SET parallel = ? WHERE id = ?", vcpus, jobId) == 1
-    }
-
     fun cancelRequested(jobId: Long): Boolean = reading {
         rows("SELECT cancel_requested FROM jobs WHERE id = ?", jobId) { it.getInt(1) == 1 }.firstOrNull() ?: false
     }
