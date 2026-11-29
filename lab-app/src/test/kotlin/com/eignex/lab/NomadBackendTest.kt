@@ -11,6 +11,11 @@ import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
+import com.eignex.lab.bench.BenchCase
+import com.eignex.lab.bench.BenchInput
+import com.eignex.lab.bench.BenchInputRoot
+import com.eignex.lab.bench.BenchPlan
+import com.eignex.lab.bench.BenchResources
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
@@ -1828,6 +1833,47 @@ class NomadBackendTest {
         store.execution.phase(claim.owner, "uploading")
         assertFailsWith<IllegalArgumentException> { backend().commit(claim.owner, IterationResult(emptyList(), outputs, preparation = forged)) }
         assertTrue(store.execution.accepted(id).isEmpty())
+    }
+
+    @Test fun `reference-only preparation accepts the planner cache before applying reference resources`() = testApplication {
+        val spec = ExperimentSpec("reference-only", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO,
+            base = mapOf("backend" to REFERENCE_BACKEND, "timeout" to "180000"),
+            configs = listOf(mapOf("label" to "chuffed", "solver" to "chuffed"), mapOf("label" to "cp-sat", "solver" to "cp-sat")))
+        val id = setup(1, spec, platform = NomadPlatform.MAC, preparation = true)
+        register()
+        val claim = backend().claim(session.id, token, "allocation")!!
+        store.execution.phase(claim.owner, "preparing")
+        val raw = BenchPlan(listOf(BenchCase("fixture", inputs = listOf(BenchInput("model.mzn", BenchInputRoot.SOURCE, "model")),
+            resources = BenchResources(cpus = 1, memoryMiB = 16384, timeoutSeconds = 3140),
+            attributes = mapOf("recordSchema" to "solver-v1", "labInputDigest" to "a".repeat(64)))))
+        val plans = manifest.arms.associate { it.arm.label to BenchRuns.referencePlan(raw, it.arm) }
+        val canonical = plans.getValue("chuffed")
+        assertNotEquals(raw.cases.single().resources.timeoutSeconds, canonical.cases.single().resources.timeoutSeconds)
+        val selected = backend().selectPreparation(claim.owner, listOf(canonical.cases.map(BenchRuns::problem)))
+        val bytes = "prepared reference source".toByteArray()
+        val sha = sha256Hex(bytes)
+        artifacts.put(id, sha, bytes.size.toLong(), 0, ByteArrayInputStream(bytes))
+        val bundle = manifest.bundles.single().copy(sha256 = sha)
+        val outputs = mapOf("preparation/${bundle.commit}.zip" to sha)
+        val preparation = benchPreparation(selected, listOf(bundle), artifacts = outputs).copy(armPlans = plans)
+        val entry = BenchSelectionEntry("b".repeat(64), "chuffed", preparation.benchDescriptor!!, raw, "c".repeat(64))
+        store.execution.phase(claim.owner, "uploading")
+        application { workerApi(store, backend(), artifacts) { true } }
+
+        suspend fun commit(cache: BenchSelectionEntry) = client.post("/worker/v1/sessions/${session.id}/commit") {
+            credentials()
+            val result = IterationResult(emptyList(), outputs, preparation = preparation.copy(selectionCache = listOf(cache)))
+            setBody(Json.encodeToString(WorkerCommit(claim.owner, result)))
+        }.status
+
+        assertEquals(HttpStatusCode.BadRequest, commit(entry.copy(arm = "cp-sat")))
+        val changedInput = raw.cases.single().let { it.copy(attributes = it.attributes + ("labInputDigest" to "d".repeat(64))) }
+        assertEquals(HttpStatusCode.BadRequest, commit(entry.copy(plan = BenchPlan(listOf(changedInput)))))
+        assertNull(store.execution.acceptedPreparation(id))
+        assertEquals(HttpStatusCode.NoContent, commit(entry))
+        assertEquals(HttpStatusCode.NoContent, commit(entry))
+        assertEquals(plans, store.execution.acceptedPreparation(id)!!.armPlans)
+        assertTrue(store.execution.acceptedSelectionCases(listOf(entry.key)).isEmpty())
     }
 
     @ParameterizedTest

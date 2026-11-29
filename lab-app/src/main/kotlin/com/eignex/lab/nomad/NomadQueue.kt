@@ -327,7 +327,7 @@ class NomadQueue(
         try {
             val bench = spec.work.bench ?: return
             val corpus = SharedInputs.environment()?.let { "shared:${it.identity}" } ?: "local"
-            val repositoryArms = arms.filter { it.arm.values["backend"] != REFERENCE_BACKEND }.ifEmpty { listOf(arms.first()) }
+            val repositoryArms = BenchRuns.planningArms(arms)
             val keys = repositoryArms.mapNotNull { arm -> sources[arm.sha]?.let {
                 BenchSelections.key(release, spec.repository, bench, BenchRuns.request(bench, arm.arm), corpus, it) } }
             val cases = store.execution.acceptedSelectionCases(keys.distinct())

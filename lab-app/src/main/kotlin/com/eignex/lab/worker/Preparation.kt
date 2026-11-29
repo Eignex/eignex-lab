@@ -217,7 +217,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                 require(current.attributes["labInputDigest"] == case.attributes["labInputDigest"]) { "replay input bytes changed" }
             }
         } else if (bench != null) {
-            val repositoryArms = manifest.arms.filter { it.arm.values["backend"] != REFERENCE_BACKEND }.ifEmpty { listOf(manifest.arms.first()) }
+            val repositoryArms = BenchRuns.planningArms(manifest.arms)
             val keys = trace.step("selection") { repositoryArms.associate { arm -> arm.arm.label to try {
                 if (arm.sha in manifest.selectionSources) committedKey(arm)
                 else if (arm.arm.label in builtSelectionKeys) builtSelectionKeys[arm.arm.label]
