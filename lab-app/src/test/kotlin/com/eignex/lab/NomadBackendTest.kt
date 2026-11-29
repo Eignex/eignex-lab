@@ -456,6 +456,46 @@ class NomadBackendTest {
         assertTrue(second.owner.generation > first.owner.generation)
     }
 
+    @Test fun `registration can retry during reconnect but still fences a stopped allocation`() = testApplication {
+        setup()
+        val original = control.allocations.getValue("allocation")
+        application { workerApi(store, backend(), artifacts) { true } }
+        suspend fun registerWorker() = client.post("/worker/v1/sessions/${session.id}/register") {
+            credentials()
+            setBody(Json.encodeToString(WorkerRegistration("release")))
+        }
+        control.allocations["allocation"] = original.copy(client = "unknown")
+        assertEquals(HttpStatusCode.ServiceUnavailable, registerWorker().status)
+        assertNull(store.execution.session(session.id)!!.allocation)
+        control.allocations["allocation"] = original.copy(client = "unknown", desired = "stop")
+        assertEquals(HttpStatusCode.Conflict, registerWorker().status)
+        assertNull(store.execution.session(session.id)!!.allocation)
+        control.allocations["allocation"] = original
+        assertEquals(HttpStatusCode.OK, registerWorker().status)
+        assertEquals("allocation", store.execution.session(session.id)!!.allocation)
+    }
+
+    @Test fun `replacement of a pre-upgrade session acquires the reconnect policy`() {
+        val id = setup()
+        val submission = Json.parseToJsonElement(store.execution.submission(session.id)).jsonObject
+        val group = submission.getValue("TaskGroups").jsonArray.single().jsonObject
+        val oldGroup = JsonObject(group + ("Disconnect" to buildJsonObject {
+            put("LostAfter", 0); put("Replace", true); put("Reconcile", "keep_replacement")
+        }))
+        val oldSubmission = JsonObject(submission + ("TaskGroups" to JsonArray(listOf(oldGroup)))).toString()
+        store.executionTransaction { db ->
+            db.sqlUpdate("UPDATE execution_outbox SET payload = ? WHERE id = ?", oldSubmission, "${session.id}:submit")
+        }
+        store.execution.loseSession(session.id, "infrastructure:lost")
+        backend().reconcile()
+        val replacement = store.execution.sessions(id).single { it.desired == Desired.RUN }
+        val next = Json.parseToJsonElement(store.execution.submission(replacement.id)).jsonObject
+        val disconnect = next.getValue("TaskGroups").jsonArray.single().jsonObject.getValue("Disconnect").jsonObject
+        assertEquals(60_000_000_000L, disconnect.getValue("LostAfter").jsonPrimitive.long)
+        assertFalse(disconnect.getValue("Replace").jsonPrimitive.boolean)
+        assertEquals(oldSubmission, store.execution.submission(session.id))
+    }
+
     @Test fun `only registration itself skips worker authentication, not a route whose last segment is register`() = testApplication {
         setup(1); register()
         application { workerApi(store, backend(), artifacts) { true } }

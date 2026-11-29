@@ -52,12 +52,6 @@ internal fun NomadBatchJob.render(): JsonObject = buildJsonObject {
                 put("Interval", 86_400_000_000_000L)
                 put("Delay", 15_000_000_000L)
             }
-            if (platform == NomadPlatform.LINUX) putJsonObject("Disconnect") {
-                // A brief Nomad RPC outage can leave the worker and its Lab lease healthy.
-                put("LostAfter", 60_000_000_000L)
-                put("Replace", false)
-                put("Reconcile", "keep_original")
-            }
             putJsonObject("ReschedulePolicy") {
                 put("Attempts", 3)
                 put("Interval", 3_600_000_000_000L)

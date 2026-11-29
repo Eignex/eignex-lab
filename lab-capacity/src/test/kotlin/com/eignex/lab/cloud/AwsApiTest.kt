@@ -114,9 +114,6 @@ class AwsApiTest {
         api.update("group", minSize = 0, maxSize = 4)
         assertEquals(mapOf("Action" to "UpdateAutoScalingGroup", "Version" to "2011-01-01", "AutoScalingGroupName" to "group",
             "MinSize" to "0", "MaxSize" to "4"), form(http.requests.last().third))
-        api.unprotect("group", listOf("i-1", "i-2"))
-        assertEquals(mapOf("Action" to "SetInstanceProtection", "Version" to "2011-01-01", "AutoScalingGroupName" to "group",
-            "ProtectedFromScaleIn" to "false", "InstanceIds.member.1" to "i-1", "InstanceIds.member.2" to "i-2"), form(http.requests.last().third))
         api.replace("i-1")
         assertEquals(mapOf("Action" to "TerminateInstanceInAutoScalingGroup", "Version" to "2011-01-01", "InstanceId" to "i-1",
             "ShouldDecrementDesiredCapacity" to "false"), form(http.requests.last().third))

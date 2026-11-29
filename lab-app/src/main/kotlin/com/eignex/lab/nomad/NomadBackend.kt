@@ -111,7 +111,8 @@ class NomadBackend(
         val session = store.execution.credential(id, token)
         identities.verify(jwt, session, allocation)
         val observed = nomad.allocation(allocation) ?: throw ExecutionFenced("allocation not found")
-        if (observed.job != session.nomadJobId || !observed.active) throw ExecutionFenced("allocation inactive")
+        if (observed.job != session.nomadJobId || !observed.retained) throw ExecutionFenced("allocation inactive")
+        check(observed.active) { "allocation reconnecting" }
         store.execution.bind(id, token, allocation, observed.node, release)
         return store.execution.manifest(id)
     }
@@ -403,8 +404,16 @@ class NomadBackend(
         internal fun authenticatedJob(original: JsonObject, session: String, release: String): JsonObject {
             val groups = original.getValue("TaskGroups").jsonArray.map { group ->
                 val g = group.jsonObject
-                JsonObject(g + ("Disconnect" to buildJsonObject { put("LostAfter", 0); put("Replace", true); put("Reconcile", "keep_replacement") }) +
-                    ("Tasks" to JsonArray(g.getValue("Tasks").jsonArray.map { task -> JsonObject(task.jsonObject + ("Identities" to buildJsonArray {
+                val tasks = g.getValue("Tasks").jsonArray
+                val linux = tasks.any { it.jsonObject["Driver"]?.jsonPrimitive?.content == "docker" }
+                // This applies to both new jobs and replacements rendered from older stored submissions.
+                val disconnect = buildJsonObject {
+                    put("LostAfter", if (linux) 60_000_000_000L else 0L)
+                    put("Replace", !linux)
+                    put("Reconcile", if (linux) "keep_original" else "keep_replacement")
+                }
+                JsonObject(g + ("Disconnect" to disconnect) +
+                    ("Tasks" to JsonArray(tasks.map { task -> JsonObject(task.jsonObject + ("Identities" to buildJsonArray {
                         add(buildJsonObject { put("Name", "lab-worker"); putJsonArray("Audience") { add("eignex-lab-worker") }; put("File", true); put("Filepath", "local/lab-worker.jwt"); put("TTL", 600_000_000_000L); put("ChangeMode", "noop") })
                     })) })))
             }

@@ -127,16 +127,12 @@ class AwsPool(val group: String, val deployment: String, val pool: String, val m
             if (expired || terminated > 0) put("terminated", terminated)
         }
         if (leaseCurrent()) return result(false)
-        val current = owned()
-        if (current != null) {
-            for (ids in current.instances.filter { it.protectedFromScaleIn == true }.map { it.id }.chunked(50)) {
-                if (leaseCurrent()) return result(false)
-                asg.unprotect(group, ids)
-            }
+        if (owned() != null) {
             // Killing instances alone would cause replacements. Clamp the complete capacity state first.
             if (leaseCurrent()) return result(false)
             asg.update(group, minSize = 0, desiredCapacity = 0, maxSize = 0)
         }
+        // Direct EC2 termination does not require removing Auto Scaling protection from workers that may survive cleanup.
         val ids = requireNotNull(ec2) { "expiry requires EC2" }
             .tagged(linkedMapOf("lab:deployment" to deployment, "lab:pool" to pool), listOf("pending", "running", "stopping", "stopped"))
             .map { it.id }

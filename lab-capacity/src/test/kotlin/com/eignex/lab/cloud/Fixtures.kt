@@ -30,7 +30,6 @@ class FakeAsg(val calls: Calls) : AutoScaling {
     var group: AsgGroup? = AsgGroup(0, 4, 2, listOf(AsgMember("i-1", "InService", true)), mapOf("lab:deployment" to "lab", "lab:pool" to "general"))
     var activity: AsgActivity? = null
     val updates = mutableListOf<Triple<Int?, Int?, Int?>>()
-    val unprotected = mutableListOf<List<String>>()
     val replaced = mutableListOf<String>()
     var onGroup: () -> Unit = {}
     var onReplace: (String) -> Unit = {}
@@ -40,7 +39,6 @@ class FakeAsg(val calls: Calls) : AutoScaling {
     override fun update(name: String, minSize: Int?, desiredCapacity: Int?, maxSize: Int?) {
         calls += "asg.update"; updates += Triple(minSize, desiredCapacity, maxSize)
     }
-    override fun unprotect(name: String, ids: List<String>) { calls += "asg.unprotect"; unprotected += ids }
     override fun replace(id: String) { calls += "asg.replace"; onReplace(id); replaced += id }
 }
 

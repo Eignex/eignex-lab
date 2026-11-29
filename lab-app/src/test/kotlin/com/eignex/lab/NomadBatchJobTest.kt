@@ -43,7 +43,7 @@ class NomadBatchJobTest {
 
     @Test
     fun `Linux tasks cap the whole session without taking the whole node`() {
-        val job = spec.render()
+        val job = NomadBackend.authenticatedJob(spec.render(), "session", "release")
         val group = job.getValue("TaskGroups").jsonArray.single().jsonObject
         val task = group.getValue("Tasks").jsonArray.single().jsonObject
         val config = task.getValue("Config").jsonObject
@@ -82,10 +82,11 @@ class NomadBatchJobTest {
 
     @Test
     fun `native Mac uses raw execution and declares advisory enforcement`() {
-        val job = spec.copy(platform = NomadPlatform.MAC, nodeClass = "lab-probe-mac", image = null).render()
+        val job = NomadBackend.authenticatedJob(spec.copy(platform = NomadPlatform.MAC, nodeClass = "lab-probe-mac", image = null).render(),
+            "session", "release")
         val group = job.getValue("TaskGroups").jsonArray.single().jsonObject
         val task = group.getValue("Tasks").jsonArray.single().jsonObject
-        assertFalse("Disconnect" in group)
+        assertEquals("0", group.getValue("Disconnect").jsonObject.getValue("LostAfter").jsonPrimitive.content)
         assertEquals("raw_exec", task.getValue("Driver").jsonPrimitive.content)
         assertFalse("cpu_hard_limit" in task.getValue("Config").jsonObject)
         assertFalse("image" in task.getValue("Config").jsonObject)

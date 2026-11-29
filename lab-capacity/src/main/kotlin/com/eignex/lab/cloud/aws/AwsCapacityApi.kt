@@ -30,7 +30,6 @@ interface AutoScaling {
     /** The group's latest scaling activity, or null when it has none. */
     fun latestActivity(name: String): AsgActivity?
     fun update(name: String, minSize: Int? = null, desiredCapacity: Int? = null, maxSize: Int? = null)
-    fun unprotect(name: String, ids: List<String>)
     /** Terminate member [id] without changing the group's desired capacity, so the group replaces it. */
     fun replace(id: String)
 }
@@ -86,12 +85,6 @@ class AwsCapacityApi(private val api: AwsApi) : AutoScaling, Ec2 {
         desiredCapacity?.let { parameters["DesiredCapacity"] = it.toString() }
         maxSize?.let { parameters["MaxSize"] = it.toString() }
         api.query("autoscaling", "UpdateAutoScalingGroup", ASG_VERSION, parameters)
-    }
-
-    override fun unprotect(name: String, ids: List<String>) {
-        val parameters = linkedMapOf("AutoScalingGroupName" to name, "ProtectedFromScaleIn" to "false")
-        ids.forEachIndexed { index, id -> parameters["InstanceIds.member.${index + 1}"] = id }
-        api.query("autoscaling", "SetInstanceProtection", ASG_VERSION, parameters)
     }
 
     override fun replace(id: String) {

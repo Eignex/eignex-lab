@@ -45,24 +45,21 @@ class AwsCapacityTest {
     private val leases = FakeLeases(calls)
     private fun pool(now: Long = 1_000_000) = AwsPool("group", "lab", "general", 4, asg, ec2, leases) { now }
 
-    @Test fun `expiry clamps min, desired and max before removing remaining workers`() {
+    @Test fun `expiry clamps min, desired and max before removing scale-in protected workers`() {
         val result = pool().expire()
         assertTrue(result.getValue("expired").jsonPrimitive.boolean)
         assertEquals(1, result.long("terminated"))
         assertEquals(listOf(Triple<Int?, Int?, Int?>(0, 0, 0)), asg.updates)
-        assertEquals(listOf("i-1"), asg.unprotected.single())
-        assertTrue(calls.index("asg.unprotect") < calls.index("asg.update"))
+        assertEquals(true, asg.group!!.instances.single().protectedFromScaleIn)
         assertTrue(calls.index("asg.update") < calls.index("ec2.terminate"))
         assertEquals(mapOf("lab:deployment" to "lab", "lab:pool" to "general") to listOf("pending", "running", "stopping", "stopped"),
             ec2.taggedQueries.single())
         assertEquals(listOf(listOf("i-1")), ec2.terminated)
     }
 
-    @Test fun `expiry unprotects in batches of fifty and terminates in batches of a hundred`() {
-        asg.group = asg.group!!.copy(instances = (1..120).map { com.eignex.lab.cloud.aws.AsgMember("i-$it", "InService", true) })
+    @Test fun `expiry terminates in batches of a hundred`() {
         ec2.instances = (1..250).map { ec2.instances.single().copy(id = "i-$it") }
         pool().expire()
-        assertEquals(listOf(50, 50, 20), asg.unprotected.map { it.size })
         assertEquals(listOf(100, 100, 50), ec2.terminated.map { it.size })
     }
 
@@ -105,7 +102,6 @@ class AwsCapacityTest {
     @Test fun `a renewal during provider inventory prevents the capacity clamp`() {
         asg.onGroup = { leases.row = "2800" }
         assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
-        assertTrue(asg.unprotected.isEmpty())
         assertTrue(asg.updates.isEmpty())
         assertTrue(ec2.terminated.isEmpty())
     }

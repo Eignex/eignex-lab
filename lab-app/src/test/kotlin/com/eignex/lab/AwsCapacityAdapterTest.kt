@@ -56,7 +56,6 @@ class AwsCapacityAdapterTest {
         override fun group(name: String) = group
         override fun latestActivity(name: String) = activity
         override fun update(name: String, minSize: Int?, desiredCapacity: Int?, maxSize: Int?) = error("the adapter never changes a group")
-        override fun unprotect(name: String, ids: List<String>) = error("the adapter never changes a group")
         override fun replace(id: String) = error("the adapter never replaces an instance")
     }
     private class Instances(var instances: List<Ec2Instance>) : Ec2 {
