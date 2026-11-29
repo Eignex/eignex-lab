@@ -105,6 +105,8 @@ jobs:
           persist-credentials: false
       - name: Prepare the historical portable CLI on Linux ARM64
         working-directory: test-klause-source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           init_dir=../lab-app/src/main/resources
           ./gradlew :klause-cli:installJvmDist :klause-bench:installCliHarness :klause-bench:prepareLabRuntime \

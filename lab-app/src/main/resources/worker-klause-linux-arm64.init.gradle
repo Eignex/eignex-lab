@@ -10,15 +10,16 @@ gradle.beforeProject { project ->
 }
 
 gradle.projectsEvaluated {
-    if (!gradle.startParameter.taskNames.contains(':klause-bench:prepareLabRuntime')) return
     def bench = gradle.rootProject.findProject(':klause-bench')
     def declaredArchive = bench?.configurations?.findByName('labMiniZinc')
-    if (declaredArchive == null || !declaredArchive.dependencies.empty) return
+    if (declaredArchive == null || !declaredArchive.dependencies.empty || !bench.tasks.names.contains('prepareLabRuntime')) return
 
     bench.tasks.named('prepareLabRuntime').configure { task ->
         // The historical MiniZinc 2.10.1 recipe sets an empty checksum on unsupported hosts.
         // Revisions with their own ARM64 dependency keep their own task and artifact.
-        if (task.inputs.properties['checksum'] != '') return
+        def version = '2.10.1'
+        if (task.inputs.properties['checksum'] != '' ||
+            !bench.buildFile.getText('UTF-8').contains("org.minizinc:minizinc:${version}:")) return
         def checksum = '19a52bd9ecff01aa1bb1cc5466aafa7c62e7a8d071d9341af4736b165f5a75ad'
         bench.repositories.ivy {
             url = 'https://github.com/MiniZinc/libminizinc/releases/download'
@@ -27,7 +28,7 @@ gradle.projectsEvaluated {
             content { includeModule('org.minizinc', 'arm64-compiler') }
         }
         def archive = bench.configurations.detachedConfiguration(
-            bench.dependencies.create('org.minizinc:arm64-compiler:2.10.1@tar.gz'))
+            bench.dependencies.create("org.minizinc:arm64-compiler:${version}@tar.gz"))
         def destination = bench.layout.buildDirectory.dir('lab-runtime/minizinc')
         task.inputs.files(archive)
         task.inputs.property('labArm64MiniZincChecksum', checksum)
