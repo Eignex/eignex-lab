@@ -203,11 +203,21 @@ class ExecutionStore internal constructor(private val store: Store) {
         db.session(id)!!
     }
 
-    /** Call only after authenticating the allocation against Nomad's job/task identity. Never rebind a live session. */
-    fun bind(id: String, token: String, allocation: String, node: String, release: String, at: Long = now()): ExecutionSession = store.executionTransaction { db ->
-        val s = db.authenticate(id, token)
+    private fun Tx.bindableSession(id: String, token: String, allocation: String, node: String, release: String): ExecutionSession {
+        val s = authenticate(id, token)
         require(allocation.isNotBlank() && node.isNotBlank() && release == s.release)
         if (s.allocation != null && (s.allocation != allocation || s.node != node)) throw ExecutionFenced("allocation superseded")
+        return s
+    }
+
+    /** Check the binding fence without binding a worker during a transient Nomad disconnect. */
+    internal fun checkBinding(id: String, token: String, allocation: String, node: String, release: String) {
+        store.executionRead { it.bindableSession(id, token, allocation, node, release) }
+    }
+
+    /** Call only after authenticating the allocation against Nomad's job/task identity. Never rebind a live session. */
+    fun bind(id: String, token: String, allocation: String, node: String, release: String, at: Long = now()): ExecutionSession = store.executionTransaction { db ->
+        val s = db.bindableSession(id, token, allocation, node, release)
         db.sqlUpdate("UPDATE execution_sessions SET allocation_id = ?, node_id = ?, observed_at = ? WHERE id = ?", allocation, node, at, id)
         db.sqlUpdate("UPDATE jobs SET status = 'RUNNING', started_at = COALESCE(started_at, ?), running_since = COALESCE(running_since, ?) WHERE id = ?", at, at, s.jobId)
         db.session(id)!!

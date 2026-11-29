@@ -45,24 +45,21 @@ class AwsCapacityTest {
     private val leases = FakeLeases(calls)
     private fun pool(now: Long = 1_000_000) = AwsPool("group", "lab", "general", 4, asg, ec2, leases) { now }
 
-    @Test fun `expiry clamps min, desired and max before removing remaining workers`() {
+    @Test fun `expiry clamps min, desired and max before removing scale-in protected workers`() {
         val result = pool().expire()
         assertTrue(result.getValue("expired").jsonPrimitive.boolean)
         assertEquals(1, result.long("terminated"))
         assertEquals(listOf(Triple<Int?, Int?, Int?>(0, 0, 0)), asg.updates)
-        assertEquals(listOf("i-1"), asg.unprotected.single())
-        assertTrue(calls.index("asg.unprotect") < calls.index("asg.update"))
+        assertEquals(true, asg.group!!.instances.single().protectedFromScaleIn)
         assertTrue(calls.index("asg.update") < calls.index("ec2.terminate"))
         assertEquals(mapOf("lab:deployment" to "lab", "lab:pool" to "general") to listOf("pending", "running", "stopping", "stopped"),
             ec2.taggedQueries.single())
         assertEquals(listOf(listOf("i-1")), ec2.terminated)
     }
 
-    @Test fun `expiry unprotects in batches of fifty and terminates in batches of a hundred`() {
-        asg.group = asg.group!!.copy(instances = (1..120).map { com.eignex.lab.cloud.aws.AsgMember("i-$it", "InService", true) })
+    @Test fun `expiry terminates in batches of a hundred`() {
         ec2.instances = (1..250).map { ec2.instances.single().copy(id = "i-$it") }
         pool().expire()
-        assertEquals(listOf(50, 50, 20), asg.unprotected.map { it.size })
         assertEquals(listOf(100, 100, 50), ec2.terminated.map { it.size })
     }
 
@@ -79,6 +76,72 @@ class AwsCapacityTest {
         }
         leases.row = "1000"
         assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean, "a lease ending now has expired")
+    }
+
+    @Test fun `renewal during a lease read does not make its deadline look too far ahead`() {
+        var now = 1_000_000L
+        leases.onRead = {
+            now = 1_001_000L
+            leases.row = "2801"
+        }
+        val expiry = AwsPool("group", "lab", "general", 4, asg, ec2, leases) { now }
+        assertFalse(expiry.expire().getValue("expired").jsonPrimitive.boolean)
+        assertTrue(asg.updates.isEmpty())
+        assertTrue(ec2.terminated.isEmpty())
+    }
+
+    @Test fun `lease validation tolerates bounded clock skew without extending an elapsed lease`() {
+        leases.row = "2805"
+        assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        leases.row = "2806"
+        assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        leases.row = "999"
+        assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
+    }
+
+    @Test fun `a renewal after the lease read but before the expiry claim prevents the capacity clamp`() {
+        leases.onBeginExpiry = { pool().renew(grant(key, payload()), key) }
+        assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        assertTrue(asg.updates.isEmpty())
+        assertTrue(ec2.terminated.isEmpty())
+    }
+
+    @Test fun `renewal waits for a claimed expiry to finish clamping and terminating workers`() {
+        ec2.onTagged = {
+            assertEquals("capacity expiry is in progress", assertFailsWith<CapacityRejected> {
+                pool().renew(grant(key, payload()), key)
+            }.message)
+        }
+        assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
+        assertEquals(listOf(Triple<Int?, Int?, Int?>(0, 0, 0)), asg.updates)
+        assertTrue(calls.index("leases.beginExpiry") < calls.index("asg.update"))
+        assertTrue(calls.index("ec2.terminate") < calls.index("leases.finishExpiry"))
+        assertTrue(leases.written.isEmpty())
+    }
+
+    @Test fun `renewal reopens a group that expiry closed between inventory and the lease write`() {
+        leases.onWrite = {
+            assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
+            asg.group = asg.group!!.copy(maxSize = 0, desiredCapacity = 0, instances = emptyList())
+        }
+        pool().renew(grant(key, payload()), key)
+        assertEquals(listOf(Triple<Int?, Int?, Int?>(0, 0, 0), Triple<Int?, Int?, Int?>(0, null, 4)), asg.updates)
+        assertTrue(calls.index("leases.finishExpiry") < calls.index("leases.write"))
+    }
+
+    @Test fun `a timed out capacity clamp retains its claim until the deadline`() {
+        asg.onUpdate = { throw java.net.http.HttpTimeoutException("late response") }
+        assertFailsWith<java.net.http.HttpTimeoutException> { pool().expire() }
+        assertFalse("leases.finishExpiry" in calls)
+        val beforeDeadline = 1_119_000L
+        assertEquals("capacity expiry is in progress", assertFailsWith<CapacityRejected> {
+            pool(beforeDeadline).renew(grant(key, payload(issuedAt = beforeDeadline)), key)
+        }.message)
+        val atDeadline = 1_120_000L
+        asg.onUpdate = {}
+        asg.group = asg.group!!.copy(maxSize = 0, desiredCapacity = 0, instances = emptyList())
+        pool(atDeadline).renew(grant(key, payload(issuedAt = atDeadline)), key)
+        assertEquals(Triple<Int?, Int?, Int?>(0, null, 4), asg.updates.last())
     }
 
     @Test fun `expiry without a group still removes tagged workers`() {

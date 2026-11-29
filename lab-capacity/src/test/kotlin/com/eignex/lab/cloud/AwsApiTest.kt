@@ -17,6 +17,7 @@ import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -114,9 +115,6 @@ class AwsApiTest {
         api.update("group", minSize = 0, maxSize = 4)
         assertEquals(mapOf("Action" to "UpdateAutoScalingGroup", "Version" to "2011-01-01", "AutoScalingGroupName" to "group",
             "MinSize" to "0", "MaxSize" to "4"), form(http.requests.last().third))
-        api.unprotect("group", listOf("i-1", "i-2"))
-        assertEquals(mapOf("Action" to "SetInstanceProtection", "Version" to "2011-01-01", "AutoScalingGroupName" to "group",
-            "ProtectedFromScaleIn" to "false", "InstanceIds.member.1" to "i-1", "InstanceIds.member.2" to "i-2"), form(http.requests.last().third))
         api.replace("i-1")
         assertEquals(mapOf("Action" to "TerminateInstanceInAutoScalingGroup", "Version" to "2011-01-01", "InstanceId" to "i-1",
             "ShouldDecrementDesiredCapacity" to "false"), form(http.requests.last().third))
@@ -210,8 +208,10 @@ class AwsApiTest {
         assertEquals("""{"TableName":"table","Key":{"pool":{"S":"general"}},"ConsistentRead":true}""", http.requests.last().third)
         assertEquals("DynamoDB_20120810.GetItem", http.headers.last()["x-amz-target"])
         assertEquals("application/x-amz-json-1.0", http.headers.last()["content-type"])
-        api.leases("table").write("general", 2800)
-        assertEquals("""{"TableName":"table","Item":{"pool":{"S":"general"},"lease_until":{"N":"2800"}}}""", http.requests.last().third)
+        api.leases("table").write("general", 2800, 1000)
+        assertEquals("DynamoDB_20120810.PutItem", http.headers.last()["x-amz-target"])
+        assertTrue("\"lease_until\":{\"N\":\"2800\"}" in http.requests.last().third)
+        assertTrue("attribute_not_exists(#expiry) OR #expiry <= :now" in http.requests.last().third)
         assertEquals("key", api.secret("arn:secret"))
         assertEquals("""{"SecretId":"arn:secret"}""", http.requests.last().third)
         assertEquals("secretsmanager.GetSecretValue", http.headers.last()["x-amz-target"])
@@ -222,6 +222,26 @@ class AwsApiTest {
         assertEquals("RequestResponse", http.headers.last()["x-amz-invocation-type"])
         http.answer = { _, _, _ -> ProviderResponse(429, mapOf("x-amzn-ErrorType" to listOf("TooManyRequestsException:http://internal")), "{}".toByteArray()) }
         assertEquals("TooManyRequestsException", assertFailsWith<ProviderError> { api.invoke("lab-renew", "{}".toByteArray(), Duration.ofSeconds(30)) }.code)
+    }
+
+    @Test fun `Dynamo expiry fences renewals and releases only its own claim`() {
+        val http = RecordingHttp { _, _, _ -> ok("{}") }
+        val leases = AwsCapacityApi(AwsApi("eu-north-1", { example }, clock, http)).leases("table")
+        assertTrue(leases.beginExpiry("general", "900", "owner", 1000, 1120))
+        assertEquals("DynamoDB_20120810.UpdateItem", http.headers.last()["x-amz-target"])
+        assertTrue("(#lease = :observed) AND (attribute_not_exists(#expiry) OR #expiry <= :now)" in http.requests.last().third)
+        assertTrue("SET #expiry = :stops, #owner = :owner REMOVE #lease" in http.requests.last().third)
+        assertTrue("\":observed\":{\"N\":\"900\"}" in http.requests.last().third)
+        assertTrue(leases.beginExpiry("general", null, "owner", 1000, 1120))
+        assertTrue("attribute_not_exists(#lease) OR NOT attribute_type(#lease, :number)" in http.requests.last().third)
+        leases.finishExpiry("general", "owner")
+        assertEquals("DynamoDB_20120810.DeleteItem", http.headers.last()["x-amz-target"])
+        assertTrue("#owner = :owner" in http.requests.last().third)
+
+        http.answer = { _, _, _ -> ProviderResponse(400, emptyMap(), """{"__type":"ConditionalCheckFailedException"}""".toByteArray()) }
+        assertFalse(leases.beginExpiry("general", "900", "owner", 1000, 1120))
+        assertFailsWith<CapacityRejected> { leases.write("general", 2800, 1000) }
+        leases.finishExpiry("general", "stale-owner")
     }
 
     @Test fun `a profile's role is assumed with its source profile's key`() {

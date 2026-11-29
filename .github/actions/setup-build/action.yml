@@ -33,5 +33,5 @@ runs:
       uses: actions/cache@v6
       with:
         path: .gradle/configuration-cache
+        # These entries can retain paths to dependency jars absent from another commit's Gradle home cache.
         key: ${{ runner.os }}-${{ runner.arch }}-configuration-${{ github.job }}-${{ steps.configuration.outputs.hash }}-${{ github.sha }}
-        restore-keys: ${{ runner.os }}-${{ runner.arch }}-configuration-${{ github.job }}-${{ steps.configuration.outputs.hash }}-

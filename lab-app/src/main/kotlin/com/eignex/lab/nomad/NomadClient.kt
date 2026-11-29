@@ -41,7 +41,7 @@ interface NomadControl : ClusterNodes {
     override fun nodes(): List<JsonObject> = emptyList()
     override fun node(id: String): JsonObject? = null
     override fun nodeAllocations(id: String): List<JsonObject> = emptyList()
-    override fun hasActiveAllocation(job: String): Boolean = allocations(job).any { it.active }
+    override fun hasActiveAllocation(job: String): Boolean = allocations(job).any { it.retained }
     fun collectAllocation(id: String): Boolean { error("allocation garbage collection is unavailable") }
     fun hostVolumes(): List<JsonObject> = emptyList()
     fun createHostVolume(volume: JsonObject) { error("dynamic host volumes are unavailable") }
@@ -53,6 +53,8 @@ data class NomadAllocation(val id: String, val job: String, val node: String, va
                            val workerExit: NomadWorkerExit? = null, val termination: NomadTaskTermination? = null,
                            val launchError: String? = null) {
     val active get() = client in setOf("pending", "running") && desired == "run"
+    /** Nomad marks the original allocation unknown during its bounded reconnect window. */
+    val retained get() = active || (client == "unknown" && desired == "run")
 }
 
 /** Control credentials stay in this process. No redirects, unverified TLS, provider credentials or worker token reuse. */

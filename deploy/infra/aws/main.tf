@@ -207,9 +207,8 @@ resource "aws_iam_role_policy" "expiry" {
   role = aws_iam_role.expiry.id
   policy = jsonencode({ Version = "2012-10-17", Statement = [
     { Effect = "Allow", Action = ["autoscaling:DescribeAutoScalingGroups", "ec2:DescribeInstances"], Resource = "*" },
-    { Effect = "Allow", Action = ["autoscaling:SetInstanceProtection"], Resource = aws_autoscaling_group.workers.arn },
     { Effect = "Allow", Action = ["autoscaling:UpdateAutoScalingGroup"], Resource = aws_autoscaling_group.workers.arn, Condition = { NumericEquals = { "autoscaling:MaxSize" = 0, "autoscaling:MinSize" = 0 } } },
-    { Effect = "Allow", Action = ["dynamodb:GetItem"], Resource = aws_dynamodb_table.leases.arn },
+    { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"], Resource = aws_dynamodb_table.leases.arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = [var.pool_id] } } },
     { Effect = "Allow", Action = ["ec2:TerminateInstances"], Resource = "arn:${data.aws_partition.current.partition}:ec2:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:instance/*", Condition = { StringEquals = { "ec2:ResourceTag/lab:deployment" = var.deployment_id, "ec2:ResourceTag/lab:pool" = var.pool_id } } }
   ] })
 }
@@ -234,6 +233,7 @@ resource "aws_lambda_function" "expiry" {
   memory_size      = 512
   timeout          = 60
   environment { variables = merge(local.functions_jvm, { GROUP = aws_autoscaling_group.workers.name, TABLE = aws_dynamodb_table.leases.name, POOL = var.pool_id, DEPLOYMENT = var.deployment_id }) }
+  depends_on = [aws_lambda_function.renew, aws_iam_role_policy.expiry]
 }
 resource "aws_cloudwatch_event_rule" "expiry" {
   name                = "${local.name}-expiry"

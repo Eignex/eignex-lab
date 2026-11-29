@@ -159,7 +159,7 @@ internal class NomadReconciler(
             val allocations = nomad.allocations(s.nomadJobId)
             store.execution.observed(s.id, allocations.joinToString { "${it.id}:${it.client}:${it.node}" })
             if (s.allocation == null && s.executionClass == ExecutionClass.PREPARE) {
-                store.execution.preparationNode(s.id, allocations.filter { it.active }.singleOrNull()?.node?.takeIf { it.isNotBlank() })
+                store.execution.preparationNode(s.id, allocations.filter { it.retained }.singleOrNull()?.node?.takeIf { it.isNotBlank() })
             }
             if (!current.paused && s.allocation == null && allocations.isEmpty()) {
                 val submission = Json.parseToJsonElement(store.execution.submission(s.id)).jsonObject
@@ -171,14 +171,14 @@ internal class NomadReconciler(
                 if (next != submission && store.execution.loseUnallocatedSession(s.id, reason)) continue
             }
             val bound = allocations.firstOrNull { it.id == s.allocation }
-            if ((s.allocation != null && (bound == null || !bound.active)) ||
-                (s.allocation == null && allocations.isNotEmpty() && allocations.none { it.active })) {
+            if ((s.allocation != null && (bound == null || !bound.retained)) ||
+                (s.allocation == null && allocations.isNotEmpty() && allocations.none { it.retained })) {
                 // A different allocation's exit must never be attributed to this bound worker.
                 val exited = if (s.allocation != null) bound else allocations.maxByOrNull { it.createdAt }
                 // Persist a bounded, credential-free receipt before retiring the attempt, including old worker releases.
                 val evidence = (s.allocation ?: exited?.id)?.let { runCatching { nomad.allocation(it) }.getOrNull() } ?: exited
                 // A list stub can lag the full allocation or omit a still-running bound worker.
-                if (evidence?.active == true) continue
+                if (evidence?.retained == true) continue
                 if (s.executionClass == ExecutionClass.PREPARE) {
                     val detail = evidence?.termination?.let { Json.encodeToString(it) } ?: "unavailable"
                     store.execution.note(job.id, s.id, "preparation-termination:$detail")

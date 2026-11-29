@@ -30,23 +30,23 @@ class FakeAsg(val calls: Calls) : AutoScaling {
     var group: AsgGroup? = AsgGroup(0, 4, 2, listOf(AsgMember("i-1", "InService", true)), mapOf("lab:deployment" to "lab", "lab:pool" to "general"))
     var activity: AsgActivity? = null
     val updates = mutableListOf<Triple<Int?, Int?, Int?>>()
-    val unprotected = mutableListOf<List<String>>()
     val replaced = mutableListOf<String>()
     var onGroup: () -> Unit = {}
+    var onUpdate: () -> Unit = {}
     var onReplace: (String) -> Unit = {}
 
     override fun group(name: String): AsgGroup? { calls += "asg.group"; onGroup(); return group }
     override fun latestActivity(name: String): AsgActivity? { calls += "asg.activity"; return activity }
     override fun update(name: String, minSize: Int?, desiredCapacity: Int?, maxSize: Int?) {
-        calls += "asg.update"; updates += Triple(minSize, desiredCapacity, maxSize)
+        calls += "asg.update"; updates += Triple(minSize, desiredCapacity, maxSize); onUpdate()
     }
-    override fun unprotect(name: String, ids: List<String>) { calls += "asg.unprotect"; unprotected += ids }
     override fun replace(id: String) { calls += "asg.replace"; onReplace(id); replaced += id }
 }
 
 class FakeEc2(val calls: Calls) : Ec2 {
     var instances: List<Ec2Instance> = listOf(Ec2Instance("i-1", 1000, "running", mapOf("lab:deployment" to "lab", "lab:pool" to "general")))
     var onDescribe: (List<String>) -> List<Ec2Instance> = { instances }
+    var onTagged: () -> Unit = {}
     val described = mutableListOf<List<String>>()
     val among = mutableListOf<List<String>>()
     val taggedQueries = mutableListOf<Pair<Map<String, String>, List<String>>>()
@@ -55,7 +55,7 @@ class FakeEc2(val calls: Calls) : Ec2 {
     override fun describe(ids: List<String>): List<Ec2Instance> { calls += "ec2.describe"; described += ids; return onDescribe(ids) }
     override fun describeAmong(ids: List<String>): List<Ec2Instance> { calls += "ec2.describeAmong"; among += ids; return instances.filter { it.id in ids } }
     override fun tagged(tags: Map<String, String>, states: List<String>): List<Ec2Instance> {
-        calls += "ec2.tagged"; taggedQueries += tags to states; return instances
+        calls += "ec2.tagged"; taggedQueries += tags to states; onTagged(); return instances
     }
     override fun terminate(ids: List<String>) { calls += "ec2.terminate"; terminated += ids }
 }
@@ -63,8 +63,25 @@ class FakeEc2(val calls: Calls) : Ec2 {
 class FakeLeases(val calls: Calls) : LeaseTable {
     var row: String? = null
     val written = mutableListOf<Long>()
-    override fun read(pool: String): String? { calls += "leases.read"; return row }
-    override fun write(pool: String, until: Long) { calls += "leases.write"; written += until; row = until.toString() }
+    private var expiry: Pair<String, Long>? = null
+    var onRead: () -> Unit = {}
+    var onWrite: () -> Unit = {}
+    var onBeginExpiry: () -> Unit = {}
+    override fun read(pool: String): String? { calls += "leases.read"; onRead(); return row }
+    override fun write(pool: String, until: Long, at: Long) {
+        onWrite()
+        if (expiry?.let { at < it.second } == true) throw CapacityRejected("capacity expiry is in progress")
+        calls += "leases.write"; written += until; row = until.toString(); expiry = null
+    }
+    override fun beginExpiry(pool: String, observed: String?, owner: String, at: Long, stopsAt: Long): Boolean {
+        onBeginExpiry()
+        if (row != observed || expiry?.let { at < it.second } == true) return false
+        calls += "leases.beginExpiry"; expiry = owner to stopsAt; row = null
+        return true
+    }
+    override fun finishExpiry(pool: String, owner: String) {
+        if (expiry?.first == owner) { calls += "leases.finishExpiry"; expiry = null }
+    }
 }
 
 fun JsonObject.long(name: String) = (getValue(name) as JsonPrimitive).content.toLong()

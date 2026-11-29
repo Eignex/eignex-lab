@@ -60,8 +60,8 @@ internal object CapacityObservation {
     /** An allocation on a node, and the Nomad job it belongs to. */
     data class AllocationView(val id: String, val job: String, val status: String?, val desired: String? = null) {
         val holds get() = status in setOf("pending", "running", "unknown")
-        /** The same rule as [NomadAllocation.active], which a per-job allocation lookup applies. */
-        val active get() = status in setOf("pending", "running") && desired == "run"
+        /** The same rule as [NomadAllocation.retained], which a per-job allocation lookup applies. */
+        val active get() = holds && desired == "run"
 
         companion object {
             fun of(allocation: JsonObject) = AllocationView(allocation.getValue("ID").jsonPrimitive.content,
@@ -171,7 +171,7 @@ interface ClusterNodes {
     fun node(id: String): JsonObject?
     /** The allocations on node [id]. */
     fun nodeAllocations(id: String): List<JsonObject>
-    /** Whether Nomad job [job] has an allocation that is pending or running. */
+    /** Whether Nomad job [job] has an allocation still scheduled, including during reconnect. */
     fun hasActiveAllocation(job: String): Boolean
 }
 
