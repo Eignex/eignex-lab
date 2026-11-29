@@ -1,0 +1,57 @@
+import java.security.DigestOutputStream
+import java.security.MessageDigest
+
+// KGP 2.4.21 suppresses KMP publications on Linux ARM64 when a native target is declared.
+// Historical KBuild still looks up the root publication. The lab only builds runtime artifacts.
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('com.eignex.kmp') {
+        project.extensions.getByName('eignexPublish').publish.set(false)
+    }
+}
+
+gradle.projectsEvaluated {
+    def bench = gradle.rootProject.findProject(':klause-bench')
+    def declaredArchive = bench?.configurations?.findByName('labMiniZinc')
+    if (declaredArchive == null || !declaredArchive.dependencies.empty || !bench.tasks.names.contains('prepareLabRuntime')) return
+
+    bench.tasks.named('prepareLabRuntime').configure { task ->
+        // The historical MiniZinc 2.10.1 recipe sets an empty checksum on unsupported hosts.
+        // Revisions with their own ARM64 dependency keep their own task and artifact.
+        def version = '2.10.1'
+        if (task.inputs.properties['checksum'] != '' ||
+            !bench.buildFile.getText('UTF-8').contains("org.minizinc:minizinc:${version}:")) return
+        def checksum = '19a52bd9ecff01aa1bb1cc5466aafa7c62e7a8d071d9341af4736b165f5a75ad'
+        bench.repositories.ivy {
+            url = 'https://github.com/MiniZinc/libminizinc/releases/download'
+            patternLayout { artifact('[revision]/minizinc-compiler-only-aarch64-linux-gnu.[ext]') }
+            metadataSources { artifact() }
+            content { includeModule('org.minizinc', 'arm64-compiler') }
+        }
+        def archive = bench.configurations.detachedConfiguration(
+            bench.dependencies.create("org.minizinc:arm64-compiler:${version}@tar.gz"))
+        def destination = bench.layout.buildDirectory.dir('lab-runtime/minizinc')
+        task.inputs.files(archive)
+        task.inputs.property('labArm64MiniZincChecksum', checksum)
+        task.notCompatibleWithConfigurationCache('Stages the historical Klause MiniZinc runtime')
+        task.setActions([])
+        task.doLast {
+            def file = archive.singleFile
+            def digest = MessageDigest.getInstance('SHA-256')
+            file.withInputStream { it.transferTo(new DigestOutputStream(OutputStream.nullOutputStream(), digest)) }
+            if (HexFormat.of().formatHex(digest.digest()) != checksum) {
+                throw new GradleException('Klause MiniZinc ARM64 archive checksum mismatch')
+            }
+            def root = destination.get().asFile
+            bench.sync {
+                from(bench.tarTree(bench.resources.gzip(file)))
+                include('bin/minizinc', 'share/minizinc/std/**')
+                includeEmptyDirs = false
+                into(root)
+            }
+            if (!new File(root, 'bin/minizinc').setExecutable(true)) {
+                throw new GradleException('Klause MiniZinc ARM64 compiler is missing or cannot be made executable')
+            }
+            new File(root, 'sha256').text = checksum + '\n'
+        }
+    }
+}
