@@ -1,5 +1,6 @@
 package com.eignex.lab.cloud.aws
 
+import com.eignex.lab.cloud.CapacityRejected
 import com.eignex.lab.cloud.ProviderError
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
