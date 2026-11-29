@@ -209,8 +209,9 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
         /** [onPinned] receives the dependency home as soon as it is acquired, so the caller releases it on failure too. */
         fun compile(tasks: List<String>, onPinned: (DependencyHome) -> Unit) {
             require(Files.isRegularFile(tree.resolve("gradlew"), NOFOLLOW_LINKS)) { "source archive has no Gradle wrapper" }
-            val init = staging.resolve("jvm.init.gradle")
-            Files.writeString(init, requireNotNull(this@WorkerBuildCache.javaClass.getResource("/worker-jvm.init.gradle")).readText())
+            val initArgs = workerInitScripts(bundle).flatMap { (name, script) ->
+                listOf("--init-script", Files.writeString(staging.resolve(name), script).toString())
+            }
             trace.step("compiler-wait") {
                 compilationSlot(remainingRunMs, remainingLeaseMs) {
                     deadline = System.nanoTime() + build.timeoutSec * 1_000_000_000
@@ -228,8 +229,8 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                             val cache = remoteCache()
                             fun gradle(caching: List<String>, remote: String?) =
                                 run(listOf("bash", "./gradlew") + tasks + listOf("--no-daemon", "--max-workers=${(budget.cpuMillis / 1000).coerceAtLeast(1)}",
-                                    "--init-script", init.toString(), "-Dorg.gradle.jvmargs=-Xmx${heap}m", "-Pkotlin.compiler.execution.strategy=in-process", "--console=plain") +
-                                    GRADLE_NETWORK_RETRY + caching, tree,
+                                    "-Dorg.gradle.jvmargs=-Xmx${heap}m", "-Pkotlin.compiler.execution.strategy=in-process", "--console=plain") +
+                                    initArgs + GRADLE_NETWORK_RETRY + caching, tree,
                                     env + ("GRADLE_USER_HOME" to dependencyHome.toString()) + listOfNotNull(remote?.let { "LAB_GRADLE_CACHE_URL" to it }), kind = "compilation")
                             try { gradle(listOfNotNull(cache?.let { "--build-cache" }), cache) } catch (failure: WorkerBuildFailure) {
                                 // Gradle fails a task whose cache entry does not unpack instead of rebuilding it: build once more uncached.
@@ -331,13 +332,19 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
         }, use)
     }
 
-    /** The verified tree's identity: its [buildRecipe] and this worker's JDK, platform and Gradle init script. */
+    /** The verified tree's identity: its [buildRecipe] and this worker's JDK, platform and Gradle init scripts. */
     internal fun identity(bundle: WorkerBundle): String = ExecutionStore.digest((buildRecipe(bundle) + listOf(
         // Budgets only bound build heap and parallelism, so jobs at one commit share a tree across budgets.
         System.getProperty("java.vendor"), System.getProperty("java.version"),
         System.getProperty("os.name"), System.getProperty("os.arch"),
-        ExecutionStore.digest(requireNotNull(javaClass.getResource("/worker-jvm.init.gradle")).readText()),
-    )).joinToString("\n"))
+    ) + workerInitScripts(bundle).map { (_, script) -> ExecutionStore.digest(script) }).joinToString("\n"))
+
+    private fun workerInitScripts(bundle: WorkerBundle): List<Pair<String, String>> = buildList {
+        add("worker-jvm.init.gradle")
+        if (bundle.os == "linux" && bundle.arch == "arm64" && bundle.repository.equals("Eignex/klause", ignoreCase = true)) {
+            add("worker-klause-linux-arm64.init.gradle")
+        }
+    }.map { name -> name to requireNotNull(javaClass.getResource("/$name")).readText() }
 
     /** Gradle cannot negotiate cache locks across container namespaces. Reuse the first idle home, or give an
      * already-admitted concurrent build another home. Scheduling budgets bound concurrency; cache eviction bounds disk. */

@@ -655,6 +655,11 @@ Cache observations and the full-size preparation regression are described in
 Preparation runs only the requested runtime build tasks. The worker init script excludes every Gradle
 `AbstractTestTask` before dependency graph resolution, including custom and subproject test tasks, so their
 test compilation and fixture dependencies are omitted too. JVM CLI preparations also disable native release packaging.
+For Klause builds on Linux ARM64, a worker init script skips KBuild's publication setup because Kotlin/Native
+does not register the root publication there. For historical Klause revisions whose MiniZinc task has no ARM64
+artifact, it stages the checksum-verified MiniZinc 2.10.1 ARM64 compiler and standard library in the task's declared
+workspace. The source revision and placement policy stay the same. The compatibility script only contributes to
+the build tree identity for Klause on Linux ARM64.
 Build and Gradle dependency cache identities use the actual toolchain, recipe, platform and JVM rather than the worker
 release, so worker patches keep warm entries; explicit custom toolchains remain distinct.
 

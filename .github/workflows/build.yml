@@ -18,10 +18,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Keep the existing required status: both Linux paths must pass, including when one fails or is cancelled.
+  # Keep the existing required status and fail when any Linux path fails or is cancelled.
   check:
     if: always()
-    needs: [linux-check, nomad-integration]
+    needs: [linux-check, nomad-integration, portable-klause-preparation]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -29,7 +29,8 @@ jobs:
         env:
           LINUX_RESULT: ${{ needs.linux-check.result }}
           NOMAD_RESULT: ${{ needs.nomad-integration.result }}
-        run: test "$LINUX_RESULT" = success && test "$NOMAD_RESULT" = success
+          PORTABLE_KLAUSE_RESULT: ${{ needs.portable-klause-preparation.result }}
+        run: test "$LINUX_RESULT" = success && test "$NOMAD_RESULT" = success && test "$PORTABLE_KLAUSE_RESULT" = success
 
   linux-check:
     runs-on: ubuntu-latest
@@ -85,6 +86,33 @@ jobs:
         with:
           name: eignex-lab-distribution
           path: lab-app/build/distributions/*.zip
+
+  portable-klause-preparation:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up build
+        uses: ./.github/actions/setup-build
+      - name: Check out the Klause baseline from the failed lab preparation
+        uses: actions/checkout@v7
+        with:
+          repository: Eignex/klause
+          ref: 279d117483c6b0fd59f019be0d8f0ccc985506df
+          path: test-klause-source
+          persist-credentials: false
+      - name: Prepare the historical portable CLI on Linux ARM64
+        working-directory: test-klause-source
+        run: |
+          init_dir=../lab-app/src/main/resources
+          ./gradlew :klause-cli:installJvmDist :klause-bench:installCliHarness :klause-bench:prepareLabRuntime \
+            --no-daemon --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process \
+            --init-script "$init_dir/worker-jvm.init.gradle" --init-script "$init_dir/worker-klause-linux-arm64.init.gradle"
+          runtime=klause-bench/build/lab-runtime/minizinc
+          "$runtime/bin/minizinc" --version
+          test -s "$runtime/share/minizinc/std/alldifferent.mzn"
 
   # The live Nomad probes do not depend on the ordinary test suite and have their own test reports.
   nomad-integration:
