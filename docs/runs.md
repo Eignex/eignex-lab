@@ -648,10 +648,10 @@ validation checks tags against the local machine's observed tags, which carry `l
 which declares no platform, and requests `vcpus=1`, so the Mac runs one case at a time. The Mac's CPU limits are
 advisory (`advisory-native` frames), so adapter resources, which need Linux, stay off.
 
-The recipe writes the `klause-sweep-mac-cpu1-v1` comparison series. Keep the 10-second solver limit, seed,
-source validation and repository-owned sweep selection. The `klause-sweep-linux-cpu1-v1` history remains
-available, but its wall times are not a baseline for the Mac; paired confirmations still decide regression
-attribution.
+The recipe selects the repository's frozen `sweep-v2` roster and writes the `klause-sweep-mac-cpu1-v2`
+comparison series. It keeps the 10-second solver limit, seed and source validation. Follow **show them**
+when the trend page lists earlier runs to see the previous Mac and Linux CPU1 series. The v2 roster starts
+a fresh baseline, and paired confirmations still decide regression attribution.
 
 Apply a changed recipe to the existing schedule, preserving its ID and history:
 
@@ -659,4 +659,14 @@ Apply a changed recipe to the existing schedule, preserving its ID and history:
 deploy/lab reschedule 2 deploy/schedules/klause-sweep.json
 ```
 
-After applying it, check that the next run and its confirmation report the Mac as their host in `lab cases`.
+After applying it, check that the next run reports the Mac as its host in `lab cases`. Check the host for
+any confirmation the run triggers as well.
+
+### Klause reference schedules
+
+Schedules 4–7 use the selection and reference filters from the `klause-reference*` recipes in
+[`klause-bench/lab/recipes`](https://github.com/Eignex/klause/tree/main/klause-bench/lab/recipes).
+Read the stored descriptors with `deploy/lab schedules --json` and apply selection and filter changes to
+each stored experiment with `deploy/lab reschedule`. Keep the stored placement, priority and other
+run controls. Omit the interval and next-check arguments to preserve the staggered check times.
+Verify the saved descriptors. To include earlier runs in a trend view, add `&all=1` to its URL.
