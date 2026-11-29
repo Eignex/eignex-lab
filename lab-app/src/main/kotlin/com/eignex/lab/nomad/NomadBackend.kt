@@ -228,13 +228,17 @@ class NomadBackend(
             }, selectionCache = emptyList()))
             // An offered plan must be the one this job accepted, and its corpus inputs ones this job retained.
             require(preparation.selectionCache.map { it.arm }.distinct().size == preparation.selectionCache.size)
+            val planningArms = BenchRuns.planningArms(manifest.arms).associateBy { it.arm.label }
             val retained = preparation.sharedInputs.toSet()
             for (entry in preparation.selectionCache) {
-                require(manifest.arms.any { it.arm.label == entry.arm && it.arm.values["backend"] != REFERENCE_BACKEND })
+                val arm = requireNotNull(planningArms[entry.arm]) { "selection cache names a non-planning arm" }.arm
                 val armPlan = requireNotNull(preparation.armPlans[entry.arm]) { "selection cache names an unplanned arm" }
                 require(entry.descriptor.id == preparation.benchDescriptor?.id)
                 BenchCases.resources(entry.plan)
-                require(BenchRuns.align(armPlan.cases, entry.plan) == armPlan) { "selection cache differs from the accepted plan" }
+                val aligned = BenchRuns.align(armPlan.cases, entry.plan)
+                // The cache keeps the original planner output; a reference arm runs it with its own CPU and timeout.
+                val executionPlan = if (arm.values["backend"] == REFERENCE_BACKEND) BenchRuns.referencePlan(aligned, arm) else aligned
+                require(executionPlan == armPlan) { "selection cache differs from the accepted plan" }
                 require(retained.containsAll(entry.sharedInputs))
                 require(BenchSelections.covering(entry.sharedInputs, BenchSelections.corpusPaths(entry.plan)) != null)
             }

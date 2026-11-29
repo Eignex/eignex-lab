@@ -84,6 +84,10 @@ internal object BenchRuns {
     fun request(spec: BenchSpec, arm: Arm): BenchRequest = spec.request.copy(parameters = spec.request.parameters +
         arm.values.filterKeys { it.startsWith("param.") }.mapKeys { it.key.removePrefix("param.") })
 
+    /** Reference-only jobs use their first arm's repository plan to select the workloads. */
+    fun planningArms(arms: List<PlannedArm>): List<PlannedArm> =
+        arms.filter { it.arm.values["backend"] != REFERENCE_BACKEND }.ifEmpty { arms.take(1) }
+
     /** Suites may declare a stable comparison identity when runtime settings change their case id. */
     fun align(canonical: List<BenchCase>, planned: BenchPlan): BenchPlan {
         val byKey = planned.cases.groupBy(BenchCases::key)
