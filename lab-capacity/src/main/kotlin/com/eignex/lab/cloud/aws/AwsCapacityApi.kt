@@ -45,10 +45,12 @@ interface Ec2 {
     fun terminate(ids: List<String>)
 }
 
-/** A pool's lease row: its expiry in epoch seconds, as written, or null when there is none. */
+/** Renew or claim expiry in the same pool row, so a successful renewal and destructive expiry cannot overlap. */
 interface LeaseTable {
     fun read(pool: String): String?
-    fun write(pool: String, until: Long)
+    fun write(pool: String, until: Long, at: Long)
+    fun beginExpiry(pool: String, observed: String?, owner: String, at: Long, stopsAt: Long): Boolean
+    fun finishExpiry(pool: String, owner: String)
 }
 
 /** The Auto Scaling, EC2, DynamoDB, Secrets Manager and Lambda calls, over [api]. */
@@ -139,14 +141,55 @@ class AwsCapacityApi(private val api: AwsApi) : AutoScaling, Ec2 {
             return ((item?.get("lease_until") as? JsonObject)?.get("N") as? JsonPrimitive)?.content
         }
 
-        override fun write(pool: String, until: Long) {
-            api.json("dynamodb", "DynamoDB_20120810.PutItem", DYNAMODB_JSON, buildJsonObject {
+        override fun write(pool: String, until: Long, at: Long) {
+            if (!conditional("PutItem", buildJsonObject {
                 put("TableName", table)
                 putJsonObject("Item") {
                     putJsonObject("pool") { put("S", pool) }
                     putJsonObject("lease_until") { put("N", until.toString()) }
                 }
+                put("ConditionExpression", "attribute_not_exists(#expiry) OR #expiry <= :now")
+                putJsonObject("ExpressionAttributeNames") { put("#expiry", "expiry_until") }
+                putJsonObject("ExpressionAttributeValues") { putJsonObject(":now") { put("N", at.toString()) } }
+            })) throw CapacityRejected("capacity expiry is in progress")
+        }
+
+        override fun beginExpiry(pool: String, observed: String?, owner: String, at: Long, stopsAt: Long) =
+            conditional("UpdateItem", buildJsonObject {
+                put("TableName", table)
+                putJsonObject("Key") { putJsonObject("pool") { put("S", pool) } }
+                val unchanged = if (observed == null) "attribute_not_exists(#lease) OR NOT attribute_type(#lease, :number)" else "#lease = :observed"
+                put("ConditionExpression", "($unchanged) AND (attribute_not_exists(#expiry) OR #expiry <= :now)")
+                // Keep DynamoDB TTL from deleting the row while it carries a live lock.
+                put("UpdateExpression", "SET #expiry = :stops, #owner = :owner REMOVE #lease")
+                putJsonObject("ExpressionAttributeNames") {
+                    put("#lease", "lease_until"); put("#expiry", "expiry_until"); put("#owner", "expiry_owner")
+                }
+                putJsonObject("ExpressionAttributeValues") {
+                    if (observed == null) putJsonObject(":number") { put("S", "N") }
+                    else putJsonObject(":observed") { put("N", observed) }
+                    putJsonObject(":now") { put("N", at.toString()) }
+                    putJsonObject(":stops") { put("N", stopsAt.toString()) }
+                    putJsonObject(":owner") { put("S", owner) }
+                }
             })
+
+        override fun finishExpiry(pool: String, owner: String) {
+            conditional("DeleteItem", buildJsonObject {
+                put("TableName", table)
+                putJsonObject("Key") { putJsonObject("pool") { put("S", pool) } }
+                put("ConditionExpression", "#owner = :owner")
+                putJsonObject("ExpressionAttributeNames") { put("#owner", "expiry_owner") }
+                putJsonObject("ExpressionAttributeValues") { putJsonObject(":owner") { put("S", owner) } }
+            })
+        }
+
+        private fun conditional(action: String, body: JsonObject): Boolean = try {
+            api.json("dynamodb", "DynamoDB_20120810.$action", DYNAMODB_JSON, body)
+            true
+        } catch (error: ProviderError) {
+            if (error.code != "ConditionalCheckFailedException") throw error
+            false
         }
     }
 

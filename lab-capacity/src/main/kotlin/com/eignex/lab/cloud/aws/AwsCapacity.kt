@@ -10,6 +10,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.add
+import java.util.UUID
 
 /**
  * One AWS capacity pool: its Auto Scaling [group], owned by [deployment] and [pool] through the group's and its
@@ -37,6 +38,14 @@ class AwsPool(val group: String, val deployment: String, val pool: String, val m
 
     private fun verify(grant: JsonElement?, key: String) = CapacityGrants.verify(grant, key, pool, maxNodes, clock())
 
+    private fun renewableGroup(): AsgGroup {
+        val current = owned()
+        if (current == null || current.maxSize !in setOf(0, maxNodes) || current.minSize != 0) {
+            throw CapacityRejected("capacity group finite limit differs from configuration")
+        }
+        return current
+    }
+
     /**
      * Renew the pool's lease for [grant], a fresh grant signed with [key]: persist the lease, then reopen a closed group
      * to its finite limit, then replace any startup retirement the grant authorizes. Each step rechecks the grant, so a
@@ -44,14 +53,14 @@ class AwsPool(val group: String, val deployment: String, val pool: String, val m
      */
     fun renew(grant: JsonElement?, key: String): JsonObject {
         verify(grant, key)
-        val current = owned()
-        if (current == null || current.maxSize !in setOf(0, maxNodes) || current.minSize != 0) {
-            throw CapacityRejected("capacity group finite limit differs from configuration")
-        }
+        renewableGroup()
         verify(grant, key)
-        val until = clock() / 1000 + CapacityGrants.LEASE_SECONDS
-        leases.write(pool, until)
+        val at = clock() / 1000
+        val until = at + CapacityGrants.LEASE_SECONDS
+        leases.write(pool, until, at)
         // Persist expiry before opening capacity. A crash here leaves a closed group, never an unleased open one.
+        // Expiry may have closed the group between the first ownership check and the successful lease write.
+        val current = renewableGroup()
         verify(grant, key)
         if (current.maxSize == 0) asg.update(group, minSize = 0, maxSize = maxNodes)
         val value = verify(grant, key)
@@ -112,35 +121,36 @@ class AwsPool(val group: String, val deployment: String, val pool: String, val m
         return retired
     }
 
-    private fun leaseCurrent(): Boolean {
-        val until = leases.read(pool)?.trim()?.toLongOrNull() ?: 0
+    /** Claim expiry against the exact lease read, then close the pool before removing its tagged workers. */
+    fun expire(): JsonObject {
+        val observed = leases.read(pool)
         // A concurrent renewal may write the row while GetItem is in flight, and runs on a different clock.
         val at = clock() / 1000
-        return at < until && until <= at + CapacityGrants.LEASE_SECONDS + CapacityWire.CLOCK_SKEW_MS / 1000
+        val until = observed?.trim()?.toLongOrNull() ?: 0
+        val current = at < until && until <= at + CapacityGrants.LEASE_SECONDS + CapacityWire.CLOCK_SKEW_MS / 1000
+        if (current) return buildJsonObject { put("expired", false) }
+        val owner = UUID.randomUUID().toString()
+        if (!leases.beginExpiry(pool, observed, owner, at, at + EXPIRY_LOCK_SECONDS)) {
+            return buildJsonObject { put("expired", false) }
+        }
+        try {
+            if (owned() != null) {
+                // Killing instances alone would cause replacements. Clamp the complete capacity state first.
+                asg.update(group, minSize = 0, desiredCapacity = 0, maxSize = 0)
+            }
+            // Direct EC2 termination does not require removing Auto Scaling scale-in protection.
+            val ids = requireNotNull(ec2) { "expiry requires EC2" }
+                .tagged(linkedMapOf("lab:deployment" to deployment, "lab:pool" to pool), listOf("pending", "running", "stopping", "stopped"))
+                .map { it.id }
+            ids.chunked(100).forEach { ec2.terminate(it) }
+            return buildJsonObject { put("expired", true); put("terminated", ids.size) }
+        } finally {
+            leases.finishExpiry(pool, owner)
+        }
     }
 
-    /** Close an expired pool before removing its tagged workers. A renewal observed during cleanup stops further changes. */
-    fun expire(): JsonObject {
-        var terminated = 0
-        fun result(expired: Boolean) = buildJsonObject {
-            put("expired", expired)
-            if (expired || terminated > 0) put("terminated", terminated)
-        }
-        if (leaseCurrent()) return result(false)
-        if (owned() != null) {
-            // Killing instances alone would cause replacements. Clamp the complete capacity state first.
-            if (leaseCurrent()) return result(false)
-            asg.update(group, minSize = 0, desiredCapacity = 0, maxSize = 0)
-        }
-        // Direct EC2 termination does not require removing Auto Scaling protection from workers that may survive cleanup.
-        val ids = requireNotNull(ec2) { "expiry requires EC2" }
-            .tagged(linkedMapOf("lab:deployment" to deployment, "lab:pool" to pool), listOf("pending", "running", "stopping", "stopped"))
-            .map { it.id }
-        for (batch in ids.chunked(100)) {
-            if (leaseCurrent()) return result(false)
-            ec2.terminate(batch)
-            terminated += batch.size
-        }
-        return result(true)
+    private companion object {
+        /** Longer than the expiry Lambda's 60-second runtime, including clock skew and an in-flight call. */
+        const val EXPIRY_LOCK_SECONDS = 120L
     }
 }

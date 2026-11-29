@@ -112,7 +112,13 @@ class NomadBackend(
         identities.verify(jwt, session, allocation)
         val observed = nomad.allocation(allocation) ?: throw ExecutionFenced("allocation not found")
         if (observed.job != session.nomadJobId || !observed.retained) throw ExecutionFenced("allocation inactive")
-        check(observed.active) { "allocation reconnecting" }
+        if (!observed.active) {
+            val current = store.execution.credential(id, token)
+            if (current.allocation != null && (current.allocation != allocation || current.node != observed.node)) {
+                throw ExecutionFenced("allocation superseded")
+            }
+            error("allocation reconnecting")
+        }
         store.execution.bind(id, token, allocation, observed.node, release)
         return store.execution.manifest(id)
     }

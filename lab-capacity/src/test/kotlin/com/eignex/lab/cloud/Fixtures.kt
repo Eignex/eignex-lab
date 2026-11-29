@@ -62,9 +62,25 @@ class FakeEc2(val calls: Calls) : Ec2 {
 class FakeLeases(val calls: Calls) : LeaseTable {
     var row: String? = null
     val written = mutableListOf<Long>()
+    private var expiry: Pair<String, Long>? = null
     var onRead: () -> Unit = {}
+    var onWrite: () -> Unit = {}
+    var onBeginExpiry: () -> Unit = {}
     override fun read(pool: String): String? { calls += "leases.read"; onRead(); return row }
-    override fun write(pool: String, until: Long) { calls += "leases.write"; written += until; row = until.toString() }
+    override fun write(pool: String, until: Long, at: Long) {
+        onWrite()
+        if (expiry?.let { at < it.second } == true) throw CapacityRejected("capacity expiry is in progress")
+        calls += "leases.write"; written += until; row = until.toString(); expiry = null
+    }
+    override fun beginExpiry(pool: String, observed: String?, owner: String, at: Long, stopsAt: Long): Boolean {
+        onBeginExpiry()
+        if (row != observed || expiry?.let { at < it.second } == true) return false
+        calls += "leases.beginExpiry"; expiry = owner to stopsAt; row = null
+        return true
+    }
+    override fun finishExpiry(pool: String, owner: String) {
+        if (expiry?.first == owner) { calls += "leases.finishExpiry"; expiry = null }
+    }
 }
 
 fun JsonObject.long(name: String) = (getValue(name) as JsonPrimitive).content.toLong()

@@ -460,8 +460,10 @@ class NomadBackendTest {
         setup()
         val original = control.allocations.getValue("allocation")
         application { workerApi(store, backend(), artifacts) { true } }
-        suspend fun registerWorker() = client.post("/worker/v1/sessions/${session.id}/register") {
-            credentials()
+        suspend fun registerWorker(allocation: String = "allocation") = client.post("/worker/v1/sessions/${session.id}/register") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header("X-Lab-Allocation", allocation)
+            header("X-Lab-Identity", jwt(allocation))
             setBody(Json.encodeToString(WorkerRegistration("release")))
         }
         control.allocations["allocation"] = original.copy(client = "unknown")
@@ -473,6 +475,8 @@ class NomadBackendTest {
         control.allocations["allocation"] = original
         assertEquals(HttpStatusCode.OK, registerWorker().status)
         assertEquals("allocation", store.execution.session(session.id)!!.allocation)
+        control.allocations["superseded"] = original.copy(id = "superseded", client = "unknown")
+        assertEquals(HttpStatusCode.Conflict, registerWorker("superseded").status)
     }
 
     @Test fun `replacement of a pre-upgrade session acquires the reconnect policy`() {

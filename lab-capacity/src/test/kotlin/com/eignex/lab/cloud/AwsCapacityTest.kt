@@ -99,18 +99,34 @@ class AwsCapacityTest {
         assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
     }
 
-    @Test fun `a renewal during provider inventory prevents the capacity clamp`() {
-        asg.onGroup = { leases.row = "2800" }
+    @Test fun `a renewal after the lease read but before the expiry claim prevents the capacity clamp`() {
+        leases.onBeginExpiry = { pool().renew(grant(key, payload()), key) }
         assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
         assertTrue(asg.updates.isEmpty())
         assertTrue(ec2.terminated.isEmpty())
     }
 
-    @Test fun `a renewal after clamping prevents direct termination of tagged instances`() {
-        ec2.onTagged = { leases.row = "2800" }
-        assertFalse(pool().expire().getValue("expired").jsonPrimitive.boolean)
+    @Test fun `renewal waits for a claimed expiry to finish clamping and terminating workers`() {
+        ec2.onTagged = {
+            assertEquals("capacity expiry is in progress", assertFailsWith<CapacityRejected> {
+                pool().renew(grant(key, payload()), key)
+            }.message)
+        }
+        assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
         assertEquals(listOf(Triple<Int?, Int?, Int?>(0, 0, 0)), asg.updates)
-        assertTrue(ec2.terminated.isEmpty())
+        assertTrue(calls.index("leases.beginExpiry") < calls.index("asg.update"))
+        assertTrue(calls.index("ec2.terminate") < calls.index("leases.finishExpiry"))
+        assertTrue(leases.written.isEmpty())
+    }
+
+    @Test fun `renewal reopens a group that expiry closed between inventory and the lease write`() {
+        leases.onWrite = {
+            assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)
+            asg.group = asg.group!!.copy(maxSize = 0, desiredCapacity = 0, instances = emptyList())
+        }
+        pool().renew(grant(key, payload()), key)
+        assertEquals(listOf(Triple<Int?, Int?, Int?>(0, 0, 0), Triple<Int?, Int?, Int?>(0, null, 4)), asg.updates)
+        assertTrue(calls.index("leases.finishExpiry") < calls.index("leases.write"))
     }
 
     @Test fun `expiry without a group still removes tagged workers`() {
