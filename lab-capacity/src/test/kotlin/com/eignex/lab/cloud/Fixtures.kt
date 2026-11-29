@@ -32,12 +32,13 @@ class FakeAsg(val calls: Calls) : AutoScaling {
     val updates = mutableListOf<Triple<Int?, Int?, Int?>>()
     val replaced = mutableListOf<String>()
     var onGroup: () -> Unit = {}
+    var onUpdate: () -> Unit = {}
     var onReplace: (String) -> Unit = {}
 
     override fun group(name: String): AsgGroup? { calls += "asg.group"; onGroup(); return group }
     override fun latestActivity(name: String): AsgActivity? { calls += "asg.activity"; return activity }
     override fun update(name: String, minSize: Int?, desiredCapacity: Int?, maxSize: Int?) {
-        calls += "asg.update"; updates += Triple(minSize, desiredCapacity, maxSize)
+        calls += "asg.update"; updates += Triple(minSize, desiredCapacity, maxSize); onUpdate()
     }
     override fun replace(id: String) { calls += "asg.replace"; onReplace(id); replaced += id }
 }

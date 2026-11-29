@@ -133,20 +133,18 @@ class AwsPool(val group: String, val deployment: String, val pool: String, val m
         if (!leases.beginExpiry(pool, observed, owner, at, at + EXPIRY_LOCK_SECONDS)) {
             return buildJsonObject { put("expired", false) }
         }
-        try {
-            if (owned() != null) {
-                // Killing instances alone would cause replacements. Clamp the complete capacity state first.
-                asg.update(group, minSize = 0, desiredCapacity = 0, maxSize = 0)
-            }
-            // Direct EC2 termination does not require removing Auto Scaling scale-in protection.
-            val ids = requireNotNull(ec2) { "expiry requires EC2" }
-                .tagged(linkedMapOf("lab:deployment" to deployment, "lab:pool" to pool), listOf("pending", "running", "stopping", "stopped"))
-                .map { it.id }
-            ids.chunked(100).forEach { ec2.terminate(it) }
-            return buildJsonObject { put("expired", true); put("terminated", ids.size) }
-        } finally {
-            leases.finishExpiry(pool, owner)
+        if (owned() != null) {
+            // Killing instances alone would cause replacements. Clamp the complete capacity state first.
+            asg.update(group, minSize = 0, desiredCapacity = 0, maxSize = 0)
         }
+        // Direct EC2 termination does not require removing Auto Scaling scale-in protection.
+        val ids = requireNotNull(ec2) { "expiry requires EC2" }
+            .tagged(linkedMapOf("lab:deployment" to deployment, "lab:pool" to pool), listOf("pending", "running", "stopping", "stopped"))
+            .map { it.id }
+        ids.chunked(100).forEach { ec2.terminate(it) }
+        // A failed AWS request can still take effect. Leave the claim until its bounded deadline on failure.
+        leases.finishExpiry(pool, owner)
+        return buildJsonObject { put("expired", true); put("terminated", ids.size) }
     }
 
     private companion object {

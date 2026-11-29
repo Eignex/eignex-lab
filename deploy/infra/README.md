@@ -101,8 +101,11 @@ must pin their corresponding image digest; all pools on the same OS/CPU architec
 adapter identities, capacity lease storage, a renewal Lambda, and an independent expiry Lambda scheduled every
 five minutes. Expiry checks the clock after reading the lease and claims the same pool row conditionally before
 changing capacity or terminating instances. If expiry claims the row first, renewal can retry after expiry finishes
-or its two-minute claim expires. Deploy the conditional renewal function and the expiry role policy before the new
-expiry function. `market` defaults to `spot`. For automatic shortage recovery, provision an equivalent `on-demand` pool
+or its two-minute claim expires. When migrating from unconditional renewal, temporarily disable the affected
+EventBridge expiry rules and wait for in-flight expiry invocations to drain. Apply only the renewal functions and
+expiry role policies first. After the renewals report `LastUpdateStatus=Successful`, allow another full 60-second
+invocation window before applying the expiry functions. Re-enable the rules after verifying both function versions.
+`market` defaults to `spot`. For automatic shortage recovery, provision an equivalent `on-demand` pool
 and set the Spot capacity pool's `onDemandFallback` to its ID, as described in the Nomad runbook. The fleet module
 accepts a `market` per pool; a separate fleet may use `fleet_name = "fallback"` to share the existing adapter/scaler
 roles without colliding with their managed policies. Keep its AMI, shape, node capabilities and worker image identical

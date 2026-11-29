@@ -129,6 +129,21 @@ class AwsCapacityTest {
         assertTrue(calls.index("leases.finishExpiry") < calls.index("leases.write"))
     }
 
+    @Test fun `a timed out capacity clamp retains its claim until the deadline`() {
+        asg.onUpdate = { throw java.net.http.HttpTimeoutException("late response") }
+        assertFailsWith<java.net.http.HttpTimeoutException> { pool().expire() }
+        assertFalse("leases.finishExpiry" in calls)
+        val beforeDeadline = 1_119_000L
+        assertEquals("capacity expiry is in progress", assertFailsWith<CapacityRejected> {
+            pool(beforeDeadline).renew(grant(key, payload(issuedAt = beforeDeadline)), key)
+        }.message)
+        val atDeadline = 1_120_000L
+        asg.onUpdate = {}
+        asg.group = asg.group!!.copy(maxSize = 0, desiredCapacity = 0, instances = emptyList())
+        pool(atDeadline).renew(grant(key, payload(issuedAt = atDeadline)), key)
+        assertEquals(Triple<Int?, Int?, Int?>(0, null, 4), asg.updates.last())
+    }
+
     @Test fun `expiry without a group still removes tagged workers`() {
         asg.group = null
         assertTrue(pool().expire().getValue("expired").jsonPrimitive.boolean)

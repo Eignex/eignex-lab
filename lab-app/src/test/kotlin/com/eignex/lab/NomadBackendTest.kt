@@ -477,6 +477,9 @@ class NomadBackendTest {
         assertEquals("allocation", store.execution.session(session.id)!!.allocation)
         control.allocations["superseded"] = original.copy(id = "superseded", client = "unknown")
         assertEquals(HttpStatusCode.Conflict, registerWorker("superseded").status)
+        store.execution.loseSession(session.id, "infrastructure:lost")
+        control.allocations["allocation"] = original.copy(client = "unknown")
+        assertEquals(HttpStatusCode.Conflict, registerWorker().status)
     }
 
     @Test fun `replacement of a pre-upgrade session acquires the reconnect policy`() {
