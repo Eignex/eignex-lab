@@ -120,8 +120,9 @@ connected workers use coordinator renewals.
 
 Build a portable worker image with `./gradlew installDist` and
 `docker build -f deploy/nomad/worker.Dockerfile --build-arg WORKER_RELEASE=$(git rev-parse HEAD) -t REGISTRY/lab-worker:RELEASE .`.
-Record the resulting registry digest in pool configuration. The pinned multi-architecture JDK base is shared across
-providers; no cloud CLI, provider credential or database is included. The image entrypoint starts its allocation's
+Record the resulting registry digest in pool configuration. The image starts from the pinned multi-architecture
+toolchain base (`worker-base.Dockerfile`, published by the `worker-base` workflow), shared across providers and
+releases; no cloud CLI, provider credential or database is included. The image entrypoint starts its allocation's
 supervisor before invoking the requested worker command.
 
 Image construction sets the executable modes of the entrypoint and the JVM launcher, which also runs the supervisor,
