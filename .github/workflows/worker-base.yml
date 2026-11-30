@@ -1,0 +1,116 @@
+name: worker-base
+
+# Publishes deploy/nomad/worker-base.Dockerfile, the worker image's toolchain base, to public ECR as one
+# multi-architecture image tagged base-<first 16 hex of the file's SHA-256>, with base-<hash>-amd64 and base-<hash>-arm64
+# behind it. worker.Dockerfile starts FROM that image by digest, so worker releases reuse its layers. It runs when the
+# file changes on main; a tag that already exists is never overwritten. Pushing assumes the AWS role in the
+# AWS_WORKER_IMAGE_ROLE repository variable through GitHub OIDC (deploy/infra/aws/github-worker-images.sh).
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/nomad/worker-base.Dockerfile', '.github/workflows/worker-base.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: worker-base-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  REPOSITORY: public.ecr.aws/i7d5w3s6/eignex-lab-worker
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      exists: ${{ steps.tag.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: tag
+        name: Name the base by its Dockerfile
+        run: |
+          set -euo pipefail
+          tag="base-$(sha256sum deploy/nomad/worker-base.Dockerfile | cut -c1-16)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "$REPOSITORY:$tag" > /dev/null 2>&1; then
+            echo "$REPOSITORY:$tag already exists" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  image:
+    needs: tag
+    if: needs.tag.outputs.exists != 'true'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          set -euo pipefail
+          # The base copies nothing from the checkout, so an empty context keeps it independent of the repository.
+          mkdir -p "$RUNNER_TEMP/context"
+          docker build --platform "linux/$ARCH" -f deploy/nomad/worker-base.Dockerfile -t "$REPOSITORY:$TAG-$ARCH" \
+            "$RUNNER_TEMP/context"
+      - name: Verify the toolchain
+        run: |
+          set -euo pipefail
+          docker run --rm --network none "$REPOSITORY:$TAG-$ARCH" sh -c '
+            java -version && minizinc --version && test -x /usr/bin/perl && ldconfig -p | grep -q "libopenblas.so " &&
+            { [ "$(dpkg --print-architecture)" != amd64 ] || ldconfig -p | grep -q libmkl_rt.so; }'
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_WORKER_IMAGE_ROLE }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      - name: Push
+        run: |
+          set -euo pipefail
+          if docker manifest inspect "$REPOSITORY:$TAG-$ARCH" > /dev/null 2>&1; then
+            echo "$REPOSITORY:$TAG-$ARCH already exists"; exit 1
+          fi
+          docker push "$REPOSITORY:$TAG-$ARCH"
+
+  index:
+    needs: [tag, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_WORKER_IMAGE_ROLE }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      - name: Join the architectures under one tag
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$REPOSITORY:$TAG" "$REPOSITORY:$TAG-amd64" "$REPOSITORY:$TAG-arm64"
+          digest=$(docker buildx imagetools inspect "$REPOSITORY:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no index digest"; exit 1; }
+          echo "Base \`$REPOSITORY@$digest\` (tag \`$TAG\`): put it in worker.Dockerfile's FROM." >> "$GITHUB_STEP_SUMMARY"
