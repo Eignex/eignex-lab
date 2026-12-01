@@ -11,11 +11,12 @@ import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 import com.eignex.lab.worker.*
 import java.net.URLEncoder
+import java.util.Locale
 import kotlinx.html.*
 
 /**
- * An experiment's results: each arm's totals and score, the disagreements, and every problem across
- * the arms.
+ * An experiment's results: what cannot be right first, then each arm's totals and score, and every problem across
+ * the arms. [notes] are the job's own remarks on reading them, kept with the reading notes.
  */
 internal fun experimentSection(
     repoUrl: String,
@@ -23,6 +24,7 @@ internal fun experimentSection(
     arms: List<PlannedArm>,
     cases: List<CaseResult>,
     references: Map<ProblemKey, Reference> = emptyMap(),
+    notes: List<String> = emptyList(),
 ): Html = buildHtml {
     if (arms.isEmpty()) {
         p(classes = "muted") {
@@ -90,6 +92,9 @@ internal fun experimentSection(
             )
         }
     }
+    val referenceComparison =
+        if (references.isNotEmpty() && !referenceRun) References.compare(labels, cases, references) else null
+    emit(disagreements(comparison.disagreements + referenceComparison?.disagreements.orEmpty()))
     h2 {
         emit(if (compared) "Arms" else "Results")
         text(" ")
@@ -114,47 +119,42 @@ internal fun experimentSection(
             }
         }
     }
+    // A job's overview already names the commit its arms share; a comparison across jobs has no overview.
+    val commits = job == null || arms.map { it.sha }.distinct().size > 1
+    val unsupported = comparison.arms.any { it.unsupported > 0 }
+    // The validation warning above points at these marks; without it they are detail, kept with the checks below.
+    val marked = mixesValidation(comparison.arms)
+    val runs = (seeds.size * repeats).coerceAtLeast(1)
     div(classes = "scroll") {
         table(classes = "arms-table") {
             tr {
                 th { text("arm") }
-                th { text("commit") }
-                th { text("build / validation") }
-                th(classes = "num") {
-                    text("done")
-                }
-                th(classes = "num") {
-                    text("solved")
-                }
-                th(classes = "num") {
-                    text("fully decided")
-                }
-                th { text("proof evidence") }
-                th(classes = "num") {
-                    text("unsupported")
-                }
-                th(classes = "num") {
-                    text("errors")
-                }
-                th(classes = "num") {
-                    text("PAR-2 s")
-                }
+                if (commits) th { text("commit") }
+                heading("done", "Cases finished, of those planned.")
+                heading("solved", "Problems with a solution, or shown to have none. A problem's seeds and repeats are averaged.")
+                heading(
+                    "fully decided",
+                    "Solved with nothing left open: a yes or no answer, or an optimum the solver proved. " +
+                        "A solution that may still improve is solved, not decided.",
+                )
+                if (unsupported) heading("unsupported", "Problems the solver declined to run.")
+                heading("errors", "Solver crashes and problems that failed to load.")
+                heading(
+                    "PAR-2 s",
+                    "Mean seconds to the best solution, an unsolved run charged twice its time limit. Lower is better.",
+                )
                 if (compared) {
-                    th(classes = "num") {
-                        text("score")
-                    }
+                    heading("score", "Points won head to head against the other arms, problem by problem. Higher is better.")
                     th {
                         text("vs ")
                         emit(labels.first())
                     }
                 }
-                if (job != null) th { +"bench csv" }
             }
             val paired = stats.paired.associateBy { it.label }
             for ((index, planned) in arms.withIndex()) {
                 val summary = comparison.arms[index]
                 val armStats = stats.arms[index]
-                val commit = commitLink(repoUrl, planned.sha)
                 val versus =
                     paired[summary.label]?.let(::versus)
                         ?: buildHtml {
@@ -177,161 +177,253 @@ internal fun experimentSection(
                     td {
                         b { emit(summary.label) }
                         emit(instrumented)
-                        emit(witnessLabel(summary))
-                        br {}
-                        small(classes = "muted") {
-                            emit(describe(planned.arm))
+                        if (marked) emit(witnessLabel(summary))
+                        if (compared) {
+                            br {}
+                            small(classes = "muted") {
+                                emit(describe(planned.arm))
+                            }
                         }
                     }
-                    td { code { emit(commit) } }
-                    td { emit(provenance(summary)) }
+                    if (commits) td { code { emit(commitLink(repoUrl, planned.sha)) } }
                     td(classes = "num") {
                         emit(summary.cases)
                         text("/")
                         emit(total[summary.label]?.size ?: 0)
                     }
                     td(classes = "num") {
-                        emit(estimate(armStats.solved, "%.1f"))
+                        emit(estimate(armStats.solved, ::count))
                     }
                     td(classes = "num") {
-                        emit(summary.proven)
+                        emit(count(summary.proven.toDouble() / runs))
                     }
-                    td {
-                        details {
-                            attributes["id"] = "proof-evidence-${index}"
-                            summary {
-                                emit(summary.nativeProofClaims)
-                                text(" native claims")
-                            }
-                            p {
-                                emit(summary.contradictedOptima)
-                                text(" contradicted; ")
-                                emit(summary.unverifiedOptima)
-                                text(" native only")
-                            }
+                    if (unsupported) {
+                        td(classes = "num") {
+                            emit(flagged(summary.unsupported, "PARTIAL"))
                         }
-                        if (summary.contradictedOptima > 0)
-                            span(classes = "FAILED") {
-                                emit(summary.contradictedOptima)
-                                text(" contradicted optima")
-                            }
-                        if (summary.unverifiedOptima > 0)
-                            span {
-                                emit(summary.unverifiedOptima)
-                                text(" native only")
-                            }
                     }
                     td(classes = "num") {
-                        emit(
-                            if (summary.unsupported > 0)
-                                buildHtml {
-                                    span(classes = "PARTIAL") {
-                                        emit(summary.unsupported)
-                                    }
-                                }
-                            else "0",
-                        )
+                        emit(flagged(summary.errors, "FAILED"))
                     }
                     td(classes = "num") {
-                        emit(
-                            if (summary.errors > 0)
-                                buildHtml {
-                                    span(classes = "FAILED") {
-                                        emit(summary.errors)
-                                    }
-                                }
-                            else "0",
-                        )
-                    }
-                    td(classes = "num") {
-                        emit(estimate(armStats.par2, "%.2f"))
+                        emit(estimate(armStats.par2) { fixed(2, it) })
                     }
                     if (compared) {
                         td(classes = "num") {
-                            emit(estimate(armStats.score, "%.1f"))
+                            emit(estimate(armStats.score) { fixed(1, it) })
                         }
                         td { emit(versus) }
                     }
-                    if (job != null) {
-                        td {
-                            emit(
-                                seeds.joinHtml(buildHtml { text(" ") }) { seed ->
-                                    val name = if (seed == null) "csv" else "seed ${seed}"
-                                    buildHtml {
-                                        a(
-                                            href =
-                                                "/experiments/${job}/bench.csv${(query(
-                                                                "arm" to summary.label,
-                                                                "seed" to seed?.toString(),
-                                                            ))
-                                                            }",
-                                        ) {
-                                            emit(name)
-                                        }
-                                    }
-                                },
-                            )
-                        }
-                    }
                 }
             }
         }
     }
-    details(classes = "scoring-notes") {
-        attributes["id"] = "scoring-notes"
+    emit(armEvidence(job, arms, comparison.arms, seeds))
+    emit(readingNotes(compared, notes))
+    if (stats.noise.isNotEmpty()) emit(noiseTable(stats.noise))
+    if (referenceComparison != null) emit(referenceSection(labels, cases, references, referenceComparison))
+    emit(problemGrid(labels, cases, if (referenceRun) emptyMap() else references, compared))
+}
 
-        summary { text("How to read these results") }
-        p(classes = "muted") {
-            small {
-                text(
-                    "Intervals are 95%, bootstrapped over problems, a problem's seeds and repeats averaged. ",
-                )
-                text("PAR-2 charges an unsolved run twice its budget.")
-                text(
-                    " Checked witnesses establish feasible points. Eligible native proofs exclude contradicted optima and unavailable scope/checks; absence of a counterexample is not an independent proof.",
-                )
-                if (compared) {
-                    text(
-                        " The time ratio is the geometric mean of an arm's PAR-2 time over the first arm's, on the problems either ",
-                    )
-                    text(
-                        "solved; its p is a Wilcoxon signed-rank test. Equal results whose times differ by less than 0.25 s or 10% are a ",
-                    )
-                    text(
-                        "tie. Better and worse count problems by the score, with a sign test. p below 0.05 is bold.",
-                    )
-                }
-            }
-        }
+/** A column heading whose meaning shows on hover. */
+private fun TR.heading(name: String, meaning: String) {
+    th(classes = "num") {
+        attributes["title"] = meaning
+        text(name)
     }
-    if (comparison.disagreements.isNotEmpty()) {
+}
+
+/** A count that is a problem when it is not zero. */
+private fun flagged(count: Int, cls: String): Html =
+    if (count > 0) buildHtml { span(classes = cls) { emit(count) } } else htmlText("0")
+
+/**
+ * Results that cannot all be right, ahead of everything else: arms that contradict each other, a checked point
+ * better than a claimed optimum, or an arm against the reference.
+ */
+private fun disagreements(all: List<Disagreement>): Html = buildHtml {
+    if (all.isEmpty()) return@buildHtml
+    section(classes = "disagreements") {
+        attributes["id"] = "disagreements"
         h2(classes = "FAILED") {
             text("Disagreements ")
-            small { emit(comparison.disagreements.size) }
+            small { emit(all.size) }
+        }
+        p {
+            text("These answers cannot all be right, so one side has a bug: look at these first.")
         }
         ul(classes = "error") {
-            for (d in comparison.disagreements) li {
-                code { emit(name(d.problem)) }
+            for (d in all) li {
+                val label = buildHtml { code { emit(name(d.problem)) } }
+                if (d.problem.collection.isEmpty()) emit(label)
+                else
+                    a(classes = "plain", href = problemLink(d.problem.collection, d.problem.problem)) {
+                        emit(label)
+                    }
                 text(": ")
                 emit(d.reason)
             }
         }
     }
-    if (stats.noise.isNotEmpty()) emit(noiseTable(stats.noise))
-    if (references.isNotEmpty() && !referenceRun) emit(referenceSection(labels, cases, references))
-    emit(problemGrid(labels, cases, if (referenceRun) emptyMap() else references, compared))
 }
 
 /**
- * Each arm against the lab's reference results: who solved what, optima, gaps, and where they
- * contradict.
+ * What stands behind each arm's totals, folded away: its configuration, how far its solutions and proofs were
+ * checked, the builds and check policies its records name, and its CSV.
+ */
+private fun armEvidence(job: Long?, arms: List<PlannedArm>, summaries: List<ArmSummary>, seeds: List<Long?>): Html =
+    buildHtml {
+        details(classes = "result-diagnostics") {
+            attributes["id"] = "arm-evidence"
+            summary {
+                b { text("Checks, builds and downloads") }
+                text(" ")
+                small(classes = "muted") {
+                    text("how far each arm's answers were independently checked, and what produced them")
+                }
+            }
+            div(classes = "scroll") {
+                table(classes = "evidence-table") {
+                    tr {
+                        th { text("arm") }
+                        th { text("configuration") }
+                        th {
+                            attributes["title"] =
+                                "Solutions verified against the original problem by an independent checker. " +
+                                    "A checked solution is valid; that does not make it optimal."
+                            text("solutions checked")
+                        }
+                        th {
+                            attributes["title"] =
+                                "Optima and infeasibility the solver says it proved. The lab cannot check a proof; " +
+                                    "it can only contradict one with a checked better solution."
+                            text("solver's proofs")
+                        }
+                        th { text("builds and check policies") }
+                        if (job != null) th { text("results") }
+                    }
+                    for ((planned, summary) in arms.zip(summaries)) {
+                        tr {
+                            td { b { emit(summary.label) } }
+                            td { small { code { emit(describe(planned.arm).ifEmpty { "–" }) } } }
+                            td { emit(witnessCounts(summary)) }
+                            td { emit(proofCounts(summary)) }
+                            td { emit(provenance(summary)) }
+                            if (job != null) {
+                                td {
+                                    emit(
+                                        seeds.joinHtml(buildHtml { text(" ") }) { seed ->
+                                            val name = if (seed == null) "bench.csv" else "seed ${seed}"
+                                            buildHtml {
+                                                a(
+                                                    href =
+                                                        "/experiments/${job}/bench.csv${query(
+                                                            "arm" to summary.label,
+                                                            "seed" to seed?.toString(),
+                                                        )}",
+                                                ) {
+                                                    emit(name)
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+/** An arm's solution claims by how far each was checked, an invalid one in red. */
+private fun witnessCounts(summary: ArmSummary): Html {
+    val counts = WitnessCheck.entries.mapNotNull { check -> summary.witnesses[check]?.takeIf { it > 0 }?.let { check to it } }
+    if (counts.isEmpty()) return buildHtml { span(classes = "muted") { text("–") } }
+    return counts.joinHtml(buildHtml { br {} }) { (check, count) ->
+        val words = "${count} ${check.word}"
+        if (check == WitnessCheck.INVALID) buildHtml { span(classes = "FAILED") { emit(words) } } else htmlText(words)
+    }
+}
+
+/** An arm's proofs of optimality and infeasibility: how many it claims, and how many a checked point contradicts. */
+private fun proofCounts(summary: ArmSummary): Html = buildHtml {
+    emit(summary.nativeProofClaims)
+    text(" claimed")
+    if (summary.unverifiedOptima > 0) {
+        br {}
+        span {
+            attributes["title"] = "optima with no independent evidence for or against; they still count as decided"
+            emit(summary.unverifiedOptima)
+            text(" with nothing to check against")
+        }
+    }
+    if (summary.contradictedOptima > 0) {
+        br {}
+        span(classes = "FAILED") {
+            attributes["title"] = "a checked solution is better than the claimed optimum; listed under Disagreements"
+            emit(summary.contradictedOptima)
+            text(" contradicted")
+        }
+    }
+}
+
+/** How to read the results, folded away, with the job's own notes on them. */
+private fun readingNotes(compared: Boolean, notes: List<String>): Html = buildHtml {
+    details(classes = "scoring-notes") {
+        attributes["id"] = "scoring-notes"
+
+        summary { text("How to read these results") }
+        dl {
+            term("solved", "The solver found a solution, or showed there is none. A problem's seeds and repeats are averaged, so the count can be fractional.")
+            term("fully decided", "Solved with nothing left open: a yes or no answer, or an optimum the solver proved. A solution that may still improve counts as solved, not decided.")
+            term("errors", "Solver crashes and problems that failed to load. Unsupported problems, which the solver declined, get their own column when there are any.")
+            term("PAR-2", "Mean seconds to the best solution, where an unsolved run is charged twice its time limit. Lower is better.")
+            term("intervals", "Hover a number for its 95% interval, bootstrapped over problems.")
+            if (compared) {
+                term("score", "Each problem is a contest between arms: the better outcome takes the point, and equal outcomes split it by time. Higher is better.")
+                term(
+                    "vs the first arm",
+                    "The time ratio is the geometric mean of an arm's PAR-2 time over the first arm's, on the problems either " +
+                        "solved, below 1 being faster; its p is a Wilcoxon signed-rank test. Equal results whose times differ by " +
+                        "less than 0.25 s or 10% are a tie. Better and worse count problems by the score, with a sign test. " +
+                        "p below 0.05 is bold.",
+                )
+            }
+            term(
+                "checked ✓",
+                "An independent checker verified the solution against the original problem. That makes the solution valid, " +
+                    "not optimal: a proof of optimality or infeasibility is the solver's own claim, which the lab can only " +
+                    "contradict, with a checked better solution. A contradicted claim is listed under Disagreements.",
+            )
+        }
+        for (note in notes) p { emit(note) }
+    }
+}
+
+private fun DL.term(name: String, meaning: String) {
+    dt { text(name) }
+    dd { text(meaning) }
+}
+
+/** A count that averaging over seeds and repeats may have made fractional. */
+private fun count(value: Double): String =
+    if (value == Math.rint(value)) value.toLong().toString() else fixed(1, value)
+
+/** A number to [digits] decimals, the same whatever the server's locale. */
+private fun fixed(digits: Int, value: Double): String = String.format(Locale.ROOT, "%.${digits}f", value)
+
+/**
+ * Each arm against the lab's reference results: who solved what, optima reached, and where its objective is
+ * better or worse. Where they contradict is among the disagreements, above the totals.
  */
 private fun referenceSection(
     labels: List<String>,
     cases: List<CaseResult>,
     references: Map<ProblemKey, Reference>,
+    comparison: ReferenceComparison,
 ): Html = buildHtml {
-    val comparison = References.compare(labels, cases, references)
+    val single = labels.size == 1
     h2 {
         text("Against the reference ")
         small {
@@ -339,40 +431,32 @@ private fun referenceSection(
             text(" of ")
             emit(cases.map { it.problem }.distinct().size)
             text(" problems have ")
-            text("a reference verdict · ")
+            text("a reference result · ")
             a(href = "/references") {
                 text("reference results")
             }
+        }
+    }
+    p(classes = "muted") {
+        small {
+            text("The reference is the best result on record from each format's reference solver, found under its own ")
+            text("time limit: this compares answers, not speed.")
         }
     }
     div(classes = "scroll") {
         table {
             tr {
                 th { text("arm") }
-                th(classes = "num") {
-                    text("covered")
-                }
-                th(classes = "num") {
-                    text("both solved")
-                }
-                th(classes = "num") {
-                    text("only the arm")
-                }
-                th(classes = "num") {
-                    text("only the reference")
-                }
-                th(classes = "num") {
-                    text("proven optima reached")
-                }
-                th(classes = "num") {
-                    text("beats its best")
-                }
-                th(classes = "num") {
-                    text("worse incumbent")
-                }
-                th(classes = "num") {
-                    text("mean gap")
-                }
+                heading("compared", "Problems the arm ran that have a reference result.")
+                heading("both solved", "Problems both the arm and the reference solved.")
+                heading(if (single) "only ${labels.single()}" else "only the arm", "Solved here, not by the reference.")
+                heading("only the reference", "Solved by the reference, not here.")
+                heading("known optima reached", "Of the problems whose optimum the reference proved, those where the arm found it.")
+                heading("better objective", "Problems where the arm's best solution beats the reference's unproven best.")
+                heading(
+                    "worse objective",
+                    "Problems where the arm's best solution is worse than the reference's, with the mean relative distance to it.",
+                )
             }
             for (r in comparison.summaries) {
                 tr {
@@ -384,26 +468,10 @@ private fun referenceSection(
                         emit(r.bothSolved)
                     }
                     td(classes = "num") {
-                        emit(
-                            if (r.armOnly > 0)
-                                buildHtml {
-                                    span(classes = "DONE") {
-                                        emit(r.armOnly)
-                                    }
-                                }
-                            else "0",
-                        )
+                        emit(flagged(r.armOnly, "DONE"))
                     }
                     td(classes = "num") {
-                        emit(
-                            if (r.referenceOnly > 0)
-                                buildHtml {
-                                    span(classes = "FAILED") {
-                                        emit(r.referenceOnly)
-                                    }
-                                }
-                            else "0",
-                        )
+                        emit(flagged(r.referenceOnly, "FAILED"))
                     }
                     td(classes = "num") {
                         emit(r.optimaMatched)
@@ -411,45 +479,32 @@ private fun referenceSection(
                         emit(r.provenOptima)
                     }
                     td(classes = "num") {
-                        emit(r.better)
+                        emit(flagged(r.better, "DONE"))
                     }
                     td(classes = "num") {
-                        emit(
-                            if (r.worse > 0)
-                                buildHtml {
-                                    span(classes = "PARTIAL") {
-                                        emit(r.worse)
-                                    }
-                                }
-                            else "0",
-                        )
-                    }
-                    td(classes = "num") {
-                        emit(r.meanGap?.let { "%.1f%%".format(it * 100) } ?: "–")
+                        emit(flagged(r.worse, "PARTIAL"))
+                        r.meanGap?.takeIf { r.worse > 0 }?.let {
+                            text(" ")
+                            small(classes = "muted") {
+                                text("mean gap ")
+                                emit(fixed(1, it * 100))
+                                text("%")
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    p(classes = "muted") {
-        small {
-            text("The reference ran under its own budget, so this compares verdicts ")
-            text(
-                "and objectives, not speed. Mean gap is the relative distance to the reference objective where the arm is worse.",
-            )
-        }
-    }
     if (comparison.shortfalls.isNotEmpty()) {
         details {
+            attributes["id"] = "worse-objectives"
             summary {
-                b { text("Worse incumbents") }
+                b { text("Worse objectives") }
                 text(" ")
                 small(classes = "muted") {
                     emit(comparison.shortfalls.size)
-                    text(" problems where ")
-                    text(
-                        "an arm's best objective is worse than the reference's, the largest gap first",
-                    )
+                    text(" problems, the largest gap first")
                 }
             }
             div(classes = "scroll") {
@@ -497,7 +552,8 @@ private fun referenceSection(
                                 )
                             }
                             td(classes = "num") {
-                                emit("%.1f%%".format(f.gap * 100))
+                                emit(fixed(1, f.gap * 100))
+                                text("%")
                             }
                         }
                     }
@@ -505,21 +561,12 @@ private fun referenceSection(
             }
         }
     }
-    if (comparison.disagreements.isNotEmpty()) {
-        h2(classes = "FAILED") {
-            text("Disagreements with the reference ")
-            small { emit(comparison.disagreements.size) }
-        }
-        ul(classes = "error") {
-            for (d in comparison.disagreements) li {
-                code { emit(name(d.problem)) }
-                text(": ")
-                emit(d.reason)
-            }
-        }
-    }
 }
 
+/**
+ * The builds and check policies an arm's records name. A bench writes a build identity per case and each format has
+ * its own check policy, so several of either is ordinary; a record naming neither is not.
+ */
 private fun provenance(summary: ArmSummary): Html = buildHtml {
     if (
         summary.buildFingerprints.isEmpty() &&
@@ -531,19 +578,13 @@ private fun provenance(summary: ArmSummary): Html = buildHtml {
         }
         return@buildHtml
     }
-    if (summary.buildFingerprints.size > 1 || summary.validationPolicies.size > 1) {
-        span(classes = "PARTIAL") {
-            text("mixed provenance")
-        }
-        br {}
-    }
     details(classes = "provenance") {
         attributes["id"] = "provenance-${URLEncoder.encode(summary.label, Charsets.UTF_8)}"
         summary {
             emit(summary.buildFingerprints.size)
-            text(" builds · ")
+            text(if (summary.buildFingerprints.size == 1) " build · " else " builds · ")
             emit(summary.validationPolicies.size)
-            text(" policies")
+            text(if (summary.validationPolicies.size == 1) " policy" else " policies")
         }
         div {
             emit(
@@ -585,12 +626,12 @@ private fun versus(p: Paired): Html {
             }
         else
             buildHtml {
-                emit("%.2f".format(p.timeRatio.value))
+                emit(fixed(2, p.timeRatio.value))
                 text("× ")
                 small(classes = "muted") {
-                    emit("%.2f".format(p.timeRatio.low))
+                    emit(fixed(2, p.timeRatio.low))
                     text("–")
-                    emit("%.2f".format(p.timeRatio.high))
+                    emit(fixed(2, p.timeRatio.high))
                 }
                 text(" ")
                 emit(pValue(p.wilcoxonP))
@@ -617,18 +658,16 @@ private fun versus(p: Paired): Html {
     }
 }
 
-internal fun estimate(e: Estimate, format: String) = buildHtml {
-    emit(format.format(e.value))
-    text(" ")
-    small(classes = "muted") {
-        emit(format.format(e.low))
-        text("–")
-        emit(format.format(e.high))
+/** An estimate's value, its 95% interval on hover. */
+internal fun estimate(e: Estimate, format: (Double) -> String): Html = buildHtml {
+    span {
+        attributes["title"] = "95% interval ${format(e.low)}–${format(e.high)}"
+        emit(format(e.value))
     }
 }
 
 private fun pValue(p: Double): Html {
-    val text = if (p < 0.001) buildHtml { text("p<0.001") } else "p=${"%.3f".format(p)}"
+    val text = if (p < 0.001) buildHtml { text("p<0.001") } else "p=${fixed(3, p)}"
     return if (p < SIGNIFICANT) buildHtml { b { emit(text) } }
     else buildHtml { small { emit(text) } }
 }
@@ -682,7 +721,7 @@ private fun noiseTable(noise: List<Noise>): Html = buildHtml {
                             )
                         }
                         td(classes = "num") {
-                            emit("%.0f".format(n.spread * 100))
+                            emit(fixed(0, n.spread * 100))
                             text("%")
                         }
                     }
@@ -808,14 +847,14 @@ private fun problemGrid(
                                                         text(" ")
                                                         small(classes = "muted") {
                                                             emit(
-                                                                "%.2f".format(it.timeMs / 1000.0),
+                                                                fixed(2, it.timeMs / 1000.0),
                                                             )
                                                             text("s")
                                                         }
                                                     }
                                                 }
                                                 .orEmpty()
-                                        verdict(outcome, case.status) + time
+                                        verdict(outcome, case.status, compact = true) + time
                                     },
                                 )
                             }
@@ -831,6 +870,12 @@ private fun problemGrid(
         p(classes = "muted") {
             attributes["data-result-count"] = ""
             attributes["aria-live"] = "polite"
+        }
+        p(classes = "muted") {
+            small {
+                text("✓ solution verified by an independent checker · ? the check could not decide · * optimum proven by the solver")
+                if (compared) text(" · shaded: the best arm on the row")
+            }
         }
         p {
             attributes["data-result-empty"] = ""
@@ -858,7 +903,7 @@ internal fun referenceVerdict(r: Reference?): Html {
             else -> "sat"
         }
     val title =
-        "${r.solver}: ${"%.2f".format(r.elapsedMs / 1000.0)}s of a ${r.budgetMs / 1000}s budget"
+        "${r.solver}: ${fixed(2, r.elapsedMs / 1000.0)}s of a ${r.budgetMs / 1000}s budget"
     return buildHtml {
         span {
             attributes["title"] = (title)
@@ -876,8 +921,8 @@ internal fun referenceVerdict(r: Reference?): Html {
  * unsupported, a load error, or the case's status when it left no record; a reason shows on hover.
  * A Solver solution claim carries how far its witness was checked ([witnessMark]).
  */
-internal fun verdict(outcome: Outcome?, status: Status): Html =
-    outcomeWord(outcome, status) + witnessMark(outcome)
+internal fun verdict(outcome: Outcome?, status: Status, compact: Boolean = false): Html =
+    outcomeWord(outcome, status) + witnessMark(outcome, compact)
 
 private fun outcomeWord(outcome: Outcome?, status: Status): Html =
     when {
@@ -951,9 +996,10 @@ private fun outcomeWord(outcome: Outcome?, status: Status): Html =
  * for a check that could not decide, the reason and policy on hover. An accepted witness is a valid
  * solution; a proof of optimality beside it (the star) is still the solver's own claim. Nothing for
  * an outcome with no solution claim, for another solver's, or where the verdict already says it (an
- * invalid solution, a float grid).
+ * invalid solution, a float grid). A [compact] mark is a sign, for a table of many: a tick for checked, a question
+ * mark for indeterminate, and nothing for the solver's own report, which is what an unmarked verdict is.
  */
-internal fun witnessMark(outcome: Outcome?): Html {
+internal fun witnessMark(outcome: Outcome?, compact: Boolean = false): Html {
     if (
         outcome == null || outcome.error || outcome.unsupported != null || outcome.loadError != null
     )
@@ -968,10 +1014,11 @@ internal fun witnessMark(outcome: Outcome?): Html {
                     attributes["title"] =
                         ("witness accepted against the original source${policy}: the solution is valid; a proof of optimality is the solver's own claim")
 
-                    text("checked")
+                    text(if (compact) "✓" else "checked")
                 }
             }
         WitnessCheck.UNCHECKED -> {
+            if (compact) return buildHtml {}
             val why =
                 when (outcome.sourceValidation) {
                     SourceVerdict.UNKNOWN,
@@ -1006,7 +1053,7 @@ internal fun witnessMark(outcome: Outcome?): Html {
                     attributes["title"] =
                         ("the source check could not decide${policy}: ${reason}; ${reported}")
 
-                    text("check indeterminate")
+                    text(if (compact) "?" else "check indeterminate")
                 }
             }
         }

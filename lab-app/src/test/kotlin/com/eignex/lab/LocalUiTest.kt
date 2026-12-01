@@ -31,7 +31,7 @@ class LocalUiTest {
             }
             val bench = lab.store.jobs(name = "preview-bench").single()
             val benchPage = client.get("/jobs/${bench.id}") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
-            assertContains(benchPage, "mixed provenance")
+            assertContains(benchPage, "Checks, builds and downloads")
             assertContains(benchPage, "data-result-limit=\"25\"")
             assertContains(benchPage, "id=\"case-287\"")
             assertContains(benchPage, "How to read these results")

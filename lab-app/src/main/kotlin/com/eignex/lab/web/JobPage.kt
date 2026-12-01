@@ -6,7 +6,10 @@ import com.eignex.lab.reference.*
 import com.eignex.lab.store.*
 import kotlinx.html.*
 
-/** One job: its settings, controls while it is unfinished, and every command with its output. */
+/**
+ * One job: where it stands and its controls while it is unfinished, then its results, and last how it ran and every
+ * command with its output.
+ */
 internal fun jobPage(
     status: StatusSettings,
     job: Job,
@@ -37,22 +40,19 @@ internal fun jobPage(
             attributes["id"] = "job"
             attributes["data-live"] = ""
             jobOverview(model)
-            sectionLinks(model)
-            executionDetails(model)
-            jobNotices(job.experiment)
-            workerSlots(model)
             job.error?.let {
                 pre(classes = "error") {
                     emit(it)
                 }
             }
             jobControls(job)
-            previousRun(model)
+            jobNotices(job.experiment)
+            sectionLinks(model)
             div {
                 attributes["id"] = "results"
             }
-            validationNote(model)
             workSection(model)
+            executionDetails(model)
             commandsSection(model)
         }
     }

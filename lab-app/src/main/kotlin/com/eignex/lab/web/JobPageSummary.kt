@@ -37,6 +37,7 @@ internal fun FlowContent.jobOverview(model: JobPageModel) {
                 text("Case progress")
             }
             emit(progress(job))
+            workerSlots(model)
         }
         div {
             span(classes = "eyebrow") {
@@ -55,16 +56,13 @@ internal fun FlowContent.jobOverview(model: JobPageModel) {
     }
 }
 
-/** Links to the page's sections that this job has, and to its files. */
+/** Links to the page's sections that this job has, to its files, and from a scheduled job to the run before it. */
 internal fun FlowContent.sectionLinks(model: JobPageModel) {
     val job = model.job
     nav(classes = "section-links") {
         attributes["aria-label"] = "Job sections"
         a(href = "#results") {
             text("Results")
-        }
-        a(href = "#job-details") {
-            text("Execution details")
         }
         if (model.spec.work == Work.Recipe || model.solverRecords)
             a(href = "#problems") {
@@ -77,6 +75,23 @@ internal fun FlowContent.sectionLinks(model: JobPageModel) {
         a(href = "/jobs/${job.id}/files") {
             text("Files & logs")
         }
+        a(href = "#job-details") {
+            text("Execution details")
+        }
+        model.previous?.let { previous ->
+            span(classes = "section-links-aside") {
+                a(href = "/jobs/${previous}") {
+                    text("Previous run ")
+                    emit(previous)
+                }
+                a(href = "/compare?jobs=${previous},${job.id}") {
+                    text("Compare with it")
+                }
+                a(href = "/trend${query("name" to job.origin.series)}") {
+                    text("Trend")
+                }
+            }
+        }
     }
 }
 
@@ -85,6 +100,7 @@ internal fun FlowContent.executionDetails(model: JobPageModel) {
     val job = model.job
     details(classes = "panel job-details") {
         attributes["id"] = "job-details"
+        attributes["data-open-on-hash"] = "job-details"
 
         summary {
             text("Execution details ")

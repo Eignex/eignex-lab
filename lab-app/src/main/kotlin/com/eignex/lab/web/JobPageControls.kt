@@ -3,20 +3,24 @@ package com.eignex.lab.web
 import com.eignex.lab.domain.*
 import kotlinx.html.*
 
-/** An active Nomad job's case slots: how many execute of those it asked for, and how many await allocation. */
+/**
+ * An active Nomad job's case slots, under its progress: how many execute of those it asked for, and how many await
+ * allocation.
+ */
 internal fun FlowContent.workerSlots(model: JobPageModel) {
     val (executing, pending) = model.parallelism?.takeIf { model.active } ?: return
     val job = model.job
-    p {
+    br {}
+    small {
         emit(executing)
-        text(" executing / ")
+        text(" of ")
         emit(
             Experiments.caseConcurrency(
                 job.vcpus,
                 Experiments.caseCpus(job.experiment),
             ),
         )
-        text(" requested slots")
+        text(" slots running")
         if (pending > 0) {
             text(" · ")
             emit(pending)
@@ -24,7 +28,7 @@ internal fun FlowContent.workerSlots(model: JobPageModel) {
         }
         text(" · ")
         a(href = "/jobs/${job.id}/execution") {
-            text("worker details")
+            text("workers")
         }
     }
 }
@@ -100,26 +104,6 @@ private fun FlowContent.activeControls(job: Job) {
                     "act('/jobs/${id}/cancel', null, 'Cancel job ${id}?')"
                 text("cancel")
             }
-        }
-    }
-}
-
-/** A scheduled job's previous run, with links to compare with it and to the schedule's trend. */
-internal fun FlowContent.previousRun(model: JobPageModel) {
-    val previous = model.previous ?: return
-    val job = model.job
-    p {
-        text("Previous run of this schedule: ")
-        a(href = "/jobs/${previous}") {
-            emit(previous)
-        }
-        text(" · ")
-        a(href = "/compare?jobs=${previous},${job.id}") {
-            text("compare with it")
-        }
-        text(" · ")
-        a(href = "/trend${query("name" to job.origin.series)}") {
-            text("trend")
         }
     }
 }
