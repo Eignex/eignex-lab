@@ -91,8 +91,11 @@
 #   lab stdout <id> <n>                                      print case n's native solver stdout, cases/<n>/<name>.out, whole
 #                                                            and as the solver wrote it, local or cloud; its size and sha256
 #                                                            are the case's stdout in lab cases <id> --json
-#   lab fetch <id> [dest]                                    download the job's output directory over HTTP, and its cases with
-#                                                            their lab checks as lab-cases.jsonl (as lab cases --json). It
+#   lab fetch [--builds] <id> [dest]                         download the job's output directory over HTTP, and its cases with
+#                                                            their lab checks as lab-cases.jsonl (as lab cases --json). The
+#                                                            accepted build archives (preparation/*.zip) stay on the lab, which
+#                                                            keeps cloud builds in their regional store until one is read;
+#                                                            lab files still lists them and --builds downloads them. It
 #                                                            holds the job first, so the lab's disk trim leaves its files
 #                                                            alone, downloads the one listing it took, and releases the hold
 #                                                            however it ends (a killed fetch's hold lapses after 2 h). A
@@ -386,7 +389,9 @@ stdout)
   [[ -n "$paths" ]] || { echo "lab stdout: job $1 case $2 has no native stdout file" >&2; exit 1; }
   while IFS= read -r path; do curl -fsS "$url/jobs/$1/files/$path"; done <<< "$paths" ;;
 fetch)
-  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] || { echo "usage: lab fetch <id> [dest]" >&2; exit 2; }
+  builds=0
+  if [[ "${1:-}" == --builds ]]; then builds=1; shift; fi
+  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] || { echo "usage: lab fetch [--builds] <id> [dest]" >&2; exit 2; }
   id="$1" dest="${2:-lab-jobs/$1}"; mkdir -p "$dest"
   receipt="$dest/lab-fetch-missing.json" part="" missing="" verified=""
   # Take a hold before listing, renew it during the download, and release it on every exit.
@@ -421,6 +426,13 @@ fetch)
   }
   # JSON Lines preserve literal filenames; each URL component is encoded separately.
   listing=$(files_json "$id" | jq -c '.[]')
+  # A cloud build archive leaves its regional store only when it is read: an ordinary fetch leaves them all there.
+  if (( ! builds )); then
+    archive='.path | test("^preparation/[^/]+\\.zip$")'
+    skipped=$(printf '%s\n' "$listing" | jq -s "map(select($archive)) | length")
+    listing=$(printf '%s\n' "$listing" | jq -c "select($archive | not)")
+    (( skipped == 0 )) || echo "lab fetch: left $skipped build archives on the lab; lab fetch --builds $id downloads them" >&2
+  fi
   listed=$(printf '%s\n' "$listing" | jq -s length)
   # A case-insensitive destination cannot retain two distinct accepted names that differ only by case.
   if printf '%s\n' "$listing" | jq -se 'group_by(.path | ascii_downcase) | any(.[]; length > 1)' >/dev/null; then
