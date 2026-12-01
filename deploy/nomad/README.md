@@ -353,9 +353,22 @@ Worker credentials cannot create these requests. Existing wait/fetch/retry/cance
 
 Set a Spot pool's `onDemandFallback` to a separate on-demand pool with the same vCPUs, memory/reserve and hardware tags,
 at least its node limit, and an equivalent queue target (only node class and purchasing market differ). The AWS adapter
-publishes the actual failed scaling activity's timestamp and `UnfulfillableCapacity` code. Fresh reports activate fallback
-for ten minutes from that failure, then new admissions try Spot again. Quota, authentication, bootstrap and other errors
-do not trigger more expensive purchasing. Already running workers finish on their current nodes, and explicit `spot` or
+publishes the actual failed scaling activity's timestamp and `UnfulfillableCapacity` code. A report is fresh for ten
+minutes from that failure, then new admissions try that pool again. Quota, authentication, bootstrap and other errors
+never change purchasing.
+
+A fresh shortage first moves work to other Spot capacity. Admission ranks a short pool's target after the job's other
+cloud targets, so new preparations and solves start on a compatible pool the provider can fill, and a job's solves
+still waiting for a node of the short pool are given up (`placement-spot-alternative`) and placed there too, at most
+once per job in ten minutes. Only the job's tags decide which pools are compatible; a pending preparation stays where
+it is. `/capacity` lists the short pools as `spotShortages`.
+
+On-demand is the last resort, because it costs several times Spot. A short pool buys its fallback once its work
+has waited on the shortage for `onDemandAfterMs` (default 1200000, twenty minutes), or for `onDemandBacklogMs`
+(default 300000) with at least `onDemandAfterJobs` (default 3) distinct jobs waiting. The wait runs only while the
+pool stays short with sessions or a manual request waiting, and starts again after a coordinator restart; work that
+left for another Spot pool no longer counts. Set `onDemandAfterMs` to 0 to buy on-demand as soon as a shortage is
+reported. Already running workers finish on their current nodes, and explicit `spot` or
 `!on-demand` selectors remain binding. Ready Spot capacity is reused before buying fallback capacity.
 
 An unfinished preparation that has suffered two explicitly reported provider interruptions on the same pool

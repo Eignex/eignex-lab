@@ -169,7 +169,8 @@ control; an instrumented capture establishes adapter consumption, not throughput
 Omit `tags`, or use `"tags": []`; the lab chooses placement automatically. Idle local capacity
 can contribute, and the lab adds cloud capacity as demand grows. Local and cloud workers can share the same job.
 Hardware or market selectors can narrow the compatible workers when a measurement needs them. Automatic cloud placement
-prefers Spot; a configured equivalent on-demand pool handles `UnfulfillableCapacity` shortages. Explicit `spot` or
+prefers Spot. On an `UnfulfillableCapacity` shortage work moves to another compatible Spot pool, and a configured
+equivalent on-demand pool is bought only after several jobs or one long wait (see the Nomad runbook). Explicit `spot` or
 `!on-demand` tags disable that fallback, while `on-demand` or `!spot` requests on-demand directly.
 
 Priority controls native admission and iteration claims; sweeps and reference runs win equal-priority ties.
