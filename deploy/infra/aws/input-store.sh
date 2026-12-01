@@ -13,8 +13,8 @@ fail() { printf 'input-store: %s\n' "$*" >&2; exit 1; }
 # The prefixes of shared inputs; result-blobs (cloud solve outputs) only the Mac signs and reads, never a worker.
 BUILD_ARCHIVE_RULE=LabBuildArchiveExpiry
 RESULT_BLOB_RULE=LabResultBlobExpiry
-# A build archive is read while its job runs and by reuse and replays soon after; a result is first read at projection.
-BUILD_EXPIRY_DAYS=7
+# A build archive is read only while its job runs (one day is the store's shortest rule); a result is first read at projection.
+BUILD_EXPIRY_DAYS=1
 RESULT_EXPIRY_DAYS=30
 
 # statements <bucket> <endpoint>: the bucket policy statements this tool manages, as a JSON array. Reads of the input

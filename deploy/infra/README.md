@@ -37,7 +37,7 @@ Cloud preparations keep their build archives there too, under `build-blobs/<sha2
 the gateway endpoint, so a build never crosses the internet. The coordinator checks such an archive by its content
 hash and fetches it only when it reads one itself; source checks stage their files from its own source archive of the
 same commit. Native preparations keep uploading to the coordinator. `input-store.sh` grants the prefix and adds a
-lifecycle rule expiring it after 7 days, keeping the bucket's other rules: an older job can then no longer be replayed
+lifecycle rule expiring it after one day, keeping the bucket's other rules: a job from earlier days cannot be replayed
 from its stored build, and build reuse rebuilds instead.
 
 Cloud solves may keep large outputs there as well, under `result-blobs/<sha256>` (see `deploy/nomad/README.md`). The
