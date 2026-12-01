@@ -169,7 +169,9 @@ control; an instrumented capture establishes adapter consumption, not throughput
 
 **Auto placement is preferred and is the default for ordinary experiments, profiles and bench-adapter runs.**
 Omit `tags`, or use `"tags": []`; the lab chooses placement automatically. Idle local capacity
-can contribute, and the lab adds cloud capacity as demand grows. Local and cloud workers can share the same job.
+is used first: a job the local machine could run waits for it, and the lab starts a cloud node for that job only once it
+has waited ten minutes (`localFirstMs`), so the cloud works through a queue that has piled up. A cloud node that
+already has room takes such a job at once, and cloud-only work never waits. Local and cloud workers can share the same job.
 Hardware or market selectors can narrow the compatible workers when a measurement needs them. Automatic cloud placement
 prefers Spot. On an `UnfulfillableCapacity` shortage work moves to another compatible Spot pool, and a configured
 equivalent on-demand pool is bought only after several jobs or one long wait (see the Nomad runbook). Explicit `spot` or

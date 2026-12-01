@@ -587,7 +587,10 @@ its corpus. Identical selection retries keep that approval even if reference row
 the approved problem identities. Interleaving, duration confirmation and source checking retain their domain behavior. Reference rows and scheduled
 confirmation effects are reconciled after accepted results, with a durable completion marker.
 
-Admission fills native capacity first and spills compatible work into provider-neutral Spot pools. On-demand requires
+Admission fills native capacity first and spills compatible work into provider-neutral Spot pools. A job with a
+native target among its candidates spills only once it is `localFirstMs` old (queue settings, default 600000; 0
+spills as soon as the local machine is full): until then its preparation and further solves wait for the local
+machine, unless a running cloud node already has room for them. On-demand requires
 an explicit node selector; profiles do not imply it. Nomad also permits exact problem inputs and whole-run profile
 limits on cloud workers. Reference solvers and schedules that remain local still respect those placement rules.
 `caseMemoryMiB` includes each solve's heap/native allowance and `sessionMemoryMiB` covers worker/helpers. An explicit

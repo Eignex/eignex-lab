@@ -36,6 +36,9 @@ data class NomadQueueSettings(
      *  preparation gets; one grows with its job's vCPUs ([preparationBudget]) and, in the cloud, into what a running
      *  node leaves idle ([idlePreparationBudget]). */
     val maxVcpusPerJob: Int = 16, val perHostParallel: Int? = null, val maxConcurrentBuildsPerNode: Int = 2,
+    /** How long a job the local machine could run waits for it before a cloud node is started for its work. A cloud
+     *  node that already has room takes it at once; 0 starts cloud nodes as soon as the local machine is full. */
+    val localFirstMs: Long = 600_000,
     /** Explicitly approved infrastructure releases this worker can replace, preserving consumer inputs. */
     val workerReplaces: Set<String> = emptySet(),
     /** Enable only after every pinned target supports worker protocol 7. Frozen older recipes keep their format. */
@@ -54,6 +57,7 @@ data class NomadQueueSettings(
         require(release.isNotBlank() && targets.isNotEmpty() && targets.map { it.template.nodeClass }.distinct().size == targets.size)
         require(preparationTimeoutSec in 1..7200 && preparationBudget.parallel == 1)
         require(maxVcpusPerJob in 1..1024 && (perHostParallel == null || perHostParallel > 0) && maxConcurrentBuildsPerNode in 1..64)
+        require(localFirstMs >= 0)
         require(caseMemoryMiB >= 512 && sessionMemoryMiB >= 256 && maxSessionsPerJob in 1..1024)
         val api = java.net.URI.create(workerApi)
         require(api.scheme in setOf("https", "http") && api.userInfo == null && api.rawQuery == null)

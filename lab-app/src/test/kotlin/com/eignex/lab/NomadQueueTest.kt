@@ -737,6 +737,53 @@ class NomadQueueTest {
         assertEquals(moved, pending(), "a job moves once per shortage, so two short pools never trade its solves")
     }
 
+    @Test fun `a job the local machine could run waits for it before a cloud node is started for its preparation`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        val portable = job(ExperimentSpec("portable-waits", problems = listOf(mapOf("suite" to "s")), host = HostPlacement.AUTO))
+        val cloudOnly = cloudJob("cloud-only-starts")
+        var now = store.job(portable)!!.createdAt
+        fun admit() = queue(policy = policy, capacity = pools(), nativeFree = false, clock = { now }).reconcile()
+        admit()
+        assertTrue(store.execution.sessions(portable).isEmpty(), "the busy local machine is still the first choice")
+        assertEquals("portable-spot", store.execution.placement(store.execution.sessions(cloudOnly).single().id).nodeClass)
+        now += policy.localFirstMs - 1_000
+        admit()
+        assertTrue(store.execution.sessions(portable).isEmpty())
+        now += 1_000
+        admit()
+        assertEquals("portable-spot", store.execution.placement(store.execution.sessions(portable).single().id).nodeClass,
+            "the queue has piled up: the cloud takes the job")
+    }
+
+    @Test fun `a cloud node that already has room takes a job the local machine could run at once`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        fun admit() = queue(policy = policy, capacity = pools(), nativeFree = false).reconcile()
+        val warm = job(ExperimentSpec("portable-on-warm-node", problems = listOf(mapOf("suite" to "s")), host = HostPlacement.AUTO))
+        control.nodeInventory["warm"] = buildJsonObject {
+            put("ID", "warm"); put("NodeClass", "portable-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        admit()
+        assertEquals("portable-spot", store.execution.placement(store.execution.sessions(warm).single().id).nodeClass,
+            "a cloud node that already has room costs nothing more")
+    }
+
+    @Test fun `solves the local machine has no room for start no cloud node until the job has waited`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        val id = job(ExperimentSpec("solves-wait", vcpus = 8, host = HostPlacement.AUTO))
+        var now = store.job(id)!!.createdAt
+        queue().reconcile(); prepare(id, 8); backend.reconcile()
+        fun cloudSolves() = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN &&
+            !store.execution.placement(it.id).native }
+        queue(cores = 4, policy = policy, clock = { now }).reconcile()
+        assertTrue(cloudSolves().isEmpty())
+        assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && store.execution.placement(it.id).native })
+        now += policy.localFirstMs
+        queue(cores = 4, policy = policy, clock = { now }).reconcile()
+        assertTrue(cloudSolves().isNotEmpty(), "the remaining rows spill once the job has waited")
+    }
+
     private fun pools() = CapacitySettings(listOf(CapacityPool("fixture-spot", "portable-spot", 8, 8192, 2,
         setOf("arch:x86_64"), minPriority = 0)), 16)
 
@@ -965,7 +1012,9 @@ class NomadQueueTest {
     private val settings = NomadQueueSettings("release", "http://127.0.0.1:8091",
         listOf(target(NomadPlatform.MAC, "native"), target(NomadPlatform.LINUX, "portable-spot")),
         // The total cap matches the largest fixture job's vCPUs, eight, so a job of eight spreads only where one worker is too small.
-        ResourceBudget(1000, 512), caseMemoryMiB = 512, sessionMemoryMiB = 256, maxSessionsPerJob = 4, maxVcpusPerJob = 8)
+        ResourceBudget(1000, 512), caseMemoryMiB = 512, sessionMemoryMiB = 256, maxSessionsPerJob = 4, maxVcpusPerJob = 8,
+        // Most fixtures spill to the cloud at once; the wait for the local machine has its own tests.
+        localFirstMs = 0)
     private val file = root.resolve("queue.json").also { Files.writeString(it, Json.encodeToString(settings)) }
     private val config = Config(dataDir = root, jobsDir = root.resolve("jobs"), minFreeBytes = 0, solveJavaOpts = "-Xmx256m", cores = 8,
         cpuCapabilities = CpuCapabilities("arm64", setOf("neon"), "fixture", true), nomadQueueSettings = file)
@@ -983,8 +1032,9 @@ class NomadQueueTest {
             "a".repeat(40), os, arch, "fixture")
     }
     private fun queue(cores: Int = config.cores, policy: NomadQueueSettings = settings, capacity: CapacitySettings? = null,
-                      admitting: NomadBackend = backend, shortages: () -> Set<String> = { emptySet() }, allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, admitting, artifacts, policy, allowed,
-        completed = { completions++ }, nativeAllowed = { true }, capacitySettings = capacity, spotShortages = shortages, source = { job, targets, _ ->
+                      admitting: NomadBackend = backend, shortages: () -> Set<String> = { emptySet() }, nativeFree: Boolean = true,
+                      clock: Clock = Clock.SYSTEM, allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, admitting, artifacts, policy, allowed,
+        completed = { completions++ }, nativeAllowed = { nativeFree }, capacitySettings = capacity, clock = clock, spotShortages = shortages, source = { job, targets, _ ->
             publications++
             Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
         })
