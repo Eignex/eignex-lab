@@ -93,9 +93,9 @@ class NomadQueue(
                     return settings.idlePreparationBudget(target, floor, idle.getOrPut(target.template.nodeClass) { idleCapacity(target) },
                         this.settings.maxConcurrentBuildsPerNode)
                 }
-                fun preparationAvailable(target: NomadQueueTarget): Boolean {
+                fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean): Boolean {
                     val budget = preparationBudget(target)
-                    return cloudMayRun(target, job, budget) && backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) &&
+                    return cloudMayRun(target, job, budget, localCandidate) && backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) &&
                         (!target.native || mayUseNative(job.id, target) && store.execution.nativeReservation().let { held ->
                             held.first + budget.cpuMillis <= config.cores * 1000L && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         })
@@ -115,7 +115,8 @@ class NomadQueue(
                         it.template.budget.cpuMillis >= settings.preparationBudget.cpuMillis && it.template.budget.memoryMiB >= settings.preparationBudget.memoryMiB
                     }
                     require(fitting.isNotEmpty()) { "no target fits the preparation budget" }
-                    val available = fitting.filter(::preparationAvailable)
+                    // Which machines suit the job is known only once its sources are read, so the wait for the local machine comes later.
+                    val available = fitting.filter { preparationAvailable(it, localCandidate = false) }
                     if (available.isEmpty()) continue
                     val sourceTargets = (targets + candidates).distinctBy { it.template.nodeClass }
                     val key = QueueSourceKey(job.id, spec, sourceTargets, settings)
@@ -136,7 +137,9 @@ class NomadQueue(
                         NodeTags.matches(NodeSelector(require = required), target.capabilities) &&
                         arms.all { arm -> bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } } }
                     require(compatible.isNotEmpty()) { "no preparation worker satisfies the committed runtime requirements" }
-                    val target = ordered(compatible, ::preparationBudget).firstOrNull(::preparationAvailable) ?: continue
+                    val target = compatible.any { it.native }.let { local ->
+                        ordered(compatible, ::preparationBudget).firstOrNull { preparationAvailable(it, local) }
+                    } ?: continue
                     val replay = spec.work.bench?.let { benchReplay(replaySources(store, spec, arms), it) }
                     val reusable = if (settings.reuseAcceptedBuilds && spec.isBench && !target.native && replay == null)
                         reusableBuilds(job, active, arms, bundles, target) ?: continue else null
@@ -271,7 +274,7 @@ class NomadQueue(
                             else mayUseNative(job.id, target)
                         }
                     val (target, budget) = available.firstOrNull { (target, budget) ->
-                        if (!target.native) cloudMayRun(target, current, budget) else {
+                        if (!target.native) cloudMayRun(target, current, budget, targets.any { it.native }) else {
                             reserved.first + budget.cpuMillis <= config.cores * 1000L &&
                                 reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         }
@@ -348,9 +351,16 @@ class NomadQueue(
         } catch (failure: Exception) { println("nomad selection at admission: job=$job not read: ${failure.message?.take(200)}") }
     }
 
-    /** Match the pool's growth eligibility; lower-priority local work may still reuse compatible warm nodes. */
-    private fun cloudMayRun(target: NomadQueueTarget, job: Job, budget: ResourceBudget): Boolean {
+    /**
+     * Match the pool's growth eligibility; lower-priority local work may still reuse compatible warm nodes. A job the
+     * local machine is among the candidates for ([localCandidate]) waits for that machine first: no cloud node is
+     * started for it until it is [NomadQueueSettings.localFirstMs] old, so the cloud works through a queue that has
+     * piled up rather than taking each job the local machine is momentarily too busy for.
+     */
+    private fun cloudMayRun(target: NomadQueueTarget, job: Job, budget: ResourceBudget, localCandidate: Boolean = false): Boolean {
         if (target.native || backend.hasCapacity(target.template, budget)) return true
+        // A job the clock places in the future has waited for nothing yet.
+        if (localCandidate && (clock.now() - job.createdAt).coerceAtLeast(0) < this.settings.localFirstMs) return false
         val pool = capacitySettings?.pools?.singleOrNull { it.nodeClass == target.template.nodeClass } ?: return capacitySettings == null
         return job.priority >= pool.minPriority || !Placement.localEligible(job.experiment, config.localNodeTags)
     }
