@@ -70,7 +70,7 @@ test_build_archives_and_solve_outputs_are_granted_and_expire() {
   local kept='{"ID":"other","Status":"Enabled","Filter":{"Prefix":"logs/"},"Expiration":{"Days":3}}' rules
   rules="$(lifecycle "[$kept, {\"ID\": \"LabBuildArchiveExpiry\", \"Status\": \"Disabled\"}, {\"ID\": \"LabResultBlobExpiry\"}]")"
   equal "[$kept]" "$(jq -c '.[:-2]' <<< "$rules")" "other rules kept, managed ones replaced"
-  equal '[["build-blobs/",30,"Enabled",1],["result-blobs/",30,"Enabled",1]]' \
+  equal '[["build-blobs/",7,"Enabled",1],["result-blobs/",30,"Enabled",1]]' \
     "$(jq -c '.[-2:] | map([.Filter.Prefix, .Expiration.Days, .Status, .AbortIncompleteMultipartUpload.DaysAfterInitiation])' <<< "$rules")" \
     "both prefixes expire"
 }
