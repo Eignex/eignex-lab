@@ -92,12 +92,14 @@ exit "$code"
 EOF
   chmod 755 "$root/bin/curl"
 }
-# fetch <mode> [VARIABLE=value...]: fetch job 1 into $dest; its error output in $root/err.
+# fetch <mode> [VARIABLE=value...]: fetch job 1 into $dest, its build archives included (FETCH_BUILDS, set empty,
+# leaves them out); its error output in $root/err.
 fetch() {
   local mode="$1"
   shift
+  # shellcheck disable=SC2086 # no option at all when FETCH_BUILDS is empty
   env PATH="$root/bin:$PATH" LAB_PASSWORD=fixture LAB_URL=https://fixture.invalid FAKE_MODE="$mode" \
-    FAKE_CALLS="$root/calls" "$@" bash "$deploy/lab" fetch 1 "$dest" > "$root/out" 2> "$root/err"
+    FAKE_CALLS="$root/calls" "$@" bash "$deploy/lab" fetch ${FETCH_BUILDS---builds} 1 "$dest" > "$root/out" 2> "$root/err"
 }
 released() { check "releases the hold" grep -qxF "DELETE /jobs/1/hold/ab12" "$root/calls"; }
 fails() { local status="$1"; shift; ((status != 0)) || { echo "  failed: $* succeeded" >&2; exit 1; }; }
@@ -250,6 +252,20 @@ test_literal_filename_survives_listing_and_component_url_encoding() {
   fetch literal-name
   succeeds $? "fetch"
   equal first "$(cat "$dest/names/a b"$'\t''%#'$'\n')" "the literal file"
+}
+
+test_build_archives_stay_on_the_lab_unless_asked_for() {
+  setup
+  FETCH_BUILDS="" fetch complete
+  succeeds $? "fetch"
+  check "leaves the build archive" test ! -e "$dest/preparation/archive.zip"
+  check "never requests it" test "$(grep -c 'archive.zip' "$root/calls")" -eq 0
+  equal $'log' "$(cat "$dest/job.log")" "the other files"
+  check "says what it left and how to get it" grep -qF 'left 1 build archives on the lab; lab fetch --builds 1' "$root/err"
+  released
+  fetch complete
+  succeeds $? "fetch --builds"
+  equal complete "$(cat "$dest/preparation/archive.zip")" "the archive once asked for"
 }
 
 run_tests "$@"
