@@ -13,7 +13,9 @@ fail() { printf 'input-store: %s\n' "$*" >&2; exit 1; }
 # The prefixes of shared inputs; result-blobs (cloud solve outputs) only the Mac signs and reads, never a worker.
 BUILD_ARCHIVE_RULE=LabBuildArchiveExpiry
 RESULT_BLOB_RULE=LabResultBlobExpiry
-EXPIRY_DAYS=30
+# A build archive is read while its job runs and by reuse and replays soon after; a result is first read at projection.
+BUILD_EXPIRY_DAYS=7
+RESULT_EXPIRY_DAYS=30
 
 # statements <bucket> <endpoint>: the bucket policy statements this tool manages, as a JSON array. Reads of the input
 # prefixes are credential-free, but only through the workers' gateway endpoint.
@@ -47,10 +49,12 @@ merged_policy() {
 # lifecycle <rules>: the bucket's lifecycle rules with the expiry of cloud build archives and of cloud solve outputs,
 # which jobs need only while they run and shortly after; every other rule is kept as it is.
 lifecycle() {
-  jq -c --arg build "$BUILD_ARCHIVE_RULE" --arg result "$RESULT_BLOB_RULE" --argjson days "$EXPIRY_DAYS" '
-    def expiry($id; $prefix): {ID: $id, Status: "Enabled", Filter: {Prefix: $prefix}, Expiration: {Days: $days},
+  jq -c --arg build "$BUILD_ARCHIVE_RULE" --arg result "$RESULT_BLOB_RULE" \
+    --argjson buildDays "$BUILD_EXPIRY_DAYS" --argjson resultDays "$RESULT_EXPIRY_DAYS" '
+    def expiry($id; $prefix; $days): {ID: $id, Status: "Enabled", Filter: {Prefix: $prefix}, Expiration: {Days: $days},
       AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}};
-    [.[] | select(.ID != $build and .ID != $result)] + [expiry($build; "build-blobs/"), expiry($result; "result-blobs/")]' <<< "$1"
+    [.[] | select(.ID != $build and .ID != $result)]
+      + [expiry($build; "build-blobs/"; $buildDays), expiry($result; "result-blobs/"; $resultDays)]' <<< "$1"
 }
 
 # read_or_missing <missing error code> <aws arguments...>: the call's JSON output, or nothing when AWS answers with
