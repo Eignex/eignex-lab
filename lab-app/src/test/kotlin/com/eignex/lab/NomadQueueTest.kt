@@ -692,6 +692,51 @@ class NomadQueueTest {
         assertEquals(setOf("large-node"), solves.map { it.node }.toSet())
     }
 
+    /** Two Spot classes of one size, the preferred one with more memory, and their pools. */
+    private fun twoSpotClasses(): Pair<NomadQueueSettings, CapacitySettings> {
+        val preferred = target(NomadPlatform.LINUX, "preferred")
+        val other = preferred.copy(template = preferred.template.copy(nodeClass = "other", budget = ResourceBudget(4000, 3072, 2)))
+        return settings.copy(targets = listOf(other, preferred)) to CapacitySettings(listOf(
+            CapacityPool("preferred-spot", "preferred", 8, 8192, 2, setOf("arch:x86_64")), CapacityPool("other-spot", "other", 8, 8192, 2, setOf("arch:x86_64"))), 32)
+    }
+
+    @Test fun `a cloud preparation avoids a Spot pool its provider cannot fill`() {
+        val (policy, capacity) = twoSpotClasses()
+        val usual = job(ExperimentSpec("usual-cloud", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        queue(policy = policy, capacity = capacity).reconcile()
+        assertEquals("preferred", store.execution.placement(store.execution.sessions(usual).single().id).nodeClass)
+        val short = job(ExperimentSpec("short-cloud", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        queue(policy = policy, capacity = capacity, shortages = { setOf("preferred-spot") }).reconcile()
+        assertEquals("other", store.execution.placement(store.execution.sessions(short).single().id).nodeClass)
+        val both = job(ExperimentSpec("both-short-cloud", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        queue(policy = policy, capacity = capacity, shortages = { setOf("preferred-spot", "other-spot") }).reconcile()
+        assertEquals("preferred", store.execution.placement(store.execution.sessions(both).single().id).nodeClass, "no pool to prefer: the usual order")
+    }
+
+    @Test fun `pending solves leave a Spot pool that cannot be filled for one that can, once per shortage`() {
+        val (policy, capacity) = twoSpotClasses()
+        var short = emptySet<String>()
+        val admission = queue(policy = policy, capacity = capacity, shortages = { short })
+        val id = job(ExperimentSpec("moving-solves", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        admission.reconcile(); prepare(id, 3); backend.reconcile(); admission.reconcile()
+        fun pending() = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        val waiting = pending()
+        assertTrue(waiting.isNotEmpty() && waiting.all { store.execution.placement(it.id).nodeClass == "preferred" })
+        short = setOf("preferred-spot", "other-spot")
+        admission.reconcile()
+        assertEquals(waiting, pending(), "with every pool short the solves keep their place")
+        short = setOf("preferred-spot")
+        admission.reconcile(); backend.reconcile()
+        assertTrue(waiting.all { store.execution.session(it.id)!!.desired == Desired.STOP })
+        assertTrue(store.execution.reports(id).filter { report -> waiting.any { it.id == report.session.id } }.all { it.observation == SPOT_ALTERNATIVE })
+        val moved = pending()
+        assertEquals(waiting.size, moved.size)
+        assertTrue(moved.all { store.execution.placement(it.id).nodeClass == "other" })
+        short = setOf("other-spot")
+        admission.reconcile(); backend.reconcile()
+        assertEquals(moved, pending(), "a job moves once per shortage, so two short pools never trade its solves")
+    }
+
     private fun pools() = CapacitySettings(listOf(CapacityPool("fixture-spot", "portable-spot", 8, 8192, 2,
         setOf("arch:x86_64"), minPriority = 0)), 16)
 
@@ -938,8 +983,8 @@ class NomadQueueTest {
             "a".repeat(40), os, arch, "fixture")
     }
     private fun queue(cores: Int = config.cores, policy: NomadQueueSettings = settings, capacity: CapacitySettings? = null,
-                      admitting: NomadBackend = backend, allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, admitting, artifacts, policy, allowed,
-        completed = { completions++ }, nativeAllowed = { true }, capacitySettings = capacity, source = { job, targets, _ ->
+                      admitting: NomadBackend = backend, shortages: () -> Set<String> = { emptySet() }, allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, admitting, artifacts, policy, allowed,
+        completed = { completions++ }, nativeAllowed = { true }, capacitySettings = capacity, spotShortages = shortages, source = { job, targets, _ ->
             publications++
             Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
         })

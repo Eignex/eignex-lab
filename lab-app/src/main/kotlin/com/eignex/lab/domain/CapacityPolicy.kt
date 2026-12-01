@@ -30,8 +30,15 @@ data class CapacityPool(
     val idleUnqueuedMs: Long? = null,
     /** Equivalent on-demand pool used after a provider reports unavailable Spot capacity. */
     val onDemandFallback: String? = null,
+    /** How long work waits on unavailable Spot capacity before [onDemandFallback] buys on-demand, whatever the backlog. */
+    val onDemandAfterMs: Long = 1_200_000,
+    /** The backlog that buys on-demand sooner: this many distinct jobs waiting on the shortage for [onDemandBacklogMs]. */
+    val onDemandAfterJobs: Int = 3,
+    /** How long a backlog of [onDemandAfterJobs] jobs waits first, so a launch the provider's next attempt fills buys nothing. */
+    val onDemandBacklogMs: Long = 300_000,
 ) {
     init {
+        require(onDemandAfterJobs >= 1 && onDemandAfterMs >= 0 && onDemandBacklogMs >= 0)
         require(id.matches(Regex("[a-z][a-z0-9-]{0,47}")) && nodeClass.isNotBlank())
         require(vcpus in 1..1024 && memoryMiB > 0 && maxNodes in 1..1000)
         require(reserveMemoryMiB in 0 until memoryMiB)

@@ -44,7 +44,38 @@ class SpotFallbackTest {
         assertEquals(preparation, policy.apply(preparation, template.budget))
     }
 
+    @Test fun `a shortage buys on-demand only behind a waiting backlog or after a long wait`() {
+        val start = 1_000_000L
+        fun active(waited: Long, jobs: Int, waiting: Boolean = true) = (start + waited).let { at -> SpotFallback.active(capacity,
+            listOf(CapacityInventory(at, capacity.pools.map { it.id }.toSet(), emptyList(), capacityErrors = mapOf(spot.id to CapacityError("UnfulfillableCapacity", at)))),
+            at, mapOf(spot.id to jobs), if (waiting) mapOf(spot.id to start) else emptyMap()) }
+        val bought = mapOf(spot.id to demand.id)
+        assertTrue(active(spot.onDemandAfterMs, 10, waiting = false).isEmpty(), "work that has not waited buys nothing")
+        assertTrue(active(spot.onDemandBacklogMs - 1, 3).isEmpty(), "the provider's next attempts may still fill the launch")
+        assertEquals(bought, active(spot.onDemandBacklogMs, 3))
+        assertTrue(active(spot.onDemandBacklogMs, 2).isEmpty(), "two jobs keep waiting for Spot")
+        assertTrue(active(spot.onDemandAfterMs - 1, 1).isEmpty())
+        assertEquals(bought, active(spot.onDemandAfterMs, 1), "no job waits for Spot indefinitely")
+        assertEquals(bought, active(spot.onDemandAfterMs, 0), "nor does an operator's request")
+        assertFailsWith<IllegalArgumentException> { spot.copy(onDemandAfterJobs = 0) }
+        assertFailsWith<IllegalArgumentException> { spot.copy(onDemandBacklogMs = -1) }
+    }
+
+    @Test fun `the wait on a shortage lasts only while the pool stays short with work waiting`() {
+        val short = setOf(spot.id)
+        assertEquals(mapOf(spot.id to 5L), SpotFallback.waitingSince(emptyMap(), short, short, 5))
+        assertEquals(mapOf(spot.id to 5L), SpotFallback.waitingSince(mapOf(spot.id to 5L), short, short, 9))
+        assertTrue(SpotFallback.waitingSince(mapOf(spot.id to 5L), emptySet(), short, 9).isEmpty(), "a filled launch ends the wait")
+        assertTrue(SpotFallback.waitingSince(mapOf(spot.id to 5L), short, emptySet(), 9).isEmpty(), "so does work that left the pool")
+        assertEquals(mapOf(spot.id to 3L), SpotFallback.waitingSince(mapOf(spot.id to 5L), short, short, 3), "a clock that went back starts again")
+        val plain = spot.copy(id = "plain-spot", nodeClass = "plain", onDemandFallback = null)
+        assertEquals(setOf(plain.id), SpotFallback.shortages(listOf(CapacityInventory(9, setOf(plain.id), emptyList(),
+            capacityErrors = mapOf(plain.id to CapacityError("UnfulfillableCapacity", 9), spot.id to CapacityError("VcpuLimitExceeded", 9)))), 9),
+            "a pool without a fallback is short too")
+    }
+
     @Test fun `only recent explicit Spot shortages enable configured fallback`() {
+        val capacity = CapacitySettings(listOf(spot.copy(onDemandAfterMs = 0), demand), 16)
         fun active(code: String = "UnfulfillableCapacity", time: Long = 1000) = SpotFallback.active(capacity,
             listOf(CapacityInventory(2000, capacity.pools.map { it.id }.toSet(), emptyList(), capacityErrors = mapOf(spot.id to CapacityError(code, time)))), 2000)
         assertEquals(mapOf(spot.id to demand.id), active())

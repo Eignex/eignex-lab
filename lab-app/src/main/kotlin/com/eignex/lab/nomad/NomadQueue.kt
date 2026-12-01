@@ -22,6 +22,9 @@ import java.time.Duration
  */
 internal const val BUILD_WAIT_MS = 10 * 60_000L
 
+/** Why a pending solve left a Spot pool its provider could not fill; queue admission places its successor. */
+internal const val SPOT_ALTERNATIVE = "placement-spot-alternative"
+
 /** Admission is repeatable from accepted preparation and persisted sessions, without a second queue database. */
 class NomadQueue(
     private val config: Config, private val store: Store, private val backend: NomadBackend,
@@ -36,12 +39,16 @@ class NomadQueue(
     private val preparationPlan: (Long, () -> Unit) -> Boolean = { _, work -> work(); true },
     private val capacitySettings: CapacitySettings? = config.cluster?.capacity,
     private val clock: Clock = Clock.SYSTEM,
+    /** The capacity pools whose provider cannot fill Spot requests just now ([CapacitySnapshot.spotShortages]). */
+    private val spotShortages: () -> Set<String> = { emptySet() },
 ) {
     private val publishedSources = QueueSourcePublications()
     private val acceptedBuilds = AcceptedBuilds(config.dataDir.resolve("nomad/accepted-builds"))
     /** Jobs whose accepted builds are recorded, and when each job waiting for an identical build began to wait. */
     private val recordedBuilds = mutableSetOf<Long>()
     private val waitingForBuild = mutableMapOf<Long, Long>()
+    /** When each job's pending solves last left a Spot pool that could not be filled: one move per shortage, never a loop. */
+    private val movedFromShortage = mutableMapOf<Long, Long>()
 
     fun reconcile() {
         if (!allowed()) return
@@ -223,6 +230,7 @@ class NomadQueue(
                     }
                     sessions = store.execution.sessions(job.id)
                 }
+                leaveShortage(current, targets, sessions) { checkNotNull(solveBudget(it, current)) }?.let { sessions = it }
                 val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                 var keptCpu = 0
                 var keptWorkers = 0
@@ -370,10 +378,50 @@ class NomadQueue(
     private fun mayUseNative(id: Long, target: NomadQueueTarget): Boolean =
         nativeAllowed(id) && NativePriority(store).allows(id, target.capabilities)
 
-    /** Reuse compatible running capacity, then prefer larger nodes so sessions share host and build overhead. */
-    private fun ordered(targets: List<NomadQueueTarget>, budget: (NomadQueueTarget) -> ResourceBudget): List<NomadQueueTarget> =
-        targets.sortedWith(compareBy<NomadQueueTarget> { if (it.native) 0 else if (backend.hasCapacity(it.template, budget(it))) 1 else 2 }
-            .thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })
+    /** The node classes of the pools in [spotShortages]. */
+    private fun shortClasses(): Set<String> {
+        val short = spotShortages().ifEmpty { return emptySet() }
+        return capacitySettings?.pools.orEmpty().filter { it.id in short }.mapTo(hashSetOf()) { it.nodeClass }
+    }
+
+    /**
+     * Solves of [job] still waiting for a node of a Spot pool its provider cannot fill are given up when another of the
+     * job's cloud [targets] can be filled, so admission places them there ([ordered]) instead of waiting or buying
+     * on-demand. A ready node of their own class with room keeps them. Returns the job's sessions when any left, at
+     * most once per job in [SpotFallback.RETRY_SPOT_MS], so two short pools never trade a session back and forth.
+     */
+    private fun leaveShortage(job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
+                              budget: (NomadQueueTarget) -> ResourceBudget): List<ExecutionSession>? {
+        val short = shortClasses().ifEmpty { return null }
+        val at = clock.now()
+        movedFromShortage.values.removeIf { at - it !in 0..SpotFallback.RETRY_SPOT_MS }
+        if (job.id in movedFromShortage) return null
+        if (targets.none { !it.native && it.template.nodeClass !in short && cloudMayRun(it, job, budget(it)) }) return null
+        var left = false
+        for (waiting in sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null }) {
+            val placement = store.execution.placement(waiting.id)
+            val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass } ?: continue
+            if (placement.native || placement.nodeClass !in short || backend.hasCapacity(source.template, waiting.budget)) continue
+            if (store.execution.loseUnallocatedSession(waiting.id, SPOT_ALTERNATIVE)) left = true
+        }
+        if (!left) return null
+        movedFromShortage[job.id] = at
+        return store.execution.sessions(job.id)
+    }
+
+    /**
+     * Reuse compatible running capacity, then pools whose Spot capacity the provider can fill, then prefer larger nodes
+     * so sessions share host and build overhead.
+     */
+    private fun ordered(targets: List<NomadQueueTarget>, budget: (NomadQueueTarget) -> ResourceBudget): List<NomadQueueTarget> {
+        val short = shortClasses()
+        return targets.sortedWith(compareBy<NomadQueueTarget> { when {
+            it.native -> 0
+            backend.hasCapacity(it.template, budget(it)) -> 1
+            it.template.nodeClass !in short -> 2
+            else -> 3
+        } }.thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })
+    }
 
     private fun plan(job: Job, recipe: WorkManifest, preparation: PreparationResult) {
         config.createJobDir(job.id)

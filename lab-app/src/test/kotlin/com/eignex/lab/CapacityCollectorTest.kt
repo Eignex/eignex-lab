@@ -22,8 +22,28 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class CapacityCollectorTest {
-    @Test fun `manual Spot requests fall back on a fresh capacity shortage and retain expiry and shared limits`() {
+    @Test fun `a fresh shortage is published at once but buys on-demand capacity only after its wait`() {
         val spot = pool.copy(onDemandFallback = "on-demand")
+        val fallback = pool.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND)
+        val settings = CapacitySettings(listOf(spot, fallback), 16)
+        store.capacityLeases.request(pool.id, 1, 1_800_000, at)
+        fun inventory() = Files.writeString(inventory, Json.encodeToString(CapacityInventory(at,
+            settings.pools.map { it.id }.toSet(), emptyList(), capacityErrors = mapOf(pool.id to CapacityError("UnfulfillableCapacity", at)))))
+        inventory()
+        val collector = CapacityCollector(settings, listOf(inventory), tokenFile, state, store, control, { true }, setOf("local"), { at }, { nanos })
+        collector.collect()
+        assertEquals(setOf(pool.id), collector.snapshot().spotShortages)
+        assertTrue(collector.snapshot().spotFallbacks.isEmpty(), "a shortage alone buys nothing")
+        assertEquals(0, collector.snapshot().decision.desired[fallback.id])
+        at += spot.onDemandAfterMs - 1; inventory(); collector.collect()
+        assertTrue(collector.snapshot().spotFallbacks.isEmpty())
+        at += 1; inventory(); collector.collect()
+        assertEquals(mapOf(pool.id to fallback.id), collector.snapshot().spotFallbacks, "nothing waits for Spot indefinitely")
+        assertEquals(1, collector.snapshot().decision.desired[fallback.id])
+    }
+
+    @Test fun `manual Spot requests fall back on a fresh capacity shortage and retain expiry and shared limits`() {
+        val spot = pool.copy(onDemandFallback = "on-demand", onDemandAfterMs = 0)
         val fallback = pool.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND)
         val settings = CapacitySettings(listOf(spot, fallback), 16)
         val lease = store.capacityLeases.request(pool.id, 1, 60000, at)

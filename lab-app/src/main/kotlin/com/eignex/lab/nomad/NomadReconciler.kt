@@ -217,9 +217,10 @@ internal class NomadReconciler(
                     return
                 }
             }
-            // Queue admission owns intentional cloud-to-native handoff; do not recreate the cloud intent in between.
+            // Queue admission owns intentional cloud-to-native handoff, and the move off a Spot pool that cannot be
+            // filled; do not recreate the original cloud intent in between.
             if (previous.executionClass == ExecutionClass.SOLVE && store.execution.reports(job.id)
-                    .firstOrNull { it.session.id == previous.id }?.observation == "placement-native-capacity") return
+                    .firstOrNull { it.session.id == previous.id }?.observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE)) return
             // pauseClock above has retained all accrued allowance once every real session stopped.
             if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
             val pool = store.execution.placement(previous.id).pool

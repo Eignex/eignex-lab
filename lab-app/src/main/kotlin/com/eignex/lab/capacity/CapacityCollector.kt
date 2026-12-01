@@ -29,7 +29,9 @@ data class CapacityError(val code: String, val at: Long)
 data class CapacityIntegration(val settingsFile: String, val inventoryFiles: List<String>, val healthTokenFile: String)
 @Serializable
 data class CapacitySnapshot(val generatedAt: Long, val ageMs: Long, val decision: CapacityDecision, val nodes: List<CapacityNode>, val failures: Map<String, String>, val pools: List<CapacityPool> = emptyList(), val healthy: Boolean = true,
-    val spotFallbacks: Map<String, String> = emptyMap())
+    val spotFallbacks: Map<String, String> = emptyMap(),
+    /** The pools whose provider reports unavailable Spot capacity just now, with or without an on-demand fallback. */
+    val spotShortages: Set<String> = emptySet())
 @Serializable
 data class CapacityGrant(val payload: String, val signature: String)
 @Serializable
@@ -187,6 +189,8 @@ class CapacityCollector(
     private val startupFile = stateFile.resolveSibling("capacity-startup-state.json")
     private var startupState = if (Files.isRegularFile(startupFile)) Json.decodeFromString<CapacityStartupState>(Files.readString(startupFile)) else CapacityStartupState()
     private var startupDurable = true
+    /** When each short Spot pool's work began waiting on its shortage; a restart starts the wait again. */
+    private var spotWaitingSince = emptyMap<String, Long>()
     private val pools = settings.pools.associateBy { it.id }
     private data class CachedNode(val index: Long, val node: JsonObject)
     private val nodeCache = mutableMapOf<String, CachedNode>()
@@ -255,7 +259,14 @@ class CapacityCollector(
         val inventoryAge = fresh.maxOf { (at - it.observedAt).coerceAtLeast(0) }
         check(inventoryAge + (monotonic() - started) / 1_000_000 <= FRESH_MS) { "capacity collection exceeded freshness bound" }
         val blocked = startup.failed.filterValues { it.size >= CapacityStartup.MAX_REPLACEMENTS }.keys
-        val fallbacks = SpotFallback.active(settings, fresh, at).filterValues { it !in stalePools }
+        val short = SpotFallback.shortages(fresh, at) - stalePools
+        // Work already moved to a pool's on-demand fallback still waits on that pool's shortage.
+        val waitingJobs = settings.pools.associate { pool ->
+            pool.id to demands.filter { it.pool == pool.id || pool.onDemandFallback != null && it.pool == pool.onDemandFallback }.map { it.job }.distinct().size
+        }
+        spotWaitingSince = SpotFallback.waitingSince(spotWaitingSince, short,
+            waitingJobs.filterValues { it > 0 }.keys + store.capacityLeases.active(at).map { it.pool }, at)
+        val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince).filterValues { it !in stalePools }
         val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
             else CapacityObservation.unqueued(settings, store.active(withCommands = false), store.schedules.all())
         fun ready(pool: String) = observations.count { it.pool == pool && it.state == CapacityNodeState.READY }
@@ -283,7 +294,7 @@ class CapacityCollector(
             blocked.associateWith { "startup replacement circuit open after ${CapacityStartup.MAX_REPLACEMENTS} distinct authorizations; review startup failure or register a healthy new worker" }
         val failures = inventories.flatMap { it.failures.entries }.associate { it.toPair() } +
             stalePools.associateWith { "inventory stale: holding ${held[it]} nodes" } + startupFailures
-        val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools, spotFallbacks = fallbacks)
+        val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools, spotFallbacks = fallbacks, spotShortages = short)
         val report = stateFile.resolveSibling("capacity-report.json")
         report.writeAtomically(Json.encodeToString(snapshot), durable = false)
         latest.set(Sample(snapshot, started - inventoryAge * 1_000_000))
