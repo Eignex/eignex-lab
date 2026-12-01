@@ -6,37 +6,42 @@ import com.eignex.lab.domain.*
 import com.eignex.lab.execution.*
 import kotlinx.html.*
 
-/** A note when source validation was requested for formats no lab checker covers. */
-internal fun FlowContent.validationNote(model: JobPageModel) {
+/**
+ * A remark when source validation was requested for formats no lab checker covers. It changes nothing a reader must
+ * act on, so it goes with the notes on reading the results, where the job shows results.
+ */
+private fun validationNotes(model: JobPageModel): List<String> {
     val spec = model.spec
     val requestedArms = model.arms.filter {
         it.arm.values["backend"] != REFERENCE_BACKEND && ValidationRequest.requested(spec, it.arm.values)
     }.map { it.arm.label }.toSet()
     val uncheckedFormats = model.cases.filter { it.arm in requestedArms && !Checkers.covers(it.problem.format) }
         .map { it.problem.format.uppercase().ifBlank { "an unspecified format" } }.distinct().sorted()
-    if (uncheckedFormats.isNotEmpty()) {
-        p(classes = "note") {
-            text("Source validation was requested, but no lab checker is available for ${uncheckedFormats.joinToString()}. ")
-            text("Checker availability is optional; native solver results still count.")
-        }
-    }
+    if (uncheckedFormats.isEmpty()) return emptyList()
+    return listOf(
+        "Source validation was requested, but no lab checker is available for ${uncheckedFormats.joinToString()}. " +
+            "Checker availability is optional; native solver results still count.",
+    )
 }
 
 /** What the job's kind of work produced: its bench results, analysis, profile or problems. */
 internal fun FlowContent.workSection(model: JobPageModel) {
     val job = model.job
     val spec = model.spec
+    val notes = validationNotes(model)
+    val results = spec.work == Work.Recipe || (spec.work is Work.Bench && model.solverRecords)
+    if (!results) for (note in notes) p(classes = "note") { text(note) }
     when (spec.work) {
         is Work.Analysis -> emit(analysisSection(job, spec, model.files))
         is Work.Bench -> {
             confirmedTransitions(model)
             if (model.solverRecords)
-                emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references))
+                emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references, notes))
             emit(benchSection(job, model.cases, model.arms))
         }
         is Work.Profile,
         is Work.Script -> emit(singleCaseSection(job, spec, model.files))
-        Work.Recipe -> emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references))
+        Work.Recipe -> emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references, notes))
     }
 }
 

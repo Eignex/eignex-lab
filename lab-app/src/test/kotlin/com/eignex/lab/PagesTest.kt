@@ -103,7 +103,7 @@ class PagesTest {
     }
 
     @Test
-    fun `arm pages show mixed provenance and missing legacy identities`() {
+    fun `arm pages list each arm's builds and check policies and count missing legacy identities`() {
         val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val cases = listOf(
             """{"buildFingerprint":"build-a","validationPolicy":"source-v1"}""",
@@ -116,7 +116,8 @@ class PagesTest {
 
         val page = comparePage(config.repoUrl, emptyList(), arms, cases)
 
-        assertContains(page, "mixed provenance")
+        assertContains(page, "2 builds · 2 policies")
+        assertFalse("mixed provenance" in page.markup, "several builds or policies are ordinary, not a warning")
         assertContains(page, "build-a")
         assertContains(page, "source-v1")
         assertContains(page, "records missing provenance: 1")
@@ -239,7 +240,7 @@ class PagesTest {
 
             assertContains(page, "<td class=\"best\">3")
             assertContains(page, "<td class=\"best\">3*")
-            assertContains(page, "1 native only")
+            assertContains(page, "1 with nothing to check against")
             assertContains(page, "1 worse")
         }
     }
