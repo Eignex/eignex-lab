@@ -26,6 +26,47 @@ class SpotFallbackTest {
         assertEquals(7L, job); assertEquals(spot.nodeClass, nodeClass); interruptions
     })
 
+    @Test fun `an instance that leaves a pool the coordinator was not shrinking is a reclaim and makes the pool short`() {
+        fun node(id: String, draining: Boolean = false) = CapacityInstance(id, spot.id, draining, countedInTarget = !draining)
+        val pools = setOf(spot.id)
+        var state = SpotReclaims.observe(SpotReclaims.State(), pools, listOf(node("a"), node("b")), mapOf(spot.id to 2), emptySet(), 1000)
+        assertTrue(SpotReclaims.short(state, 1000).isEmpty(), "the first sight of a pool has nothing to compare")
+        // The provider takes one back while both are wanted: it is terminating, then gone.
+        state = SpotReclaims.observe(state, pools, listOf(node("a"), node("b", draining = true)), mapOf(spot.id to 2), emptySet(), 6000)
+        assertEquals(setOf(spot.id), SpotReclaims.short(state, 6000))
+        state = SpotReclaims.observe(state, pools, listOf(node("a")), mapOf(spot.id to 2), emptySet(), 11_000)
+        assertEquals(mapOf(spot.id to 6000L), state.reclaimedAt, "one reclaim is counted once")
+        assertEquals(setOf(spot.id), SpotReclaims.short(state, 6000 + SpotFallback.RETRY_SPOT_MS))
+        assertTrue(SpotReclaims.short(state, 6001 + SpotFallback.RETRY_SPOT_MS).isEmpty(), "Spot is tried again after the usual pause")
+        assertEquals(mapOf(spot.id to demand.id), SpotFallback.active(capacity.copy(pools = listOf(spot.copy(onDemandAfterMs = 0), demand)),
+            emptyList(), 6000, reclaimed = SpotReclaims.short(state, 6000)), "a reclaim is gated towards on-demand like a failed launch")
+    }
+
+    @Test fun `the scaler's own scale-in, a startup retirement and an unfilled launch are not reclaims`() {
+        fun node(id: String, draining: Boolean = false) = CapacityInstance(id, spot.id, draining, countedInTarget = !draining)
+        val pools = setOf(spot.id); val two = listOf(node("a"), node("b"))
+        // The coordinator wants one node fewer, and a little later the scaler drains and removes it.
+        var state = SpotReclaims.observe(SpotReclaims.State(), pools, two, mapOf(spot.id to 2), emptySet(), 0)
+        state = SpotReclaims.observe(state, pools, two, mapOf(spot.id to 1), emptySet(), 5000)
+        // Work arrives and the pool wants two again before the removal shows: still the scale-in under way.
+        state = SpotReclaims.observe(state, pools, listOf(node("a")), mapOf(spot.id to 2), emptySet(), 5000 + SpotReclaims.SHRINK_GRACE_MS)
+        assertTrue(state.reclaimedAt.isEmpty())
+        // Long after any scale-in, the same loss is the provider's doing.
+        state = SpotReclaims.observe(state, pools, two, mapOf(spot.id to 2), emptySet(), 1_000_000)
+        state = SpotReclaims.observe(state, pools, listOf(node("a")), mapOf(spot.id to 2), emptySet(), 1_005_000)
+        assertEquals(mapOf(spot.id to 1_005_000L), state.reclaimedAt)
+        // An instance the coordinator had replaced for never registering.
+        var retired = SpotReclaims.observe(SpotReclaims.State(), pools, two, mapOf(spot.id to 2), emptySet(), 0)
+        retired = SpotReclaims.observe(retired, pools, listOf(node("a")), mapOf(spot.id to 2), setOf("${spot.id}:b"), 5000)
+        assertTrue(retired.reclaimedAt.isEmpty())
+        // A launch the provider never filled was no instance, and a pool that is not observed is not judged.
+        var unfilled = SpotReclaims.observe(SpotReclaims.State(), pools, listOf(node("a"), CapacityInstance("booting-0", spot.id)), mapOf(spot.id to 2), emptySet(), 0)
+        unfilled = SpotReclaims.observe(unfilled, pools, listOf(node("a")), mapOf(spot.id to 2), emptySet(), 5000)
+        unfilled = SpotReclaims.observe(unfilled, emptySet(), emptyList(), mapOf(spot.id to 2), emptySet(), 10_000)
+        assertTrue(unfilled.reclaimedAt.isEmpty())
+        assertEquals(setOf("a"), unfilled.members[spot.id])
+    }
+
     @Test fun `repeated preparation interruptions use stable fallback even when Spot capacity is free`() {
         sample = sample!!.copy(spotFallbacks = emptyMap(), nodes = listOf(CapacityNode("ready", spot.id, CapacityNodeState.READY)))
         val preparation = PreparationAdmission.mark(template.render(), 2)

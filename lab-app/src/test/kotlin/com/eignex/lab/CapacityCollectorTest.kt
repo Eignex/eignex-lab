@@ -42,6 +42,30 @@ class CapacityCollectorTest {
         assertEquals(1, collector.snapshot().decision.desired[fallback.id])
     }
 
+    @Test fun `a reclaimed Spot instance makes its pool short without any failed launch`() {
+        val spot = pool.copy(onDemandFallback = "on-demand")
+        val fallback = pool.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND)
+        val settings = CapacitySettings(listOf(spot, fallback), 64)
+        fun inventory(vararg instances: CapacityInstance) = Files.writeString(inventory,
+            Json.encodeToString(CapacityInventory(at, settings.pools.map { it.id }.toSet(), instances.toList())))
+        store.capacityLeases.request(pool.id, 1, 3_600_000, at)
+        val collector = CapacityCollector(settings, listOf(inventory), tokenFile, state, store, control, { true }, setOf("local"), { at }, { nanos })
+        inventory(CapacityInstance("i-spot", pool.id)); collector.collect()
+        assertEquals(1, collector.snapshot().decision.desired[pool.id])
+        assertTrue(collector.snapshot().spotShortages.isEmpty())
+        // The provider takes the instance back while the pool still wants it.
+        at += 5000; inventory(CapacityInstance("i-spot", pool.id, draining = true, countedInTarget = false)); collector.collect()
+        assertEquals(setOf(pool.id), collector.snapshot().spotShortages)
+        assertTrue(collector.snapshot().spotFallbacks.isEmpty(), "a reclaim alone buys nothing")
+        at += spot.onDemandAfterMs; inventory(); collector.collect()
+        assertTrue(collector.snapshot().spotShortages.isEmpty(), "the pool is tried again after the usual pause")
+        // An on-demand instance that ends is no Spot reclaim.
+        store.capacityLeases.request(fallback.id, 1, 3_600_000, at)
+        inventory(CapacityInstance("i-od", fallback.id)); collector.collect()
+        at += 5000; inventory(); collector.collect()
+        assertTrue(collector.snapshot().spotShortages.isEmpty())
+    }
+
     @Test fun `manual Spot requests fall back on a fresh capacity shortage and retain expiry and shared limits`() {
         val spot = pool.copy(onDemandFallback = "on-demand", onDemandAfterMs = 0)
         val fallback = pool.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND)
