@@ -103,6 +103,7 @@ class NomadQueue(
                 var targets = settings.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules))
                     .filter { solveBudget(it, job) != null }
                     .filter { if (it.native) spec.host != Experiments.AWS_HOST else spec.host != Experiments.LAB_HOST }
+                    .filter { recordsAdapterResources(it, spec) }
                 require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
                 var sessions = store.execution.sessions(job.id)
                 if (sessions.isEmpty()) {
@@ -666,6 +667,14 @@ internal fun preparationSelection(store: Store, spec: ExperimentSpec, requested:
             throw IllegalArgumentException("preparation requires a repository bench manifest or explicit profile; legacy solver recipes must be migrated")
     }
 }
+
+/**
+ * Whether [target]'s workers can record [spec]'s adapter resources. Cloud workers carry GNU time; the native worker
+ * is this machine, which records them only with GNU time installed ([AdapterResources.timer], asked through [timer]).
+ */
+internal fun recordsAdapterResources(target: NomadQueueTarget, spec: ExperimentSpec,
+                                     timer: (String) -> Boolean = { AdapterResources.timer(it) != null }): Boolean =
+    !target.native || spec.work.bench?.adapterResources != true || timer(target.os)
 
 /**
  * The text of bench [manifest] at commit [sha], read with [git] from the mirror the coordinator just fetched. A commit

@@ -342,8 +342,10 @@ Detected lower instruction sets remain compatibility capabilities. For AVX2-only
 and exclude `simd:avx512`; for NEON-only placement, exclude `simd:sve` and `simd:sme` as well.
 
 `bench.adapterResources=true` requests external GNU time recording of the runtime preflight and SDK `run`
-invocation, including CPU of child processes waited for through that invocation. It requires an explicit
-`platform:linux` tag.
+invocation, including CPU of child processes waited for through that invocation. It needs no placement tag: a Linux
+worker records with `/usr/bin/time`, and the local Mac with `gtime` from Homebrew's `gnu-time` (without it the job
+goes to cloud workers only). Both report the same fields in the same units. A row's arms share a machine, so they stay
+comparable; figures recorded on different platforms are not, so do not compare them across rows or jobs.
 Verify the effective stored option and accepted receipt before using a measurement. Reference arms use their own recordings.
 The case keeps `adapter-resources.txt` and `adapter-resources.json` beside its output directory. The coordinator
 projects them as `labAdapterResources` only after checking their accepted artifact hashes and command identity.
