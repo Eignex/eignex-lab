@@ -331,19 +331,21 @@ class NomadBackend(
         val submitted = Json.parseToJsonElement(store.execution.submission(previous.id)).jsonObject
         val priorPlacement = SessionPlacement.of(submitted)
         val limit = priorPlacement.preparationSlots ?: 2
-        if (previous.executionClass == ExecutionClass.PREPARE &&
-            !preparationAdmission.allows(priorPlacement.nodeClass, priorPlacement.native, limit)) return
         val id = UUID.randomUUID().toString(); val token = ExecutionStore.token()
         val (runtime, manifest) = workerRuntime(submitted,
             store.execution.manifest(previous.id).copy(session = id))
         val preparation = if (previous.executionClass == ExecutionClass.PREPARE) PreparationAdmission.mark(runtime, limit) else runtime
         val original = placement(preparation, previous.budget)
+        // A Spot fallback uses the destination pool's compiler slots.
+        val target = SessionPlacement.of(original)
+        if (previous.executionClass == ExecutionClass.PREPARE &&
+            !preparationAdmission.allows(target.nodeClass, target.native, limit)) return
         val groups = original.getValue("TaskGroups").jsonArray.map { group -> JsonObject(group.jsonObject + ("Tasks" to JsonArray(group.jsonObject.getValue("Tasks").jsonArray.map { task ->
             val t = task.jsonObject
             JsonObject(t + ("Env" to JsonObject(t.getValue("Env").jsonObject + mapOf("LAB_WORKER_SESSION" to JsonPrimitive(id), "LAB_WORKER_TOKEN" to JsonPrimitive(token)))))
         }))) }
         val originalMeta = (original.getValue("Meta").jsonObject - "lab_spec_hash").toMutableMap()
-        val pool = SessionPlacement.of(original).pool
+        val pool = target.pool
         if (pool is WorkerPool.Native) {
             nativeLimits(pool)?.let { (cpu, memory) ->
                 // New intent carries the same limits into the atomic reservation check; history remains immutable.
