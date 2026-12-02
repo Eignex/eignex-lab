@@ -46,8 +46,9 @@ internal class CoordinatorClient(
             // The worker's own console: the coordinator takes it in any session state, so its last lines (why the
             // session ended) still arrive after the run deadline or the lease has passed.
             path.startsWith("worker-log?") -> 5_000L
-            path == "preparation-diagnostics" -> {
+            path == "preparation-diagnostics" || path == "preparation-progress" -> {
                 // Evidence only: do not extend work, retry, or accept writes after the owning lease expires.
+                if (path == "preparation-progress") checkRun()
                 val lease = leaseRemainingMs()
                 if (lease <= 0) throw ExecutionFenced("worker lease expired")
                 minOf(5_000, lease)

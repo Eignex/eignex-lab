@@ -425,14 +425,17 @@ internal fun preparationDetails(report: ExecutionSessionReport, at: Long = now()
     val status = report.preparation ?: return buildHtml {}
     val snapshot = status.progress
     val age = (at - status.updatedAt).coerceAtLeast(0)
-    val live = report.phase == "preparing" && report.session.desired != Desired.STOP && age <= 5000
+    val solve = report.session.executionClass == ExecutionClass.SOLVE
+    val freshnessMs = if (solve) 10_000 else 5_000
+    val live = report.phase == "preparing" && report.session.desired != Desired.STOP && age <= freshnessMs
     fun seconds(ms: Long) = String.format(Locale.ROOT, "%.2f s", ms / 1000.0)
     return buildHtml {
+        if (solve) text(if (report.phase == "preparing") "Solve staging · " else "Last solve staging sample · ")
         strong { emit(PreparationTrace.labels.getValue(snapshot.stage)) }
         text(" · ")
         emit(seconds(snapshot.stageElapsedMs + if (live) age else 0))
         text(" in phase")
-        if (report.phase == "preparing" && age > 5000) {
+        if (report.phase == "preparing" && age > freshnessMs) {
             text(" · last update ")
             emit(seconds(age))
             text(" ago")

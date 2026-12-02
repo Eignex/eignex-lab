@@ -134,7 +134,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         val inputCache = WorkerInputCache(cacheRoot.resolve("inputs"), maxBytes = cacheBytes("LAB_WORKER_INPUT_CACHE_GB", 8L shl 30), builds = builds)
         val workspaceStorage = WorkerWorkspaceStorage(cacheRoot.resolve("workspaces"))
         val executor = IterationExecutor(ProcessSupervisor(supervisorSocket), VerifiedCache(root.resolve("cache")),
-            { bundle -> download(bundle) }, launcher, if (CliMeasurements.localMacOs) "mac" else "linux", workerArch(),
+            ::download, launcher, if (CliMeasurements.localMacOs) "mac" else "linux", workerArch(),
             builds, inputCache, workspaceStorage.workspaces)
         val nativeOwnership = if (CliMeasurements.localMacOs) ProcessSupervisor(supervisorSocket).reserve(requireNotNull(System.getenv("LAB_WORKER_EXPERIMENT"))) else null
         val resourcesStarted = System.nanoTime()
@@ -186,8 +186,12 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             }, 10, 10, TimeUnit.SECONDS)
             fun remaining() = minOf(interruption.remainingMs(), (deadline.get() - System.nanoTime()) / 1_000_000)
             fun phase(value: String) { if (remaining() <= 0) throw LeaseLost("attempt lease ended"); retry { coordinator.json("phase", Json.encodeToString(WorkerPhase(claim.owner, value))) } }
+            fun reportProgress(trace: PreparationTrace) {
+                runCatching { coordinator.json("preparation-progress", Json.encodeToString(WorkerPreparationProgress(claim.owner, trace.snapshot()))) }
+            }
             val directory = root.resolve("attempts/${claim.owner.iteration.replace(':', '-')}-${claim.owner.generation}")
-            val logs = streamLogs(claim, directory)
+            val solveStaging = AtomicReference<PreparationTrace?>()
+            val logs = streamLogs(claim, directory) { solveStaging.get()?.let(::reportProgress) }
             val diagnosticsSent = java.util.concurrent.atomic.AtomicBoolean()
             fun retainDiagnostics() {
                 if (manifest.preparationTimeoutSec != null || !Files.isDirectory(directory) || !diagnosticsSent.compareAndSet(false, true)) return
@@ -214,7 +218,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                     } }
                     val reporter = Executors.newSingleThreadScheduledExecutor { Thread(it, "preparation-progress").apply { isDaemon = true } }
                     fun reportPreparation() {
-                        runCatching { coordinator.json("preparation-progress", Json.encodeToString(WorkerPreparationProgress(claim.owner, trace.snapshot()))) }
+                        reportProgress(trace)
                         val at = System.nanoTime()
                         val next = nextDiagnostic.get()
                         if (at >= next && nextDiagnostic.compareAndSet(next, at + 5_000_000_000)) reportDiagnostics()
@@ -257,7 +261,19 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                         reportDiagnostics()
                         preparationRecorder = null
                     }
-                } else executor.run(manifest.copy(budget = manifest.budget.copy(parallel = claim.parallel)), claim.indices, directory, allocation, claim.owner.generation, { phase("executing"); executionStarted = System.nanoTime() }, { case -> retry { coordinator.json("progress", Json.encodeToString(WorkerProgress(claim.owner, case.index))) } }, ::runRemainingMs, ::remaining)
+                } else {
+                    val trace = PreparationTrace()
+                    solveStaging.set(trace)
+                    executor.run(manifest.copy(budget = manifest.budget.copy(parallel = claim.parallel)), claim.indices, directory,
+                        allocation, claim.owner.generation,
+                        prepared = {
+                            solveStaging.set(null)
+                            phase("executing")
+                            executionStarted = System.nanoTime()
+                        },
+                        starting = { case -> retry { coordinator.json("progress", Json.encodeToString(WorkerProgress(claim.owner, case.index))) } },
+                        remainingRunMs = ::runRemainingMs, trace = trace, remainingLeaseMs = ::remaining)
+                }
                 val outputStarted = System.nanoTime()
                 phase("uploading")
                 val outputs = linkedMapOf<String, Path>()
@@ -411,10 +427,11 @@ class WorkerSession(private val api: URI, private val id: String, private val to
 
     private fun claimName(): String = ExecutionStore.token().take(32)
 
-    private fun streamLogs(claim: IterationClaim, directory: Path): AutoCloseable {
+    private fun streamLogs(claim: IterationClaim, directory: Path, reportStaging: () -> Unit): AutoCloseable {
         val offsets = mutableMapOf<String, Long>()
         val service = Executors.newSingleThreadScheduledExecutor { Thread(it, "worker-output").apply { isDaemon = true } }
         service.scheduleWithFixedDelay({
+            reportStaging()
             for (index in claim.indices) for (stream in listOf("out", "err")) {
                 if (Thread.currentThread().isInterrupted) return@scheduleWithFixedDelay
                 val name = "$index.$stream"; val path = directory.resolve(name)
