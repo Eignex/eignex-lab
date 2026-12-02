@@ -38,7 +38,10 @@ internal class IterationExecutor(
             if (remainingLeaseMs() <= 0) throw ExecutionFenced("lease expired during staging")
         }
         checkRun()
-        require(manifest.experiment.work.bench?.adapterResources != true || os == "linux") { "adapter resources require Linux" }
+        val timer = AdapterResources.timer(os)
+        require(manifest.experiment.work.bench?.adapterResources != true || timer != null) {
+            "adapter resources require GNU time on this worker: install Homebrew's gnu-time (gtime)"
+        }
         require(indices.isNotEmpty() && indices.distinct().size == indices.size)
         val selected = indices.map { index -> manifest.cases.single { it.index == index } }
         // A claim holds whole paired rows: one, or several when the session runs more cases at once than a row has arms.
@@ -126,7 +129,8 @@ internal class IterationExecutor(
                         else when (val work = manifest.experiment.work) {
                             is Work.Bench -> {
                                 BenchRuns.writeCase(directory, case.index, requireNotNull(benchCase))
-                                BenchRuns.command(worktree, work.spec, case.index, corpus, manifest.experiment.repository)
+                                BenchRuns.command(worktree, work.spec, case.index, corpus, manifest.experiment.repository,
+                                    timer ?: AdapterResources.TIMER)
                             }
                             is Work.Profile -> ProfileRuns.command(worktree.toString(), manifest.experiment.repository, work.main, case.index, corpus.toString(), arm.debug)
                             is Work.Analysis, is Work.Script, Work.Recipe -> error("execution requires a repository bench manifest or explicit profile")
@@ -134,7 +138,7 @@ internal class IterationExecutor(
                     val env = environment() + mapOf("JOB_DIR" to directory.toString(),
                         "LAB_WORKSPACE_CACHE" to worktree.parent.resolve(".bench-cache").toString())
                     val adapterResources = manifest.experiment.work.bench?.adapterResources == true && !reference
-                    val timerSha = if (adapterResources) runCatching { hashFile(Path.of(AdapterResources.TIMER)) }.getOrNull() else null
+                    val timerSha = if (adapterResources) runCatching { hashFile(Path.of(checkNotNull(timer))) }.getOrNull() else null
                     val start = now()
                     val processRunMs = runRemaining()
                     val graceMs = minOf(Experiments.STOP_GRACE_SEC * 1000, processRunMs?.let { (it / 10).coerceAtLeast(0) } ?: Long.MAX_VALUE)

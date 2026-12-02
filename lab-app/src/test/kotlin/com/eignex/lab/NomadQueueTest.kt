@@ -617,6 +617,19 @@ class NomadQueueTest {
         assertContains(store.execution.submission(store.execution.sessions(ordinary).single().id), "advisory-native")
     }
 
+    @Test fun `the native worker takes adapter resource jobs only when this machine has GNU time`() {
+        val native = target(NomadPlatform.MAC, "native"); val cloud = target(NomadPlatform.LINUX, "cloud")
+        val measured = ExperimentSpec("measured", bench = BenchSpec("bench.json", adapterResources = true))
+        val asked = mutableListOf<String>()
+        fun timer(present: Boolean) = { os: String -> asked += os; present }
+        assertTrue(recordsAdapterResources(native, measured, timer(true)))
+        assertFalse(recordsAdapterResources(native, measured, timer(false)), "a Mac without gtime leaves the job to the cloud")
+        assertEquals(listOf("mac", "mac"), asked)
+        assertTrue(recordsAdapterResources(cloud, measured, timer(false)), "cloud workers carry GNU time")
+        assertTrue(recordsAdapterResources(native, ExperimentSpec("plain", bench = BenchSpec("bench.json")), timer(false)))
+        assertEquals(2, asked.size, "only a measured job on the native worker asks")
+    }
+
     @Test fun `a bench manifest a commit lacks refuses the job while another read failure is retried`() {
         val sha = "6eb7da3240629e154518940ea437f3f64e536b9b"
         val calls = mutableListOf<List<String>>()

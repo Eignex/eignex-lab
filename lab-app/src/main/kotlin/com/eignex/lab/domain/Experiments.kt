@@ -209,9 +209,6 @@ object Experiments {
 
     private fun validateBench(spec: ExperimentSpec, work: Work.Bench, maxVcpus: Int) {
         val bench = work.spec
-        require(!bench.adapterResources || spec.nodeTags?.require?.contains("platform:linux") == true) {
-            "adapter resources require an explicit platform:linux tag"
-        }
         require(!spec.measuresCli) {
             "bench jobs refuse measurement ${Measurement.serializer().descriptor.getElementName(spec.measurement.ordinal)}: a bench asks for CLI measurement in bench.request.parameters.measurement; " +
                 "its job-level measurement may only be none or native-startup"

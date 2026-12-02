@@ -4,6 +4,7 @@ This guide is for agents administering eignex-lab itself. Agents working in cons
 use the [HTTP client workflow](../docs/runs.md); SSH access and host discovery stay with the lab operator.
 
 Use macOS or Linux with Git, jq and any JDK 17+ to launch Gradle. Gradle provisions the JDK 25 the services run on.
+On a Mac, install Homebrew's `gnu-time` (`gtime`) so its native worker can take jobs that record adapter resources.
 Benchmark runtimes and backend checks belong to each repository adapter.
 
 ```sh

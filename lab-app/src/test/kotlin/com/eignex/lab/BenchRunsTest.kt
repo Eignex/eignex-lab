@@ -105,16 +105,22 @@ class BenchRunsTest {
             assertContains(command, "bash -c")
             assertContains(command, "com.eignex.tools.AdapterKt")
             assertContains(command, "bench-case.json")
-            assertEquals(setOf("platform:linux"), BenchRuns.runtime(root, spec).requiredTags)
+            assertTrue(BenchRuns.runtime(root, spec).requiredTags.isEmpty(), "recording resources pins no platform")
+            assertContains(BenchRuns.command(root, spec, 7, root.resolve("corpus"), "Eignex/tools", "/opt/homebrew/bin/gtime"),
+                "exec /opt/homebrew/bin/gtime --quiet")
             assertEquals(spec.request, BenchRuns.request(spec, Arm("base", emptyMap())))
         } finally { root.toFile().deleteRecursively() }
     }
 
-    @Test fun `adapter resources require an explicit Linux placement selector`() {
+    @Test fun `adapter resources need no placement selector and record with the platform's GNU time`() {
         val spec = ExperimentSpec("bench", bench = BenchSpec("bench.json", adapterResources = true))
 
-        assertFailsWith<IllegalArgumentException> { Experiments.validate(spec, 4) }
+        Experiments.validate(spec, 4)
         Experiments.validate(spec.copy(nodeTags = NodeSelector(require = setOf("platform:linux"))), 4)
+        assertEquals("/usr/bin/time", AdapterResources.timer("linux") { false })
+        assertEquals("/usr/local/bin/gtime", AdapterResources.timer("mac") { it == "/usr/local/bin/gtime" })
+        assertEquals("/opt/homebrew/bin/gtime", AdapterResources.timer("mac") { true })
+        assertNull(AdapterResources.timer("mac") { false }, "macOS's own time has no --format")
     }
 
     @Test fun `adapter resources do not relabel a reference invocation as an SDK measurement`() {

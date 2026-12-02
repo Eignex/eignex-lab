@@ -10,7 +10,10 @@ import kotlinx.serialization.json.*
 internal object AdapterResources {
     const val POLICY = "lab-adapter-resources-v1"
     const val SCOPE = "adapter-run-preflight-and-waited-descendants"
+    /** GNU time on a Linux worker. */
     const val TIMER = "/usr/bin/time"
+    /** GNU time on a Mac, where Homebrew's `gnu-time` installs it as gtime: macOS's own /usr/bin/time has no `--format`. */
+    private val MAC_TIMERS = listOf("/opt/homebrew/bin/gtime", "/usr/local/bin/gtime")
     const val RAW = "adapter-resources.txt"
     const val RECEIPT = "adapter-resources.json"
     const val LIMIT = 4096
@@ -27,10 +30,18 @@ internal object AdapterResources {
                        val reason: String?, val timerSha256: String?, val commandSha256: String,
                        val processExit: Int, val interrupted: Boolean, val rawSha256: String?, val resources: Values?)
 
-    fun command(invocation: String, index: Int): String {
+    /**
+     * The GNU time a worker on [os] (`linux` or `mac`) records with, or null when a Mac has none installed. Both report
+     * the same fields in the same units, so a row's arms, which share a machine, stay comparable; figures from different
+     * platforms are not.
+     */
+    fun timer(os: String, executable: (String) -> Boolean = { Files.isExecutable(Path.of(it)) }): String? =
+        if (os == "mac") MAC_TIMERS.firstOrNull(executable) else TIMER
+
+    fun command(invocation: String, index: Int, timer: String = TIMER): String {
         require(index >= 0)
         val format = "userSeconds=%U\\nsystemSeconds=%S\\nwallSeconds=%e\\nmaxProcessRssKiB=%M\\nexit=%x"
-        return "exec $TIMER --quiet --format=${quote(format)} --output=\"\$JOB_DIR/cases/$index/$RAW\" " +
+        return "exec $timer --quiet --format=${quote(format)} --output=\"\$JOB_DIR/cases/$index/$RAW\" " +
             "bash -c ${quote(invocation)}"
     }
 
