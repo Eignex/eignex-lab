@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests of deploy/nomad/native-services.sh, deploy/launchd.sh and deploy/nomad/hashicorp.sh. Needs jq, zip and unzip.
+# Tests of deploy/nomad/native-services.sh, deploy/nomad/scaler-service.sh, deploy/launchd.sh and
+# deploy/nomad/hashicorp.sh. Needs jq, zip and unzip.
 # bash deploy/nomad/test_native_services.sh [test name...]
 # shellcheck disable=SC1091,SC2016,SC2119,SC2120 # sourced libraries; literal shell text in expectations and stubs
 set -uo pipefail
@@ -170,6 +171,126 @@ test_installation_replaces_a_hand_installed_adapter_and_restarts_a_changed_one_a
   check "a new adapter release installs without --restart-agents" install_services
   equal $'launchctl bootout system/com.eignex.lab.nomad-coordinator\nlaunchctl bootout system/com.eignex.lab.capacity-adapter' \
     "$(grep bootout "$root/sudo.log")" "the coordinator and the adapter restart"
+}
+
+autoscaler_settings='{binary: "/private/autoscaler/nomad-autoscaler-0.6.0", config: "/private/autoscaler/agent.json",
+  restartFile: "/private/autoscaler/restart", awaitHosts: ["sts.eu-north-1.amazonaws.com", "autoscaling.eu-north-1.amazonaws.com"],
+  environment: {AWS_PROFILE: "scaler", AWS_REGION: "eu-north-1"}}'
+
+test_autoscaler_runs_under_its_service_script_with_its_own_environment() {
+  setup
+  edit "$root/settings.json" ".autoscaler = $autoscaler_settings"
+  check "renders" render
+  local scaler="$root/out/com.eignex.lab.autoscaler.plist"
+  equal $'/bin/sh\n-c' "$(plist_strings "$scaler" ProgramArguments | head -2)" "the autoscaler starts through /bin/sh"
+  equal "$(sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$nomad/scaler-service.sh")" \
+    "$(plist_strings "$scaler" ProgramArguments | sed -e '1,2d' | sed -e :a -e '$d;N;2,5ba' -e 'P;D')" \
+    "the service script is embedded whole, so the service needs no checkout"
+  equal $'/private/autoscaler/nomad-autoscaler-0.6.0\n/private/autoscaler/agent.json\n/private/autoscaler/restart\nsts.eu-north-1.amazonaws.com\nautoscaling.eu-north-1.amazonaws.com' \
+    "$(plist_strings "$scaler" ProgramArguments | tail -5)" "its binary, configuration, restart file and provider hosts"
+  equal "AWS_PROFILE AWS_REGION HOME JAVA_HOME PATH" "$(plist_strings "$scaler" EnvironmentVariables | sed -n 'p;n' | xargs)" \
+    "the autoscaler has its provider profile and no lab configuration"
+  equal "$root/logs/autoscaler.log" "$(plist_strings "$scaler" StandardOutPath)" "its own log"
+  edit "$root/settings.json" '.autoscaler.awaitHosts = []'
+  render && { echo "  failed: accepted an autoscaler that waits for no host" >&2; exit 1; }
+  check "explains" grep -q "autoscaler lacks awaitHosts" "$root/rendered"
+  edit "$root/settings.json" ".autoscaler = $autoscaler_settings | del(.autoscaler.restartFile)"
+  render && { echo "  failed: accepted an autoscaler nothing can restart" >&2; exit 1; }
+  check "explains" grep -q "autoscaler lacks restartFile" "$root/rendered"
+}
+
+test_installation_replaces_a_hand_installed_autoscaler_and_restarts_a_changed_one_alone() {
+  setup
+  stub_darwin
+  edit "$root/settings.json" ".autoscaler = $autoscaler_settings"
+  echo com.eignex.lab.autoscaler > "$root/running"
+  echo '<plist>hand-installed autoscaler</plist>' > "$root/daemons/com.eignex.lab.autoscaler.plist"
+  check "first installation replaces it without --restart-agents" install_services
+  check "booted out" grep -qx "launchctl bootout system/com.eignex.lab.autoscaler" "$root/sudo.log"
+  equal 5 "$(grep -c '^launchctl bootstrap' "$root/sudo.log")" "all five registered"
+  check "installed" cmp -s "$root/daemons/com.eignex.lab.autoscaler.plist" \
+    "$root/nomad/service-files/com.eignex.lab.autoscaler.plist"
+  : > "$root/sudo.log"
+  check "unchanged autoscaler stays up" install_services
+  equal "launchctl bootout system/com.eignex.lab.nomad-coordinator" "$(grep bootout "$root/sudo.log")" \
+    "only the coordinator restarts"
+  : > "$root/sudo.log"
+  edit "$root/settings.json" '.autoscaler.awaitHosts += ["ec2.eu-north-1.amazonaws.com"]'
+  check "a changed autoscaler installs without --restart-agents" install_services
+  equal $'launchctl bootout system/com.eignex.lab.nomad-coordinator\nlaunchctl bootout system/com.eignex.lab.autoscaler' \
+    "$(grep bootout "$root/sudo.log")" "the coordinator and the autoscaler restart"
+}
+
+# A stand-in autoscaler and name resolution for scaler-service.sh: $root/dns present makes every host resolve, and the
+# autoscaler appends its arguments to $root/started and runs until it is stopped.
+stub_scaler() {
+  mkdir -p "$root/bin"
+  cat > "$root/bin/host" <<STUB
+#!/bin/sh
+[ -e "$root/dns" ]
+STUB
+  cat > "$root/autoscaler" <<STUB
+#!/bin/sh
+echo "\$*" >> "$root/started"
+trap 'exit 0' TERM
+while :; do sleep 1; done
+STUB
+  chmod +x "$root/bin/host" "$root/autoscaler"
+}
+scaler_service() {  # scaler_service: run the service script in the background; its pid in $service
+  PATH="$root/bin:$PATH" LAB_SCALER_POLL_SECONDS=1 /bin/sh -c "$(cat "$nomad/scaler-service.sh")" \
+    "$root/autoscaler" "$root/agent.json" "$root/restart" sts.example autoscaling.example > "$root/service.log" 2>&1 &
+  service=$!
+}
+within() {  # within <seconds> <command...>: whether the command succeeds before the seconds pass
+  local deadline=$((SECONDS + $1))
+  shift
+  until "$@" 2> /dev/null; do (( SECONDS < deadline )) || return 1; sleep 0.2; done
+}
+
+test_scaler_service_starts_only_once_its_provider_hosts_resolve() {
+  setup
+  stub_scaler
+  : > "$root/restart"
+  scaler_service
+  sleep 2
+  check "nothing starts before the network is up" test ! -e "$root/started"
+  : > "$root/dns"
+  check "starts once the hosts resolve" within 10 test -s "$root/started"
+  equal "agent -config=$root/agent.json" "$(cat "$root/started")" "runs the agent with its configuration"
+  check "a request from before the start is dropped" test ! -e "$root/restart"
+  sleep 2
+  check "keeps running" kill -0 "$service"
+  kill "$service"
+  wait "$service"
+  equal 0 $? "stops cleanly when launchd stops it"
+  check "and takes the autoscaler with it" within 5 test -z "$(pgrep -f "$root/autoscaler" || true)"
+}
+
+test_scaler_service_restarts_the_autoscaler_when_the_coordinator_asks() {
+  setup
+  stub_scaler
+  : > "$root/dns"
+  scaler_service
+  check "starts" within 10 test -s "$root/started"
+  : > "$root/restart"
+  wait "$service"
+  equal 1 $? "exits unsuccessfully, so launchd starts it again"
+  check "consumed the request" test ! -e "$root/restart"
+  check "says why" grep -q "at the coordinator's request" "$root/service.log"
+  check "stopped the autoscaler" within 5 test -z "$(pgrep -f "$root/autoscaler" || true)"
+}
+
+test_scaler_service_gives_up_on_an_unresolved_host_for_launchd_to_retry() {
+  setup
+  stub_scaler
+  printf '#!/bin/sh\nexit 0\n' > "$root/bin/sleep"
+  chmod +x "$root/bin/sleep"
+  scaler_service
+  wait "$service"
+  equal 1 $? "exits unsuccessfully"
+  check "names the host" grep -q "sts.example does not resolve yet" "$root/service.log"
+  check "never started the autoscaler" test ! -e "$root/started"
 }
 
 test_rejects_development_or_unprotected_agent() {

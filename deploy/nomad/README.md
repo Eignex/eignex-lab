@@ -317,6 +317,14 @@ restoring an obsolete provider target count. CPU budgets are logical vCPUs, sepa
 
 Set the coordinator's optional `capacity` object to `{"settingsFile":"/private/capacity.json",
 "inventoryFiles":["/private/aws-inventory.json"],"healthTokenFile":"/private/capacity.token"}`.
+The collector only publishes each pool's desired size; the Autoscaler applies it to the provider's group, and one that
+runs without acting (it never retries a policy whose first provider call failed, as on a boot before the network is up)
+leaves everything else healthy while no node is launched or removed. So the collector watches each pool's provider
+target: a pool that wants more nodes than its provider targets for three minutes, or keeps real instances it no longer
+wants for fifteen, is reported as a capacity failure (`lab capacity`, `lab placement`, `/nodes`), and with the optional
+`"scalerRestartFile":"/private/autoscaler/restart"` in that object the collector creates the file, at most every ten
+minutes, which makes the autoscaler's service restart it (`native-services.sh`'s `autoscaler`). A launch the provider
+is still filling counts as applied, so a Spot shortage is never a stall.
 Provider adapters write versioned `CapacityInventory` JSON atomically: observation time, pool IDs, instance IDs,
 draining/target-count state and classified capacity failures. They contain no control credentials. The collector
 joins this with live Nomad allocations; an unknown allocation conservatively consumes a whole node. It starts a growth

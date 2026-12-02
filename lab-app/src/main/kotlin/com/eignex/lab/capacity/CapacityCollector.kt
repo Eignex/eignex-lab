@@ -26,7 +26,9 @@ data class CapacityInventory(val observedAt: Long, val pools: Set<String>, val i
 @Serializable
 data class CapacityError(val code: String, val at: Long)
 @Serializable
-data class CapacityIntegration(val settingsFile: String, val inventoryFiles: List<String>, val healthTokenFile: String)
+data class CapacityIntegration(val settingsFile: String, val inventoryFiles: List<String>, val healthTokenFile: String,
+    /** The file whose appearance makes the scaler's service restart it ([ScalerWatch]); none leaves a stall only reported. */
+    val scalerRestartFile: String? = null)
 @Serializable
 data class CapacitySnapshot(val generatedAt: Long, val ageMs: Long, val decision: CapacityDecision, val nodes: List<CapacityNode>, val failures: Map<String, String>, val pools: List<CapacityPool> = emptyList(), val healthy: Boolean = true,
     val spotFallbacks: Map<String, String> = emptyMap(),
@@ -182,6 +184,7 @@ class CapacityCollector(
     private val stateFile: Path, private val store: Store, private val nomad: ClusterNodes,
     private val allowed: () -> Boolean, private val localTags: Set<String>,
     private val clock: () -> Long = ::now, private val monotonic: () -> Long = System::nanoTime,
+    private val scalerRestartFile: Path? = null,
 ) {
     private data class Sample(val snapshot: CapacitySnapshot, val nanos: Long)
     private val latest = AtomicReference<Sample?>()
@@ -191,6 +194,8 @@ class CapacityCollector(
     private var startupDurable = true
     /** When each short Spot pool's work began waiting on its shortage; a restart starts the wait again. */
     private var spotWaitingSince = emptyMap<String, Long>()
+    /** How long each pool's provider target has been away from its desired size; a restart starts the wait again. */
+    private var scaler = ScalerWatch.State()
     private val pools = settings.pools.associateBy { it.id }
     private data class CachedNode(val index: Long, val node: JsonObject)
     private val nodeCache = mutableMapOf<String, CachedNode>()
@@ -292,12 +297,32 @@ class CapacityCollector(
         val startupFailures = instances.filter { CapacityStartup.key(it) !in registered && CapacityStartup.expired(it, at) }
             .groupBy { it.pool }.mapValues { (_, failed) -> "${failed.size} instances exceeded Nomad registration grace; replacement pending" } +
             blocked.associateWith { "startup replacement circuit open after ${CapacityStartup.MAX_REPLACEMENTS} distinct authorizations; review startup failure or register a healthy new worker" }
-        val failures = inventories.flatMap { it.failures.entries }.associate { it.toPair() } +
+        scaler = ScalerWatch.observe(scaler, decision.desired, instances, pools.keys - stalePools, at)
+        val stalled = ScalerWatch.stalled(scaler, at)
+        if (ScalerWatch.restartDue(scaler, at)) requestScalerRestart(stalled.keys, at)
+        // A provider's own account of a pool, and a startup failure, say more than the stall they cause.
+        val failures = stalled + inventories.flatMap { it.failures.entries }.associate { it.toPair() } +
             stalePools.associateWith { "inventory stale: holding ${held[it]} nodes" } + startupFailures
         val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools, spotFallbacks = fallbacks, spotShortages = short)
         val report = stateFile.resolveSibling("capacity-report.json")
         report.writeAtomically(Json.encodeToString(snapshot), durable = false)
         latest.set(Sample(snapshot, started - inventoryAge * 1_000_000))
+    }
+
+    /**
+     * Ask the scaler's service to restart it, by creating the file it watches for; without one the stall is only
+     * reported. Asking again waits [ScalerWatch.RESTART_EVERY_MS] whether or not the file could be written.
+     */
+    private fun requestScalerRestart(pools: Set<String>, at: Long) {
+        scaler = scaler.copy(restartAt = at)
+        val file = scalerRestartFile
+        val outcome = if (file == null) "no scalerRestartFile is configured, so it is only reported" else try {
+            Files.writeString(file, "$at\n")
+            "asked its service to restart it"
+        } catch (failure: java.io.IOException) {
+            "cannot ask its service to restart it: ${failure.javaClass.simpleName}"
+        }
+        System.err.println("nomad capacity: the scaler is not applying the desired size of ${pools.sorted().joinToString()}; $outcome")
     }
 
     /** Keep rare destructive-action history durable without adding a barrier to every capacity refresh. */
