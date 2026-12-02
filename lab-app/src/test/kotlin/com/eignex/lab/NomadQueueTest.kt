@@ -851,6 +851,39 @@ class NomadQueueTest {
         assertTrue(store.execution.events(id).any { it.detail == "lost:placement-native-capacity" })
     }
 
+    @ParameterizedTest @ValueSource(ints = [18432, 25088])
+    fun `pending cloud solve yields only when the Mac fits all six simultaneous arms`(nativeMemoryMiB: Int) {
+        val policy = settings.copy(sessionMemoryMiB = 512, targets = settings.targets.map { target ->
+            val memoryMiB = if (target.native) nativeMemoryMiB else 61843
+            target.copy(template = target.template.copy(budget = ResourceBudget(8000, memoryMiB, 6)))
+        })
+        val id = job(ExperimentSpec("six-arm-native-handoff", vcpus = 7, host = HostPlacement.AUTO, simultaneousArms = true,
+            configs = List(6) { mapOf("label" to "arm-$it") }))
+        val cloudOnlyAvailable = queue(policy = policy, nativeFree = false)
+        cloudOnlyAvailable.reconcile(); prepare(id, count = 1, caseMemoryMiB = 4096); backend.reconcile()
+        cloudOnlyAvailable.reconcile()
+        fun liveSolve() = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        val pending = liveSolve()
+        assertFalse(store.execution.placement(pending.id).native)
+        assertNull(pending.allocation)
+        assertEquals(ResourceBudget(7000, 25088, 6), pending.budget)
+
+        val nativeAvailable = queue(policy = policy)
+        repeat(3) { nativeAvailable.reconcile() }
+        val solve = liveSolve()
+        if (nativeMemoryMiB < pending.budget.memoryMiB) {
+            assertEquals(pending.id, solve.id, "partial native capacity must not withdraw the pending cloud allocation")
+        } else {
+            assertEquals(Desired.STOP, store.execution.session(pending.id)!!.desired)
+            assertTrue(store.execution.placement(solve.id).native)
+        }
+        assertEquals(pending.budget, solve.budget)
+        val token = solveToken(solve)
+        store.execution.bind(solve.id, token, "six-arm-allocation", "worker", "release")
+        val claim = store.execution.claim(solve.id, token, "six-arm-allocation")!!
+        assertEquals((0..5).toSet(), claim.indices.toSet())
+    }
+
     @Test fun `resizing replaces pending solve requests while a bound worker finishes its whole row`() {
         val policy = settings.copy(targets = settings.targets.filter { !it.native }.map { target ->
             target.copy(template = target.template.copy(budget = ResourceBudget(8000, 64512, 7)))
