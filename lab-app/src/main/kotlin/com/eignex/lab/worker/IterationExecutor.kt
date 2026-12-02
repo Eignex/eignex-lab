@@ -20,7 +20,7 @@ import java.util.concurrent.Semaphore
 /** Runs only coordinator-approved domain work. No Store, provider client, source resolution or capacity credentials. */
 internal class IterationExecutor(
     private val supervisor: ProcessSupervisor, private val cache: VerifiedCache,
-    private val bundleInput: (WorkerBundle) -> java.io.InputStream,
+    private val bundleInput: (WorkerBundle, PreparationTrace) -> java.io.InputStream,
     private val launcher: String, private val os: String, private val arch: String,
     private val buildCache: WorkerBuildCache? = null,
     private val inputCache: WorkerInputCache? = null,
@@ -29,6 +29,7 @@ internal class IterationExecutor(
 ) {
     fun run(manifest: WorkManifest, indices: List<Int>, directory: Path, host: String, generation: Int,
             prepared: () -> Unit = {}, starting: (WorkCase) -> Unit = {}, remainingRunMs: () -> Long? = { null },
+            trace: PreparationTrace = PreparationTrace(),
             remainingLeaseMs: () -> Long): IterationResult {
         val runLimit = remainingRunMs() ?: Experiments.runTimeoutSec(manifest.experiment)?.times(1000)
         val runDeadline = runLimit?.let { System.nanoTime() + it.coerceAtLeast(0) * 1_000_000 }
@@ -50,16 +51,18 @@ internal class IterationExecutor(
         require(expected.map { it.index }.toSet() == indices.toSet()) { "partial paired iteration" }
         Files.createDirectories(directory)
         val stagingStart = System.nanoTime()
-        val inputs = if (manifest.sharedInputs.isNotEmpty()) {
-            requireNotNull(SharedInputs.environment()) { "shared input transport is not configured" }
-                .acquire(manifest.sharedInputs, ::checkRun, required = iterationInputPaths(selected))
-        } else null
+        val inputs = trace.step("inputs") {
+            if (manifest.sharedInputs.isNotEmpty()) {
+                requireNotNull(SharedInputs.environment()) { "shared input transport is not configured" }
+                    .acquire(manifest.sharedInputs, ::checkRun, required = iterationInputPaths(selected))
+            } else null
+        }
         var slotStaging: WorkerSlotStaging? = null
         var heldSlots: Map<String, List<WorkerSlotStaging.Slot>> = emptyMap()
         try {
         val corpus = inputs?.directory ?: directory.resolve("corpus")
         if (manifest.inputCorpus != null) {
-            withInput(manifest.inputCorpus, ::checkRun) { input -> copyTree(input, corpus, ::checkRun) }
+            withInput(manifest.inputCorpus, ::checkRun, trace) { input -> copyTree(input, corpus, ::checkRun) }
         } else Files.createDirectories(corpus)
         val inputsReady = System.nanoTime()
         val concurrent = minOf(manifest.budget.parallel, selected.size)
@@ -78,15 +81,17 @@ internal class IterationExecutor(
         heldSlots = groups
         val slots = groups.values.flatten()
         val staging = WorkerSlotStaging(manifest.budget, slots.size, ::checkRun).also { slotStaging = it }
-        val staged = staging.stage(slots,
+        val staged = trace.step("workspace") {
+            staging.stage(slots,
                 reuse = { slot, check -> privateWorkspaces?.reuse(slot.key, check) },
                 source = { sha, check, consume ->
                     val bundle = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
                     val local = if (bundle.tree == null) null else nativeTrees
                     if (local != null) local.use(bundle, check) { source, _ -> consume(source) }
-                    else withInput(bundle, check) { source ->
-                        if (bundle.build == null) consume(source) else requireNotNull(buildCache) { "source build cache is not configured" }
-                            .withPrepared(bundle, source, manifest.budget, environment(), ::runRemaining, remainingLeaseMs, use = consume)
+                    else withInput(bundle, check, trace) { source ->
+                        fun stageWorkspace(tree: Path) = trace.step("workspace") { consume(tree) }
+                        if (bundle.build == null) stageWorkspace(source) else requireNotNull(buildCache) { "source build cache is not configured" }
+                            .withPrepared(bundle, source, manifest.budget, environment(), ::runRemaining, remainingLeaseMs, trace, use = ::stageWorkspace)
                     }
                 },
                 copy = { slot, source, check ->
@@ -94,6 +99,7 @@ internal class IterationExecutor(
                         ?: directory.resolve("worktrees").resolve(if (slot.number == 0) slot.source else "${slot.source}-${slot.number}")
                             .also { copyTree(source, it, check) }
                 })
+        }
         staging.finish()
         val worktrees = groups.mapValues { (_, group) ->
             java.util.concurrent.ArrayBlockingQueue<Path>(group.size).also { pool ->
@@ -102,6 +108,7 @@ internal class IterationExecutor(
         }
         val workspacesReady = System.nanoTime()
         // Fresh private execution copies are already sealed before their paths are exposed to consumers.
+        trace.ready()
         prepared()
         println("worker staging timing: inputsMs=${(inputsReady-stagingStart)/1_000_000} workspaceMs=${(workspacesReady-inputsReady)/1_000_000} setupMs=0 sealMs=0 notifyMs=${(System.nanoTime()-workspacesReady)/1_000_000} fresh=${staged.fresh}")
         val timedOut = java.util.concurrent.atomic.AtomicBoolean()
@@ -215,9 +222,11 @@ internal class IterationExecutor(
     }
 
     private fun environment(): Map<String, String> = workerExecutionEnvironment(os == "mac")
-    private fun <T> withInput(bundle: WorkerBundle, check: () -> Unit, use: (Path) -> T): T =
-        if (inputCache != null) inputCache.use(bundle, check, { bundleInput(bundle) }, use)
-        else use(cache.stage(bundle, check) { bundleInput(bundle) })
+    private fun <T> withInput(bundle: WorkerBundle, check: () -> Unit, trace: PreparationTrace, use: (Path) -> T): T =
+        trace.step("inputs") {
+            if (inputCache != null) inputCache.use(bundle, check, { bundleInput(bundle, trace) }, trace, use)
+            else use(cache.stage(bundle, check, { bundleInput(bundle, trace) }, trace))
+        }
     private fun copyTree(source: Path, destination: Path, checkActive: () -> Unit) {
         WorkerTrees.copy(source, destination, checkActive)
     }

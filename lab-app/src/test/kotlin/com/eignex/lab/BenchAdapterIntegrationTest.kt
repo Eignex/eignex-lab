@@ -146,7 +146,7 @@ class BenchAdapterIntegrationTest {
             assertEquals(arms.size, claim.indices.size)
             store.execution.phase(claim.owner, "executing")
             val attempt = root.resolve("solve-${claim.indices.first()}")
-            val result = IterationExecutor(supervisor, cache, { Files.newInputStream(artifacts.file(job, it.sha256)) }, System.getenv("LAB_BENCH_REFERENCE_LAUNCHER") ?: "unused", "linux", "amd64")
+            val result = IterationExecutor(supervisor, cache, { bundle, _ -> Files.newInputStream(artifacts.file(job, bundle.sha256)) }, System.getenv("LAB_BENCH_REFERENCE_LAUNCHER") ?: "unused", "linux", "amd64")
                 .run(execution, claim.indices, attempt, "integration-host", claim.owner.generation, remainingLeaseMs = lease(claim.owner))
             val outputs = Files.walk(attempt).use { files -> files.filter(Files::isRegularFile).filter {
                 val relative = attempt.relativize(it).toString()
@@ -224,7 +224,7 @@ class BenchAdapterIntegrationTest {
         assertEquals(2, paired.indices.size)
         store.execution.phase(paired.owner, "executing")
         val replayDirectory = root.resolve("replay-solve")
-        val replayResult = IterationExecutor(supervisor, cache, { Files.newInputStream(artifacts.file(job, it.sha256)) }, System.getenv("LAB_BENCH_REFERENCE_LAUNCHER") ?: "unused", "linux", "amd64")
+        val replayResult = IterationExecutor(supervisor, cache, { bundle, _ -> Files.newInputStream(artifacts.file(job, bundle.sha256)) }, System.getenv("LAB_BENCH_REFERENCE_LAUNCHER") ?: "unused", "linux", "amd64")
             .run(replayExecution, paired.indices, replayDirectory, "integration-host", paired.owner.generation, remainingLeaseMs = lease(paired.owner))
         val replayArtifacts = Files.walk(replayDirectory).use { files -> files.filter(Files::isRegularFile).filter { file ->
             val relative = replayDirectory.relativize(file).toString()

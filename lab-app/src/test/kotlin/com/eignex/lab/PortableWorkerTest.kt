@@ -303,7 +303,7 @@ class PortableWorkerTest {
         assertFailsWith<IllegalArgumentException> { solving.copy(schemaVersion = 4) }
         val workspaces = WorkerWorkspaces(root.resolve("private"))
         val executor = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("solve-cache")),
-            { error("a local native snapshot must not download a ZIP") }, "unused", source.os, source.arch,
+            { _, _ -> error("a local native snapshot must not download a ZIP") }, "unused", source.os, source.arch,
             privateWorkspaces = workspaces, nativeTrees = snapshots)
         fun solve(attempt: Int) {
             val directory = root.resolve("solve-$attempt")
@@ -641,7 +641,7 @@ class PortableWorkerTest {
         val manifest = WorkManifest("large", "release", spec, arms,
             listOf(WorkCase(0, 0, BenchRuns.problem(case), null, 0, 5, case)), listOf(built), ResourceBudget(1000, 2048))
         val directory = root.resolve("large-run")
-        val result = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { ByteArrayInputStream(bytes) },
+        val result = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { _, _ -> ByteArrayInputStream(bytes) },
             "unused", source.os, source.arch, buildCache = WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)))
             .run(manifest, listOf(0), directory, "fixture", 1, remainingLeaseMs = { 80000 }).cases.single()
         assertEquals(0, result.exitCode, Files.readString(directory.resolve("0.err")))
@@ -676,7 +676,7 @@ class PortableWorkerTest {
         val manifest = WorkManifest("shared-tree", "release", spec, arms,
             listOf(0, 1).map { WorkCase(it, it, BenchRuns.problem(case), null, 0, 30, case) }, listOf(built), ResourceBudget(2000, 2048, 2))
         val directory = root.resolve("shared-tree-run")
-        val result = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { ByteArrayInputStream(bytes) },
+        val result = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { _, _ -> ByteArrayInputStream(bytes) },
             "unused", source.os, source.arch, buildCache = WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)))
             .run(manifest, listOf(0, 1), directory, "fixture", 1, remainingLeaseMs = { 80000 })
         for (case in result.cases) assertEquals(0, case.exitCode, Files.readString(directory.resolve("${case.index}.err")))
@@ -704,10 +704,13 @@ class PortableWorkerTest {
         // Two rows (repeats 0 and 1) of two arms each.
         val cases = (0..3).map { WorkCase(it, it % 2, BenchRuns.problem(case), null, it / 2, 30, case) }
         val manifest = WorkManifest("rows", "release", spec, arms, cases, listOf(built), ResourceBudget(4000, 2048, 3))
-        val executor = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { ByteArrayInputStream(bytes) },
+        val executor = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { _, trace -> trace.step("download") { ByteArrayInputStream(bytes) } },
             "unused", source.os, source.arch, buildCache = WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)))
         val directory = root.resolve("rows-run")
-        val result = executor.run(manifest, listOf(0, 1, 2, 3), directory, "fixture", 1, remainingLeaseMs = { 80000 })
+        val trace = PreparationTrace()
+        val result = executor.run(manifest, listOf(0, 1, 2, 3), directory, "fixture", 1, trace = trace, remainingLeaseMs = { 80000 })
+        assertEquals("ready", trace.snapshot().stage)
+        assertTrue(trace.snapshot().timings.keys.containsAll(listOf("download", "compiler-wait", "compilation")))
         assertEquals(listOf(0, 1, 2, 3), result.cases.map { it.index }.sorted())
         for (row in result.cases) assertEquals(0, row.exitCode, Files.readString(directory.resolve("${row.index}.err")))
         assertFailsWith<IllegalArgumentException> {
@@ -730,7 +733,7 @@ class PortableWorkerTest {
             val case = com.eignex.lab.bench.BenchCase("prerequisite", resources = com.eignex.lab.bench.BenchResources(timeoutSeconds = 5))
             val manifest = WorkManifest("prerequisite-$index", "release", spec, Experiments.arms(spec).map { PlannedArm(it, source.commit) },
                 listOf(WorkCase(0, 0, BenchRuns.problem(case), null, 0, 5, case)), listOf(source), ResourceBudget(1000, 2048))
-            val result = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("prerequisite-cache-$index")), { ByteArrayInputStream(bytes) },
+            val result = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("prerequisite-cache-$index")), { _, _ -> ByteArrayInputStream(bytes) },
                 "unused", source.os, source.arch).run(manifest, listOf(0), root.resolve("prerequisite-$index"), "fixture", 1, remainingLeaseMs = { 80000 }).cases.single()
             assertEquals(69, result.exitCode)
             assertEquals(com.eignex.lab.bench.BenchStatus.FAILED, BenchRuns.result(result.record)!!.status)
@@ -1211,7 +1214,7 @@ class PortableWorkerTest {
         val spec = ExperimentSpec("long-command", profile = ProfileMain(script = "profile.sh", args = listOf(argument)))
         val manifest = WorkManifest("session", "fixture", spec, Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) },
             listOf(WorkCase(0, 0, Experiments.profileProblem(spec), null, 0, 10)), listOf(source), ResourceBudget(1000, 512))
-        val executor = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { ByteArrayInputStream(bytes) }, "unused", source.os, source.arch, WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)))
+        val executor = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { _, _ -> ByteArrayInputStream(bytes) }, "unused", source.os, source.arch, WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)))
         val directory = root.resolve("long-command")
         val result = executor.run(manifest, listOf(0), directory, "node", 1) { 80000 }
         assertEquals(0, result.cases.single().exitCode)
@@ -1253,7 +1256,7 @@ class PortableWorkerTest {
         val spec = ExperimentSpec("deadline", profile = ProfileMain(script = "profile.sh", runTimeoutSec = 3))
         val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
         val manifest = WorkManifest("session", "fixture", spec, arms, listOf(WorkCase(0, 0, Experiments.profileProblem(spec), null, 0, 720)), listOf(source), ResourceBudget(1000, 512))
-        val executor = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { ByteArrayInputStream(bytes) }, "unused",
+        val executor = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")), { _, _ -> ByteArrayInputStream(bytes) }, "unused",
             source.os, source.arch, WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)))
         val before = System.nanoTime()
         val result = executor.run(manifest, listOf(0), root.resolve("profile-attempt"), "node", 1) { 80000 }

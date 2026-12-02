@@ -328,6 +328,47 @@ class NomadBackendTest {
         } finally { journal.close() }
     }
 
+    @Test fun `solve staging reports live stages through the authenticated execution endpoint`() = testApplication {
+        val id = setup(); register()
+        val claim = backend().claim(session.id, token, "allocation")!!
+        assertEquals(2, claim.indices.size)
+        val config = Config(dataDir = root, auth = Auth.Required(Password.hash("operator-password")), minFreeBytes = 0)
+        application { workerApi(store, backend(), artifacts) { true } }
+        externalServices {
+            hosts("https://lab-operator.test") {
+                api(config, store, HostReport("Test/Arm64", 4, "java"))
+            }
+        }
+        suspend fun workerPost(path: String, body: String) = client.post("/worker/v1/sessions/session/$path") {
+            credentials(); setBody(body)
+        }
+        suspend fun operatorReport(): ExecutionSessionReport {
+            val response = client.get("https://lab-operator.test/jobs/$id/execution") {
+                header(HttpHeaders.Authorization, "Basic " + Base64.getEncoder().encodeToString(":operator-password".toByteArray()))
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            return Json.decodeFromString<List<ExecutionSessionReport>>(response.bodyAsText()).single()
+        }
+        assertEquals(HttpStatusCode.NoContent, workerPost("phase", Json.encodeToString(WorkerPhase(claim.owner, "preparing"))).status)
+        for ((index, stage) in listOf("download", "compiler-wait", "compilation").withIndex()) {
+            val progress = PreparationProgress(stage, (index + 1) * 1000L, 500, emptyMap())
+            val payload = Json.encodeToString(WorkerPreparationProgress(claim.owner, progress))
+            assertEquals(HttpStatusCode.NoContent, workerPost("preparation-progress", payload).status)
+            val report = operatorReport()
+            assertEquals("preparing", report.phase)
+            assertEquals(progress, report.preparation?.progress)
+            assertContains(executionPage(id, listOf(report)).toString(), PreparationTrace.labels.getValue(stage))
+            assertEquals(0, report.committed)
+        }
+        assertEquals(HttpStatusCode.NoContent, workerPost("phase", Json.encodeToString(WorkerPhase(claim.owner, "executing"))).status)
+        val late = WorkerPreparationProgress(claim.owner, PreparationProgress("checkout", 4000, 1000, emptyMap()))
+        assertEquals(HttpStatusCode.BadRequest, workerPost("preparation-progress", Json.encodeToString(late)).status)
+        assertEquals("compilation", operatorReport().preparation?.progress?.stage)
+        assertEquals(HttpStatusCode.NoContent, workerPost("phase", Json.encodeToString(WorkerPhase(claim.owner, "uploading"))).status)
+        assertTrue(backend().commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) })))
+        assertEquals(1, operatorReport().committed)
+    }
+
     @Test fun `packed data batches retain ownership and durability without accepting a partial row`() = testApplication {
         val id = setup(1); register()
         val claim = store.execution.claim(session.id, token, "allocation")!!

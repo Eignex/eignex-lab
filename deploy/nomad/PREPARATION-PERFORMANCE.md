@@ -4,6 +4,10 @@ Job and execution pages show the latest outcome/reason per input, prepared-input
 
 `absent` means only that the requested entry was unavailable on this node: a new input identity, another node and an earlier eviction all look the same. `verification-failed` means an existing entry failed validation. `verified-local` is a validated local hit; `build-hit` marks source-input acquisition bypassed because a verified build already exists; `coordinator-present` means a reusable upload already exists. A hit can still be slow: verification and waiting are reported separately, and nonzero rehash counters reveal a missing/stale proof or changed metadata.
 
+`lab execution JOB` and the job’s execution page also show live staging for solve attempts. If a replacement uses another
+platform, look for source downloads, compiler waits and compilation after the original preparation has committed.
+Use the allocation and the age of its last update when deciding whether it has stalled.
+
 ## Run the full preparation regression
 
 ```sh

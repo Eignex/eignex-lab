@@ -66,7 +66,10 @@ class ExecutionStore internal constructor(private val store: Store) {
         }.toMap()
         db.sqlRows("SELECT $SESSION_COLUMNS, observed_at, observation, resource_checkpoint FROM execution_sessions WHERE job_id = ? ORDER BY created_at, id", job) { row ->
             val s = sessionRow(row)
-            val active = db.sqlRows("SELECT state, generation, preparation_progress, preparation_updated_at, preparation_caches, preparation_diagnostics FROM iteration_attempts WHERE session_id = ? ORDER BY generation DESC, started_at DESC LIMIT 1", s.id) { attempt ->
+            val active = db.sqlRows("""SELECT state, generation, preparation_progress, preparation_updated_at, preparation_caches, preparation_diagnostics
+                FROM iteration_attempts WHERE session_id = ?
+                ORDER BY CASE WHEN state = 'preparing' AND preparation_progress IS NOT NULL THEN 0
+                    WHEN state = 'preparing' THEN 1 ELSE 2 END, generation DESC, started_at DESC, iteration_id LIMIT 1""", s.id) { attempt ->
                 Triple(attempt.getString(1), attempt.getInt(2), attempt.getString(3)?.let {
                     PreparationStatus(Json.decodeFromString<PreparationProgress>(it).copy(caches = attempt.getString(5)?.let { value ->
                         Json.decodeFromString<Map<String, PreparationCacheEvent>>(value)
@@ -360,7 +363,7 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     fun preparationProgress(owner: AttemptOwner, progress: PreparationProgress, at: Long = now()) = store.executionTransaction { db ->
         val attempt = db.attempt(owner, at)
-        require(attempt.iteration == "preparation" && attempt.state == AttemptState.PREPARING) { "preparation progress outside preparation" }
+        require(attempt.state == AttemptState.PREPARING) { "staging progress outside preparing phase" }
         val prior = db.sqlRows("SELECT preparation_progress FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND generation = ?",
             attempt.jobId, owner.iteration, owner.generation) { it.getString(1)?.let { value -> Json.decodeFromString<PreparationProgress>(value) } }.single()
         // A final snapshot can race the background reporter. Never replace it with an older observation.
@@ -368,7 +371,11 @@ class ExecutionStore internal constructor(private val store: Store) {
         db.sqlUpdate("UPDATE iteration_attempts SET preparation_progress = ?, preparation_updated_at = ?, preparation_caches = ? WHERE job_id = ? AND iteration_id = ? AND generation = ?",
             // Keep the original JSON shape readable by an older coordinator after rollback.
             Json.encodeToString(progress.copy(caches = emptyMap())), at, Json.encodeToString(progress.caches), attempt.jobId, owner.iteration, owner.generation)
-        if (prior?.stage != progress.stage) db.event(attempt.jobId, owner.session, "preparation:${progress.stage}:${owner.generation}", at)
+        if (prior?.stage != progress.stage) {
+            val detail = if (attempt.iteration == PREPARATION) "preparation:${progress.stage}:${owner.generation}"
+                else "solve-staging:${progress.stage}:${owner.iteration}:${owner.generation}"
+            db.event(attempt.jobId, owner.session, detail, at)
+        }
     }
 
     /** Keep failure observations independently of progress JSON so an older coordinator can still read progress. */
