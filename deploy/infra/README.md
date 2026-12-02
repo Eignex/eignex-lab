@@ -146,8 +146,14 @@ set the shared collector's overall `maxVcpus` and pool limits consistently with 
    --once` publishes and renews once and exits 1 on failure. Point the coordinator capacity settings at the resulting
    inventory file.
 6. Use `bash deploy/nomad/autoscaler.sh SETTINGS CAPACITY_SETTINGS PRIVATE_OUTPUT --install-runtime` to render private
-   policies and install checksum-pinned Autoscaler 0.6.0. Run `nomad-autoscaler-0.6.0 agent -config=PRIVATE_OUTPUT/agent.json`
-   as a separate supervised Mac service with `AWS_PROFILE=lab-nomad-scaler`, assuming `scaler_role_arn`. The profile
+   policies and install checksum-pinned Autoscaler 0.6.0. Run it as a supervised Mac service assuming
+   `scaler_role_arn`: give `nomad/native-services.sh` an `autoscaler` of `{"binary": "PRIVATE_OUTPUT/nomad-autoscaler-0.6.0",
+   "config": "PRIVATE_OUTPUT/agent.json", "restartFile": "PRIVATE_OUTPUT/restart", "awaitHosts":
+   ["sts.REGION.amazonaws.com", "autoscaling.REGION.amazonaws.com"], "environment": {"AWS_PROFILE": "lab-nomad-scaler",
+   "AWS_REGION": "REGION", "AWS_SDK_LOAD_CONFIG": "1"}}`. It runs as the `com.eignex.lab.autoscaler` launchd service,
+   starts only once `awaitHosts` resolve (after a boot the network comes up later, and the Autoscaler never retries a
+   policy whose first provider call failed), and restarts when `restartFile` appears; set the coordinator's
+   `capacity.scalerRestartFile` to the same file so a pool whose size is not applied restarts it. The profile
    uses the SDK's standard credential chain; no long-lived keys belong in generated policy or worker environment.
    Give it a dedicated ACL using `deploy/nomad/autoscaler-policy.hcl`, mTLS, and the private collector endpoint.
    Policies use fresh instantaneous demand, fail on query errors, grow from zero, and select only empty nodes for

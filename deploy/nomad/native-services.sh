@@ -7,6 +7,11 @@
 #                                                           changed agent or supervisor plists need --restart-agents
 # native-services.sh --init-runtime DIR [--server-ip IP]    install the pinned Nomad binary and private TLS files
 #
+# Besides the Nomad agents, the supervisor and the coordinator, the settings may name an inputSigner, a
+# capacityAdapter and an autoscaler: {binary, config, restartFile, awaitHosts, environment}. The autoscaler runs under
+# scaler-service.sh, which waits for awaitHosts (the provider endpoints it calls) to resolve and restarts it when
+# restartFile appears; name the same file as capacity.scalerRestartFile in the coordinator's settings.
+#
 # Needs jq. Written for macOS's bash 3.2.
 # shellcheck disable=SC1091 # launchd.sh and hashicorp.sh are checked on their own
 set -uo pipefail
@@ -86,7 +91,8 @@ render() {
   local launcher worker binary supervisor socket local_lock home java environment agent_environment
   local server_path client_path coordinator_config reason file user role signer_config
   local adapter_launcher adapter_provider adapter_config
-  local -a roles
+  local scaler_binary scaler_config scaler_restart scaler_environment scaler_service name
+  local -a roles scaler_hosts
   setting_path data dataDir
   # shellcheck disable=SC2154 # absolute sets it
   local state="$data/nomad"
@@ -148,6 +154,21 @@ render() {
     json_path adapter_config "capacityAdapter lacks config" .capacityAdapter.config
     roles+=(capacity-adapter)
   fi
+  if jq -e "$truthy"'.autoscaler | truthy' <<< "$settings" > /dev/null; then
+    json_path scaler_binary "autoscaler lacks binary" .autoscaler.binary
+    json_path scaler_config "autoscaler lacks config" .autoscaler.config
+    json_path scaler_restart "autoscaler lacks restartFile" .autoscaler.restartFile
+    # Without a host to wait for, a boot before the network is up starts an autoscaler that never scales.
+    jq -e '.autoscaler.awaitHosts | type == "array" and length > 0 and all(.[]; type == "string" and test("^[A-Za-z0-9.-]+$"))' \
+      <<< "$settings" > /dev/null || fail "autoscaler lacks awaitHosts: the provider endpoints it must resolve before it starts"
+    scaler_hosts=()
+    while IFS= read -r name; do scaler_hosts+=("$name"); done < <(jq -r '.autoscaler.awaitHosts[]' <<< "$settings")
+    scaler_environment="$(jq -er '.autoscaler.environment // {} | if type == "object" and all(.[]; type == "string")
+      then to_entries[] | "\(.key)=\(.value)" else error("not text") end' <<< "$settings")" ||
+      fail "autoscaler environment must map names to text"
+    scaler_service="$(cat "$native_here/scaler-service.sh")" || fail "cannot read scaler-service.sh"
+    roles+=(autoscaler)
+  fi
   user="$(jq -r 'if has("user") then .user else empty end' <<< "$settings")"
   [[ -n "$user" ]] || user="$(id -un)"
   [[ "$user" != root ]] || fail "native execution must run as the lab user, never root"
@@ -167,12 +188,15 @@ render() {
     nomad-coordinator) set -- "$@" "$launcher" nomad-coordinator "$coordinator_config" ;;
     input-signer) set -- "$@" "$launcher" input-signer --config "$signer_config" ;;
     capacity-adapter) set -- "$@" "$adapter_launcher" capacity-adapter "$adapter_provider" "$adapter_config" ;;
+    autoscaler) set -- /bin/sh -c "$scaler_service" "$scaler_binary" "$scaler_config" "$scaler_restart" "${scaler_hosts[@]}" ;;
     esac
     case "$role" in
     nomad-coordinator) printf '%s\n' "$environment" ;;
     # A small heap: the supervisor only relays processes, and every MiB it holds is one the measured work lacks.
     process-supervisor) printf '%s\nEIGNEX_LAB_OPTS=%s\n' "$agent_environment" "$supervisor_jvm" ;;
     capacity-adapter) printf '%s\nEIGNEX_LAB_OPTS=%s\n' "$agent_environment" "$adapter_jvm" ;;
+    # Its provider credentials come from its own environment (a profile name), never from the lab's.
+    autoscaler) printf '%s\n%s\n' "$agent_environment" "$scaler_environment" ;;
     *) printf '%s\n' "$agent_environment" ;;
     esac |
       launchd_plist "com.eignex.lab.$role" "$user" "$data" "$data/logs/$role.log" true "" "$@" \
@@ -186,8 +210,8 @@ check_install_services() {
   for label in "${labels[@]}"; do
     launchctl print "system/$label" >/dev/null 2>&1 && running+=" $label "
     agent=""
-    [[ "$label" == *nomad-coordinator || "$label" == *input-signer || "$label" == *capacity-adapter || -n "$restart_agents" ]] ||
-      agent=1
+    [[ "$label" == *nomad-coordinator || "$label" == *input-signer || "$label" == *capacity-adapter ||
+      "$label" == *autoscaler || -n "$restart_agents" ]] || agent=1
     if [[ -n "$agent" && "$running" == *" $label "* ]] &&
       ! cmp -s "/Library/LaunchDaemons/$label.plist" "$output/$label.plist"; then
       fail "agent/supervisor changes require explicit --restart-agents maintenance"
@@ -201,9 +225,10 @@ install_services() {
   running="$(check_install_services "$restart_agents")" || return 1
   [[ -d "$data/logs" ]] || mkdir "$data/logs" || fail "cannot create $data/logs"
   for label in "${labels[@]}"; do
-    # The signer and the capacity adapter hold no state: a changed one restarts here, an unchanged one keeps running.
-    if [[ ( "$label" == *input-signer || "$label" == *capacity-adapter ) && -z "$restart_agents" &&
-      "$running" == *" $label "* ]]; then
+    # The signer, the capacity adapter and the autoscaler hold no state: a changed one restarts here, an unchanged one
+    # keeps running.
+    if [[ ( "$label" == *input-signer || "$label" == *capacity-adapter || "$label" == *autoscaler ) &&
+      -z "$restart_agents" && "$running" == *" $label "* ]]; then
       ! cmp -s "/Library/LaunchDaemons/$label.plist" "$output/$label.plist" || continue
     else
       [[ "$label" == *nomad-coordinator || -n "$restart_agents" || "$running" != *" $label "* ]] || continue

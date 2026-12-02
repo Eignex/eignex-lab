@@ -167,7 +167,8 @@ internal class NomadCoordinator(
 
     private fun capacityCollector(): CapacityCollector? = settings.capacity?.let { integration ->
         CapacityCollector(checkNotNull(cluster.capacity), integration.inventoryFiles.map(Path::of),
-            Path.of(integration.healthTokenFile), config.dataDir.resolve("nomad/capacity-state.json"), store, nomad, disk::allowsWork, config.localNodeTags)
+            Path.of(integration.healthTokenFile), config.dataDir.resolve("nomad/capacity-state.json"), store, nomad, disk::allowsWork, config.localNodeTags,
+            scalerRestartFile = integration.scalerRestartFile?.let(Path::of))
     }
 
     private fun backend(): NomadBackend {

@@ -299,6 +299,42 @@ class CapacityCollectorTest {
         assertEquals(pool.cpuMillis, c.snapshot().nodes.single().reservations.single().budget.cpuMillis)
         assertEquals(pool.availableMemoryMiB, c.snapshot().nodes.single().reservations.single().budget.memoryMiB)
     }
+    @Test fun `a pool the scaler never resizes is reported and its service asked to restart until the provider follows`() {
+        val restart = root.resolve("scaler-restart")
+        val c = CapacityCollector(settings, listOf(inventory), tokenFile, state, store, control, { writable }, setOf("local"), { at }, { nanos },
+            scalerRestartFile = restart)
+        fun pass(instances: List<CapacityInstance> = emptyList()) { sample(instances); c.collect() }
+        store.capacityLeases.request(pool.id, 1, 3_600_000, at)
+        pass()
+        assertEquals(1, c.snapshot().decision.desired[pool.id])
+        at += ScalerWatch.GROW_MS - 1; pass()
+        assertTrue(c.snapshot().failures.isEmpty() && !Files.exists(restart), "the scaler has a few minutes to apply a size")
+        at += 1; pass()
+        assertEquals("the scaler has not requested the desired nodes for 180 s", c.snapshot().failures[pool.id])
+        assertTrue(c.snapshot().healthy, "the stall holds no growth: the desired size stays published for the restarted scaler")
+        assertEquals(1, c.snapshot().decision.desired[pool.id])
+        assertTrue(Files.exists(restart))
+        // The service consumed the request; the stall is not answered with a second restart at once.
+        Files.delete(restart)
+        at += ScalerWatch.RESTART_EVERY_MS - 1; pass()
+        assertFalse(Files.exists(restart))
+        at += 1; pass()
+        assertTrue(Files.exists(restart), "a restart that did not help is asked for again")
+        Files.delete(restart)
+        // The restarted scaler raised the provider's target: the launch it is filling ends the stall.
+        at += 10_000; pass(listOf(CapacityInstance("booting-0", pool.id)))
+        assertTrue(c.snapshot().failures.isEmpty(), c.snapshot().failures.toString())
+        at += ScalerWatch.RESTART_EVERY_MS; pass(listOf(CapacityInstance("booting-0", pool.id)))
+        assertFalse(Files.exists(restart))
+    }
+    @Test fun `a stalled scaler is only reported when no restart file is configured`() {
+        val c = collector()
+        store.capacityLeases.request(pool.id, 1, 3_600_000, at)
+        sample(); c.collect()
+        at += ScalerWatch.GROW_MS; sample(); c.collect()
+        assertEquals(setOf(pool.id), c.snapshot().failures.keys)
+        assertEquals(1, c.snapshot().decision.desired[pool.id])
+    }
     @Test fun `manual capacity survives a coordinator restart and expires without changing pool purchasing`() {
         sample(); val lease = store.capacityLeases.request(pool.id, 2, 60000, at)
         collector().collect()

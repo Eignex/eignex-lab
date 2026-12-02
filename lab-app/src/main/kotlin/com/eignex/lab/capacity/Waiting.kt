@@ -115,7 +115,9 @@ object Waiting {
             .map { placement(status, it, view, positions[it.id], history, progress[it.id].orEmpty(), assignments[it.id].orEmpty(), parallelism[it.id] ?: (0 to 0)) }
         val snapshot = readCapacityReport(status.paths.capacityReport)
         val ready = snapshot?.takeIf { it.healthy && it.ageMs <= CapacityCollector.FRESH_MS }?.nodes.orEmpty().count { it.state == CapacityNodeState.READY }
-        return PlacementReport(at, ready > 0, "Nomad: $ready ready cloud nodes; see /nodes", view.local, jobs, view.diskHeld ?: view.journalHeld)
+        val failing = snapshot?.takeIf { it.ageMs <= CapacityCollector.FRESH_MS }?.failures.orEmpty().keys.sorted()
+        val failures = if (failing.isEmpty()) "" else "; capacity failures on ${failing.joinToString()}"
+        return PlacementReport(at, ready > 0, "Nomad: $ready ready cloud nodes$failures; see /nodes", view.local, jobs, view.diskHeld ?: view.journalHeld)
     }
 
     internal fun placement(status: StatusSettings, job: Job, view: QueueView, position: Int?, history: (Job) -> CaseHistory?,
