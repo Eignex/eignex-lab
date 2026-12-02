@@ -617,6 +617,26 @@ class NomadQueueTest {
         assertContains(store.execution.submission(store.execution.sessions(ordinary).single().id), "advisory-native")
     }
 
+    @Test fun `a bench manifest a commit lacks refuses the job while another read failure is retried`() {
+        val sha = "6eb7da3240629e154518940ea437f3f64e536b9b"
+        val calls = mutableListOf<List<String>>()
+        fun git(show: Pair<Int, String>, tree: Pair<Int, String>) = { args: Array<String> ->
+            calls += args.toList()
+            if (args[0] == "show") show else tree
+        }
+        assertEquals("{}", committedManifest(git(0 to "{}", 1 to ""), sha, "bench/lab/bench.json"))
+        assertEquals(listOf(listOf("show", "$sha:bench/lab/bench.json")), calls)
+        // An A/B whose base predates a manifest's rename and whose head follows it: no path exists at both commits.
+        val absent = assertFailsWith<AdmissionRejected> { committedManifest(git(128 to "fatal: path does not exist", 0 to ""), sha, "bench/lab/old.json") }
+        assertEquals("bench manifest bench/lab/old.json does not exist at commit 6eb7da324; every arm's commit must have the manifest at the submitted path",
+            absent.message)
+        assertTrue(absent.rejectsAdmission)
+        assertEquals(listOf("ls-tree", "--name-only", sha, "--", "bench/lab/old.json"), calls.last())
+        // The file is there, or the tree cannot be read: the lab's own failure, which a retry may clear.
+        assertFailsWith<IllegalStateException> { committedManifest(git(128 to "fatal: unable to read", 0 to "bench/lab/old.json"), sha, "bench/lab/old.json") }
+        assertFailsWith<IllegalStateException> { committedManifest(git(128 to "fatal", 128 to "fatal: not a tree object"), sha, "bench/lab/old.json") }
+    }
+
     @Test fun `missing source fails once while network failures remain queued for retry`() {
         val missing = job()
         var missingCalls = 0
