@@ -194,6 +194,8 @@ class CapacityCollector(
     private var startupDurable = true
     /** When each short Spot pool's work began waiting on its shortage; a restart starts the wait again. */
     private var spotWaitingSince = emptyMap<String, Long>()
+    /** Each Spot pool's instances as last seen, to tell a reclaim from a scale-in; a restart forgets recent reclaims. */
+    private var reclaims = SpotReclaims.State()
     /** How long each pool's provider target has been away from its desired size; a restart starts the wait again. */
     private var scaler = ScalerWatch.State()
     private val pools = settings.pools.associateBy { it.id }
@@ -264,14 +266,17 @@ class CapacityCollector(
         val inventoryAge = fresh.maxOf { (at - it.observedAt).coerceAtLeast(0) }
         check(inventoryAge + (monotonic() - started) / 1_000_000 <= FRESH_MS) { "capacity collection exceeded freshness bound" }
         val blocked = startup.failed.filterValues { it.size >= CapacityStartup.MAX_REPLACEMENTS }.keys
-        val short = SpotFallback.shortages(fresh, at) - stalePools
+        reclaims = SpotReclaims.observe(reclaims, settings.pools.filter { it.market == CapacityMarket.SPOT }.mapTo(hashSetOf()) { it.id } - stalePools,
+            instances, state.desired, startup.retiring.keys, at)
+        val reclaimed = SpotReclaims.short(reclaims, at) - stalePools
+        val short = SpotFallback.shortages(fresh, at) + reclaimed - stalePools
         // Work already moved to a pool's on-demand fallback still waits on that pool's shortage.
         val waitingJobs = settings.pools.associate { pool ->
             pool.id to demands.filter { it.pool == pool.id || pool.onDemandFallback != null && it.pool == pool.onDemandFallback }.map { it.job }.distinct().size
         }
         spotWaitingSince = SpotFallback.waitingSince(spotWaitingSince, short,
             waitingJobs.filterValues { it > 0 }.keys + store.capacityLeases.active(at).map { it.pool }, at)
-        val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince).filterValues { it !in stalePools }
+        val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince, reclaimed).filterValues { it !in stalePools }
         val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
             else CapacityObservation.unqueued(settings, store.active(withCommands = false), store.schedules.all())
         fun ready(pool: String) = observations.count { it.pool == pool && it.state == CapacityNodeState.READY }

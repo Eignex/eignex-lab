@@ -363,7 +363,9 @@ Set a Spot pool's `onDemandFallback` to a separate on-demand pool with the same 
 at least its node limit, and an equivalent queue target (only node class and purchasing market differ). The AWS adapter
 publishes the actual failed scaling activity's timestamp and `UnfulfillableCapacity` code. A report is fresh for ten
 minutes from that failure, then new admissions try that pool again. Quota, authentication, bootstrap and other errors
-never change purchasing.
+never change purchasing. A reclaimed instance is a shortage for the same ten minutes: the collector infers it when a
+real instance of a Spot pool is terminating or gone although the pool did not want fewer nodes within the last three
+minutes and the collector did not replace the instance for failing to start.
 
 A fresh shortage first moves work to other Spot capacity. Admission ranks a short pool's target after the job's other
 cloud targets, so new preparations and solves start on a compatible pool the provider can fill, and a job's solves
