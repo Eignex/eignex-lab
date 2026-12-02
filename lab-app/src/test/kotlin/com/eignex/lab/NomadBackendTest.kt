@@ -141,6 +141,14 @@ class NomadBackendTest {
         repeat(2) { index ->
             val frozen = store.execution.manifest(session.id)
             val claim = stable.claim(session.id, token, allocation)!!
+            if (index == 1) {
+                val interrupted = session
+                val interruptedToken = token
+                repeat(2) { slot -> setup(name = "pending-$slot", preparation = true, sessionId = "pending-$slot", admitting = stable) }
+                control.allocations.remove("allocation")
+                session = interrupted
+                token = interruptedToken
+            }
             val snapshot = ResourceCheckpoint(100, session.budget, "cgroup-v2-hard", "200000 100000", "1073741824",
                 mapOf("cpu.stat" to "usage_usec 1000"), "worker-cumulative-lower-bound", "provider-interruption")
             store.execution.resourceCheckpoint(claim.owner, snapshot)
