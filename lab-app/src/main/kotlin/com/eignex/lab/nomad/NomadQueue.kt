@@ -1,6 +1,7 @@
 package com.eignex.lab.nomad
 
 import com.eignex.lab.analysis.*
+import com.eignex.lab.bench.BenchPlan
 import com.eignex.lab.capacity.*
 import com.eignex.lab.checker.*
 import com.eignex.lab.domain.*
@@ -100,11 +101,15 @@ class NomadQueue(
                             held.first + budget.cpuMillis <= config.cores * 1000L && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         })
                 }
+                // Retain the configured targets until a prepared simultaneous row can diagnose a static mismatch.
+                val preparedSimultaneous = acceptedPreparation != null && spec.simultaneousArms
                 var targets = settings.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules))
-                    .filter { solveBudget(it, job) != null }
                     .filter { if (it.native) spec.host != Experiments.AWS_HOST else spec.host != Experiments.LAB_HOST }
                     .filter { recordsAdapterResources(it, spec) }
-                require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
+                if (!preparedSimultaneous) {
+                    targets = targets.filter { solveBudget(it, job) != null }
+                    require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
+                }
                 var sessions = store.execution.sessions(job.id)
                 if (sessions.isEmpty()) {
                     // Discover committed host requirements without assuming the execution CPU can compile its outputs.
@@ -163,11 +168,12 @@ class NomadQueue(
                     // Only a hint for later jobs: this job's admission does not depend on it.
                     System.err.println("nomad accepted builds of job ${job.id} not recorded: ${describeFailure(failure)}")
                 }
-                if (recipe.bundles.any { it.build?.preparation != null }) {
+                val buildTarget = recipe.bundles.firstOrNull()?.build?.preparation?.target
+                if (buildTarget != null) {
                     targets = targets.filter { target -> recipe.arms.all { arm ->
                         preparation.bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch }
                     } }
-                    require(targets.isNotEmpty()) { "accepted cross build has no compatible execution worker" }
+                    if (!preparedSimultaneous) require(targets.isNotEmpty()) { "accepted cross build has no compatible execution worker" }
                 }
                 if (!job.setupDone && !preparationPlan(job.id) { plan(job, recipe, preparation) }) continue
                 val current = store.job(job.id) ?: continue
@@ -199,16 +205,10 @@ class NomadQueue(
                 val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.casePlan(job.id)
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
                 val perHostParallel = this.settings.perHostParallel
-                if (rowWidth > 1) {
-                    val perHost = perHostParallel ?: Int.MAX_VALUE
-                    if (targets.none { target ->
-                            val widest = if (target.native) settings.solveBudget(target, current, preparedBench, minOf(config.maxParallel, perHost),
-                                minOf(config.cores * 1000, nativeLimit), minCases = rowWidth)
-                            else settings.solveBudget(target, current, preparedBench, perHost, cpuLimit, minCases = rowWidth)
-                            widest != null
-                        }) throw AdmissionRejected("simultaneousArms needs $rowWidth case slots per session, one per arm of a row, " +
-                            "but no worker grants that many within the job's vcpus and the lab's limits; raise vcpus to at least " +
-                            "${rowWidth * (minimumCpu / 1000) + 1} or drop simultaneousArms")
+                if (rowWidth > 1) requirePairedRowFits(targets, current, settings, preparedBench, buildTarget, rowWidth, cpuLimit)
+                if (preparedSimultaneous) {
+                    targets = targets.filter { solveBudget(it, current) != null }
+                    require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
                 }
                 // Existing sessions may have shrunk to fit prior capacity. Admit by actual remaining resources below,
                 // not an assumed ideal session width; every useful session still needs a whole pending paired row.
@@ -254,7 +254,7 @@ class NomadQueue(
                     else { keptWorkers++; keptCpu += session.budget.cpuMillis }
                 }
                 if (active.size >= limit) continue
-                val bundles = if (recipe.bundles.any { it.build?.preparation != null }) preparation.bundles else
+                val bundles = if (buildTarget != null) preparation.bundles else
                     recipe.bundles.map { original -> preparation.bundles.singleOrNull {
                         it.commit == original.commit && it.os == original.os && it.arch == original.arch
                     } ?: original }
@@ -304,6 +304,40 @@ class NomadQueue(
                 } else System.err.println("nomad queue job ${job.id}: ${describeFailure(failure)}; will retry")
             }
         }
+    }
+
+    /** Check the configured shape at idle. Active reservations are considered later when placing a solve. */
+    private fun requirePairedRowFits(targets: List<NomadQueueTarget>, job: Job, policy: NomadQueueSettings, plan: BenchPlan?,
+                                     buildTarget: WorkerBuildTarget?, rowWidth: Int, cpuLimit: Int) {
+        val perHost = settings.perHostParallel ?: Int.MAX_VALUE
+        fun parallelLimit(target: NomadQueueTarget) = if (target.native) minOf(config.maxParallel, perHost) else perHost
+        fun cpuCeiling(target: NomadQueueTarget) = if (target.native) minOf(config.cores * 1000, cpuLimit) else cpuLimit
+        if (targets.any { policy.solveBudget(it, job, plan, parallelLimit(it), cpuCeiling(it), minCases = rowWidth) != null }) return
+
+        val resources = plan?.let(BenchCases::resources)
+        val requiredTags = resources?.requiredTags.orEmpty()
+        val capabilities = requiredTags + buildTarget?.tags.orEmpty()
+        val placement = if (capabilities.isEmpty()) "the accepted preparation" else
+            "the accepted preparation's required capabilities (${capabilities.sorted().joinToString()})"
+        val compatible = targets.filter { NodeTags.matches(NodeSelector(require = requiredTags), it.capabilities) }
+        val neededMemory = rowWidth * (resources?.memoryMiB ?: policy.caseMemoryMiB.toLong()) + policy.sessionMemoryMiB
+        val memoryFits = compatible.filter { it.template.budget.memoryMiB >= neededMemory }
+        val parallelFits = memoryFits.filter { parallelLimit(it) >= rowWidth }
+        val neededVcpus = rowWidth.toLong() * (resources?.cpus ?: Experiments.caseCpus(checkNotNull(job.experiment))) + 1
+        val compatibleWorker = "Use a compatible worker that fits the whole row, or submit a fresh recipe whose output and runtime match such a worker."
+        val reason = when {
+            compatible.isEmpty() -> "no configured worker matches $placement. $compatibleWorker"
+            memoryFits.isEmpty() -> "the row requires $neededMemory MiB including session overhead, but workers matching $placement " +
+                "offer at most ${compatible.maxOf { it.template.budget.memoryMiB }} MiB. $compatibleWorker"
+            parallelFits.isEmpty() -> "workers matching $placement with enough memory have a per-host case limit of " +
+                "${memoryFits.maxOf(::parallelLimit)}. Use a worker and per-host limit that allow all $rowWidth arms."
+            parallelFits.maxOf { minOf(it.template.budget.cpuMillis, cpuCeiling(it)) / 1000 } < neededVcpus ->
+                "the row requires $neededVcpus vCPUs, but the configured CPU limits cannot supply them on a worker matching $placement. " +
+                    "Use a compatible worker and a lab CPU limit that allow $neededVcpus vCPUs."
+            job.vcpus < neededVcpus -> "the row requires $neededVcpus vCPUs; raise vcpus to at least $neededVcpus."
+            else -> "no configured worker can fit the whole row with the accepted preparation. $compatibleWorker"
+        }
+        throw AdmissionRejected("simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason")
     }
 
     /**
