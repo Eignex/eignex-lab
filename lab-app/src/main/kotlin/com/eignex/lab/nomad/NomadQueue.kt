@@ -562,7 +562,7 @@ internal class TrustedQueueSources(private val config: Config, private val artif
         val approved = arms.map { it.sha }.toSet()
         val inputs = SourceInputs({ repository, sha -> require(repository == spec.repository && sha in approved); trust.requireRepository() })
         val declarations = spec.work.bench?.let { bench -> arms.map { it.sha }.distinct().associateWith { sha ->
-            val text = checked(mirror, "show", "$sha:${bench.manifest}")
+            val text = committedManifest({ args -> git(mirror, *args) }, sha, bench.manifest)
             val value = com.eignex.lab.bench.BenchProtocol.json.parseToJsonElement(text).jsonObject["runtime"]
             val runtime = value?.let { com.eignex.lab.bench.BenchProtocol.json.decodeFromJsonElement(BenchRuns.Runtime.serializer(), it) } ?: BenchRuns.Runtime()
             runtime.validate()
@@ -665,6 +665,20 @@ internal fun preparationSelection(store: Store, spec: ExperimentSpec, requested:
         is Work.Analysis, is Work.Script, Work.Recipe ->
             throw IllegalArgumentException("preparation requires a repository bench manifest or explicit profile; legacy solver recipes must be migrated")
     }
+}
+
+/**
+ * The text of bench [manifest] at commit [sha], read with [git] from the mirror the coordinator just fetched. A commit
+ * that lacks the file refuses the job for good ([AdmissionRejected]): no retry makes a path appear in a commit, as when
+ * a comparison's arms straddle the manifest's rename. Any other failure stays the lab's own and is retried.
+ */
+internal fun committedManifest(git: (Array<String>) -> Pair<Int, String>, sha: String, manifest: String): String {
+    val (shown, text) = git(arrayOf("show", "$sha:$manifest"))
+    if (shown == 0) return text
+    val (listed, entry) = git(arrayOf("ls-tree", "--name-only", sha, "--", manifest))
+    if (listed == 0 && entry.isEmpty()) throw AdmissionRejected("bench manifest $manifest does not exist at commit ${sha.take(9)}; " +
+        "every arm's commit must have the manifest at the submitted path")
+    error("source operation failed")
 }
 
 /** A job admission refuses for good, saying why: what [rejectsAdmission] reads as deliberate. */
