@@ -1116,14 +1116,14 @@ class NomadQueueTest {
         store.execution.bind(session.id, token, "prep-allocation-$id", "native", "release")
         return store.execution.claim(session.id, token, "prep-allocation-$id")!! to recipe
     }
-    private fun prepare(id: Long, count: Int = 3, caseMemoryMiB: Long = 512,
+    private fun prepare(id: Long, count: Int = 3, caseMemoryMiB: Long = 512, requiredTags: Set<String> = emptySet(),
                         selections: (WorkManifest, com.eignex.lab.bench.BenchPlan) -> List<BenchSelectionEntry> = { _, _ -> emptyList() }) {
         val (claim, recipe) = preparing(id)
-        val bundle = recipe.bundles.first { it.os == "mac" || recipe.bundles.none { it.os == "mac" } }
+        val bundle = recipe.bundles.first { it.os == "mac" || recipe.bundles.none { it.os == "mac" } }.copy(build = null)
         val outputs = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256)
         store.execution.phase(claim.owner, "preparing")
         val plan = com.eignex.lab.bench.BenchPlan(List(count) { com.eignex.lab.bench.BenchCase("p$it",
-            resources = com.eignex.lab.bench.BenchResources(recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, 1)) })
+            resources = com.eignex.lab.bench.BenchResources(recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, 1, requiredTags)) })
         val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
         val result = PreparationResult(selected, listOf(bundle), artifacts = outputs, benchPlan = plan,
             benchDescriptor = com.eignex.lab.bench.BenchDescriptor("fixture", "generic queue fixture"),
@@ -1416,14 +1416,131 @@ class NomadQueueTest {
         assertFalse(store.job(id)!!.status.isTerminal)
     }
 
-    @Test fun `simultaneous arms refuse a job whose vCPUs cannot hold a row`() {
-        val id = job(ExperimentSpec("too-narrow", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("1", "2")), vcpus = 2,
-            simultaneousArms = true, host = Experiments.AWS_HOST))
-        queue().reconcile(); prepare(id, 4); backend.reconcile(); queue().reconcile()
+    @ParameterizedTest @ValueSource(strings = ["request", "cpu-limit", "parallel-limit"])
+    fun `simultaneous arms distinguish requested width from configured worker limits`(limit: String) {
+        val policy = when (limit) {
+            "cpu-limit" -> settings.copy(maxVcpusPerJob = 2)
+            "parallel-limit" -> settings.copy(perHostParallel = 1)
+            else -> settings
+        }
+        val id = job(ExperimentSpec("too-narrow", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("1", "2")),
+            vcpus = if (limit == "request") 2 else 3, simultaneousArms = true, host = Experiments.LAB_HOST))
+        val admission = queue(policy = policy)
+        admission.reconcile(); prepare(id, 4); backend.reconcile(); admission.reconcile()
         val job = store.job(id)!!
         assertEquals(Status.FAILED, job.status)
-        assertContains(job.error.orEmpty(), "raise vcpus to at least 3")
+        val error = assertNotNull(job.error)
+        val remedy = when (limit) {
+            "cpu-limit" -> "configured CPU limits"
+            "parallel-limit" -> "per-host case limit of 1"
+            else -> "raise vcpus to at least 3"
+        }
+        assertContains(error, remedy)
+        if (limit != "request") assertFalse(error.contains("raise vcpus"))
         assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
+    }
+
+    @ParameterizedTest @ValueSource(strings = ["mac", "linux", "unconfigured"])
+    fun `prepared simultaneous arms report platform and memory blockers without blaming sufficient CPU`(platform: String) {
+        val policy = settings.copy(sessionMemoryMiB = 512, targets = settings.targets.map { target ->
+            val memoryMiB = if (target.native) 18432 else 61587
+            target.copy(tags = setOf("arch:arm64"), template = target.template.copy(budget = ResourceBudget(8000, memoryMiB, 6)))
+        })
+        val id = job(ExperimentSpec("prepared-pair", host = HostPlacement.AUTO, vcpus = 3, simultaneousArms = true,
+            configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
+        val admission = queue(policy = policy, nativeFree = platform == "mac")
+        admission.reconcile()
+        val requiredTags = when (platform) {
+            "mac" -> setOf("platform:mac", "arch:arm64")
+            "linux" -> setOf("platform:linux", "arch:arm64")
+            else -> setOf("platform:linux", "arch:x86_64")
+        }
+        prepare(id, count = 1, caseMemoryMiB = 16384, requiredTags = requiredTags)
+        backend.reconcile(); admission.reconcile()
+        val preparation = store.execution.acceptedPreparation(id)
+        assertNotNull(preparation)
+        val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
+        if (platform == "linux") {
+            val solve = solves.single()
+            assertEquals(Desired.RUN, solve.desired)
+            assertFalse(store.execution.placement(solve.id).native)
+            assertEquals(ResourceBudget(3000, 33280, 2), solve.budget)
+            val token = solveToken(solve)
+            store.execution.bind(solve.id, token, "linux-pair", "cloud", "release")
+            assertEquals(setOf(0, 1), store.execution.claim(solve.id, token, "linux-pair")!!.indices.toSet())
+        } else {
+            val rejected = store.job(id)!!
+            assertEquals(Status.FAILED, rejected.status)
+            val error = assertNotNull(rejected.error)
+            assertContains(error, "fresh recipe whose output and runtime match")
+            assertFalse(error.contains("raise vcpus"))
+            if (platform == "mac") {
+                assertContains(error, "33280 MiB")
+                assertContains(error, "18432 MiB")
+                assertContains(error, "platform:mac")
+            } else {
+                assertContains(error, "arch:x86_64")
+                assertContains(error, "no configured worker matches")
+            }
+            assertTrue(solves.isEmpty())
+        }
+    }
+
+    @Test fun `an explicit preparation output requires a compatible worker even with a bigger alternate platform`() {
+        val policy = settings.copy(sessionMemoryMiB = 512, targets = settings.targets.map { target ->
+            val memoryMiB = if (target.native) 18432 else 61587
+            target.copy(template = target.template.copy(budget = ResourceBudget(8000, memoryMiB, 6)))
+        })
+        val declaration = WorkerPreparation(setOf("platform:mac", "arch:arm64"), WorkerBuildTarget("mac", "arm64"))
+        val id = job(ExperimentSpec("platform-bound", host = HostPlacement.AUTO, vcpus = 3, simultaneousArms = true,
+            configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
+        val admission = NomadQueue(config, store, backend, artifacts, policy, { true }, nativeAllowed = { true },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { target ->
+                        input(job.id, target.os, target.arch).copy(
+                            build = WorkerBuild(benchManifest = "bench.json", preparation = declaration))
+                    }
+            })
+        admission.reconcile(); prepare(id, count = 1, caseMemoryMiB = 16384); backend.reconcile(); admission.reconcile()
+        val accepted = assertNotNull(store.execution.acceptedPreparation(id))
+        assertTrue(accepted.armPlans.values.all { BenchCases.resources(it).requiredTags.isEmpty() })
+        assertEquals(Status.FAILED, store.job(id)!!.status)
+        val error = assertNotNull(store.job(id)!!.error)
+        assertContains(error, "33280 MiB")
+        assertContains(error, "arch:arm64, platform:mac")
+        assertContains(error, "offer at most 18432 MiB")
+        assertContains(error, "fresh recipe whose output and runtime match")
+        assertFalse(error.contains("raise vcpus"))
+        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
+    }
+
+    @Test fun `prepared simultaneous arms wait for occupied native memory when the configured budget fits`() {
+        val nativeBudget = ResourceBudget(8000, 33280, 2)
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(sessionMemoryMiB = 512,
+            targets = listOf(native.copy(template = native.template.copy(budget = nativeBudget))))
+        val id = job(ExperimentSpec("occupied-pair", host = HostPlacement.AUTO, vcpus = 3, simultaneousArms = true,
+            configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
+        val admission = queue(policy = policy)
+        admission.reconcile(); prepare(id, count = 1, caseMemoryMiB = 16384, requiredTags = setOf("platform:mac", "arch:arm64"))
+        backend.reconcile()
+        val background = job(ExperimentSpec("memory-reservation", host = Experiments.LAB_HOST, priority = -2))
+        store.setPriority(background, -2)
+        val held = ResourceBudget(1000, 512)
+        val template = native.template.copy(budget = held, nativeCapacity = nativeBudget)
+        store.execution.createSession("memory-reservation", background, ExecutionClass.PREPARE, "release", held,
+            ExecutionStore.token(), template.render().toString())
+        admission.reconcile()
+        assertTrue(store.job(id)!!.setupDone)
+        assertFalse(store.job(id)!!.status.isTerminal)
+        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
+
+        store.execution.loseSession("memory-reservation", "fixture releases native memory")
+        store.finish(background, Status.DONE)
+        admission.reconcile()
+        val solve = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
+        assertEquals(ResourceBudget(3000, 33280, 2), solve.budget)
     }
 
     @Test fun `one vCPU is the width of each session, not the job's total, and no session reserves a node`() {
