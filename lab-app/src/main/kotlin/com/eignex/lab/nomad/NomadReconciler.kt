@@ -27,8 +27,6 @@ internal class NomadReconciler(
     private val placement: (JsonObject, ResourceBudget) -> JsonObject,
     private val project: (Long, IterationResult) -> Unit,
     private val replace: (ExecutionSession) -> Unit,
-    private val nativeMayRun: (Long) -> Boolean,
-    private val nativeLimits: (WorkerPool.Native) -> Pair<Long, Long>?,
 ) {
     private val pendingLogs = mutableSetOf<Long>()
     /** What each job.log last projected: its newest event, status and error. Unchanged jobs skip the event read and
@@ -209,8 +207,11 @@ internal class NomadReconciler(
         if (!current.paused && (store.unclaimed(job.id) > 0 || !current.setupDone && !prepared && sessions.any { it.executionClass == ExecutionClass.PREPARE }) && stopped) {
             // Once preparation is accepted, only admission may create the first solve session. Replacing a
             // stopped preparation here races plan publication and recreates already accepted preparation.
-            val previous = sessions.lastOrNull { !prepared || it.executionClass == ExecutionClass.SOLVE } ?: return
+            val previous = if (!prepared && !current.setupDone && sessions.any { it.executionClass == ExecutionClass.PREPARE })
+                store.execution.latestPreparationSession(job.id) ?: return
+            else sessions.lastOrNull { !prepared || it.executionClass == ExecutionClass.SOLVE } ?: return
             if (previous.executionClass == ExecutionClass.PREPARE) {
+                if (current.experiment.host == HostPlacement.AUTO && store.execution.pendingPreparationRetry(job.id) != null) return
                 try { Experiments.requireExecutable(store.execution.manifest(previous.id).experiment) }
                 catch (failure: IllegalArgumentException) {
                     store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message}")
@@ -223,17 +224,6 @@ internal class NomadReconciler(
                     .firstOrNull { it.session.id == previous.id }?.observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE)) return
             // pauseClock above has retained all accrued allowance once every real session stopped.
             if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
-            val pool = store.execution.placement(previous.id).pool
-            if (pool is WorkerPool.Native) {
-                if (!nativeMayRun(job.id)) return
-                val limit = nativeLimits(pool)
-                if (limit == null) {
-                    if (store.execution.nativeOwnedByAnother(job.id)) return
-                } else {
-                    val held = store.execution.nativeReservation()
-                    if (held.first + previous.budget.cpuMillis > limit.first || held.second + previous.budget.memoryMiB > limit.second) return
-                }
-            }
             // Worker/node loss revokes ownership, never the experiment. Keep its frozen inputs and
             // accepted results, and let a fresh session wait for any compatible replacement node.
             replace(previous)

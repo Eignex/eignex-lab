@@ -14,15 +14,23 @@ import kotlinx.serialization.json.*
 
 /** An operator may approve a compatible worker patch without resolving source, changing arguments or losing results. */
 internal class NomadWorkerRuntime(private val settings: NomadQueueSettings) {
-    fun queue(frozen: NomadQueueSettings): NomadQueueSettings {
-        if (frozen.release !in settings.workerReplaces) return frozen
-        return frozen.copy(release = settings.release, targets = frozen.targets.map { old ->
+    fun queue(frozen: NomadQueueSettings): NomadQueueSettings =
+        if (frozen.release in settings.workerReplaces) currentLaunchers(frozen) else frozen
+
+    /** A preparation may already have moved to an approved release since the queue policy was frozen. */
+    fun preparationQueue(frozen: NomadQueueSettings, release: String): NomadQueueSettings? = when {
+        release == frozen.release -> queue(frozen)
+        release == settings.release || release in settings.workerReplaces -> currentLaunchers(frozen)
+        else -> null
+    }
+
+    private fun currentLaunchers(frozen: NomadQueueSettings): NomadQueueSettings =
+        frozen.copy(release = settings.release, targets = frozen.targets.map { old ->
             val next = settings.targets.single { it.template.nodeClass == old.template.nodeClass }
             require(old.os == next.os && old.arch == next.arch)
             old.copy(template = old.template.copy(command = next.template.command, image = next.template.image,
                 environment = old.template.environment + next.template.environment.filterKeys { it in setOf("LAB_WORKER_LAUNCHER", "LAB_WORKER_API", "LAB_NATIVE_PREPARED_ROOT", "LAB_JOBS_ARCHIVE") }))
         })
-    }
 
     fun replace(job: JsonObject, manifest: WorkManifest): Pair<JsonObject, WorkManifest> {
         if (manifest.release !in settings.workerReplaces) return job to manifest
