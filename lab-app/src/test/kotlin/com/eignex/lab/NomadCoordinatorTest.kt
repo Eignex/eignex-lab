@@ -37,8 +37,8 @@ class NomadCoordinatorTest {
         coordinator.use {
             assertEquals(listOf(settings), connected)
             // Without archives or capacity integration, in startup order; no listener before serve.
-            assertEquals(listOf("volume-probes", "nomad-volume-health", "nomad-result-journal-status", "nomad-admission",
-                "nomad-allocation-cleanup", "nomad-reconcile"), it.started.map(Thread::getName))
+            assertEquals(listOf("volume-probes", "nomad-volume-health", "nomad-result-journal-status", "nomad-regional-fetch-staging",
+                "nomad-admission", "nomad-allocation-cleanup", "nomad-reconcile"), it.started.map(Thread::getName))
             assertTrue(it.started.all(Thread::isAlive))
             assertFailsWith<IOException> { Socket("127.0.0.1", port).close() }
 
