@@ -16,10 +16,14 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.Base64
@@ -161,6 +165,78 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         catch (failure: Throwable) { pin.close(); throw failure }
     }
 
+    /** Restore the accepted members of one native planner collection under its consumer's POSIX lock. */
+    fun restoreCollection(collection: String, inventory: List<SharedInput>, minFreeBytes: Long,
+                          checkActive: () -> Unit = {}): List<RestoredCorpusFile> {
+        require(collection.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]*"))) { "invalid collection name" }
+        require(minFreeBytes >= 0)
+        val selected = inventory.filter { it.file.path.startsWith("$collection/") }.sortedBy { it.file.path }
+        require(selected.isNotEmpty()) { "no accepted input files for collection $collection" }
+        require(selected.distinctBy { it.file.path }.size == selected.size) { "ambiguous accepted collection inventory" }
+        val canonical = root.toRealPath()
+        val locks = restoreDirectory(canonical, Path.of(".locks"))
+        return ProcessFilePin.withLock(locks.resolve("$collection.lock"), checkActive, pollMs = 100) {
+            check(Files.isDirectory(canonical.resolve(collection), NOFOLLOW_LINKS)) {
+                "native planner collection $collection must already exist as a directory"
+            }
+            val files = selected.map { input ->
+                val file = input.file
+                val relative = safeRelative(file.path)
+                require(relative.joinToString("/") == file.path) { "noncanonical accepted input path ${file.path}" }
+                val target = restoreDirectory(canonical, relative.parent).resolve(relative.fileName)
+                check(!Files.exists(target, NOFOLLOW_LINKS) || valid(target, file)) {
+                    "existing corpus file conflicts with accepted input ${file.path} (SHA-256 ${file.sha256})"
+                }
+                input to target
+            }
+            files.map { (input, target) ->
+                checkActive()
+                val file = input.file
+                val missing = !Files.exists(target, NOFOLLOW_LINKS)
+                if (missing) restoreMember(input, target, locks, minFreeBytes, checkActive)
+                check(valid(target, file)) { "restored input failed readback: ${file.path} (SHA-256 ${file.sha256})" }
+                RestoredCorpusFile(file.path, file.sha256, file.bytes, missing)
+            }
+        }
+    }
+
+    private fun restoreMember(input: SharedInput, target: Path, stagingDir: Path, minFreeBytes: Long, checkActive: () -> Unit) {
+        val file = input.file
+        val volume = Files.getFileStore(stagingDir)
+        check(Files.getFileStore(target.parent) == volume) { "cannot atomically restore across volumes: ${file.path}" }
+        val available = volume.usableSpace - minFreeBytes
+        check(available >= input.storedBytes && available - input.storedBytes >= file.bytes) {
+            "insufficient space above the admission floor to restore ${file.path}"
+        }
+        val staging = Files.createTempFile(stagingDir, ".restore-", ".partial")
+        try {
+            fetch(input, staging, checkActive)
+            check(valid(staging, file)) { "decoded input checksum or size mismatch" }
+            checkActive()
+            FileChannel.open(staging, WRITE).use { it.force(true) }
+            // Link only a verified file and fail if another writer already published this name.
+            Files.createLink(target, staging)
+            FileChannel.open(target.parent, READ).use { it.force(true) }
+        } catch (failure: Exception) {
+            throw IllegalStateException(
+                "cannot restore ${file.path} (SHA-256 ${file.sha256}): ${failure.message ?: failure.javaClass.simpleName}",
+                failure
+            )
+        } finally {
+            Files.deleteIfExists(staging)
+        }
+    }
+
+    private fun restoreDirectory(canonical: Path, relative: Path): Path {
+        var directory = canonical
+        for (part in relative) {
+            directory = directory.resolve(part)
+            try { Files.createDirectory(directory) } catch (_: FileAlreadyExistsException) { }
+            check(Files.isDirectory(directory, NOFOLLOW_LINKS)) { "unsafe corpus directory ${canonical.relativize(directory)}" }
+        }
+        return directory
+    }
+
     fun resolve(inputs: List<SharedInput>, checkActive: () -> Unit = {}, required: List<String>? = null): Path {
         val view = view(inputs)
         val canonical = root.toRealPath()
@@ -259,6 +335,9 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         }
     }
 }
+
+@Serializable
+internal data class RestoredCorpusFile(val path: String, val sha256: String, val bytes: Long, val restored: Boolean)
 
 /** [bytes] is the size a solve declares for a result upload ([ResultBlobs]); the store's signer never sees it. */
 @Serializable internal data class InputSignature(val method: String, val key: String, val sha256: String? = null, val bytes: Long? = null)

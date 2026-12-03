@@ -321,4 +321,72 @@ class SharedInputsTest {
         Files.createSymbolicLink(root.resolve("link"), outside)
         assertFailsWith<IllegalArgumentException> { SharedInputs(root, Transport()).publish(listOf("link")) }
     }
+
+    @Test fun `an incomplete native collection recovers only missing accepted source bytes`() {
+        val root = testDir("restore-native-corpus")
+        val collection = Files.createDirectory(root.resolve("mini"))
+        val modelPath = Files.writeString(collection.resolve("model.mzn"), "accepted model")
+        val model = InputFile("mini/model.mzn", hashFile(modelPath), Files.size(modelPath))
+        val data = InputFile("mini/sets/data.dzn", ExecutionStore.digest("accepted data"), 13)
+        val packed = com.github.luben.zstd.Zstd.compress("accepted data".toByteArray())
+        val dataObject = SharedInput(data, "corpus/mini/sets/data.dzn.zst", "zstd", sha256Hex(packed), packed.size.toLong())
+        val other = SharedInput(data.copy(path = "other/data.dzn"), "input-blobs/${data.sha256}")
+        val accepted = listOf(SharedInput(model, "input-blobs/${model.sha256}"), dataObject, other)
+        val transport = Transport().apply { objects[dataObject.key] = packed }
+        val sharing = SharedInputs(root, transport)
+
+        assertEquals(
+            listOf(RestoredCorpusFile(model.path, model.sha256, model.bytes, false),
+                RestoredCorpusFile(data.path, data.sha256, data.bytes, true)),
+            sharing.restoreCollection("mini", accepted, 0)
+        )
+        assertEquals("accepted model", Files.readString(modelPath))
+        assertEquals("accepted data", Files.readString(root.resolve(data.path)))
+        assertTrue(sharing.restoreCollection("mini", accepted, 0).none { it.restored })
+        assertEquals(listOf(dataObject.key), transport.gets)
+        assertEquals(emptyList(), transport.puts)
+        assertFalse(Files.exists(root.resolve("other")))
+    }
+
+    @Test fun `native collection repair diagnoses corrupted stored and decoded data before publication`() {
+        val root = testDir("restore-corrupt-native-data")
+        val collection = Files.createDirectory(root.resolve("mini"))
+        val data = InputFile("mini/data.dzn", ExecutionStore.digest("expected"), 8)
+        val key = "corpus/mini/data.dzn.zst"
+        val packed = com.github.luben.zstd.Zstd.compress("wrong".toByteArray())
+        val transport = Transport().apply { objects[key] = packed }
+        val sharing = SharedInputs(root, transport)
+        val input = SharedInput(data, key, "zstd", sha256Hex(packed), packed.size.toLong())
+        val storedMismatch = assertFailsWith<IllegalStateException> {
+            sharing.restoreCollection("mini", listOf(input.copy(storedSha256 = data.sha256)), 0)
+        }
+        assertContains(storedMismatch.message.orEmpty(), "stored input checksum mismatch")
+        val decodedMismatch = assertFailsWith<IllegalStateException> { sharing.restoreCollection("mini", listOf(input), 0) }
+        assertContains(decodedMismatch.message.orEmpty(), "decoded input checksum or size mismatch")
+        assertContains(decodedMismatch.message.orEmpty(), data.path)
+        assertContains(decodedMismatch.message.orEmpty(), data.sha256)
+        assertEquals(0L, Files.list(collection).use { it.count() })
+    }
+
+    @Test fun `native collection repair respects existing contents and the admission floor`() {
+        val root = testDir("restore-conflicting-native-data")
+        val collection = Files.createDirectory(root.resolve("mini"))
+        val model = Files.writeString(collection.resolve("model.mzn"), "local conflict")
+        val expected = InputFile("mini/model.mzn", ExecutionStore.digest("expected"), 8)
+        val missing = expected.copy(path = "mini/data.dzn")
+        val transport = Transport()
+        val sharing = SharedInputs(root, transport)
+        val modelInput = SharedInput(expected, "input-blobs/${expected.sha256}")
+        val dataInput = modelInput.copy(file = missing)
+
+        val conflict = assertFailsWith<IllegalStateException> {
+            sharing.restoreCollection("mini", listOf(dataInput, modelInput), 0)
+        }
+        assertContains(conflict.message.orEmpty(), expected.path)
+        assertEquals("local conflict", Files.readString(model))
+        val floor = assertFailsWith<IllegalStateException> { sharing.restoreCollection("mini", listOf(dataInput), Long.MAX_VALUE) }
+        assertContains(floor.message.orEmpty(), "insufficient space above the admission floor")
+        assertFalse(Files.exists(root.resolve(missing.path)))
+        assertEquals(emptyList(), transport.gets)
+    }
 }
