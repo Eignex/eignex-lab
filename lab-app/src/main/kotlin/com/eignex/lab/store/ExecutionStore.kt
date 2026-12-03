@@ -548,6 +548,20 @@ class ExecutionStore internal constructor(private val store: Store) {
         true
     }
 
+    /** One pending solve placement move per job and cooldown. Check history and retire the batch under the bind lock. */
+    internal fun moveUnallocatedSolves(job: Long, ids: List<String>, reason: String, cooldownMs: Long, at: Long): Boolean =
+        store.executionTransaction { db ->
+            val recent = db.sqlRows("""
+                SELECT 1 FROM execution_events WHERE job_id = ? AND detail = ? AND at BETWEEN ? AND ? LIMIT 1
+            """, job, "lost:$reason", at - cooldownMs, at) { true }
+            if (recent.isNotEmpty()) return@executionTransaction false
+            val pending = ids.mapNotNull { db.session(it) }.filter {
+                it.jobId == job && it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null
+            }
+            pending.forEach { db.retireUnbound(it, reason, at) }
+            pending.isNotEmpty()
+        }
+
     internal fun resizeSolves(db: Tx, job: Long, at: Long) {
         // Queue admission can rebuild solve manifests only for jobs with a committed preparation.
         if (db.sqlRows("SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",

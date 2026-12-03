@@ -370,8 +370,8 @@ minutes and the collector did not replace the instance for failing to start.
 A fresh shortage first moves work to other Spot capacity. Admission ranks a short pool's target after the job's other
 cloud targets, so new preparations and solves start on a compatible pool the provider can fill, and a job's solves
 still waiting for a node of the short pool are given up (`placement-spot-alternative`) and placed there too, at most
-once per job in ten minutes. Only the job's tags decide which pools are compatible; a pending preparation stays where
-it is. `/capacity` lists the short pools as `spotShortages`.
+once per job in ten minutes, including across coordinator restarts. Only the job's tags decide which pools are
+compatible; a pending preparation stays where it is. `/capacity` lists the short pools as `spotShortages`.
 
 On-demand is the last resort, because it costs several times Spot. A short pool buys its fallback once its work
 has waited on the shortage for `onDemandAfterMs` (default 1200000, twenty minutes), or for `onDemandBacklogMs`
