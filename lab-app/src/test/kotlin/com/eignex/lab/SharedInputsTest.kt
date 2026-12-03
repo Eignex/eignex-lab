@@ -14,8 +14,15 @@ import com.eignex.lab.cli.*
 import com.eignex.lab.bench.BenchCase
 import com.eignex.lab.bench.BenchInput
 import com.eignex.lab.bench.BenchInputRoot
+import com.sun.net.httpserver.HttpServer
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import kotlin.test.*
 
 class SharedInputsTest {
@@ -33,7 +40,7 @@ class SharedInputsTest {
                 }
                 override fun matches(key: String, file: InputFile, md5: String) = error("unexpected local lookup")
                 override fun put(key: String, source: Path, sha: String) = error("stored bytes must not be uploaded")
-                override fun get(key: String, destination: Path) = error("publication must not fetch bytes")
+                override fun get(key: String, destination: Path, maxBytes: Long) = error("publication must not fetch bytes")
             }
             val declared = mapOf("a" to failing, "b" to healthy)
             val result = SharedInputs(root, transport, requests = InputRequestRetry {}).publish(declared.keys.toList(), declared = declared)
@@ -61,7 +68,7 @@ class SharedInputsTest {
                 }
                 override fun matches(key: String, file: InputFile, md5: String) = error("unexpected local lookup")
                 override fun put(key: String, source: Path, sha: String) = error("stored bytes must not be uploaded")
-                override fun get(key: String, destination: Path) = error("publication must not fetch bytes")
+                override fun get(key: String, destination: Path, maxBytes: Long) = error("publication must not fetch bytes")
             }
             val declared = (0..19).associate { "collection/$it" to ExecutionStore.digest("input-$it") } +
                 ("collection/alias" to ExecutionStore.digest("input-0"))
@@ -88,7 +95,7 @@ class SharedInputsTest {
                 }
                 override fun matches(key: String, file: InputFile, md5: String) = error("unexpected local lookup")
                 override fun put(key: String, source: Path, sha: String) = error("cancelled publication uploaded bytes")
-                override fun get(key: String, destination: Path) = error("unexpected download")
+                override fun get(key: String, destination: Path, maxBytes: Long) = error("unexpected download")
             }
             val declared = mapOf("a" to ExecutionStore.digest("a"), "b" to ExecutionStore.digest("b"))
             assertFailsWith<java.util.concurrent.CancellationException> {
@@ -122,7 +129,7 @@ class SharedInputsTest {
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         var gets = 0
         val transport = object : InputTransport by Transport() {
-            override fun get(key: String, destination: Path) {
+            override fun get(key: String, destination: Path, maxBytes: Long) {
                 gets++
                 if (gets == 1) { Files.writeString(destination, "partial"); throw java.io.IOException("shared input download HTTP 503") }
                 Files.writeString(destination, "model")
@@ -145,7 +152,12 @@ class SharedInputsTest {
             sha256Hex(it) == sha
         }?.size?.toLong()
         override fun put(key: String, source: Path, sha: String) { puts += key; objects[key] = Files.readAllBytes(source) }
-        override fun get(key: String, destination: Path) { gets += key; Files.write(destination, objects.getValue(key)) }
+        override fun get(key: String, destination: Path, maxBytes: Long) {
+            gets += key
+            val bytes = objects.getValue(key)
+            check(bytes.size <= maxBytes)
+            Files.write(destination, bytes)
+        }
     }
 
     @Test fun `declared inputs already stored by content hash publish without local bytes`() {
@@ -334,6 +346,10 @@ class SharedInputsTest {
         val accepted = listOf(SharedInput(model, "input-blobs/${model.sha256}"), dataObject, other)
         val transport = Transport().apply { objects[dataObject.key] = packed }
         val sharing = SharedInputs(root, transport)
+        val abandoned = Files.createDirectories(root.resolve(".lab-corpus-restore/mini"))
+        Files.writeString(abandoned.resolve(".restore-abandoned.partial"), "interrupted download")
+        val otherStage = Files.createDirectory(abandoned.resolveSibling("other"))
+        val otherPartial = Files.writeString(otherStage.resolve(".restore-live.partial"), "other collection")
 
         assertEquals(
             listOf(RestoredCorpusFile(model.path, model.sha256, model.bytes, false),
@@ -345,7 +361,32 @@ class SharedInputsTest {
         assertTrue(sharing.restoreCollection("mini", accepted, 0).none { it.restored })
         assertEquals(listOf(dataObject.key), transport.gets)
         assertEquals(emptyList(), transport.puts)
+        assertFalse(Files.exists(abandoned))
+        assertTrue(Files.exists(otherPartial))
         assertFalse(Files.exists(root.resolve("other")))
+    }
+
+    @Test fun `a chunked response cannot write more than its accepted stored size`() {
+        val destination = testFile("oversized-input", ".partial")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/input") { exchange ->
+            exchange.use {
+                it.sendResponseHeaders(200, 0)
+                it.responseBody.write(ByteArray(16))
+            }
+        }
+        server.start()
+        try {
+            val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.address.port}/input"))
+                .timeout(Duration.ofSeconds(5)).GET().build()
+            HttpClient.newHttpClient().use { client ->
+                val failure = assertFailsWith<IOException> { client.send(request, storedInputBody(destination, 4)) }
+                assertContains(failure.message.orEmpty(), "body exceeds capacity")
+            }
+            assertTrue(Files.size(destination) <= 4L)
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test fun `native collection repair diagnoses corrupted stored and decoded data before publication`() {

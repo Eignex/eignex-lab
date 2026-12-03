@@ -39,7 +39,7 @@ internal interface InputTransport {
     /** The size of the object at [key] when published with content hash [sha], else null. Called concurrently during publication. */
     fun stored(key: String, sha: String): Long?
     fun put(key: String, source: Path, sha: String)
-    fun get(key: String, destination: Path)
+    fun get(key: String, destination: Path, maxBytes: Long = Long.MAX_VALUE)
 }
 
 /** [identity] names the remote store (its URL): a cached selection's inputs are reused only against the store that holds them. */
@@ -179,6 +179,12 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
             check(Files.isDirectory(canonical.resolve(collection), NOFOLLOW_LINKS)) {
                 "native planner collection $collection must already exist as a directory"
             }
+            val stagingDir = restoreDirectory(canonical, Path.of(".lab-corpus-restore")).resolve(collection)
+            // A terminated restore can strand staging bytes. No other restore of this collection holds the lock.
+            if (Files.exists(stagingDir, NOFOLLOW_LINKS)) {
+                check(Files.isDirectory(stagingDir, NOFOLLOW_LINKS)) { "unsafe corpus staging directory" }
+                deleteTree(stagingDir)
+            }
             val files = selected.map { input ->
                 val file = input.file
                 val relative = safeRelative(file.path)
@@ -189,13 +195,18 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
                 }
                 input to target
             }
-            files.map { (input, target) ->
-                checkActive()
-                val file = input.file
-                val missing = !Files.exists(target, NOFOLLOW_LINKS)
-                if (missing) restoreMember(input, target, locks, minFreeBytes, checkActive)
-                check(valid(target, file)) { "restored input failed readback: ${file.path} (SHA-256 ${file.sha256})" }
-                RestoredCorpusFile(file.path, file.sha256, file.bytes, missing)
+            Files.createDirectory(stagingDir)
+            try {
+                files.map { (input, target) ->
+                    checkActive()
+                    val file = input.file
+                    val missing = !Files.exists(target, NOFOLLOW_LINKS)
+                    if (missing) restoreMember(input, target, stagingDir, minFreeBytes, checkActive)
+                    check(valid(target, file)) { "restored input failed readback: ${file.path} (SHA-256 ${file.sha256})" }
+                    RestoredCorpusFile(file.path, file.sha256, file.bytes, missing)
+                }
+            } finally {
+                deleteTree(stagingDir)
             }
         }
     }
@@ -307,7 +318,7 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
             val local = root.resolve(safeRelative(input.file.path + ".zst"))
             val source = if (input.encoding == "zstd" && local.toRealPathOrNull()?.startsWith(root.toRealPath()) == true &&
                 valid(local, input.file.copy(sha256 = input.storedSha256, bytes = input.storedBytes))) local else {
-                requests.run("download", checkActive) { transport.get(input.key, packed) }
+                requests.run("download", checkActive) { transport.get(input.key, packed, input.storedBytes) }
                 packed
             }
             check(Files.size(source) == input.storedBytes && hashFile(source) == input.storedSha256) { "stored input checksum mismatch" }
@@ -405,12 +416,20 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
         val response = send("upload", request, HttpResponse.BodyHandlers.discarding())
         check(response.statusCode() in setOf(200, 201, 204, 412)) { "shared input publication unavailable (${response.statusCode()})" }
     }
-    override fun get(key: String, destination: Path) {
+    override fun get(key: String, destination: Path, maxBytes: Long) {
         // Transient statuses surface as IOException for the caller's retry; each try writes [destination] afresh, so a
         // retry never leaves an earlier try's partial or error body ahead of or behind the bytes.
-        val response = send("download", request("GET", key).GET().build(), HttpResponse.BodyHandlers.ofFile(destination,
-            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING))
+        val response = send("download", request("GET", key).GET().build(), storedInputBody(destination, maxBytes))
         check(response.statusCode() == 200) { "shared input download unavailable (${response.statusCode()})" }
+    }
+}
+
+internal fun storedInputBody(destination: Path, maxBytes: Long): HttpResponse.BodyHandler<Path> {
+    val file = HttpResponse.BodyHandlers.ofFile(destination, java.nio.file.StandardOpenOption.CREATE, WRITE,
+        java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)
+    val bounded = HttpResponse.BodyHandlers.limiting(file, maxBytes)
+    return HttpResponse.BodyHandler { response ->
+        if (response.statusCode() == 200) bounded.apply(response) else HttpResponse.BodySubscribers.replacing(destination)
     }
 }
 
