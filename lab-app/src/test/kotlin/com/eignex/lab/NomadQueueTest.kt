@@ -746,11 +746,13 @@ class NomadQueueTest {
         assertEquals("preferred", store.execution.placement(store.execution.sessions(both).single().id).nodeClass, "no pool to prefer: the usual order")
     }
 
-    @Test fun `pending solves leave a Spot pool that cannot be filled for one that can, once per shortage`() {
+    @Test fun `pending solves keep the Spot move cooldown across a restarted admission queue`() {
         val (policy, capacity) = twoSpotClasses()
         var short = emptySet<String>()
-        val admission = queue(policy = policy, capacity = capacity, shortages = { short })
         val id = job(ExperimentSpec("moving-solves", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        var now = store.job(id)!!.createdAt
+        fun newQueue() = queue(policy = policy, capacity = capacity, clock = { now }, shortages = { short })
+        val admission = newQueue()
         admission.reconcile(); prepare(id, 3); backend.reconcile(); admission.reconcile()
         fun pending() = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
         val waiting = pending()
@@ -766,8 +768,17 @@ class NomadQueueTest {
         assertEquals(waiting.size, moved.size)
         assertTrue(moved.all { store.execution.placement(it.id).nodeClass == "other" })
         short = setOf("other-spot")
-        admission.reconcile(); backend.reconcile()
-        assertEquals(moved, pending(), "a job moves once per shortage, so two short pools never trade its solves")
+        val restarted = newQueue()
+        restarted.reconcile(); backend.reconcile()
+        assertEquals(moved, pending(), "a restart must not reopen the job's cooldown")
+        now += SpotFallback.RETRY_SPOT_MS
+        restarted.reconcile()
+        assertEquals(moved, pending(), "the entire cooldown is honored")
+        now++
+        restarted.reconcile()
+        val movedAgain = pending()
+        assertEquals(moved.size, movedAgain.size)
+        assertTrue(movedAgain.all { store.execution.placement(it.id).nodeClass == "preferred" })
     }
 
     @Test fun `a job the local machine could run waits for it before a cloud node is started for its preparation`() {

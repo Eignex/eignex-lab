@@ -48,9 +48,6 @@ class NomadQueue(
     /** Jobs whose accepted builds are recorded, and when each job waiting for an identical build began to wait. */
     private val recordedBuilds = mutableSetOf<Long>()
     private val waitingForBuild = mutableMapOf<Long, Long>()
-    /** When each job's pending solves last left a Spot pool that could not be filled: one move per shortage, never a loop. */
-    private val movedFromShortage = mutableMapOf<Long, Long>()
-
     fun reconcile() {
         if (!allowed()) return
         for (id in store.execution.pendingDomainCompletion()) {
@@ -466,19 +463,15 @@ class NomadQueue(
     private fun leaveShortage(job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
                               budget: (NomadQueueTarget) -> ResourceBudget): List<ExecutionSession>? {
         val short = shortClasses().ifEmpty { return null }
-        val at = clock.now()
-        movedFromShortage.values.removeIf { at - it !in 0..SpotFallback.RETRY_SPOT_MS }
-        if (job.id in movedFromShortage) return null
         if (targets.none { !it.native && it.template.nodeClass !in short && cloudMayRun(it, job, budget(it)) }) return null
-        var left = false
-        for (waiting in sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null }) {
+        val waitingSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null }
+        val moves = waitingSolves.mapNotNull { waiting ->
             val placement = store.execution.placement(waiting.id)
-            val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass } ?: continue
-            if (placement.native || placement.nodeClass !in short || backend.hasCapacity(source.template, waiting.budget)) continue
-            if (store.execution.loseUnallocatedSession(waiting.id, SPOT_ALTERNATIVE)) left = true
+            if (placement.native || placement.nodeClass !in short) return@mapNotNull null
+            val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass } ?: return@mapNotNull null
+            waiting.id.takeUnless { backend.hasCapacity(source.template, waiting.budget) }
         }
-        if (!left) return null
-        movedFromShortage[job.id] = at
+        if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, SPOT_ALTERNATIVE, SpotFallback.RETRY_SPOT_MS, clock.now())) return null
         return store.execution.sessions(job.id)
     }
 
