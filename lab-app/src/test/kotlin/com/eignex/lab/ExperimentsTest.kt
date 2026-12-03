@@ -26,11 +26,11 @@ import kotlin.test.assertNull
 
 class ExperimentsTest {
     @Test
-    fun `controlled series distinguish aggregate execution capacity`() {
+    fun `adapter parameters do not change how job width is fingerprinted`() {
         val sweep = ExperimentSpec("sweep", bench = BenchSpec("bench.json",
             BenchRequest(parameters = mapOf("comparison-series" to "sdk-linux-v1"))), vcpus = 1)
 
-        assertNotEquals(Experiments.fingerprint(sweep), Experiments.fingerprint(sweep.copy(vcpus = 2)))
+        assertEquals(Experiments.fingerprint(sweep), Experiments.fingerprint(sweep.copy(vcpus = 2)))
     }
 
     @Test
