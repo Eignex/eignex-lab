@@ -43,7 +43,7 @@ class NomadBackend(
     private val preparationAdmission = PreparationAdmission(store)
     private val reconciler = NomadReconciler(
         store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, nativeNodeTags,
-        ::mayStartSolve, ::placement, ::project, ::replace, ::nativeMayRun, ::nativeLimits,
+        ::mayStartSolve, ::placement, ::project, { replace(it) },
     )
 
     /** Separate from volume/acceptance health: a hold never revokes already-owned work. */
@@ -62,7 +62,8 @@ class NomadBackend(
 
     /** Admission is operator-only until source preparation and the canary gates are connected to normal submissions. */
     @Synchronized
-    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String, expectedVcpus: Int? = null): ExecutionSession {
+    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String, expectedVcpus: Int? = null,
+                expectedPreparationRetry: Long? = null): ExecutionSession {
         check(workAllowed())
         if (manifest.preparationTimeoutSec != null && store.execution.session(manifest.session) == null)
             check(canPrepare(template)) { "waiting for preparation placement" }
@@ -103,7 +104,8 @@ class NomadBackend(
         val payload = authenticatedJob(JsonObject(calibrated + ("Namespace" to JsonPrimitive(nomad.namespace))), id, manifest.release)
         if (executionClass == ExecutionClass.SOLVE) check(mayStartSolve()) { "waiting for result journal drain" }
         return store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(),
-            manifest = Json.encodeToString(manifest), expectedVcpus = expectedVcpus).also { changed() }
+            manifest = Json.encodeToString(manifest), expectedVcpus = expectedVcpus,
+            expectedPreparationRetry = expectedPreparationRetry).also { changed() }
     }
 
     fun register(id: String, token: String, allocation: String, jwt: String, release: String): WorkManifest {
@@ -323,11 +325,30 @@ class NomadBackend(
     private fun nativeMayRun(jobId: Long): Boolean =
         !store.localBusy() && nativeMayClaim(jobId) && NativePriority(store).allows(jobId, nativeNodeTags)
 
+    /** Keep the persisted runtime when no approved launchers are available for readmission across targets. */
+    internal fun retryPreparationOnPriorTarget(retry: PreparationRetry) {
+        val previous = checkNotNull(store.execution.session(retry.session))
+        check(previous.executionClass == ExecutionClass.PREPARE)
+        replace(previous, expectedPreparationRetry = retry.event)
+    }
+
     @Synchronized
-    private fun replace(previous: ExecutionSession) {
+    private fun replace(previous: ExecutionSession, expectedPreparationRetry: Long? = null) {
+        if (!workAllowed()) return
         val replacingSolve = previous.id.takeIf { previous.executionClass == ExecutionClass.SOLVE }
         // Queue admission recalculates the grant from the accepted plan and the new job width.
         if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
+        val previousPool = store.execution.placement(previous.id).pool
+        if (previousPool is WorkerPool.Native) {
+            if (!nativeMayRun(previous.jobId)) return
+            val limit = nativeLimits(previousPool)
+            if (limit == null) {
+                if (store.execution.nativeOwnedByAnother(previous.jobId)) return
+            } else {
+                val held = store.execution.nativeReservation()
+                if (held.first + previous.budget.cpuMillis > limit.first || held.second + previous.budget.memoryMiB > limit.second) return
+            }
+        }
         val submitted = Json.parseToJsonElement(store.execution.submission(previous.id)).jsonObject
         val priorPlacement = SessionPlacement.of(submitted)
         val limit = priorPlacement.preparationSlots ?: 2
@@ -357,7 +378,7 @@ class NomadBackend(
         val job = authenticatedJob(JsonObject(original + mapOf("ID" to JsonPrimitive(jobId), "Name" to JsonPrimitive(jobId), "TaskGroups" to JsonArray(groups), "Meta" to JsonObject(originalMeta))), id, manifest.release)
         if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
         store.execution.createSession(id, previous.jobId, previous.executionClass, manifest.release, previous.budget, token, job.toString(),
-            manifest = Json.encodeToString(manifest), replacingSolve = replacingSolve)
+            manifest = Json.encodeToString(manifest), replacingSolve = replacingSolve, expectedPreparationRetry = expectedPreparationRetry)
     }
 
     /**

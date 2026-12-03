@@ -10,6 +10,7 @@ import java.security.SecureRandom
 import java.sql.ResultSet
 
 internal data class PreparationExitFailure(val count: Int, val stage: String, val release: String)
+internal data class PreparationRetry(val event: Long, val session: String)
 
 /** All worker mutations share Store's IMMEDIATE write transaction, including cancellation and case projection. */
 class ExecutionStore internal constructor(private val store: Store) {
@@ -155,6 +156,14 @@ class ExecutionStore internal constructor(private val store: Store) {
             *listOfNotNull(jobId).toTypedArray(), map = ::sessionRow)
     }
 
+    internal fun latestPreparationSession(jobId: Long): ExecutionSession? = store.executionRead { db ->
+        db.sqlRows("""
+            SELECT e.session_id FROM execution_events e JOIN execution_sessions s ON s.id = e.session_id
+            WHERE e.job_id = ? AND e.detail = 'session-created' AND s.execution_class = 'prepare'
+            ORDER BY e.id DESC LIMIT 1
+        """, jobId) { it.getString(1) }.singleOrNull()?.let { db.session(it) }
+    }
+
     /** Current assignments, including preparation before any case has started; stopped generations are omitted. */
     internal fun runningNodes(jobs: Collection<Long>): Map<Long, List<RunningNode>> {
         if (jobs.isEmpty()) return emptyMap()
@@ -172,7 +181,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     /** The coordinator chooses the credential before persisting intent; a retry must supply identical inputs. */
     fun createSession(id: String, jobId: Long, executionClass: ExecutionClass, release: String, budget: ResourceBudget,
                       token: String, payload: String, at: Long = now(), manifest: String? = null, expectedVcpus: Int? = null,
-                      replacingSolve: String? = null): ExecutionSession = store.executionTransaction { db ->
+                      replacingSolve: String? = null, expectedPreparationRetry: Long? = null): ExecutionSession = store.executionTransaction { db ->
         require(id.matches(Regex("[a-z0-9-]{1,64}")))
         require(release.isNotBlank() && token.length >= 32)
         val job = store.job(jobId) ?: error("missing experiment")
@@ -186,6 +195,10 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
         check(expectedVcpus == null || job.vcpus == expectedVcpus) { "job width changed during admission" }
         check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
+        if (executionClass == ExecutionClass.PREPARE && job.experiment.host == HostPlacement.AUTO) {
+            check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
+            check(expectedPreparationRetry == null || !job.paused) { "job paused during preparation retry" }
+        }
         val placement = SessionPlacement.of(payload)
         val pool = placement.pool
         if (pool is WorkerPool.Native) {
@@ -648,6 +661,28 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
     /** The job's accepted preparation, the one iteration whose result carries one. */
     fun acceptedPreparation(jobId: Long): PreparationResult? = accepted(jobId, PREPARATION)?.preparation
+    internal fun acceptedPreparationManifest(jobId: Long): WorkManifest {
+        val session = store.executionRead { db ->
+            db.sqlRows("SELECT session_id FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",
+                jobId, PREPARATION) { it.getString(1) }.single()
+        }
+        return manifest(session)
+    }
+
+    /** A manual retry with no new session hands the frozen preparation back to normal queue admission. */
+    internal fun pendingPreparationRetry(jobId: Long): PreparationRetry? = store.executionRead { it.pendingPreparationRetry(jobId) }
+
+    private fun Tx.pendingPreparationRetry(jobId: Long): PreparationRetry? = sqlRows("""
+        SELECT retry.id, previous.session_id FROM execution_events retry
+        JOIN execution_events previous ON previous.id = (
+            SELECT MAX(e.id) FROM execution_events e WHERE e.job_id = retry.job_id AND e.detail = 'session-created')
+        JOIN execution_sessions s ON s.id = previous.session_id AND s.execution_class = 'prepare'
+        WHERE retry.job_id = ? AND retry.detail = 'manual-retry' AND retry.id > previous.id
+            AND EXISTS (SELECT 1 FROM execution_queue_recipes q WHERE q.job_id = retry.job_id)
+            AND NOT EXISTS (SELECT 1 FROM execution_sessions live WHERE live.job_id = retry.job_id AND live.desired != 'stop')
+            AND NOT EXISTS (SELECT 1 FROM iteration_attempts a WHERE a.job_id = retry.job_id AND a.iteration_id = ? AND a.state = 'committed')
+        ORDER BY retry.id DESC LIMIT 1
+    """, jobId, PREPARATION) { PreparationRetry(it.getLong(1), it.getString(2)) }.singleOrNull()
     /** Each accepted iteration's case indices, without reading its result. */
     fun acceptedIndices(jobId: Long): List<Pair<String, List<Int>>> = store.executionRead { db ->
         db.sqlRows("SELECT iteration_id, indices FROM iteration_attempts WHERE job_id = ? AND state = 'committed' ORDER BY iteration_id", jobId) {

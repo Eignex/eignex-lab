@@ -67,7 +67,7 @@ class NomadQueue(
             var job = listed
             var evaluatedVcpus = job.vcpus
             try {
-                val settings = NomadWorkerRuntime(this.settings).queue(store.execution.queueRecipe(job.id, this.settings))
+                val queueRecipe = store.execution.queueRecipe(job.id, this.settings)
                 // A tags edit may have won before the admission transaction; read the frozen input afterwards.
                 job = store.job(job.id) ?: continue
                 evaluatedVcpus = job.vcpus
@@ -76,6 +76,18 @@ class NomadQueue(
                 // Persisted jobs predate submission validation; refuse retired recipes before publishing or allocating.
                 Experiments.requireExecutable(spec)
                 val acceptedPreparation = store.execution.acceptedPreparation(job.id)
+                var sessions = store.execution.sessions(job.id)
+                val retry = if (sessions.isNotEmpty() && spec.host == HostPlacement.AUTO && acceptedPreparation == null)
+                    store.execution.pendingPreparationRetry(job.id) else null
+                val frozen = retry?.let { store.execution.manifest(it.session) }
+                val acceptedRecipe = if (acceptedPreparation != null) store.execution.acceptedPreparationManifest(job.id) else null
+                val runtime = NomadWorkerRuntime(this.settings)
+                val preparationQueue = (frozen ?: acceptedRecipe)?.let { runtime.preparationQueue(queueRecipe, it.release) }
+                if (retry != null && preparationQueue == null) {
+                    backend.retryPreparationOnPriorTarget(retry)
+                    continue
+                }
+                val settings = preparationQueue ?: runtime.queue(queueRecipe)
                 val preparedBench = acceptedPreparation?.let { preparation ->
                     val plans = preparation.armPlans.values.ifEmpty { listOfNotNull(preparation.benchPlan) }
                     plans.takeIf { it.isNotEmpty() }?.let { com.eignex.lab.bench.BenchPlan(it.flatMap { plan -> plan.cases }.mapIndexed { index, case -> case.copy(id = index.toString()) }) }
@@ -110,8 +122,7 @@ class NomadQueue(
                     targets = targets.filter { solveBudget(it, job) != null }
                     require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
                 }
-                var sessions = store.execution.sessions(job.id)
-                if (sessions.isEmpty()) {
+                if (sessions.isEmpty() || retry != null) {
                     // Discover committed host requirements without assuming the execution CPU can compile its outputs.
                     // No relaxed candidate can be admitted until an explicit source contract authorizes that host.
                     val candidates = settings.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules),
@@ -124,9 +135,13 @@ class NomadQueue(
                     // Which machines suit the job is known only once its sources are read, so the wait for the local machine comes later.
                     val available = fitting.filter { preparationAvailable(it, localCandidate = false) }
                     if (available.isEmpty()) continue
-                    val sourceTargets = (targets + candidates).distinctBy { it.template.nodeClass }
-                    val key = QueueSourceKey(job.id, spec, sourceTargets, settings)
-                    val publication = publishedSources.get(key) ?: source(job, sourceTargets, settings)?.also { publishedSources.put(key, it) } ?: continue
+                    val publication = if (frozen != null) {
+                        frozen.arms to frozen.bundles
+                    } else {
+                        val sourceTargets = (targets + candidates).distinctBy { it.template.nodeClass }
+                        val key = QueueSourceKey(job.id, spec, sourceTargets, settings)
+                        publishedSources.get(key) ?: source(job, sourceTargets, settings)?.also { publishedSources.put(key, it) } ?: continue
+                    }
                     val (arms, bundles) = publication
                     val contracts = bundles.map { it.build?.preparation }.distinct()
                     require(contracts.size <= 1) { "preparation contracts differ between source bundles" }
@@ -146,22 +161,29 @@ class NomadQueue(
                     val target = compatible.any { it.native }.let { local ->
                         ordered(compatible, ::preparationBudget).firstOrNull { preparationAvailable(it, local) }
                     } ?: continue
-                    val replay = spec.work.bench?.let { benchReplay(replaySources(store, spec, arms), it) }
-                    val reusable = if (settings.reuseAcceptedBuilds && spec.isBench && !target.native && replay == null)
+                    val replay = if (frozen != null) frozen.benchReplay else spec.work.bench?.let { benchReplay(replaySources(store, spec, arms), it) }
+                    val reusable = if (settings.reuseAcceptedBuilds && spec.isBench && !target.native && replay == null &&
+                        (frozen == null || frozen.schemaVersion >= 9))
                         reusableBuilds(job, active, arms, bundles, target) ?: continue else null
-                    val committed = if (settings.committedSelectionKeys && replay == null) selectionSources(spec, arms) else emptyMap()
+                    val committed = frozen?.selectionSources ?:
+                        if (settings.committedSelectionKeys && replay == null) selectionSources(spec, arms) else emptyMap()
                     if (committed.isNotEmpty()) admissionSelection(job.id, spec, arms, settings.release, committed)
-                    val manifest = WorkManifest(UUID.randomUUID().toString(), settings.release, spec, arms, emptyList(), bundles,
-                        preparationBudget(target), solveJavaOptions = settings.solveOptions(config.solveJavaOpts), preparationTimeoutSec = settings.preparationTimeoutSec,
-                        benchReplay = replay, reusableBuilds = reusable, selectionSources = committed)
-                    backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target), environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())), settings.workerApi)
+                    val session = UUID.randomUUID().toString()
+                    val budget = preparationBudget(target)
+                    val manifest = frozen?.copy(session = session, release = settings.release, budget = budget, reusableBuilds = reusable)
+                        ?: WorkManifest(session, settings.release, spec, arms, emptyList(), bundles, budget,
+                            solveJavaOptions = settings.solveOptions(config.solveJavaOpts), preparationTimeoutSec = settings.preparationTimeoutSec,
+                            benchReplay = replay, reusableBuilds = reusable, selectionSources = committed)
+                    backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target),
+                        environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
+                        settings.workerApi, expectedPreparationRetry = retry?.event)
                     publishedSources.forget(job.id)
                     waitingForBuild.remove(job.id)
                     continue
                 }
                 publishedSources.forget(job.id)
-                val preparation = store.execution.acceptedPreparation(job.id) ?: continue
-                val recipe = store.execution.manifest(sessions.first { it.executionClass == ExecutionClass.PREPARE }.id)
+                val preparation = acceptedPreparation ?: continue
+                val recipe = checkNotNull(acceptedRecipe)
                 if (preparation.builds.isNotEmpty() && recordedBuilds.add(job.id)) try {
                     acceptedBuilds.remember(job.id, recipe, preparation, { artifacts.regional(job.id, it) }, clock.now())
                 } catch (failure: Exception) {

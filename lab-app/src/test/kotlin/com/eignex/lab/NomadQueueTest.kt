@@ -802,6 +802,109 @@ class NomadQueueTest {
             "a cloud node that already has room costs nothing more")
     }
 
+    @Test fun `a manual retry readmits frozen preparation when the native worker is occupied`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        val admission = queue(policy = policy, capacity = pools())
+        val id = job(ExperimentSpec("retry-preparation", host = HostPlacement.AUTO, vcpus = 3, simultaneousArms = true,
+            nodeTags = NodeSelector(exclude = setOf("on-demand")),
+            configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
+        store.setPriority(id, 4)
+        admission.reconcile()
+        val native = store.execution.sessions(id).single()
+        assertTrue(store.execution.placement(native.id).native)
+        val (claim, frozen) = preparing(id)
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.preparationProgress(claim.owner, PreparationProgress("selection", 700, 500, emptyMap()))
+        store.execution.rejectBuild(claim.owner, "missing source in native cache")
+        assertEquals(Status.FAILED, store.job(id)!!.status)
+        assertTrue(store.retry(id))
+
+        // Reconciliation can run before admission, even while the old native target still has room.
+        backend.reconcile()
+        assertEquals(listOf(native.id), store.execution.sessions(id).map { it.id })
+        val holder = job(ExperimentSpec("native-reservation", host = HostPlacement.LOCAL))
+        val nativeTarget = policy.targets.single { it.native }
+        val reserved = nativeTarget.template.budget.copy(parallel = 1)
+        val nativeTemplate = nativeTarget.template.copy(budget = reserved, nativeCapacity = nativeTarget.template.budget)
+        val holderToken = ExecutionStore.token()
+        val occupied = store.execution.createSession("native-reservation", holder, ExecutionClass.PREPARE, "release", reserved,
+            holderToken, nativeTemplate.render().toString())
+        store.execution.bind(occupied.id, holderToken, "native-holder", "native", "release")
+        control.allocations["native-holder"] = NomadAllocation("native-holder", occupied.nomadJobId, "native", "running", "run")
+        assertEquals(reserved.cpuMillis.toLong() to reserved.memoryMiB.toLong(), store.execution.nativeReservation())
+        admission.reconcile()
+        assertEquals(listOf(native.id), store.execution.sessions(id).map { it.id })
+
+        control.nodeInventory["warm"] = buildJsonObject {
+            put("ID", "warm"); put("NodeClass", "portable-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        val restartedBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val restartedAdmission = queue(policy = policy, capacity = pools(), admitting = restartedBackend)
+        restartedAdmission.reconcile()
+        val replacement = store.execution.sessions(id).single { it.desired == Desired.RUN }
+        assertEquals("portable-spot", store.execution.placement(replacement.id).nodeClass)
+        repeat(2) { restartedBackend.reconcile(); restartedAdmission.reconcile() }
+        assertEquals(replacement.id, store.execution.sessions(id).single { it.desired == Desired.RUN }.id)
+        assertEquals(frozen.copy(session = replacement.id, budget = replacement.budget), store.execution.manifest(replacement.id))
+        assertEquals(1, publications)
+        assertEquals(2, store.execution.sessions(id).size)
+        assertEquals(4, store.job(id)!!.priority)
+        assertEquals(3, store.job(id)!!.vcpus)
+        val failed = store.execution.reports(id).single { it.session.id == native.id }
+        assertEquals("source-build-failed", failed.phase)
+        assertEquals(700L, failed.preparation?.progress?.elapsedMs)
+
+        store.execution.loseSession(replacement.id, "infrastructure:failed")
+        restartedBackend.reconcile()
+        val afterLoss = store.execution.sessions(id).single { it.desired == Desired.RUN }
+        assertEquals("portable-spot", store.execution.placement(afterLoss.id).nodeClass)
+        val finalPreparation = frozen.copy(session = afterLoss.id, budget = afterLoss.budget)
+        assertEquals(finalPreparation, store.execution.manifest(afterLoss.id))
+        prepare(id, count = 1, requiredTags = setOf("platform:linux", "arch:x86_64"), session = afterLoss)
+        restartedBackend.reconcile(); restartedAdmission.reconcile()
+        assertEquals(finalPreparation, store.execution.acceptedPreparationManifest(id))
+        val solve = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertEquals("portable-spot", store.execution.placement(solve.id).nodeClass)
+        val token = solveToken(solve)
+        store.execution.bind(solve.id, token, "retry-pair", "warm", "release")
+        assertEquals(setOf(0, 1), store.execution.claim(solve.id, token, "retry-pair")!!.indices.toSet())
+        assertEquals(1, publications)
+    }
+
+    @ParameterizedTest @ValueSource(booleans = [false, true])
+    fun `automatic retry follows approvals from the last preparation worker release`(approved: Boolean) {
+        fun policy(release: String, replaces: Set<String>) = settings.copy(release = release, workerReplaces = replaces,
+            targets = settings.targets.map { target ->
+                if (!target.native) target else target.copy(template =
+                    target.template.copy(command = listOf("/releases/$release/bin/eignex-lab", "worker")))
+            })
+        fun runtimeBackend(policy: NomadQueueSettings) = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            workerRuntime = NomadWorkerRuntime(policy)::replace)
+        val id = job()
+        queue().reconcile()
+        val initial = store.execution.sessions(id).single()
+        store.execution.loseSession(initial.id, "infrastructure:failed")
+        runtimeBackend(policy("patched", setOf("release"))).reconcile()
+        val patched = store.execution.sessions(id).single { it.desired == Desired.RUN }
+        assertEquals("patched", patched.release)
+        val (claim, frozen) = preparing(id, patched)
+        store.execution.rejectBuild(claim.owner, "failed on patched release")
+        assertTrue(store.retry(id))
+
+        val current = policy("current-worker", if (approved) setOf("patched") else emptySet())
+        val admitting = runtimeBackend(current)
+        admitting.reconcile()
+        queue(policy = current, admitting = admitting).reconcile()
+        val retry = store.execution.sessions(id).single { it.desired == Desired.RUN }
+        val expected = if (approved) "current-worker" else "patched"
+        assertEquals(expected, retry.release)
+        assertContains(store.execution.submission(retry.id), "/releases/$expected/bin/eignex-lab")
+        assertEquals(frozen.copy(session = retry.id, release = expected, budget = retry.budget), store.execution.manifest(retry.id))
+        assertEquals(1, publications)
+    }
+
     @Test fun `solves the local machine has no room for start no cloud node until the job has waited`() {
         val policy = settings.copy(localFirstMs = 600_000)
         val id = job(ExperimentSpec("solves-wait", vcpus = 8, host = HostPlacement.AUTO))
@@ -1108,18 +1211,19 @@ class NomadQueueTest {
         val generic = if (spec.isProfile || spec.work.bench != null) spec else spec.copy(problems = emptyList(), bench = BenchSpec("bench.json"))
         return store.create(generic.name, "main", emptyList(), vcpus = generic.vcpus ?: 2, experiment = generic)
     }
-    private fun preparing(id: Long): Pair<IterationClaim, WorkManifest> {
-        val session = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE }
+    private fun preparing(id: Long, session: ExecutionSession = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE }): Pair<IterationClaim, WorkManifest> {
         val recipe = store.execution.manifest(session.id)
         val submission = Json.parseToJsonElement(store.execution.submission(session.id)).jsonObject
         val token = submission.getValue("TaskGroups").jsonArray[0].jsonObject.getValue("Tasks").jsonArray[0].jsonObject.getValue("Env").jsonObject.getValue("LAB_WORKER_TOKEN").jsonPrimitive.content
-        store.execution.bind(session.id, token, "prep-allocation-$id", "native", "release")
-        return store.execution.claim(session.id, token, "prep-allocation-$id")!! to recipe
+        val allocation = "prep-${session.id}"
+        store.execution.bind(session.id, token, allocation, "preparation-node", session.release)
+        return store.execution.claim(session.id, token, allocation)!! to recipe
     }
     private fun prepare(id: Long, count: Int = 3, caseMemoryMiB: Long = 512, requiredTags: Set<String> = emptySet(),
+                        session: ExecutionSession = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE },
                         selections: (WorkManifest, com.eignex.lab.bench.BenchPlan) -> List<BenchSelectionEntry> = { _, _ -> emptyList() }) {
-        val (claim, recipe) = preparing(id)
-        val bundle = recipe.bundles.first { it.os == "mac" || recipe.bundles.none { it.os == "mac" } }.copy(build = null)
+        val (claim, recipe) = preparing(id, session)
+        val bundle = recipe.bundles.first { it.os == if (store.execution.placement(session.id).native) "mac" else "linux" }.copy(build = null)
         val outputs = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256)
         store.execution.phase(claim.owner, "preparing")
         val plan = com.eignex.lab.bench.BenchPlan(List(count) { com.eignex.lab.bench.BenchCase("p$it",
@@ -1478,6 +1582,14 @@ class NomadQueueTest {
                 assertContains(error, "33280 MiB")
                 assertContains(error, "18432 MiB")
                 assertContains(error, "platform:mac")
+                val receipt = store.execution.acceptedPreparationManifest(id)
+                assertTrue(store.retry(id))
+                backend.reconcile(); queue(policy = policy, nativeFree = false).reconcile()
+                assertEquals(Status.FAILED, store.job(id)!!.status)
+                assertEquals(error, store.job(id)!!.error)
+                assertEquals(preparation, store.execution.acceptedPreparation(id))
+                assertEquals(receipt, store.execution.acceptedPreparationManifest(id))
+                assertEquals(listOf(ExecutionClass.PREPARE), store.execution.sessions(id).map { it.executionClass })
             } else {
                 assertContains(error, "arch:x86_64")
                 assertContains(error, "no configured worker matches")
