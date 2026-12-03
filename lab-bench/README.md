@@ -224,18 +224,6 @@ runtime parameters do not receive this lab policy. An unsupported checker or mis
 unchecked and records why; only an invalid witness withdraws the claim. The SDK envelope remains intact alongside
 the lab verdict. This does not add proof checking for infeasibility or optimality.
 
-### Scheduled regressions
-
-Bench schedules preserve the source-checking policy in their saved recipe. An eligible solver regression
-queues a confirmation with both revisions and the affected workloads. Confirmations reuse accepted preparation
-and run three paired blocks. A vote requires matching case inputs, seed and repeat within one accepted attempt.
-
-Metric suites opt in with `regressionPolicy=metric-v1` on the case, plus `regressionMetric=<name>` (or
-`regressionMetrics=<comma-separated names>`) and `regressionThreshold=<fraction>`. Comparable measurements
-carry the same nonempty `details.benchmarkControls`, metric, units and direction. Positive, successful timing
-samples and explicit correctness transitions can nominate confirmations. The lab selects at most 40 workloads
-and confirms a transition by majority of the three paired blocks.
-
 Bench schedules preserve these explicit controls without injecting legacy solver options. For a checked solver
 schedule, include `bench.sourceValidation: true` in its experiment. Timing suites can leave it false.
 
@@ -342,9 +330,21 @@ in a reference-only run. Checkers and independent reference executables remain l
 verdicts. Source matching uses `attributes.problem` within its collection; case/seed/runtime identities
 remain separate. Selection caps remain repository-owned and are not refilled after this filter.
 
-Bench schedules preserve the checking policy in their saved recipe. Fresh baseline and candidate comparisons run
-in one submitted experiment. Set the two refs or arm parameters in `configs` and use a common repository-owned
-selection. The lab retains accepted worker receipts and case records for consumers that need detailed measurements.
+### Scheduled regressions
+
+Sweep history and automatic confirmations support issue discovery and triage. Exclude their saved measurements
+from solver-session comparisons. Submit the baseline and candidate in `configs` with a common case selection, and
+use the accepted paired results from that job.
+
+Bench schedules preserve the source-checking policy in their saved recipe. An eligible solver regression
+queues a confirmation with both revisions and the affected workloads. Confirmations reuse accepted preparation
+and run three paired blocks. A vote requires matching case inputs, seed and repeat within one accepted attempt.
+
+Metric suites opt in with `regressionPolicy=metric-v1` on the case, plus `regressionMetric=<name>` (or
+`regressionMetrics=<comma-separated names>`) and `regressionThreshold=<fraction>`. Comparable measurements
+carry the same nonempty `details.benchmarkControls`, metric, units and direction. Positive, successful timing
+samples and explicit correctness transitions can nominate confirmations. The lab selects at most 40 workloads
+and confirms a transition by majority of the three paired blocks.
 
 Legacy solver recipes are refused at admission; their owning repository supplies the translation and
 profile wrapper. Saved records and captures remain readable.

@@ -28,9 +28,11 @@ For example, `pair.json` selects one Klause case:
 job=$(deploy/lab run pair.json | jq -er .id) && deploy/lab wait "$job" && deploy/lab cases "$job" --paired
 ```
 
-Both arms execute fresh. A reference to an older commit works as the baseline. To compare settings at the same
-revision, set `base.ref` and give each configuration its own `param.<key>` overrides. The consuming repository
-owns the manifest, case selection, solver settings and seed expansion. Use `repeats` for repeated rows.
+Use sweep history to choose cases worth investigating. Exclude saved sweep and automatic confirmation measurements
+from solver-session comparisons. Use an older revision as the baseline by submitting its ref and running it fresh
+with the candidate in the same job. To compare settings at the same revision, set `base.ref` and give each
+configuration its own `param.<key>` overrides. The consuming repository owns the manifest, case selection,
+solver settings and seed expansion. Use `repeats` for repeated rows.
 
 Each workload, seed and repeat runs all arms on one machine in one worker attempt. The lab chooses compatible
 placement automatically and may use different machines for different rows or for preparation. When a worker is
@@ -480,6 +482,9 @@ proof that this unavailable request passed validation. Reading these diagnostics
 another refresh; a new successful request still returns the complete ordinary inventory array.
 
 ## Scheduled sweeps and regressions
+
+Use scheduled sweeps and automatic confirmations to find issues and select cases for investigation. For a solver
+change, use only accepted paired results from a [fresh baseline and candidate job](#run-a-paired-experiment).
 
 Schedules run repository-owned recipes when their configured ref advances. The **Regression** tab shows the
 completed history, with case outcomes and confirmed transitions. Use `deploy/lab trend <schedule-name>` for

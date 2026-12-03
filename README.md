@@ -2,7 +2,8 @@
 
 Run a baseline and candidate over the same selected cases. Eignex Lab executes each pair on one worker
 and returns the results in one job. Each repository owns its benchmark adapter and case selection.
-Scheduled sweeps show regression history and queue paired confirmations for eligible changes.
+Scheduled sweeps surface possible issues and queue paired confirmations for triage. Use fresh paired results
+from one job for solver-session comparisons.
 
 [Setup](deploy/SETUP.md) · [Usage](docs/runs.md) · [Bench SDK](lab-bench/README.md)
 
