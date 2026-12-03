@@ -71,8 +71,4 @@ internal class PageQueries(
         runCatching { store.maintenance.database() }.getOrNull(), Volumes.report(config.paths), runCatching { Volumes.hold(config.paths, config.minFreeBytes) }.getOrNull(),
     )
 
-    /** The latest finished experiment queued by the same schedule before [job]. */
-    fun previousRun(job: Job): Long? =
-        store.jobs(limit = PAGE_SIZE, before = job.id, name = job.origin.series, withCommands = false)
-            .firstOrNull { it.status == Status.DONE && it.origin is JobOrigin.Scheduled }?.id
 }

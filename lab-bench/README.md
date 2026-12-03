@@ -209,7 +209,7 @@ Submit an experiment file with `lab run experiment.json`:
 Cases, runtime flags and instrumentation belong to the adapter; the lab does not add JFR or Vector API flags.
 A manifest may list top-level `"planInputs": ["example-bench/src", "example-bench/sets"]`: the files that, with the
 request and corpus, determine `plan`. The lab then reuses an accepted plan across commits whose plan inputs are equal;
-without it, reuse is limited to the same commit. See [plan reuse](../docs/runs.md#plan-and-build-reuse).
+without it, reuse is limited to the same commit. See [plan reuse](../docs/runs.md#source-and-build-reuse).
 Top-level `configs`/`grid` pair revisions and opaque `param.<key>` request overrides; `repeats` repeats whole paired
 iterations (see [paired runs](#paired-runs-and-runtime-declarations)).
 
@@ -280,16 +280,12 @@ opaque request values with `param.<key>`. Top-level `repeats` repeats each paire
 suite owns seed expansion. Plans are resolved at each pinned commit and retained separately.
 
 One paired row contains the same workload, seed and repetition from every arm; the lab runs and accepts
-each row whole on one machine (see [paired rows](../docs/runs.md#experiments)).
+each row whole on one machine (see [paired rows](../docs/runs.md#run-a-paired-experiment)).
 
 `attributes.comparisonKey` optionally names the same workload across runtime variants; it defaults
 to the case id. Keys must be unique and all arms must select the same workload identities and
-input bytes. Directory contents are pinned too. Missing workloads and changed inputs fail preparation.
-
-Optional case attributes `themes` (comma-separated), `logic` and `structure` declare source classification
-for the lab's theme and class views. Preparation retains them under the source's collection and problem
-identity, independently of seed, repetition and runtime variant, and fills missing stored features.
-Adapters own these labels; declaring a logic or theme does not certify solver support or a result.
+input bytes. When an adapter declares a `seed` or `repeat` attribute, that value must agree across arms. Directory
+contents are pinned too. Missing workloads and changed inputs fail preparation.
 
 The optional manifest `runtime` object declares `java` (the exact Java feature version),
 `requiredTags`, `tools` (executable names) and `environment`. Tags constrain preparation and
@@ -334,25 +330,9 @@ in a reference-only run. Checkers and independent reference executables remain l
 verdicts. Source matching uses `attributes.problem` within its collection; case/seed/runtime identities
 remain separate. Selection caps remain repository-owned and are not refilled after this filter.
 
-Bench schedules preserve their explicit checking policy. A solver regression queues a confirmation
-with the same repository, request, placement, selected workload bytes and both pinned source commits.
-It reuses the original accepted prepared bundles for both revisions instead of resolving build dependencies again;
-changed requests or missing retained builds are refused. It repeats paired blocks three times. Invalid witnesses and exact objective/proof semantics keep the
-same solver-v1 interpretation. Generic metric-only suites do not claim solver regressions.
-
-Generic suites can opt into benchmark confirmations with case attributes `regressionPolicy=metric-v1`,
-`regressionMetric=<name>` and `regressionThreshold=<fraction between 0 and 1>`. A multi-engine workload
-may instead declare `regressionMetrics=<comma-separated names>`: each metric votes independently,
-while confirmation selection retains one workload and reruns every engine together. Each result must retain identical
-nonempty `details.benchmarkControls` for comparable runtimes and hardware. Only equal pinned cases, input bytes,
-parameters and resource controls compare. Successful positive metrics with equal units and a LOWER/HIGHER direction
-trigger a rerun beyond the relative threshold; explicit SUCCESS/FAILED transitions trigger correctness reruns.
-Skipped, missing, instrumented and inconsistent results cannot vote. Failed scheduled jobs also receive completion
-processing. Confirmations reuse both retained builds and selected inputs, at the schedule priority plus one, with
-three complete same-machine paired blocks; a majority is required and changed worker attempts cannot be combined.
-At most 40 workloads are selected per confirmation, with correctness transitions selected before timing changes.
-The confirmation job page reports benchmark failures/recoveries and metric regressions/improvements separately
-from solver feasibility and proof claims. Changing this opt-in policy or its measurement controls starts a new series.
+Bench schedules preserve the checking policy in their saved recipe. Fresh baseline and candidate comparisons run
+in one submitted experiment. Set the two refs or arm parameters in `configs` and use a common repository-owned
+selection. The lab retains accepted worker receipts and case records for consumers that need detailed measurements.
 
 Legacy solver recipes are refused at admission; their owning repository supplies the translation and
 profile wrapper. Saved records and captures remain readable.
@@ -360,7 +340,7 @@ profile wrapper. Saved records and captures remain readable.
 ## Workflow regression coverage
 
 The regular CI gate covers paired arm/input alignment, reference plans and source-check semantics,
-schedule completion and frozen two-revision confirmations. The Mac worker gate also runs
+schedule completion and paired worker attempts. The Mac worker gate also runs
 `BenchWorkflowTest`, `BenchRunsTest` and `RunnerTest`. Portable worker tests execute declared Java
 and tool preflights, so missing prerequisites fail before entering a repository adapter.
 

@@ -124,7 +124,9 @@ internal fun runningNode(id: String, allocation: String?, placement: SessionPlac
 @Serializable
 data class PreparationResult(
     val selections: List<List<Problem>>, val bundles: List<WorkerBundle>, val corpus: WorkerBundle? = null,
-    val features: List<ProblemFeatures> = emptyList(), val artifacts: Map<String, String> = emptyMap(),
+    // Older pinned workers may still send classifications in accepted preparation.
+    val features: List<ProblemFeatures> = emptyList(),
+    val artifacts: Map<String, String> = emptyMap(),
     val sharedInputs: List<SharedInput> = emptyList(),
     val benchPlan: BenchPlan? = null,
     val benchDescriptor: BenchDescriptor? = null,

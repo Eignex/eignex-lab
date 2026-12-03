@@ -11,10 +11,11 @@ data class BenchSpec(
     val request: BenchRequest = BenchRequest(),
     val runTimeoutSec: Long? = null,
     val sourceValidation: Boolean = false,
-    /** Exact workloads retained by a confirmation; runtime parameters still come from each approved revision. */
+    /** Explicit workload selection. Runtime parameters come from each approved revision. */
     val frozenCases: List<BenchCase> = emptyList(),
     val referenceFilter: ReferenceFilterMode = ReferenceFilterMode.ANY,
     val referenceFilters: Map<String, ReferenceFilterMode> = emptyMap(),
+    /** Stored input for previously accepted jobs and their worker manifests. */
     val replayJobs: Map<String, Long> = emptyMap(),
     /** External Linux timing of the adapter's `run` invocation and its waited child processes. */
     val adapterResources: Boolean = false,

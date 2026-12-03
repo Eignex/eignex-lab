@@ -199,32 +199,13 @@ class CheckerInvariantTest {
     }
 
     @Test
-    fun `no confirmation flip comes from a check that did not reject, whatever the check of the run before`() {
-        for (before in standing) for (after in standing) {
-            val flips = Confirm.flips(run("a", before), run("b", after))
-            assertEquals(emptyList(), flips.problems, "before $before, after $after")
-        }
-        // A rejection is the one check that flips: every claim lost.
-        val rejected = Confirm.flips(run("a", Bench.NONE to LabCheck.VALID), run("b", Bench.NONE to LabCheck.INVALID))
-        assertEquals(claims.map { it.name }.sorted(), rejected.lost.map { it.problem })
-    }
-
-    @Test
-    fun `trend points, stats, comparisons and the scoreboard read the same under every check that did not reject`() {
-        val job = Job(1, "status-sweep@abc", "main", "abc", Status.DONE, cancelRequested = false, setupDone = true, createdAt = 0,
-            experiment = ExperimentSpec("status-sweep", listOf(mapOf("suite" to "s"))))
-        val arms = listOf(PlannedArm(Arm("base", emptyMap()), "abc"))
-        val references = claims.associate { ProblemKey("c", it.name) to Reference("highs", maximize = false, objective = it.objective, feasible = it.feasible, proven = it.proven,
-            elapsedMs = 4000, budgetMs = 10000) }
+    fun `paired statistics read the same under every check that did not reject`() {
         fun counted(state: Pair<Bench, String>): List<Any?> {
             val cases = run("base", state)
             val arm = Compare.compare(listOf("base"), cases).arms.single()
             return listOf(
-                Trend.run(job, arms, cases, references)?.copy(spec = "", comparisonSeries = emptyList(), checkedPoints = 0),
                 Stats.of(listOf("base"), cases).arms,
                 listOf(arm.cases, arm.solved, arm.proven, arm.errors, arm.score),
-                Scoreboard.board(cases, arms.single().arm, references.mapValues { listOf(it.value) }, emptyMap(), Dimension.FORMAT),
-                References.compare(listOf("base"), cases, references),
             )
         }
         val baseline = counted(Bench.NONE to "none")

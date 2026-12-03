@@ -649,12 +649,6 @@ private fun schedulesTable(schedules: List<Schedule>): Html = buildHtml {
                             a(classes = "plain", href = "/${query("name" to schedule.name)}") {
                                 emit(schedule.name)
                             }
-                            text(" ")
-                            small {
-                                a(href = "/trend${query("name" to schedule.name)}") {
-                                    text("trend")
-                                }
-                            }
                             if (schedule.priority != 0) {
                                 br {}
                                 small {

@@ -23,7 +23,6 @@ internal fun experimentSection(
     job: Long?,
     arms: List<PlannedArm>,
     cases: List<CaseResult>,
-    references: Map<ProblemKey, Reference> = emptyMap(),
     notes: List<String> = emptyList(),
 ): Html = buildHtml {
     if (arms.isEmpty()) {
@@ -57,15 +56,7 @@ internal fun experimentSection(
         }
     }
     if (mixesInstrumented(comparison.arms)) {
-        p(classes = "error") {
-            text(
-                "This mixes instrumented runs (compilation measurement, marked below) with uninstrumented ones: their ",
-            )
-            text(
-                "times, PAR-2, time ratios and time-split scores measure the instrumentation, not the solver. Compare runtime ",
-            )
-            text("between uninstrumented runs only.")
-        }
+        p(classes = "error") { text("Some arms include instrumentation overhead. Use uninstrumented cases for timing comparisons.") }
     } else if (comparison.arms.any { it.instrumented > 0 }) {
         p(classes = "note") {
             text(
@@ -92,9 +83,7 @@ internal fun experimentSection(
             )
         }
     }
-    val referenceComparison =
-        if (references.isNotEmpty() && !referenceRun) References.compare(labels, cases, references) else null
-    emit(disagreements(comparison.disagreements + referenceComparison?.disagreements.orEmpty()))
+    emit(disagreements(comparison.disagreements))
     h2 {
         emit(if (compared) "Arms" else "Results")
         text(" ")
@@ -119,8 +108,7 @@ internal fun experimentSection(
             }
         }
     }
-    // A job's overview already names the commit its arms share; a comparison across jobs has no overview.
-    val commits = job == null || arms.map { it.sha }.distinct().size > 1
+    val commits = arms.map { it.sha }.distinct().size > 1
     val unsupported = comparison.arms.any { it.unsupported > 0 }
     // The validation warning above points at these marks; without it they are detail, kept with the checks below.
     val marked = mixesValidation(comparison.arms)
@@ -221,8 +209,7 @@ internal fun experimentSection(
     emit(armEvidence(job, arms, comparison.arms, seeds))
     emit(readingNotes(compared, notes))
     if (stats.noise.isNotEmpty()) emit(noiseTable(stats.noise))
-    if (referenceComparison != null) emit(referenceSection(labels, cases, references, referenceComparison))
-    emit(problemGrid(labels, cases, if (referenceRun) emptyMap() else references, compared))
+    emit(problemGrid(labels, cases, compared))
 }
 
 /** A column heading whose meaning shows on hover. */
@@ -414,156 +401,6 @@ private fun count(value: Double): String =
 private fun fixed(digits: Int, value: Double): String = String.format(Locale.ROOT, "%.${digits}f", value)
 
 /**
- * Each arm against the lab's reference results: who solved what, optima reached, and where its objective is
- * better or worse. Where they contradict is among the disagreements, above the totals.
- */
-private fun referenceSection(
-    labels: List<String>,
-    cases: List<CaseResult>,
-    references: Map<ProblemKey, Reference>,
-    comparison: ReferenceComparison,
-): Html = buildHtml {
-    val single = labels.size == 1
-    h2 {
-        text("Against the reference ")
-        small {
-            emit(references.size)
-            text(" of ")
-            emit(cases.map { it.problem }.distinct().size)
-            text(" problems have ")
-            text("a reference result · ")
-            a(href = "/references") {
-                text("reference results")
-            }
-        }
-    }
-    p(classes = "muted") {
-        small {
-            text("The reference is the best result on record from each format's reference solver, found under its own ")
-            text("time limit: this compares answers, not speed.")
-        }
-    }
-    div(classes = "scroll") {
-        table {
-            tr {
-                th { text("arm") }
-                heading("compared", "Problems the arm ran that have a reference result.")
-                heading("both solved", "Problems both the arm and the reference solved.")
-                heading(if (single) "only ${labels.single()}" else "only the arm", "Solved here, not by the reference.")
-                heading("only the reference", "Solved by the reference, not here.")
-                heading("known optima reached", "Of the problems whose optimum the reference proved, those where the arm found it.")
-                heading("better objective", "Problems where the arm's best solution beats the reference's unproven best.")
-                heading(
-                    "worse objective",
-                    "Problems where the arm's best solution is worse than the reference's, with the mean relative distance to it.",
-                )
-            }
-            for (r in comparison.summaries) {
-                tr {
-                    td { b { emit(r.arm) } }
-                    td(classes = "num") {
-                        emit(r.covered)
-                    }
-                    td(classes = "num") {
-                        emit(r.bothSolved)
-                    }
-                    td(classes = "num") {
-                        emit(flagged(r.armOnly, "DONE"))
-                    }
-                    td(classes = "num") {
-                        emit(flagged(r.referenceOnly, "FAILED"))
-                    }
-                    td(classes = "num") {
-                        emit(r.optimaMatched)
-                        text("/")
-                        emit(r.provenOptima)
-                    }
-                    td(classes = "num") {
-                        emit(flagged(r.better, "DONE"))
-                    }
-                    td(classes = "num") {
-                        emit(flagged(r.worse, "PARTIAL"))
-                        r.meanGap?.takeIf { r.worse > 0 }?.let {
-                            text(" ")
-                            small(classes = "muted") {
-                                text("mean gap ")
-                                emit(fixed(1, it * 100))
-                                text("%")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (comparison.shortfalls.isNotEmpty()) {
-        details {
-            attributes["id"] = "worse-objectives"
-            summary {
-                b { text("Worse objectives") }
-                text(" ")
-                small(classes = "muted") {
-                    emit(comparison.shortfalls.size)
-                    text(" problems, the largest gap first")
-                }
-            }
-            div(classes = "scroll") {
-                table {
-                    tr {
-                        th { text("arm") }
-                        th { text("problem") }
-                        th(classes = "num") {
-                            text("objective")
-                        }
-                        th(classes = "num") {
-                            text("reference")
-                        }
-                        th(classes = "num") {
-                            text("gap")
-                        }
-                    }
-                    for (f in comparison.shortfalls) {
-                        tr {
-                            td { emit(f.arm) }
-                            td {
-                                a(
-                                    classes = "plain",
-                                    href =
-                                        (problemLink(f.problem.collection, f.problem.problem))
-                                            ,
-                                ) {
-                                    code { emit(name(f.problem)) }
-                                }
-                            }
-                            td(classes = "num") {
-                                emit(number(f.objective))
-                            }
-                            td(classes = "num") {
-                                emit(number(f.reference))
-                                emit(
-                                    if (f.referenceProven)
-                                        buildHtml {
-                                            text(" ")
-                                            small(classes = "muted") {
-                                                text("proven")
-                                            }
-                                        }
-                                    else "",
-                                )
-                            }
-                            td(classes = "num") {
-                                emit(fixed(1, f.gap * 100))
-                                text("%")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
  * The builds and check policies an arm's records name. A bench writes a build identity per case and each format has
  * its own check policy, so several of either is ordinary; a record naming neither is not.
  */
@@ -747,7 +584,6 @@ private const val NOISE_ROWS = 50
 private fun problemGrid(
     labels: List<String>,
     cases: List<CaseResult>,
-    references: Map<ProblemKey, Reference> = emptyMap(),
     compared: Boolean = true,
 ): Html = buildHtml {
     val byProblem = cases.groupBy { it.problem }
@@ -781,10 +617,6 @@ private fun problemGrid(
                 tr {
                     th { text("problem") }
                     for (label in labels) th { emit(label) }
-                    if (references.isNotEmpty())
-                        th(classes = "ref") {
-                            text("reference")
-                        }
                 }
                 for ((problem, ofProblem) in byProblem) {
                     val outcomes =
@@ -859,10 +691,6 @@ private fun problemGrid(
                                 )
                             }
                         }
-                        if (references.isNotEmpty())
-                            td(classes = "ref") {
-                                emit(referenceVerdict(references[problem.referenceKey]))
-                            }
                     }
                 }
             }

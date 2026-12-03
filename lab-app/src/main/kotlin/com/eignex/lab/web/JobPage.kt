@@ -17,8 +17,6 @@ internal fun jobPage(
     arms: List<PlannedArm> = emptyList(),
     cases: List<CaseResult> = emptyList(),
     showCommands: Boolean = true,
-    previous: Long? = null,
-    references: Map<ProblemKey, Reference> = emptyMap(),
     /** The downloads' holds on this job that have not lapsed ([Hold]). */
     holds: List<Hold> = emptyList(),
     /** Each host's part of the job ([Store.hostProgress]). */
@@ -32,7 +30,7 @@ internal fun jobPage(
     files: JobDirView = JobDirView.read(status.paths, job, showCommands, failedOnly),
     parallelism: Pair<Int, Int>? = null,
 ): Html {
-    val model = JobPageModel(status, job, failedOnly, arms, cases, showCommands, previous, references, holds, hosts,
+    val model = JobPageModel(status, job, failedOnly, arms, cases, showCommands, holds, hosts,
         nodes, preparation, files, parallelism)
     return page("${job.id} ${job.name} · eignex lab", live = model.active) {
         jobHeader(job)
@@ -71,9 +69,6 @@ internal class JobPageModel(
     val cases: List<CaseResult>,
     /** Whether the commands are listed, or only linked. */
     val showCommands: Boolean,
-    /** The schedule's previous run, for a scheduled job. */
-    val previous: Long?,
-    val references: Map<ProblemKey, Reference>,
     val holds: List<Hold>,
     val hosts: List<HostProgress>,
     val nodes: List<JobNode>,

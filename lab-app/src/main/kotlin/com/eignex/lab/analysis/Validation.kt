@@ -66,8 +66,7 @@ object SourceValidation {
      * outcome of a check, accepted, undecided (`unknown`), not run (`not-run`, a checker that threw included),
      * `unsupported`, or none at all, leaves the solver's reported claim standing as it is: feasibility, proof,
      * objective and time to it, and so whether the case is solved. Such a check only adds a mark ([WitnessCheck]).
-     * [Outcome.of] holds to this for the lab's verdicts and the bench's alike, so the trend, confirmation flips, the
-     * scoreboard, the stats and comparisons, which all count through it, never move on a check that failed.
+     * [Outcome.of] uses this rule for both lab and bench verdicts.
      */
     fun rejects(state: SourceVerdict?): Boolean = state == SourceVerdict.INVALID
 

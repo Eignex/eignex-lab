@@ -146,7 +146,7 @@ data class Outcome(
 
         /**
          * Whether a bench check moved [fields]' claim aside: no claim of its own in the record, the solver's kept in
-         * `stats.reportedFeasible` and beside it. [of] reads it back; [Confirm] reads its exact objective back.
+         * `stats.reportedFeasible` and beside it. [of] reads it back.
          */
         internal fun withdrawn(fields: JsonObject): Boolean =
             (fields["feasible"] as? JsonPrimitive)?.booleanOrNull == null && stat(fields, "reportedFeasible") in setOf("true", "false")
@@ -204,11 +204,9 @@ data class ArmSummary(
  */
 fun mixesValidation(arms: List<ArmSummary>): Boolean = arms.any { it.validationMismatches > 0 }
 
-/** Whether [arms] mix instrumented and uninstrumented runs, whose times a comparison must not set side by side. */
-fun mixesInstrumented(arms: List<ArmSummary>): Boolean {
-    val counted = arms.filter { it.cases > 0 }
-    return counted.any { it.instrumented > 0 } && counted.any { it.instrumented < it.cases }
-}
+/** Whether the same job has both measured and instrumented case times. */
+fun mixesInstrumented(arms: List<ArmSummary>): Boolean =
+    arms.any { it.instrumented > 0 } && arms.any { it.instrumented < it.cases }
 
 data class Comparison(val arms: List<ArmSummary>, val disagreements: List<Disagreement>)
 

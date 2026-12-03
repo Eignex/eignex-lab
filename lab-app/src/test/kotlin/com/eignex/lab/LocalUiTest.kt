@@ -1,7 +1,6 @@
 package com.eignex.lab
 
 import com.eignex.lab.capacity.CapacitySnapshot
-import com.eignex.lab.analysis.TrendRun
 import com.eignex.lab.dev.LocalUi
 import com.eignex.lab.domain.CapacityNodeState
 import com.eignex.lab.domain.ManualCapacityLease
@@ -24,7 +23,7 @@ class LocalUiTest {
             assertContains(queue, "preview-comparison")
             assertContains(queue, "preview-queued")
             assertContains(queue, "preview-failed")
-            for (path in listOf("/nodes", "/references", "/trend?name=preview-sweep")) {
+            for (path in listOf("/nodes", "/references")) {
                 val page = client.get(path) { header(HttpHeaders.Accept, "text/html") }
                 assertEquals(HttpStatusCode.OK, page.status, path)
                 assertContains(page.bodyAsText(), "<main id=\"content\">", message = path)
@@ -37,15 +36,6 @@ class LocalUiTest {
             assertContains(benchPage, "How to read these results")
             assertContains(benchPage, "id=\"job-details\"")
             assertContains(client.get("/jobs/${bench.id}/files/cases/0/out/report/solve-record.json").bodyAsText(), "Synthetic local preview artifact")
-            val trend = client.get("/trend?name=preview-sweep").bodyAsText()
-            val runs = Json.decodeFromString<List<TrendRun>>(trend)
-            assertEquals(10, runs.size, "regression history is precomputed at startup")
-            for (run in runs) {
-                assertEquals(96, run.problems)
-                assertEquals(12, run.themes.size)
-                assertTrue(run.themes.keys.all { it.isNotBlank() })
-                assertTrue(run.themes.values.all { it.problems == 8 })
-            }
             val active = lab.store.active().first { it.status == Status.RUNNING }
             val execution = client.get("/jobs/${active.id}/execution") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
             assertContains(execution, "allocation-lab-")

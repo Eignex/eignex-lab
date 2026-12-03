@@ -220,6 +220,7 @@ class NomadBackend(
                     target?.let { output -> armPlan.cases.forEach { output.validateRequirements(it.resources.requiredTags) } }
                     BenchCases.resources(armPlan)
                     require(BenchRuns.align(plan.cases, armPlan) == armPlan) { "arm plans changed the frozen workloads" }
+                    if (manifest.benchReplay == null) BenchRuns.requirePairedControls(plan, armPlan)
                 }
                 target?.let { output -> plan.cases.forEach { output.validateRequirements(it.resources.requiredTags) } }
                 BenchCases.resources(plan)

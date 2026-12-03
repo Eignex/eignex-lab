@@ -114,7 +114,7 @@ class PagesTest {
         }
         val arms = listOf(PlannedArm(Arm("a", emptyMap()), "abc"))
 
-        val page = comparePage(config.repoUrl, emptyList(), arms, cases)
+        val page = experimentSection(config.repoUrl, 1, arms, cases)
 
         assertContains(page, "2 builds · 2 policies")
         assertFalse("mixed provenance" in page.markup, "several builds or policies are ordinary, not a warning")
@@ -282,23 +282,6 @@ class PagesTest {
     }
 
     @Test
-    fun `comparing an instrumented run with an uninstrumented one warns that their times measure the instrumentation`() {
-        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
-        val store = Store(config.database)
-        val instrumented = instrumentedJob(config, store)
-        val plain = store.create("plain", "main", emptyList(), experiment = ExperimentSpec("plain", listOf(mapOf("suite" to "s"))))
-        store.plan(plain, listOf(PlannedArm(Arm("baseline", emptyMap()), "abc")), listOf(Problem("s", "p")), Experiments.cases(1, 1, emptyList()), listOf("true" to 1L))
-        store.caseRecord(plain, 0, """{"kind":"optimize","feasible":true,"objective":3,"proven":true,"timeToBestMs":5,"budgetMs":1000}""")
-        testApplication {
-            application { api(config, store, host) }
-
-            val page = client.get("/compare?jobs=$plain,$instrumented") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
-
-            assertContains(page, "This mixes instrumented runs")
-        }
-    }
-
-    @Test
     fun `an analysis is queued on the local machine for a profiled job's captures and refused once they were trimmed`() {
         val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
@@ -329,24 +312,6 @@ class PagesTest {
     }
 
     @Test
-    fun `two experiments compare side by side with each arm named by its job`() {
-        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
-        val store = Store(config.database)
-        val ids = listOf("a", "b").map { sha ->
-            val id = store.create("sweep@$sha", sha, emptyList(), experiment = ExperimentSpec("sweep@$sha", listOf(mapOf("suite" to "s"))))
-            store.plan(id, listOf(PlannedArm(Arm("base", emptyMap()), sha)), listOf(Problem("s", "p")), Experiments.cases(1, 1, emptyList()), listOf("true" to 1L))
-            id
-        }
-        testApplication {
-            application { api(config, store, host) }
-
-            val page = client.get("/compare?jobs=${ids.joinToString(",")}") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
-
-            assertContains(page, "<th>${ids[0]} base</th><th>${ids[1]} base</th>")
-        }
-    }
-
-    @Test
     fun `deleting an ended job removes it and its files but a running one stays`() {
         val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)
@@ -365,60 +330,6 @@ class PagesTest {
             assertEquals(listOf(running), store.jobs().map { it.id })
             assertFalse(config.jobDir(ended).toFile().exists())
         }
-    }
-
-    @Test
-    fun `a trend run without disagreements still carries its per-suite counts to the charts`() {
-        val run = TrendRun(job = 1, sha = "abc", spec = "s", at = 0, finished = true, cases = 1, problems = 1,
-            solved = Estimate(1.0, 1.0, 1.0), proven = 0.0, unsupported = 0, errors = 0,
-            par2 = Estimate(1.0, 1.0, 1.0), suites = mapOf("hakank" to SuiteShare(1, 1.0)))
-
-        val page = trendPage("sweep", listOf(run), "https://example.com/repo")
-
-        assertContains(page, "\"disagreementsBySuite\":{}")
-    }
-
-    @Test
-    fun `a trend's progress call counts the runs it shows and those still computing`() {
-        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
-        val store = Store(config.database)
-        val problems = listOf(Problem("a", "p0"))
-        val id = store.create("sweep@aaa", "sha", emptyList(), experiment = ExperimentSpec("sweep", listOf(mapOf("suite" to "a"))))
-        store.startForTest()
-        store.plan(id, listOf(PlannedArm(Arm("base", emptyMap()), "sha")), problems, Experiments.cases(1, 1, emptyList()), listOf("true" to 1L))
-        store.caseRecord(id, 0, """{"kind":"satisfy","feasible":true,"timeToBestMs":5,"budgetMs":1000}""")
-        store.finish(id, Status.DONE)
-        testApplication {
-            application { api(config, store, host) }
-
-            var progress = ""
-            val deadline = System.currentTimeMillis() + 10_000
-            while (System.currentTimeMillis() < deadline) {
-                progress = client.get("/trend/progress?name=sweep&all=1").bodyAsText()
-                if ("\"computing\":0" in progress) break
-                Thread.sleep(20)
-            }
-
-            assertEquals(mapOf("runs" to "1", "computing" to "0"),
-                Json.parseToJsonElement(progress).jsonObject.mapValues { it.value.jsonPrimitive.content })
-        }
-    }
-
-    @Test
-    fun `a trend still computing its points says so and polls its progress until they arrive`() {
-        val computing = trendPage("sweep", emptyList(), "https://example.com/repo", earlier = 0, all = true, computing = 4)
-        assertContains(computing, "Computing its runs; they appear here as they are ready.")
-        assertContains(computing, "fetch('/trend/progress' + location.search")
-        assertContains(computing, "progress.runs !== 0) location.reload()")
-        assertContains(computing, "progress.computing === 0) clearInterval(poll)")
-        assertFalse("<body data-refresh" in computing)
-        assertFalse("current experiment" in computing)
-
-        assertContains(trendPage("sweep", emptyList(), "https://example.com/repo", all = true), "No run of this schedule has results yet.")
-        val current = trendPage("sweep", emptyList(), "https://example.com/repo", earlier = 3)
-        assertContains(current, "No run of this schedule's current experiment has results yet.")
-        assertFalse("<body data-refresh" in current)
-        assertFalse("/trend/progress" in current)
     }
 
     @Test

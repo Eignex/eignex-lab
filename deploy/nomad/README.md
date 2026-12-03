@@ -1,6 +1,6 @@
 # Nomad execution
 
-Nomad is the only experiment executor: ordinary submissions, schedules and confirmations run as Nomad batch jobs on
+Nomad is the only experiment executor: ordinary submissions and schedules run as Nomad batch jobs on
 the native Mac client and on Linux Spot workers; analysis and rechecks stay in the local maintenance runner. The
 sandbox commands below create an isolated test cluster; managed services and automatic admission follow later.
 
@@ -180,7 +180,7 @@ does not stop other prepared experiments from being admitted or worker sessions 
 Deletion waits until every session's durable stop has been acknowledged. An explicit `lab retry` preserves previous
 loss events; infrastructure recovery requires no manual retry and has no experiment retry allowance. The coordinator's
 configured namespace scopes both job submission and signed allocation identity verification. Admission enforces stored host placement
-and the existing local-only exceptions, including confirmations, reference runs and local schedules.
+and the existing local-only exceptions, including reference runs and local schedules.
 
 Profiles with `runTimeoutSec` use the experiment's durable accumulated active time. Lease responses carry the
 remaining whole-run allowance; workers track it monotonically across preparation, builds, execution and transfers.
@@ -626,8 +626,7 @@ The coordinator verifies repository ownership and trusted commit ancestry before
 selection, corpus retrieval and archives run in budgeted preparation allocations. Accepted preparation publishes arms,
 problems, cases, commands and its setup marker in one SQLite transaction. Reference filters and per-selection refill/caps are approved durably before the worker resolves files or packages
 its corpus. Identical selection retries keep that approval even if reference rows change, and attempts cannot change
-the approved problem identities. Interleaving, duration confirmation and source checking retain their domain behavior. Reference rows and scheduled
-confirmation effects are reconciled after accepted results, with a durable completion marker.
+the approved problem identities. Interleaving, duration confirmation and source checking retain their domain behavior. Reference rows are recorded from accepted results.
 
 Admission fills native capacity first and spills compatible work into provider-neutral Spot pools. A job with a
 native target among its candidates spills only once it is `localFirstMs` old (queue settings, default 600000; 0

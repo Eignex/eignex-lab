@@ -3,7 +3,7 @@ package com.eignex.lab
 import com.eignex.lab.domain.*
 import com.eignex.lab.execution.*
 import com.eignex.lab.nomad.*
-import com.eignex.lab.bench.BenchRequest
+import com.eignex.lab.store.Store
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -47,14 +47,22 @@ class VcpusTest {
         assertEquals(2, input("""{"name":"e","bench":{"manifest":"bench.json"},"measurement":"resources","vcpus":2}""").vcpus)
     }
 
-    @Test fun `a comparison series keeps its fingerprint at one vCPU and starts another above it`() {
-        val series = spec.copy(bench = BenchSpec("bench.json", request = BenchRequest(parameters = mapOf("comparison-series" to "s"))))
-        // The fingerprint of a recorded `parallel: 1` series, before `vcpus` existed.
-        val recorded = storedExperiment(Json.encodeToString(ExperimentSpec.serializer(), series.copy(vcpus = 1)))
+    @Test fun `recorded vCPU width is readable and does not change the workload fingerprint`() {
+        val recorded = storedExperiment(Json.encodeToString(ExperimentSpec.serializer(), spec.copy(vcpus = 1)))
         assertEquals(1, recorded.vcpus)
-        assertNotEquals(Experiments.fingerprint(series.copy(vcpus = 2)), Experiments.fingerprint(series.copy(vcpus = 1)))
-        assertNotEquals(Experiments.fingerprint(series.copy(vcpus = 3)), Experiments.fingerprint(series.copy(vcpus = 2)))
-        assertEquals(Experiments.fingerprint(spec.copy(vcpus = 1)), Experiments.fingerprint(spec.copy(vcpus = 16)))
+        assertEquals(Experiments.fingerprint(recorded), Experiments.fingerprint(recorded.copy(vcpus = 16)))
+    }
+
+    @Test fun `changing a bench schedule's worker width reruns the current revision`() {
+        val store = Store(testDir("schedule width").resolve("lab.db"))
+        val id = store.schedules.create("bench", "main", spec.copy(vcpus = 1), 3600)
+        store.schedules.ran(id, "abc", 1)
+
+        store.schedules.update(id, spec.copy(vcpus = 2), intervalSec = null)
+
+        val schedule = store.schedules.all().single()
+        assertEquals(2, schedule.experiment.vcpus)
+        assertNull(schedule.lastSha)
     }
 
     @Test fun `a session runs all but one of its vcpus as cases, divided by a case's cpus`() {
@@ -97,14 +105,11 @@ class VcpusTest {
         assertNull(four.solveBudget(wide, job(16), maxCases = 3, minCases = 4))
     }
 
-    @Test fun `simultaneous arms are accepted from input and measured only in a comparison series`() {
+    @Test fun `simultaneous arms are optional and affect the execution fingerprint`() {
         assertTrue(input("""{"name":"e","bench":{"manifest":"bench.json"},"vcpus":5,"simultaneousArms":true}""").simultaneousArms)
         assertFalse(input("""{"name":"e","bench":{"manifest":"bench.json"}}""").simultaneousArms)
-        assertEquals(Experiments.fingerprint(spec), Experiments.fingerprint(spec.copy(simultaneousArms = true)))
-        val series = spec.copy(bench = BenchSpec("bench.json", request = BenchRequest(parameters = mapOf("comparison-series" to "s"))))
-        assertNotEquals(Experiments.fingerprint(series), Experiments.fingerprint(series.copy(simultaneousArms = true)))
-        // Unset, a recorded spec keeps the fingerprint it had before the field existed.
-        assertFalse(Json.encodeToString(ExperimentSpec.serializer(), series).contains("simultaneousArms"))
+        assertNotEquals(Experiments.fingerprint(spec), Experiments.fingerprint(spec.copy(simultaneousArms = true)))
+        assertFalse(Json.encodeToString(ExperimentSpec.serializer(), spec).contains("simultaneousArms"))
     }
 
     @Test fun `a preparation grows with the job's vcpus from the configured floor within its target`() {

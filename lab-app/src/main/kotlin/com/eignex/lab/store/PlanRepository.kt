@@ -205,7 +205,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
     }
 
     /**
-     * [cases] with each record cut to what scoring and the trend read: its stats only [SCORING_STATS], and none of its
+     * [cases] with each record cut to the fields result summaries read: its stats only [SCORING_STATS], and none of its
      * build provenance, final witness or attribution. A record runs to tens of kilobytes, nearly all of it provenance,
      * so SQLite cuts it before it is parsed here. A finished job's are kept between calls ([SCORING_JOBS] of them), its
      * cases being final until a recheck changes their revision or a retry changes the job's finish time.

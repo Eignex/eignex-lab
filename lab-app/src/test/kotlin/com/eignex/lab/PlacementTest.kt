@@ -36,7 +36,7 @@ class PlacementTest {
 
         assertEquals(listOf(true, true, true, false, false, false), listOf(
             Placement.localOnly(spec, "status-sweep@abc123"),
-            Placement.localOnly(spec, "e${Confirm.SUFFIX}"),
+            Placement.localOnly(spec, "e${JobOrigin.CONFIRM_SUFFIX}"),
             Placement.localOnly(reference, "r"),
             Placement.localOnly(spec.copy(problemList = listOf(Problem("s", "p"))), "e"),
             Placement.localOnly(bounded, "p"),
@@ -48,7 +48,7 @@ class PlacementTest {
     fun `bench confirmations preserve compatible placement rather than forcing native execution`() {
         val spec = ExperimentSpec("bench", bench = BenchSpec("bench.json"), host = Experiments.AWS_HOST,
             nodeTags = NodeSelector(require = setOf("platform:linux")))
-        val name = Confirm.name("bench", "a".repeat(40), 1)
+        val name = "bench~confirm@aaaaaaaa-1"
         for (host in listOf(Experiments.AUTO_HOST, Experiments.AWS_HOST)) {
             assertFalse(Placement.localOnly(spec.copy(host = host), name))
         }
@@ -64,7 +64,7 @@ class PlacementTest {
         val config = config()
 
         assertTrue(NodeTags.matches(spec.nodeTags, config.localNodeTags))
-        for (name in listOf("klause-sweep@" + "a".repeat(40), Confirm.name("klause-sweep", "a".repeat(40), 1))) {
+        for (name in listOf("klause-sweep@" + "a".repeat(40), "klause-sweep~confirm@aaaaaaaa-1")) {
             val targets = config.nomadQueue!!.matching(spec, name)
             assertTrue(targets.isNotEmpty() && targets.all { it.native }, name)
             assertTrue(Placement.localOnly(spec, name), name)
@@ -136,7 +136,7 @@ class PlacementTest {
         assertEquals(Experiments.LAB_HOST, Placement.host(spec, "status-sweep@abc123", config.workers, schedules))
         assertEquals(Experiments.LAB_HOST, Placement.host(spec, "pinned@abc123", config.workers, schedules))
         assertEquals(Experiments.LAB_HOST, Placement.host(reference, "refs@abc123", config.workers, schedules))
-        assertEquals(Experiments.LAB_HOST, Placement.host(spec, Confirm.name("ref", "abc123", 7), config.workers, schedules))
+        assertEquals(Experiments.LAB_HOST, Placement.host(spec, "ref~confirm@abc123-7", config.workers, schedules))
         assertEquals(Experiments.AUTO_HOST, Placement.host(spec.copy(problemList = listOf(Problem("s", "p"))), "ref@abc123", config.workers, schedules))
         assertFailsWith<IllegalArgumentException> { Placement.host(spec, "ref@abc123", config(cloud = false).workers, schedules) }
         // A submitted job is placed without the schedules: a name alone does not take it off the local machine.
@@ -148,13 +148,9 @@ class PlacementTest {
         val stored = Json.decodeFromString<ExperimentSpec>(
             """{"name": "ref@abc", "problems": [{"suite": "s"}], "base": {"ref": "abc"}, "host": "lab", "description": "d"}""")
         val taken = stored.copy(name = "ref@def", base = mapOf("ref" to "def"), host = Experiments.AWS_HOST)
-        val opted = committed("klause-reference.json")
 
         assertEquals(Experiments.fingerprint(stored), Experiments.fingerprint(stored.copy(host = Experiments.AUTO_HOST)))
         assertEquals(Experiments.fingerprint(stored), Experiments.fingerprint(taken))
-        assertEquals(Experiments.trendFingerprint(stored), Experiments.trendFingerprint(taken))
-        assertEquals(Experiments.fingerprint(stored, listOf(Problem("s", "p"))), Experiments.fingerprint(taken, listOf(Problem("s", "p"))))
-        assertEquals(Experiments.trendFingerprint(opted), Experiments.trendFingerprint(opted.copy(host = Experiments.LAB_HOST)))
     }
 
     @Test

@@ -820,7 +820,7 @@ class NomadBackendTest {
             assertEquals("fixed-work-sat", accepted.getValue("caseId").jsonPrimitive.content)
             assertEquals(100, accepted.getValue("metrics").jsonObject.getValue("nodes").jsonPrimitive.int)
             assertEquals(hash, accepted.getValue("labExecution").jsonObject.getValue("receiptSha256").jsonPrimitive.content)
-            assertNotNull(ComparisonExecution.frame(accepted))
+            assertEquals("cgroup-v2-hard", accepted.getValue("labExecution").jsonObject.getValue("frame").jsonObject.getValue("enforcement").jsonPrimitive.content)
         }
         assertEquals(records[0]["labExecution"], records[1]["labExecution"])
         assertEquals(1, store.execution.accepted(id).size)
@@ -2247,7 +2247,7 @@ class NomadBackendTest {
 
     @Test fun `cloud admission refuses local placement exceptions and respects schedule cloud opt in`() {
         val spec = ExperimentSpec("test", problems = listOf(mapOf("suite" to "s")), host = HostPlacement.AUTO)
-        for ((candidate, name) in listOf(spec.copy(host = HostPlacement.LOCAL) to "test", spec to "test${Confirm.SUFFIX}", spec to "schedule@sha",
+        for ((candidate, name) in listOf(spec.copy(host = HostPlacement.LOCAL) to "test", spec to "test${JobOrigin.CONFIRM_SUFFIX}", spec to "schedule@sha",
             spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "scip")) to "test")) {
             assertFailsWith<IllegalArgumentException>(name) { setup(1, candidate, name) }
         }

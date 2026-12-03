@@ -584,7 +584,7 @@ class NomadQueueTest {
         // Not admitted yet, the higher priority job may still prepare natively: it comes first.
         assertFalse(native())
         // The native worker is not open to it, so it prepares and then solves on cloud workers.
-        val cloudOnly = NomadQueue(config, store, backend, artifacts, settings, { true }, completed = { completions++ },
+        val cloudOnly = NomadQueue(config, store, backend, artifacts, settings, { true },
             nativeAllowed = { it != ordinary }, source = { job, targets, _ ->
                 Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
             })
@@ -1199,7 +1199,6 @@ class NomadQueueTest {
     private val config = Config(dataDir = root, jobsDir = root.resolve("jobs"), minFreeBytes = 0, solveJavaOpts = "-Xmx256m", cores = 8,
         cpuCapabilities = CpuCapabilities("arm64", setOf("neon"), "fixture", true), nomadQueueSettings = file)
     private var publications = 0
-    private var completions = 0
     private fun input(job: Long, os: String, arch: String): WorkerBundle {
         val text = "fixture"
         val bytes = ByteArrayOutputStream().also { output -> ZipOutputStream(output).use { zip ->
@@ -1214,7 +1213,7 @@ class NomadQueueTest {
     private fun queue(cores: Int = config.cores, policy: NomadQueueSettings = settings, capacity: CapacitySettings? = null,
                       admitting: NomadBackend = backend, shortages: () -> Set<String> = { emptySet() }, nativeFree: Boolean = true,
                       clock: Clock = Clock.SYSTEM, allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, admitting, artifacts, policy, allowed,
-        completed = { completions++ }, nativeAllowed = { nativeFree }, capacitySettings = capacity, clock = clock, spotShortages = shortages, source = { job, targets, _ ->
+        nativeAllowed = { nativeFree }, capacitySettings = capacity, clock = clock, spotShortages = shortages, source = { job, targets, _ ->
             publications++
             Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
         })
@@ -1250,7 +1249,7 @@ class NomadQueueTest {
     /** A queue that publishes buildable bench sources for cloud workers, whose accepted archives are regional. */
     private fun reusing(clock: () -> Long = { 1_000_000L }, policy: NomadQueueSettings = settings.copy(reuseAcceptedBuilds = true, maxConcurrentBuildsPerNode = 8)) =
         NomadQueue(config, store, backend, object : ArtifactStore by artifacts { override fun regional(job: Long, sha: String) = true }, policy, { true },
-            completed = { completions++ }, nativeAllowed = { false }, clock = clock, source = { job, targets, _ ->
+            nativeAllowed = { false }, clock = clock, source = { job, targets, _ ->
                 publications++
                 Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map {
                     input(job.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
@@ -1703,13 +1702,6 @@ class NomadQueueTest {
         assertEquals(1, solves.size, "eight cores and a total cap of eight do not widen a job on one machine")
         assertEquals(2000, solves.single().budget.cpuMillis)
         assertTrue(store.execution.placement(solves.single().id).native)
-    }
-
-    @Test fun `domain completion is acknowledged once across coordinator instances`() {
-        val id = job(); store.finish(id, Status.DONE)
-        queue().reconcile(); queue().reconcile()
-        assertEquals(1, completions)
-        assertTrue(Store(root.resolve("lab.db")).execution.pendingDomainCompletion().isEmpty())
     }
 
     @Test fun `an ended job's unstopped native session no longer holds the native budget`() {

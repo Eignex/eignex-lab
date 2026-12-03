@@ -26,46 +26,6 @@ data class ProblemReport(
     val totalRuns: Int = runs.size,
 )
 
-/** One arm against the reference, over the problems both have a verdict on. */
-@Serializable
-data class ReferenceSummary(
-    val arm: String,
-    /** Problems the arm ran that the reference covers. */
-    val covered: Int,
-    val bothSolved: Int,
-    val armOnly: Int,
-    val referenceOnly: Int,
-    /** Problems with a proven reference optimum the arm reached. */
-    val optimaMatched: Int,
-    val provenOptima: Int,
-    /** Problems where the arm's objective beats the reference's unproven best. */
-    val better: Int,
-    /** Mean relative gap to the reference objective where the arm is worse, over problems both found solutions to. */
-    val meanGap: Double?,
-    /** Problems where the arm's best objective is worse than the reference's. */
-    val worse: Int = 0,
-)
-
-/** A problem an arm solved to a worse objective than the reference did. */
-@Serializable
-data class Shortfall(
-    val problem: Problem,
-    val arm: String,
-    val objective: Double,
-    val reference: Double,
-    val referenceProven: Boolean,
-    /** Relative distance to the reference objective. */
-    val gap: Double,
-)
-
-@Serializable
-data class ReferenceComparison(
-    val summaries: List<ReferenceSummary>,
-    val disagreements: List<Disagreement>,
-    /** Every worse incumbent, the largest gap first. */
-    val shortfalls: List<Shortfall> = emptyList(),
-)
-
 /** How reference results merge and how an experiment measures up to them. */
 object References {
     /**
@@ -137,12 +97,6 @@ object References {
             if (identities.size > 1) MIXED_SOURCES else identities.firstOrNull()
         }
 
-    /** The rows of each problem of [cases] that speak for the source its cases ran on ([sources], [applicable]). */
-    fun matching(rows: Map<ProblemKey, List<Reference>>, cases: List<CaseResult>): Map<ProblemKey, List<Reference>> {
-        val sources = sources(cases)
-        return rows.mapValues { (key, list) -> applicable(list, sources[key]) }.filterValues { it.isNotEmpty() }
-    }
-
     /**
      * The rows of one problem that speak for a run on [source]. A known source requires the identical source binding;
      * a problem name cannot bind a historical verdict to model bytes. The reference must also identify its version.
@@ -211,77 +165,6 @@ object References {
         val (x, y) = a.objective to b.objective
         if (x != y) return x != null && (y == null || if (a.maximize) x > y else x < y)
         return a.budgetMs > b.budgetMs
-    }
-
-    /**
-     * Each arm's cases against [references]. An arm's runs of a problem (seeds, repeats) count by their best: solved
-     * if any run solved, its best objective. Speed is left out on purpose: the reference ran under its own budget.
-     * A reference on other source files than the arm's runs of a problem ([sources]) does not cover it.
-     */
-    fun compare(labels: List<String>, cases: List<CaseResult>, references: Map<ProblemKey, Reference>): ReferenceComparison {
-        val qualified = OptimumClaims.local(cases)
-        val disagreements = ArrayList<Disagreement>()
-        val shortfalls = ArrayList<Shortfall>()
-        val summaries = labels.map { label ->
-            val own = qualified.filter { it.arm == label }
-            val sources = sources(own)
-            val byProblem = own
-                .mapNotNull { case -> Outcome.of(case.record)?.let { case.problem to it } }
-                .groupBy({ it.first }, { it.second })
-            var covered = 0
-            var bothSolved = 0
-            var armOnly = 0
-            var referenceOnly = 0
-            var optimaMatched = 0
-            var provenOptima = 0
-            var better = 0
-            val gaps = ArrayList<Double>()
-            for ((problem, runs) in byProblem) {
-                val key = problem.referenceKey
-                val reference = references[key]?.takeIf { applicable(listOf(it), sources[key]).isNotEmpty() } ?: continue
-                covered++
-                val solved = runs.any { it.rank > 0 }
-                val refSolved = reference.feasible != null
-                when {
-                    solved && refSolved -> bothSolved++
-                    solved -> armOnly++
-                    refSolved -> referenceOnly++
-                }
-                val maximize = reference.maximize
-                val objectives = runs.mapNotNull { it.objective }
-                val best = if (maximize) objectives.maxOrNull() else objectives.minOrNull()
-                val refObjective = reference.objective
-                if (reference.proven && refObjective != null) {
-                    provenOptima++
-                    if (best != null && same(best, refObjective)) optimaMatched++
-                }
-                if (best != null && refObjective != null) {
-                    val beats = better(best, refObjective, maximize)
-                    if (beats && !reference.proven) better++
-                    if (!beats && !same(best, refObjective)) {
-                        val gap = abs(best - refObjective) / maxOf(abs(refObjective), 1.0)
-                        gaps += gap
-                        shortfalls += Shortfall(problem, label, best, refObjective, reference.proven, gap)
-                    }
-                    if (beats && reference.proven) {
-                        disagreements += Disagreement(problem, "$label $best beyond ${reference.solver}'s proven optimum $refObjective")
-                    }
-                }
-                if (runs.any { it.feasible == false && !it.error } && reference.feasible == true) {
-                    disagreements += Disagreement(problem, "$label proves infeasible, ${reference.solver} solved it")
-                }
-                if (runs.any { it.feasible == true } && reference.feasible == false && reference.proven) {
-                    disagreements += Disagreement(problem, "$label solved it, ${reference.solver} proved it infeasible")
-                }
-                val armOptimum = runs.firstOrNull { it.proven && it.feasible == true && it.objective != null }?.objective
-                if (armOptimum != null && reference.proven && refObjective != null && !same(armOptimum, refObjective)) {
-                    disagreements += Disagreement(problem, "$label proves optimum $armOptimum, ${reference.solver} proves $refObjective")
-                }
-            }
-            ReferenceSummary(label, covered, bothSolved, armOnly, referenceOnly, optimaMatched, provenOptima, better,
-                gaps.takeIf { it.isNotEmpty() }?.average() ?: if (bothSolved > 0) 0.0 else null, worse = gaps.size)
-        }
-        return ReferenceComparison(summaries, disagreements.distinctBy { it.problem to it.reason }, shortfalls.sortedByDescending { it.gap })
     }
 
     /**

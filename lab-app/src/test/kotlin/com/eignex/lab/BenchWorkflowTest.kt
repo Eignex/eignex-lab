@@ -35,6 +35,17 @@ class BenchWorkflowTest {
         }
     }
 
+    @Test fun `paired planning refuses a different seed or repeat under the same comparison key`() {
+        val original = workload().let { it.copy(attributes = it.attributes + mapOf("seed" to "7", "repeat" to "0")) }
+        for (different in listOf("seed" to "8", "repeat" to "1")) {
+            val other = workload("runtime-b").copy(attributes = original.attributes + different)
+            val selected = BenchRuns.align(listOf(workload()), BenchPlan(listOf(original)))
+            val candidate = BenchRuns.align(listOf(workload()), BenchPlan(listOf(other)))
+            val error = assertFailsWith<IllegalArgumentException> { BenchRuns.requirePairedControls(selected, candidate) }
+            assertContains(error.message.orEmpty(), "different seed or repeat")
+        }
+    }
+
     @Test fun `directory inputs are pinned by content rather than only their path`() {
         val root = testDir("bench-pair")
         try {
@@ -58,34 +69,6 @@ class BenchWorkflowTest {
         assertEquals(mapOf("mode" to "base", "policy" to "a"), BenchRuns.request(spec.work.bench!!, arms.first()).parameters)
         assertEquals(listOf("before", "after"), arms.map { it.ref }.distinct())
         assertFailsWith<IllegalArgumentException> { Experiments.validate(spec.copy(base = mapOf("engine" to "solver-specific")), 4) }
-    }
-
-    @Test fun `trend fingerprints preserve opaque parameters that share legacy checker names`() {
-        val spec = ExperimentSpec("opaque", bench = BenchSpec("bench.json"),
-            base = mapOf("param.source-validation" to "suite-policy"))
-        assertEquals(Experiments.trendFingerprint(spec),
-            Experiments.trendFingerprint(spec.copy(bench = spec.work.bench!!.copy(sourceValidation = true))))
-        assertNotEquals(Experiments.trendFingerprint(spec),
-            Experiments.trendFingerprint(spec.copy(base = mapOf("param.source-validation" to "different-policy"))))
-        assertEquals(spec.base, ValidationRequest.unrequested(spec).base)
-    }
-
-    @Test fun `confirmations preserve repository request placement and exact pinned workloads`() {
-        val frozen = BenchRuns.problem(workload())
-        val spec = ExperimentSpec("sweep", repository = "Eignex/example", host = HostPlacement.CLOUD, repeatOrder = RepeatOrder.PASS, nodeTags = NodeSelector(require = setOf("arch:x86_64")),
-            bench = BenchSpec("tools/bench.json", BenchRequest(mapOf("selection" to "small")), sourceValidation = true),
-            base = mapOf("param.policy" to "selected"), grid = mapOf("param.mode" to listOf("first", "second")))
-        val confirmation = Confirm.spec("sweep", spec, "a".repeat(40), "b".repeat(40), Flips(listOf(frozen), emptyList()), 7)
-        Experiments.validate(confirmation, 4)
-        assertEquals(spec.repository, confirmation.repository)
-        assertEquals(spec.host, confirmation.host)
-        assertEquals(spec.nodeTags, confirmation.nodeTags)
-        assertEquals(listOf(frozen.benchCase), confirmation.work.bench!!.frozenCases)
-        assertEquals(spec.work.bench!!.request, confirmation.work.bench!!.request)
-        assertEquals(listOf("a".repeat(40), "b".repeat(40)), Experiments.arms(confirmation).map { it.ref })
-        assertTrue(Experiments.arms(confirmation).all { it.values["param.mode"] == "first" })
-        assertEquals(Confirm.REPEATS, confirmation.repeats)
-        assertEquals(RepeatOrder.PASS, confirmation.repeatOrder)
     }
 
     @Test fun `legacy solver recipes and implicit profile classpaths are refused`() {

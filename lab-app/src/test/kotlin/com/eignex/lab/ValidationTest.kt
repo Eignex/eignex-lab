@@ -82,28 +82,6 @@ class ValidationTest {
     }
 
     @Test
-    fun `a checked run stays on its schedule's trend line, but is never confirmed against an unchecked one`() {
-        val unchecked = ExperimentSpec("s", listOf(mapOf("suite" to "s")), base = mapOf("timeout" to "10000"))
-        val checked = ValidationRequest.scheduled(unchecked)
-
-        assertEquals(Experiments.trendFingerprint(unchecked), Experiments.trendFingerprint(checked))
-        assertNotEquals(Experiments.fingerprint(unchecked), Experiments.fingerprint(checked))
-        // Another timeout is another line still.
-        assertNotEquals(Experiments.trendFingerprint(unchecked), Experiments.trendFingerprint(unchecked.copy(base = mapOf("timeout" to "60000"))))
-    }
-
-    @Test
-    fun `a confirmation asks for validation on both commits even when its run's spec did not`() {
-        val run = ExperimentSpec("status-sweep@bbb", listOf(mapOf("set" to "sweep")), base = mapOf("timeout" to "10000", "ref" to "bbb"))
-        val flips = Flips(lost = listOf(Problem("s", "a")), gained = emptyList())
-
-        val arms = Experiments.arms(Confirm.spec("status-sweep", run, "aaa111111111", "bbb222222222", flips, job = 7))
-
-        assertEquals(listOf(Confirm.BEFORE, Confirm.AFTER), arms.map { it.label })
-        assertTrue(arms.all { ValidationRequest.requested(it.values) })
-    }
-
-    @Test
     fun `saving the committed spec over a schedule that already runs it queues no extra run`() {
         val store = Store(testDir("lab").resolve("lab.db"))
         val spec = committed("status-sweep.json")
@@ -166,29 +144,13 @@ class ValidationTest {
 
         val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val arms = listOf(PlannedArm(Arm("6991", emptyMap()), "abc"), PlannedArm(Arm("7004", emptyMap()), "def"))
-        val page = comparePage(config.repoUrl, emptyList(), arms, before + after)
+        val page = experimentSection(config.repoUrl, 1, arms, before + after)
 
         assertContains(page, "These arms ran under different validation policies")
         assertContains(page, "<b>6991</b> <span class=\"muted\" title=\"2 unchecked Solver solutions")
         assertContains(page, "<b>7004</b> <span class=\"DONE\" title=\"1 checked, 1 invalid Solver solutions")
-        assertFalse("different validation policies" in comparePage(config.repoUrl, emptyList(), arms.take(1), before))
+        assertFalse("different validation policies" in experimentSection(config.repoUrl, 1, arms.take(1), before))
     }
 
-    @Test
-    fun `a trend run says whether it asked for source validation`() {
-        val spec = committed("status-sweep.json")
-        val saved = spec.copy(bench = spec.work.bench!!.copy(sourceValidation = false))
-        fun run(experiment: ExperimentSpec) = Trend.run(
-            Job(1, "status-sweep@abc", "main", "abc", Status.DONE, cancelRequested = false, setupDone = true, createdAt = 0,
-                experiment = experiment),
-            listOf(PlannedArm(Arm("base", emptyMap()), "abc")),
-            listOf(case("base", "rubiks", accepted)),
-        )!!
 
-        assertTrue(run(spec).sourceChecked)
-        assertFalse(run(ValidationRequest.scheduled(saved)).sourceChecked)
-        assertFalse(run(saved).sourceChecked)
-        assertContains(trendPage("status-sweep", listOf(run(saved), run(spec).copy(job = 2)), "https://github.com/x/y"),
-            "runs marked unchecked report the solver's own claims")
-    }
 }

@@ -78,8 +78,8 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
     /**
      * Change schedule [id]: a new [experiment]; a new [intervalSec]; and [nextCheckAt], when its next check is due
      * (epoch ms). Unset fields stay. An experiment that measures something else ([Experiments.fingerprint]) forgets the
-     * last commit, so the next check queues it at the ref's commit; one that only changes how it runs, where it may run
-     * ([Placement.cloudOptIn]) or how it is described is saved, and its next run follows it, but queues no extra run.
+     * last commit, so the next check queues it at the ref's commit. Changing a bench worker's width also queues a
+     * new run at that revision. Placement or description changes take effect on the next scheduled run.
      * A schedule keeps its phase otherwise, so staggered schedules stay apart. False when there is no such schedule.
      */
     fun update(id: Long, experiment: ExperimentSpec?, intervalSec: Long?, nextCheckAt: Long? = null): Boolean = synchronized(lock) {
@@ -89,7 +89,7 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
             if (found && experiment != null) {
                 // Compared as the schedule runs them ([ValidationRequest.scheduled]), so saving the validation request a
                 // schedule already gets queues no extra run.
-                val changed = old == null ||
+                val changed = old == null || experiment.isBench && experiment.vcpus != old.vcpus ||
                     Experiments.fingerprint(ValidationRequest.scheduled(old)) != Experiments.fingerprint(ValidationRequest.scheduled(experiment))
                 update(
                     "UPDATE schedules SET experiment = ?, parallel = ?, priority = ?" + (if (changed) ", last_sha = NULL" else "") + " WHERE id = ?",

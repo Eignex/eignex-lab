@@ -100,6 +100,16 @@ internal object BenchRuns {
         })
     }
 
+    /** Check declared row controls after selection, against another resolved plan. */
+    fun requirePairedControls(canonical: BenchPlan, candidate: BenchPlan) {
+        for ((baseline, other) in canonical.cases.zip(candidate.cases)) {
+            require(baseline.attributes["seed"] == other.attributes["seed"] &&
+                baseline.attributes["repeat"] == other.attributes["repeat"]) {
+                "bench arms declared different seed or repeat for ${BenchCases.key(baseline)}"
+            }
+        }
+    }
+
     /**
      * Pins [case]'s input bytes into `labInputDigest`. With [trustDeclared], a file input that declares its sha256 is
      * inventoried from that declaration without reading or even requiring the file: a planner can then select from a
@@ -176,15 +186,6 @@ internal object BenchRuns {
             format = case.attributes["format"].orEmpty(), category = case.attributes["category"].orEmpty(),
             model = input("model"), data = input("data"),
             includeDirs = case.inputs.filter { it.role == "include" }.map(::portableInput), benchCase = case)
-    }
-
-    fun features(case: BenchCase): ProblemFeatures? {
-        val themes = case.attributes["themes"].orEmpty().split(',').map(String::trim).filter(String::isNotEmpty).distinct()
-        val logic = case.attributes["logic"]?.takeIf(String::isNotBlank)
-        val structure = case.attributes["structure"]?.takeIf(String::isNotBlank)
-        if (themes.isEmpty() && logic == null && structure == null) return null
-        val key = problem(case).referenceKey
-        return ProblemFeatures(key.collection, key.problem, themes, structure, logic)
     }
 
     private fun portableInput(input: BenchInput): String =

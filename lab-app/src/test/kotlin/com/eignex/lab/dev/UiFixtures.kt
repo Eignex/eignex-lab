@@ -1,10 +1,6 @@
 package com.eignex.lab.dev
 
 import com.eignex.lab.execution.BenchRuns
-import com.eignex.lab.analysis.Trend
-import com.eignex.lab.analysis.TrendCache
-import com.eignex.lab.analysis.TrendData
-import com.eignex.lab.analysis.TrendPoints
 import com.eignex.lab.domain.*
 import com.eignex.lab.bench.*
 import com.eignex.lab.store.*
@@ -13,7 +9,7 @@ import com.eignex.lab.util.now
 import kotlinx.serialization.json.*
 import java.nio.file.Files
 
-/** Small, deterministic records exercise the real queue, comparisons, references, and trend scoring. */
+/** Small, deterministic records exercise the real queue, paired results and reference records. */
 internal class UiFixtures(private val config: Config, private val store: Store, private val clock: () -> Long = ::now) {
     private val themes = listOf("scheduling", "packing", "graph-coloring", "routing", "allocation", "knapsack",
         "bin-packing", "network-flow", "set-covering", "matching", "arithmetic", "combinatorial-design")
@@ -23,7 +19,7 @@ internal class UiFixtures(private val config: Config, private val store: Store, 
     }
     val sweep = ExperimentSpec("preview-sweep", problems = listOf(mapOf("suite" to "preview")),
         base = mapOf("timeout" to "60000"), configs = listOf(mapOf("label" to "candidate")),
-        host = HostPlacement.AUTO, description = "Synthetic regression history for local UI development.")
+        host = HostPlacement.AUTO, description = "Synthetic scheduled jobs for local UI development.")
     val comparison = sweep.copy(name = "preview-comparison", configs = listOf(mapOf("label" to "baseline"), mapOf("label" to "candidate")),
         description = "Simulated paired comparison. Pause, resume, cancel, retry, or change its priority.")
 
@@ -49,7 +45,6 @@ internal class UiFixtures(private val config: Config, private val store: Store, 
             }
         }
         store.references.put(referenceRows, "synthetic-local-fixtures")
-        store.references.putFeatures(problems.map { ProblemFeatures(it.collection, it.problem, listOf(it.suite.substringAfter('/'))) })
         seedBench()
         val failed = create(comparison.copy(name = "preview-failed", description = "A simulated infrastructure failure; retry is available."))
         store.finish(failed, Status.FAILED, "Synthetic worker startup failure: use retry to exercise recovery.")
@@ -59,10 +54,6 @@ internal class UiFixtures(private val config: Config, private val store: Store, 
         val paused = create(comparison.copy(name = "preview-paused", description = "Resume this job to watch its simulated cases progress."))
         store.setPaused(paused, true)
         create(sweep.copy(name = "preview-queued"))
-        // Store real computed points before the first page request, including both schedules.
-        TrendCache(TrendPoints.of(store)).use { cache ->
-            for (schedule in store.schedules.all()) Trend.runs(TrendData.of(store), schedule.name, cache)
-        }
         check(store.job(active)?.status == Status.QUEUED)
     }
 

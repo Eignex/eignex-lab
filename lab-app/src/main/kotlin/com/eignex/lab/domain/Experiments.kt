@@ -21,13 +21,8 @@ object Experiments {
      * by either, still measures the same thing, and a stored spec that names any host matches one that names another.
      * An arm's `debug` is measured: `debug=false` turns the CLI's runtime statistics off, which changes what a solve
      * runs and records, so it starts another fingerprint. `debug=true` is the default, so saying it changes nothing.
-     * A bench request with `comparison-series` also measures parallelism: its aggregate CPU grant affects CLI/JIT work,
-     * and whether a row's arms start together ([ExperimentSpec.simultaneousArms]) affects each arm's contention.
-     * Its stored key is still `parallel`, which counted cases at once before it counted vCPUs: one vCPU runs one case
-     * as one case at once did, so that keeps its fingerprint, while a larger value starts another.
      */
     fun fingerprint(spec: ExperimentSpec): String {
-        val series = spec.work.bench?.request?.parameters?.containsKey("comparison-series") == true
         fun measured(values: Map<String, String>) = (if (values[DEBUG_KEY] == "true") values - DEBUG_KEY else values).toSortedMap()
         val measured = spec.copy(
             name = "",
@@ -36,8 +31,7 @@ object Experiments {
             base = measured(spec.base - "ref"),
             configs = spec.configs.map(::measured),
             grid = spec.grid.toSortedMap(),
-            vcpus = spec.vcpus.takeIf { series },
-            simultaneousArms = spec.simultaneousArms && series,
+            vcpus = null,
             priority = 0,
             confirm = false,
             host = LAB_HOST,
@@ -47,8 +41,7 @@ object Experiments {
             nodeTags = spec.nodeTags?.let { it.copy(require = it.require.toSortedSet(), exclude = it.exclude.toSortedSet()) }
                 ?.takeIf { it.require.isNotEmpty() || it.exclude.isNotEmpty() },
         )
-        val text = Json.encodeToString(ExperimentSpec.serializer(), measured)
-        return hash(if (series && (spec.vcpus ?: 1) > 1) "$text\nvcpus" else text)
+        return hash(Json.encodeToString(ExperimentSpec.serializer(), measured))
     }
 
     /** Cases a worker session of [vcpus] vCPUs runs at once, each holding [caseCpus]: all but one vCPU, which the
@@ -58,57 +51,6 @@ object Experiments {
 
     /** The CPUs [spec]'s largest arm asks of a case, before a bench plan states its own; one for a spec without arms. */
     fun caseCpus(spec: ExperimentSpec): Int = arms(spec).maxOfOrNull { it.cores } ?: 1
-
-    /** What a run of [spec] measured over [problems], the ones it planned: its [fingerprint] and its problem set,
-     *  so a named set redrawn or a selection the reference filter shifts tells runs apart as an edited spec does. */
-    fun fingerprint(spec: ExperimentSpec, problems: Collection<Problem>): String =
-        hash(fingerprint(spec) + "\n" + problems.map { "${it.suite}/${it.problem}" }.sorted().joinToString("\n"))
-
-    /**
-     * A schedule's trend line: the [fingerprint] without the source-validation request ([ValidationRequest.unrequested]).
-     * The check runs after the solve and changes nothing it does, so checked and unchecked runs of one spec stay one
-     * line, each marked as it was checked; confirmations still compare only runs of the same [fingerprint].
-     */
-    fun trendFingerprint(spec: ExperimentSpec): String = fingerprint(ValidationRequest.unrequested(spec))
-
-    /** [trendFingerprint] over the [problems] a run planned, as [fingerprint] with problems is. */
-    fun trendFingerprint(spec: ExperimentSpec, problems: Collection<Problem>): String =
-        fingerprint(ValidationRequest.unrequested(spec), problems)
-
-    /**
-     * The active job [spec] would split: one queued or running, not being cancelled, that runs the same arms, seeds,
-     * repeats and profiling as [spec] and differs at most in its name, description and problems. One question is one
-     * experiment over all its problems; the lab bounds its runtime itself (per-case timeouts, placement on the local
-     * machine or a cloud node by load), and batches defeat that placement and the arms' pairing and scatter the
-     * results. Scheduled runs, confirmations and profile jobs are neither refused nor counted, and a cancelled job is
-     * no longer active.
-     */
-    fun splitOf(spec: ExperimentSpec, active: List<Job>): Job? {
-        if (exemptFromSplitting(spec)) return null
-        val key = splitKey(spec)
-        return active.firstOrNull { job ->
-            job.status.isActive && !job.cancelRequested &&
-                job.experiment.let { !exemptFromSplitting(it) && splitKey(it) == key } == true
-        }
-    }
-
-    /** Why a submission that [splitOf] matched to [job] is refused, and what to do instead. */
-    fun splitMessage(job: Job): String =
-        "job ${job.id} (${job.name}) is already ${job.status.name.lowercase()} with these configs, seeds and repeats: " +
-            "submit one experiment that covers all the problems instead of splitting it into batches. The lab bounds " +
-            "runtime itself (per-case timeouts, placement on the local machine or a cloud node by load), so don't split or cancel jobs to " +
-            "keep them short; read partial results with `lab cases ${job.id}` while it runs"
-
-    private fun exemptFromSplitting(spec: ExperimentSpec) = !spec.work.retired || '@' in spec.name || JobOrigin.CONFIRM_SUFFIX in spec.name
-
-    /** What [spec] runs apart from its problems: each arm's values with their defaults filled in, labels left out. */
-    private fun splitKey(spec: ExperimentSpec): List<Any> = listOf(
-        spec.nodeTags ?: NodeSelector(),
-        arms(spec).map { arm -> (arm.values + ("ref" to arm.ref) + ("timeout" to arm.timeoutMs.toString())).toSortedMap().toString() }.sorted(),
-        spec.seeds.sorted(),
-        spec.repeats,
-        spec.measurement,
-    )
 
     private fun hash(text: String): String =
         sha256Hex(text).take(2 * FINGERPRINT_BYTES)

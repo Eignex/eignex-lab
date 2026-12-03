@@ -20,7 +20,7 @@ import java.sql.ResultSet
 class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
     private val db = Database(file, busyTimeoutMs, lock = this)
 
-    /** The reference solvers' rows and the classifier's problem features. */
+    /** Reference solver results, including retired rows. */
     val references = ReferenceRepository(db, this)
 
     /** Schedules: experiments queued again whenever their ref moves. */
@@ -28,7 +28,6 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
 
     /** Downloads' holds on jobs' files. */
     val holds = HoldRepository(db, this)
-    val trendPoints = TrendPointRepository(db, this)
 
     /** Throughput of ended jobs by day, for `/kpi`. */
     val kpis = KpiRepository(db, this)
@@ -405,7 +404,7 @@ internal fun withLabCheck(record: JsonElement?, check: String?): JsonElement? {
         "benchValidationPolicy" to (record["validationPolicy"] ?: JsonNull)))
 }
 
-/** The stats scoring, the trend and the scoreboard read from a case record ([Outcome.of], [Scoreboard.profiles]). */
+/** Solver statistics read by result summaries ([Outcome.of]). */
 internal val SCORING_STATS = listOf(
     "sourceValidation", "sourceValidationReason", "floatApproximation", "referenceError", "unsupported", "loadError",
     "solveTime", "profile", "solvePipeline", "referenceVersion", "validation", "dualBound",

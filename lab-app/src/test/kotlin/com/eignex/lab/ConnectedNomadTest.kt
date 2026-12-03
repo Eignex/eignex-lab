@@ -87,7 +87,7 @@ class ConnectedNomadTest {
             Experiments.arms(spec).map { PlannedArm(it, sha) } to listOf(bundle)
         }
         var backend = NomadBackend(store, client, artifacts, { root.resolve("jobs/$it") })
-        var queue = NomadQueue(config, store, backend, artifacts, settings, { true }, completed = {}, source = source)
+        var queue = NomadQueue(config, store, backend, artifacts, settings, { true }, source = source)
         var server = embeddedServer(Netty, host = "127.0.0.1", port = port) { workerApi(store, backend, artifacts) { true } }.start()
         try {
             var restarted = false
@@ -98,7 +98,7 @@ class ConnectedNomadTest {
                     server.stop(0, 1000)
                     val fresh = Store(root.resolve("lab.db"))
                     backend = NomadBackend(fresh, client, artifacts, { root.resolve("jobs/$it") })
-                    queue = NomadQueue(config, fresh, backend, artifacts, settings, { true }, completed = {}, source = source)
+                    queue = NomadQueue(config, fresh, backend, artifacts, settings, { true }, source = source)
                     server = embeddedServer(Netty, host = "127.0.0.1", port = port) { workerApi(fresh, backend, artifacts) { true } }.start()
                     restarted = true
                 }

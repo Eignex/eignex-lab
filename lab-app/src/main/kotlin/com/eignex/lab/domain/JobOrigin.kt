@@ -7,8 +7,7 @@ import kotlinx.serialization.Serializable
 
 /**
  * Why a job exists: someone submitted it, a schedule queued it, or the lab queued it to confirm a schedule's flip.
- * Stored with the job ([Schema]), so what kind of job it is never depends on its name. [series] is the run of jobs it
- * compares with: a schedule's runs share their schedule's name, its confirmations theirs, and a submitted job is its own.
+ * Stored with the job ([Schema]); [series] identifies the schedule or submission in the job history.
  */
 @Serializable
 sealed interface JobOrigin {
@@ -41,7 +40,7 @@ sealed interface JobOrigin {
         const val SUBMITTED = "submitted"
         const val SCHEDULED = "scheduled"
         const val CONFIRMATION = "confirmation"
-        /** Appended to a schedule's name for its confirmation jobs, which keeps them out of the schedule's trend. */
+        /** The suffix used by historical confirmation jobs. */
         const val CONFIRM_SUFFIX = "~confirm"
 
         /** The origin as the store keeps it: its [kind] and [series]. */
