@@ -17,7 +17,7 @@ A satisfaction problem is fully decided by either SAT or UNSAT. Optimization cou
 native optimum or infeasibility result as fully decided. Missing, unsupported or indeterminate point checks do not
 suppress native completion credit. A checker rejection or a scope-matched checked counterexample withdraws the
 rejected claim. Float approximations require source acceptance and supply no original-source completion claim.
-Summary and trend APIs retain the `proven` field for the fully decided count or share. Native completion claims
+Case and job summaries retain the `proven` field for the fully decided count or share. Native completion claims
 and independent receipts remain separate evidence: counting completion does not create a checked proof.
 
 ## Native optimum contradictions
@@ -46,7 +46,7 @@ An unverified assessment describes missing independent evidence and leaves nativ
 counterexamples supplies no independent proof. A contradiction withdraws optimum credit while retaining point
 validity and raw native flags. Stored claims and receipts remain unchanged. Retained checked points from other
 jobs, seeds, revisions and arms can contradict a claim without machine or runtime equality. Proof-performance
-comparisons retain their execution controls. Summaries, trends and confirmations share these assessments.
+comparisons retain their execution controls. Case and job summaries share these assessments.
 Receipt revisions and finished evidence jobs invalidate cached scoring records and trends across store connections.
 
 `bench/optimum-claims.json` replays bounded retained receipts through assessment and scoring, with no assignment

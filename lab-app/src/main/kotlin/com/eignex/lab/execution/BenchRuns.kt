@@ -93,6 +93,10 @@ internal object BenchRuns {
         require(byKey.values.all { it.size == 1 }) { "ambiguous bench comparison identities" }
         return BenchPlan(canonical.map { frozen ->
             val candidate = requireNotNull(byKey[BenchCases.key(frozen)]?.singleOrNull()) { "bench revision omitted workload ${BenchCases.key(frozen)}" }
+            require(candidate.attributes["seed"] == frozen.attributes["seed"] &&
+                candidate.attributes["repeat"] == frozen.attributes["repeat"]) {
+                "bench arms declared different seed or repeat for ${BenchCases.key(frozen)}"
+            }
             require(candidate.inputs == frozen.inputs && candidate.attributes["labInputDigest"] == frozen.attributes["labInputDigest"]) {
                 "bench arms resolved different input bytes for ${BenchCases.key(frozen)}"
             }

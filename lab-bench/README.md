@@ -284,7 +284,8 @@ each row whole on one machine (see [paired rows](../docs/runs.md#run-a-paired-ex
 
 `attributes.comparisonKey` optionally names the same workload across runtime variants; it defaults
 to the case id. Keys must be unique and all arms must select the same workload identities and
-input bytes. Directory contents are pinned too. Missing workloads and changed inputs fail preparation.
+input bytes. When an adapter declares a `seed` or `repeat` attribute, that value must agree across arms. Directory
+contents are pinned too. Missing workloads and changed inputs fail preparation.
 
 The optional manifest `runtime` object declares `java` (the exact Java feature version),
 `requiredTags`, `tools` (executable names) and `environment`. Tags constrain preparation and

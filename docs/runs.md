@@ -35,7 +35,8 @@ owns the manifest, case selection, solver settings and seed expansion. Use `repe
 Each workload, seed and repeat runs all arms on one machine in one worker attempt. The lab chooses compatible
 placement automatically and may use different machines for different rows or for preparation. When a worker is
 lost, the lab reruns the entire unfinished row and retains the failed attempt's costs. Accepted rows stay accepted.
-The paired report includes both case outcomes and the host of each accepted row. Pending, missing and older rows
+The paired report shows both outcomes and the accepted host. Timing labels distinguish time to best, solve time
+and wall-clock elapsed time. It marks instrumented cases and includes a retained gap bound when present. Pending, missing and older rows
 without a verifiable common attempt are marked unpaired. Submit two arms for this report. For complete case records,
 including witness checks and the accepted resource receipt, use `deploy/lab cases "$job" --json`.
 

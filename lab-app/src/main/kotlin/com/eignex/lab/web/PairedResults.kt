@@ -58,13 +58,23 @@ private fun caseOutcome(case: CaseResult?): String {
             else record["exactObjective"]
         (exact as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content ?: outcome.objective?.toString()
     } else null
-    return listOfNotNull(
-        when (outcome.feasible) {
-            null -> "undecided"
-            false -> "infeasible"
-            true -> if (outcome.optimize && outcome.proven) "optimum" else "feasible"
-        },
-        objective?.let { "objective=$it" },
-        if (case.instrumented) "instrumented" else (outcome.timeToBestMs ?: outcome.solveTimeMs ?: outcome.elapsedMs)?.let { "${it}ms" },
-    ).joinToString(" ")
+    val bound = record?.get("optimalityBound")?.takeUnless { it is JsonNull }
+    val verdict = when (outcome.feasible) {
+        null -> "undecided"
+        false -> "infeasible"
+        true -> when {
+            !outcome.optimize || !outcome.proven -> "feasible"
+            bound != null -> "gap-bounded"
+            else -> "optimum"
+        }
+    }
+    val timing = when {
+        case.instrumented -> "instrumented"
+        outcome.timeToBestMs != null -> "best=${outcome.timeToBestMs}ms"
+        outcome.solveTimeMs != null -> "solve=${outcome.solveTimeMs}ms"
+        outcome.elapsedMs != null -> "elapsed=${outcome.elapsedMs}ms"
+        else -> null
+    }
+    return listOfNotNull(verdict, objective?.let { "objective=$it" },
+        (bound as? JsonPrimitive)?.content?.let { "bound=$it" }, timing).joinToString(" ")
 }

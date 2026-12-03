@@ -35,6 +35,15 @@ class BenchWorkflowTest {
         }
     }
 
+    @Test fun `paired planning refuses a different seed or repeat under the same comparison key`() {
+        val original = workload().let { it.copy(attributes = it.attributes + mapOf("seed" to "7", "repeat" to "0")) }
+        for (different in listOf("seed" to "8", "repeat" to "1")) {
+            val other = workload("runtime-b").copy(attributes = original.attributes + different)
+            val error = assertFailsWith<IllegalArgumentException> { BenchRuns.align(listOf(original), BenchPlan(listOf(other))) }
+            assertContains(error.message.orEmpty(), "different seed or repeat")
+        }
+    }
+
     @Test fun `directory inputs are pinned by content rather than only their path`() {
         val root = testDir("bench-pair")
         try {

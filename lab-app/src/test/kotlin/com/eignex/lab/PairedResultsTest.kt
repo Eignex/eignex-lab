@@ -31,7 +31,7 @@ class PairedResultsTest {
         assertEquals(listOf(0, 1), rows.map { it.repeat })
         assertEquals(7L, rows.first().seed)
         assertEquals("dimacs/php4", rows.first().workload)
-        assertEquals("feasible 12ms", rows.first().baseline)
+        assertEquals("feasible best=12ms", rows.first().baseline)
         assertEquals("failed", rows.first().candidate)
     }
 
@@ -59,8 +59,23 @@ class PairedResultsTest {
         val row = pairedResults(listOf("before", "after"), listOf(baseline, candidate)).single()
 
         assertTrue(row.paired)
-        assertEquals("optimum objective=9007199254740992 12ms", row.baseline)
+        assertEquals("optimum objective=9007199254740992 best=12ms", row.baseline)
         assertEquals("optimum objective=9007199254740993 instrumented", row.candidate)
+    }
+
+    @Test
+    fun `a gap bound and the timing source are visible in each outcome`() {
+        val origin = CaseOrigin(1, "attempt-first")
+        val baseline = result(0, "before", origin).copy(record = Json.parseToJsonElement(
+            """{"solver":"example","kind":"optimize","proven":true,"feasible":true,"objective":17,"optimalityBound":"16","stats":{"solveTime":"0.012"}}""",
+        ))
+        val candidate = result(1, "after", origin).copy(record = Json.parseToJsonElement(
+            """{"solver":"example","kind":"optimize","proven":true,"feasible":true,"objective":16,"elapsedMs":22}""",
+        ))
+        val row = pairedResults(listOf("before", "after"), listOf(baseline, candidate)).single()
+
+        assertEquals("gap-bounded objective=17.0 bound=16 solve=12ms", row.baseline)
+        assertEquals("optimum objective=16.0 elapsed=22ms", row.candidate)
     }
 
     private fun result(index: Int, arm: String, origin: CaseOrigin, host: RecordedHost = RecordedHost.Local,
