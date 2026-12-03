@@ -6,6 +6,7 @@ import kotlinx.html.*
 internal enum class Tab(val label: String, val href: String) {
     QUEUE("Queue", "/"),
     NODES("Nodes", "/nodes"),
+    REGRESSION("Regression", "/trend"),
     REFERENCE("Reference", "/references"),
 }
 
@@ -72,4 +73,10 @@ internal object PageScripts {
     val reference
         get() = common + assets.script("reference.js")
 
+    val trend
+        get() =
+            common +
+                assets.script("benchmark-history.js") +
+                assets.script("benchmark-trend.js") +
+                assets.script("trend.js")
 }

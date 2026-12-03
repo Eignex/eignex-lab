@@ -801,6 +801,11 @@ class ExecutionStore internal constructor(private val store: Store) {
         proposed
     }
 
+    fun pendingDomainCompletion(): List<Long> = store.executionRead { db ->
+        db.sqlRows("SELECT j.id FROM jobs j WHERE j.backend = 'nomad' AND j.origin = 'scheduled' AND j.bench = 1 AND j.status IN ('DONE', 'FAILED') AND NOT EXISTS (SELECT 1 FROM execution_events e WHERE e.job_id = j.id AND e.detail = 'domain-completed') ORDER BY j.id LIMIT 100") { it.getLong(1) }
+    }
+    fun domainCompleted(job: Long) = store.executionTransaction { db -> db.event(job, null, "domain-completed", now()) }
+
     fun checksComplete(job: Long): Set<Int> = store.executionRead { db -> db.sqlRows("SELECT idx FROM execution_checks WHERE job_id = ?", job) { it.getInt(1) }.toSet() }
 
     /** Whether [jobId]'s execution began: its recipe was frozen for admission, or a session was opened for it. */

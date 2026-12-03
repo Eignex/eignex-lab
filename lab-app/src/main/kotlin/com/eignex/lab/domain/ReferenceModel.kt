@@ -115,7 +115,20 @@ data class ProblemFeatures(
     val themes: List<String> = emptyList(),
     val structure: String? = null,
     val logic: String? = null,
-)
+) {
+    companion object {
+        /** Classification declared on the resolved workload by its suite. */
+        fun from(problem: Problem): ProblemFeatures? {
+            val attributes = problem.benchCase?.attributes ?: return null
+            val themes = attributes["themes"].orEmpty().split(',').map(String::trim).filter(String::isNotEmpty).distinct()
+            val logic = attributes["logic"]?.takeIf(String::isNotBlank)
+            val structure = attributes["structure"]?.takeIf(String::isNotBlank)
+            if (themes.isEmpty() && logic == null && structure == null) return null
+            val key = problem.referenceKey
+            return ProblemFeatures(key.collection, key.problem, themes, structure, logic)
+        }
+    }
+}
 
 /** The `backend=` that runs each problem's reference solver, whose cases become reference results. */
 const val REFERENCE_BACKEND = "reference"

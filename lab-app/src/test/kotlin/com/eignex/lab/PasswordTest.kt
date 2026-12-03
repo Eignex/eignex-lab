@@ -103,7 +103,7 @@ class PasswordTest {
         testApplication {
             application { api(config, store, host) }
 
-            for (path in listOf("/", "/health", "/jobs", "/references", "/jobs/1/files")) {
+            for (path in listOf("/", "/health", "/jobs", "/trend", "/references", "/jobs/1/files")) {
                 val refused = client.get(path) { header(HttpHeaders.Accept, "text/html") }
                 assertEquals(HttpStatusCode.Unauthorized, refused.status, path)
                 assertTrue(refused.headers[HttpHeaders.WWWAuthenticate]!!.startsWith("Basic"), path)
