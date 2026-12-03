@@ -65,6 +65,11 @@ internal class NomadCoordinator(
         loop("nomad-result-journal-status", 5_000) {
             writeResultJournalReport(config.dataDir.resolve("nomad/result-journal-status.json"), artifacts)
         }
+        val fetchStaging = RegionalFetchStaging(config.dataDir.resolve("nomad/build-fetches"))
+        loop("nomad-regional-fetch-staging", 60_000) {
+            val removed = fetchStaging.reap()
+            if (removed > 0) println("regional fetch staging: reclaimed $removed abandoned transfers")
+        }
     }
     private val projections = closing(CoordinatorWork<Pair<Long, String>, Unit>("nomad-result-files", completed = reconcileSignal::wake))
     private val logWrites = closing(CoordinatorWork<Long, Unit>("nomad-job-logs"))

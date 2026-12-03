@@ -44,10 +44,10 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     private fun runRemainingMs(): Long? = runDeadline.get().takeIf { it != Long.MAX_VALUE }?.let { (it - System.nanoTime()) / 1_000_000 }
     private fun checkRun() { if (runRemainingMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded() }
     private val coordinator = CoordinatorClient(api, id, token, allocation, identityFile, client, ::leaseRemainingMs, ::runRemainingMs, ::checkRun) { preparationRecorder }
-    private fun <T> retry(ignoreRunDeadline: Boolean = false, operation: () -> T): T = retries.run({
-        minOf(leaseRemainingMs(),
-            if (ignoreRunDeadline) Long.MAX_VALUE else runRemainingMs() ?: Long.MAX_VALUE)
-    }, operation)
+    private fun <T> retry(ignoreRunDeadline: Boolean = false, waitForStorage: Boolean = false, operation: () -> T): T =
+        retries.run({
+            minOf(leaseRemainingMs(), if (ignoreRunDeadline) Long.MAX_VALUE else runRemainingMs() ?: Long.MAX_VALUE)
+        }, waitForStorage = { waitForStorage && retryLeaseDeadlines.isNotEmpty() }, operation = operation)
     private fun <T> publicationRetry(operation: () -> T): T = retries.runWhileOwned({
         minOf(leaseRemainingMs(), runRemainingMs() ?: Long.MAX_VALUE)
     }, operation)
@@ -225,7 +225,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                     }
                     reporter.scheduleWithFixedDelay(::reportPreparation, 0, 1, TimeUnit.SECONDS)
                     try {
-                        fun signature(input: InputSignature): SignedInput = retry {
+                        fun signature(input: InputSignature): SignedInput = retry(waitForStorage = true) {
                             val payload = Json.encodeToString(InputSignature.serializer(), input)
                             Json.decodeFromString<SignedInput>(String(coordinator.request("input-signature", "POST", HttpRequest.BodyPublishers.ofString(payload), owner = claim.owner).body()))
                         }
@@ -240,9 +240,13 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                                     override fun open(bundle: WorkerBundle) = regionalDownload(bundle, trace)
                                 } })
                                 .run(manifest, directory, ::runRemainingMs, ::remaining, selectProblems = { selected ->
-                                    retry { Json.decodeFromString<List<List<Problem>>>(String(coordinator.json("selection", Json.encodeToString(WorkerSelection(claim.owner, selected))).body())) }
+                                    retry(waitForStorage = true) {
+                                        Json.decodeFromString<List<List<Problem>>>(String(coordinator.json("selection", Json.encodeToString(WorkerSelection(claim.owner, selected))).body()))
+                                    }
                                 }, cachedSelections = { keys ->
-                                    retry { Json.decodeFromString<List<BenchSelectionEntry>>(String(coordinator.json("bench-selections", Json.encodeToString(WorkerBenchSelections(claim.owner, keys))).body())) }
+                                    retry(waitForStorage = true) {
+                                        Json.decodeFromString<List<BenchSelectionEntry>>(String(coordinator.json("bench-selections", Json.encodeToString(WorkerBenchSelections(claim.owner, keys))).body()))
+                                    }
                                 }) { file ->
                                     val regional = if (file.fileName.toString().endsWith(".zip")) BuildArchives.worker(publishSignature = ::signature) else null
                                     // A store that refuses the archive (not yet granted, say) leaves it to the coordinator.
@@ -493,7 +497,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             if (length == 0) return 0
             if (chunk.available() == 0) {
                 if (total == offset) return -1
-                fun transfer() = retry { coordinator.request("inputs/${bundle.sha256}", range = offset) }
+                fun transfer() = retry(waitForStorage = true) { coordinator.request("inputs/${bundle.sha256}", range = offset) }
                 val response = trace?.step("download", ::transfer) ?: transfer()
                 val range = requireNotNull(response.headers().firstValue("Content-Range").orElse(null))
                 val match = requireNotNull(Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(range))
@@ -648,7 +652,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         var resumed = false
         val reuse = if (reusable) "reuse=true&" else ""
         var offset: Long? = null
-        fun <T> transfer(operation: () -> T): T = if (publication) publicationRetry(operation) else retry(operation = operation)
+        fun <T> transfer(operation: () -> T): T =
+            if (publication) publicationRetry(operation) else retry(waitForStorage = true, operation = operation)
         while (true) {
             val complete = transfer {
                 try {

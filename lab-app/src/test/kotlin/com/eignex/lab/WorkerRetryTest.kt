@@ -39,6 +39,30 @@ class WorkerRetryTest {
         assertEquals("accepted", retry.run({ 80_000 - time }) { if (++calls <= 7) throw WorkerUnavailable(502); "accepted" })
         assertEquals(8, calls); assertTrue(time in 5_000..15_000)
     }
+
+    @Test fun `owned transfers wait through an explicit storage hold but ordinary 503 responses stay bounded`() {
+        assertEquals("transferred", retry.run({ 95_000 - time }, waitForStorage = { true }) {
+            if (time < 90_000) throw WorkerStorageHeld()
+            "transferred"
+        })
+        assertTrue(time in 90_000..94_999)
+
+        time = 0
+        assertFailsWith<WorkerUnavailable> {
+            retry.run({ 120_000 - time }, waitForStorage = { true }) { throw WorkerUnavailable(503) }
+        }
+        assertEquals(60_000, time)
+
+        time = 0
+        assertFailsWith<WorkerStorageHeld> { retry.run({ Long.MAX_VALUE }) { throw WorkerStorageHeld() } }
+        assertEquals(60_000, time)
+
+        time = 0
+        assertFailsWith<WorkerStorageHeld> {
+            retry.run({ 72_000 - time }, waitForStorage = { true }) { throw WorkerStorageHeld() }
+        }
+        assertEquals(72_000, time)
+    }
     @Test fun `outage retries never extend a lease or the sixty second outage budget`() {
         var calls = 0
         assertFailsWith<IOException> { retry.run({ 1250 - time }) { calls++; throw IOException("disconnected") } }

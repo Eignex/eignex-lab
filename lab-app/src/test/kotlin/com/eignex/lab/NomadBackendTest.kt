@@ -2389,7 +2389,12 @@ class NomadBackendTest {
         assertEquals(HttpStatusCode.OK, client.post("/worker/v1/sessions/session/renew") { credentials(); setBody(Json.encodeToString(claim.owner)) }.status)
         assertEquals(HttpStatusCode.NoContent, client.post("/worker/v1/sessions/session/phase") { credentials(); setBody(Json.encodeToString(WorkerPhase(claim.owner, "executing"))) }.status)
         assertEquals(HttpStatusCode.NoContent, client.post("/worker/v1/sessions/session/progress") { credentials(); setBody(Json.encodeToString(WorkerProgress(claim.owner, claim.indices.first()))) }.status)
-        assertEquals(HttpStatusCode.ServiceUnavailable, client.post("/worker/v1/sessions/session/claim") { credentials() }.status)
+        val blockedClaim = client.post("/worker/v1/sessions/session/claim") { credentials() }
+        assertEquals(HttpStatusCode.ServiceUnavailable, blockedClaim.status)
+        assertEquals("true", blockedClaim.headers[STORAGE_HELD_HEADER])
+        val blockedTransfer = client.get("/worker/v1/sessions/session/inputs/${"a".repeat(64)}") { credentials() }
+        assertEquals(HttpStatusCode.ServiceUnavailable, blockedTransfer.status)
+        assertEquals("true", blockedTransfer.headers[STORAGE_HELD_HEADER])
         store.requestCancel(session.jobId)
         assertEquals(HttpStatusCode.Conflict, client.post("/worker/v1/sessions/session/renew") { credentials(); setBody(Json.encodeToString(claim.owner)) }.status)
     }

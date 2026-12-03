@@ -70,8 +70,13 @@ fun Application.workerApi(
         exception<IllegalArgumentException> { call, cause ->
             call.application.log.warn("worker request rejected: ${cause.javaClass.simpleName} at ${cause.stackTrace.firstOrNull { it.className.startsWith("com.eignex.lab.") }}")
             call.respond(HttpStatusCode.BadRequest, "invalid worker request") }
+        exception<WorkerStorageHeld> { call, _ ->
+            call.response.header(STORAGE_HELD_HEADER, "true")
+            call.respond(HttpStatusCode.ServiceUnavailable, "worker storage admission held")
+        }
         exception<IllegalStateException> { call, _ -> call.respond(HttpStatusCode.ServiceUnavailable, "worker service unavailable") }
     }
+    fun requireWritableStorage() { if (!workAllowed()) throw WorkerStorageHeld() }
     /** One partition per repository and platform of the session's built bundle, so entries never cross either. */
     fun cachePartition(cache: GradleBuildCache, session: String): String {
         val bundle = store.execution.manifest(session).bundles.first { it.build != null }
@@ -102,7 +107,7 @@ fun Application.workerApi(
                 if (entry == null) call.respond(HttpStatusCode.NotFound) else call.respondFile(entry.toFile())
             }
             put("/gradle-cache/{key}") {
-                check(workAllowed()); val s = call.session
+                requireWritableStorage(); val s = call.session
                 val cache = gradleCache?.takeIf { s.executionClass == ExecutionClass.PREPARE }
                 if (cache == null) { call.respond(HttpStatusCode.NotFound); return@put }
                 val stored = withContext(CoordinatorIo.artifacts) {
@@ -115,7 +120,7 @@ fun Application.workerApi(
                 })
             }
             post("/claim") {
-                check(workAllowed()); call.session
+                requireWritableStorage(); call.session
                 val c = call.credentials()
                 val request = lenientJson.decodeFromString<ClaimRequest>(call.bodyText(CLAIM_BYTES).ifBlank { "{}" })
                 val claim = try { backend.claim(c.session, c.token, c.allocation, waitWhenHeld = request.wait, claimId = request.claim) }
@@ -166,7 +171,7 @@ fun Application.workerApi(
             }
             put("/logs/{index}/{stream}") {
                 withContext(CoordinatorIo.artifacts) {
-                    check(workAllowed()); val s = call.session
+                    requireWritableStorage(); val s = call.session
                     val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
                     s.requireOwns(owner)
                     val bytes = call.receiveChannel().readRemaining((WorkerLogs.CHUNK_BYTES + 1).toLong()).readByteArray()
@@ -199,7 +204,7 @@ fun Application.workerApi(
             }
             post("/selection") {
                 withContext(CoordinatorIo.artifacts) {
-                    check(workAllowed()); val session = call.session
+                    requireWritableStorage(); val session = call.session
                     val body = Json.decodeFromString<WorkerSelection>(call.bodyText(64 * 1024 * 1024))
                     require(body.owner.session == session.id && body.owner.allocation == session.allocation)
                     call.respond(backend.selectPreparation(body.owner, body.selections))
@@ -207,7 +212,7 @@ fun Application.workerApi(
             }
             post("/bench-selections") {
                 // Read-only: accepted planner outputs by selection key, for the preparing attempt that asks.
-                check(workAllowed()); val session = call.session
+                requireWritableStorage(); val session = call.session
                 require(session.executionClass == ExecutionClass.PREPARE)
                 val body = Json.decodeFromString<WorkerBenchSelections>(call.bodyText(64 * 1024))
                 require(body.owner.session == session.id && body.owner.allocation == session.allocation)
@@ -216,7 +221,7 @@ fun Application.workerApi(
             }
             post("/input-signature") {
                 withContext(CoordinatorIo.artifacts) {
-                    check(workAllowed()); val session = call.session
+                    requireWritableStorage(); val session = call.session
                     require(session.executionClass == ExecutionClass.PREPARE || session.executionClass == ExecutionClass.SOLVE)
                     val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
                     require(owner.session == session.id && owner.allocation == session.allocation); store.execution.authorize(owner)
@@ -247,7 +252,7 @@ fun Application.workerApi(
             post("/commit-large") {
                 // Keep large records out of the small-result dispatcher and preserve its 4 MiB request limit.
                 withContext(CoordinatorIo.packedResults) {
-                    check(workAllowed()); val s = call.session
+                    requireWritableStorage(); val s = call.session
                     require(s.executionClass == ExecutionClass.SOLVE)
                     val body = Json.decodeFromString<WorkerCommit>(call.bodyText(LARGE_RESULT_BYTES)); s.requireOwns(body.owner)
                     backend.commit(body.owner, body.result); call.respond(HttpStatusCode.NoContent)
@@ -257,7 +262,7 @@ fun Application.workerApi(
                 val started = System.nanoTime()
                 withContext(CoordinatorIo.results) {
                     val dispatched = System.nanoTime()
-                    check(workAllowed()); val session = call.session
+                    requireWritableStorage(); val session = call.session
                     val body = Json.decodeFromString<WorkerInlineCommit>(call.bodyText())
                     val received = System.nanoTime()
                     require(body.owner.session == session.id && body.owner.allocation == session.allocation)
@@ -274,7 +279,7 @@ fun Application.workerApi(
             for ((path, headerLimit) in listOf("commit-packed" to PACKED_HEADER_BYTES, "commit-packed-large" to LARGE_RESULT_BYTES)) post("/$path") {
                 if (artifacts !is ResultJournal) { call.respond(HttpStatusCode.NotFound); return@post }
                 withContext(CoordinatorIo.packedResults) {
-                    check(workAllowed()); val session = call.session
+                    requireWritableStorage(); val session = call.session
                     call.receiveChannel().toInputStream().use { input ->
                         require(session.executionClass == ExecutionClass.SOLVE)
                         val body = WorkerPackedCommit.read(input, headerLimit)
@@ -289,7 +294,7 @@ fun Application.workerApi(
             post("/uploads-packed") {
                 if (artifacts !is ResultJournal) { call.respond(HttpStatusCode.NotFound); return@post }
                 withContext(CoordinatorIo.packedResults) {
-                    check(workAllowed()); val session = call.session
+                    requireWritableStorage(); val session = call.session
                     require(session.executionClass == ExecutionClass.SOLVE)
                     call.receiveChannel().toInputStream().use { input ->
                         val body = WorkerPackedArtifacts.read(input)
@@ -302,10 +307,10 @@ fun Application.workerApi(
             }
             get("/inputs/{sha}") {
                 withContext(CoordinatorIo.artifacts) {
-                    check(workAllowed()); val s = call.session; val sha = call.parameters["sha"]!!
+                    requireWritableStorage(); val s = call.session; val sha = call.parameters["sha"]!!
                     val manifest = store.execution.manifest(s.id)
                     val bundle = requireNotNull((manifest.bundles + listOfNotNull(manifest.inputCorpus)).firstOrNull { it.sha256 == sha })
-                    val exported = if (bundle.tree == null) null else requireNotNull(NativePreparedTrees.environment()).archive(bundle) { check(workAllowed()) }
+                    val exported = if (bundle.tree == null) null else requireNotNull(NativePreparedTrees.environment()).archive(bundle) { requireWritableStorage() }
                     val range = call.request.headers[HttpHeaders.Range] ?: "bytes=0-"
                     val match = requireNotNull(Regex("bytes=([0-9]+)-([0-9]*)").matchEntire(range))
                     val from = match.groupValues[1].toLong()
@@ -327,7 +332,7 @@ fun Application.workerApi(
             }
             get("/uploads/{sha}") {
                 withContext(CoordinatorIo.artifacts) {
-                    check(workAllowed()); val s = call.session; val owner = call.request.headers["X-Lab-Attempt"]?.let { Json.decodeFromString<AttemptOwner>(it) } ?: throw ExecutionFenced("attempt required")
+                    requireWritableStorage(); val s = call.session; val owner = call.request.headers["X-Lab-Attempt"]?.let { Json.decodeFromString<AttemptOwner>(it) } ?: throw ExecutionFenced("attempt required")
                     s.requireOwns(owner); store.execution.authorize(owner)
                     val sha = call.parameters["sha"]!!
                     val reused = if (call.request.queryParameters["reuse"] == "true") artifacts.reuse(s.jobId, sha) else null
@@ -336,7 +341,7 @@ fun Application.workerApi(
             }
             put("/uploads/{sha}") {
                 withContext(CoordinatorIo.artifacts) {
-                    check(workAllowed()); val s = call.session; val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
+                    requireWritableStorage(); val s = call.session; val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
                     s.requireOwns(owner); store.execution.authorize(owner)
                     val bytes = call.request.queryParameters["bytes"]!!.toLong(); val offset = call.request.queryParameters["offset"]!!.toLong()
                     val result = call.receiveChannel().toInputStream().use { artifacts.put(s.jobId, call.parameters["sha"]!!, bytes, offset, it) }

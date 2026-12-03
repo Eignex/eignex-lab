@@ -432,6 +432,16 @@ attempt and survive coordinator restart; timings are also uploaded as the accept
 flush. Partial and larger transfers retain their resumable upload path; background drain resumes any existing
 external prefix after interruption.
 
+A volume hold pauses new admissions and transfers that can consume storage. Lease renewal and status updates
+continue. Workers with an active lease wait on the coordinator's explicit storage-hold response for input
+downloads and preparation transfers, subject to their existing run limits. Other transfer outages keep the usual
+bounded retry.
+
+Regional archive and result reads use temporary files under `nomad/build-fetches`. The API and coordinator share
+this directory. Their fetches hold a filesystem pin through local publication, and coordinator maintenance reclaims
+abandoned scratch while leaving live transfers in place. Temporary files made by older releases have a one-day
+grace period.
+
 File inventories are complete background snapshots, including ordinary files, accepted logical aliases and
 preparation archives. A cold or invalidated inventory waits at most one second on its request, then answers
 503 with `Retry-After` rather than returning an empty or partial array. The maintained `lab files`, `lab stdout`
