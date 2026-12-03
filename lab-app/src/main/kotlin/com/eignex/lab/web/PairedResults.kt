@@ -1,5 +1,6 @@
 package com.eignex.lab.web
 
+import com.eignex.lab.analysis.OptimumAssessment
 import com.eignex.lab.analysis.Outcome
 import com.eignex.lab.analysis.SourceValidation
 import com.eignex.lab.bench.BenchStatus
@@ -27,7 +28,7 @@ internal data class PairedResult(
     val candidate: String,
 )
 
-internal fun pairedResults(labels: List<String>, cases: List<CaseResult>): List<PairedResult> {
+internal fun pairedResults(labels: List<String>, cases: List<CaseResult>, referenceArms: Set<String> = emptySet()): List<PairedResult> {
     require(labels.size == 2) { "paired results require exactly two arms" }
     return cases.groupBy { Triple(it.problem, it.seed, it.repeat) }.map { (key, row) ->
         val (problem, seed, repeat) = key
@@ -37,11 +38,12 @@ internal fun pairedResults(labels: List<String>, cases: List<CaseResult>): List<
             baseline.host != null && baseline.host != RecordedHost.UnknownCloud && baseline.host == candidate.host &&
             baseline.status.isTerminal && candidate.status.isTerminal
         PairedResult(problem.benchCase?.id ?: listOf(problem.suite, problem.problem).filter(String::isNotEmpty).joinToString("/"),
-            seed, repeat, paired, baseline?.host?.text?.takeIf { paired }, caseOutcome(baseline), caseOutcome(candidate))
+            seed, repeat, paired, baseline?.host?.text?.takeIf { paired },
+            caseOutcome(baseline, labels[0] in referenceArms), caseOutcome(candidate, labels[1] in referenceArms))
     }
 }
 
-private fun caseOutcome(case: CaseResult?): String {
+private fun caseOutcome(case: CaseResult?, reference: Boolean): String {
     if (case == null) return "missing"
     val bench = case.record?.let(BenchRuns::result)
     if (case.status != Status.DONE) return case.status.name.lowercase() +
@@ -70,11 +72,19 @@ private fun caseOutcome(case: CaseResult?): String {
     }
     val timing = when {
         case.instrumented -> "instrumented"
+        reference -> outcome.elapsedMs?.let { "elapsed=${it}ms" }
         outcome.timeToBestMs != null -> "best=${outcome.timeToBestMs}ms"
         outcome.solveTimeMs != null -> "solve=${outcome.solveTimeMs}ms"
         outcome.elapsedMs != null -> "elapsed=${outcome.elapsedMs}ms"
         else -> null
     }
-    return listOfNotNull(verdict, objective?.let { "objective=$it" },
-        (bound as? JsonPrimitive)?.content?.let { "bound=$it" }, timing).joinToString(" ")
+    val mapped = record?.get("objectiveMapping") is JsonObject
+    val objectiveLabel = if (mapped) "native-objective" else "objective"
+    val boundLabel = if (mapped) "source-bound" else "bound"
+    val proof = when {
+        outcome.optimumAssessment?.state == OptimumAssessment.CONTRADICTED -> "optimality claim contradicted"
+        outcome.proven && bound is JsonPrimitive -> "$boundLabel=${bound.content}"
+        else -> null
+    }
+    return listOfNotNull(verdict, objective?.let { "$objectiveLabel=$it" }, proof, timing).joinToString(" ")
 }

@@ -39,7 +39,9 @@ class BenchWorkflowTest {
         val original = workload().let { it.copy(attributes = it.attributes + mapOf("seed" to "7", "repeat" to "0")) }
         for (different in listOf("seed" to "8", "repeat" to "1")) {
             val other = workload("runtime-b").copy(attributes = original.attributes + different)
-            val error = assertFailsWith<IllegalArgumentException> { BenchRuns.align(listOf(original), BenchPlan(listOf(other))) }
+            val selected = BenchRuns.align(listOf(workload()), BenchPlan(listOf(original)))
+            val candidate = BenchRuns.align(listOf(workload()), BenchPlan(listOf(other)))
+            val error = assertFailsWith<IllegalArgumentException> { BenchRuns.requirePairedControls(selected, candidate) }
             assertContains(error.message.orEmpty(), "different seed or repeat")
         }
     }

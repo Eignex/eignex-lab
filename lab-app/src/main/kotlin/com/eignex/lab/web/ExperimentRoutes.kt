@@ -41,8 +41,10 @@ internal fun Route.experimentRoutes(services: ApiServices) {
         if (call.parameters["paired"] == "true") {
             val pairs = io {
                 val job = call.job(store, withCommands = false)
-                val labels = store.plans.arms(id).map { it.arm.label }.ifEmpty { Experiments.arms(job.experiment).map { it.label } }
-                val rows = pairedResults(labels, OptimumClaims.qualify(store, store.plans.pageCases(id)))
+                val arms = store.plans.arms(id).map { it.arm }.ifEmpty { Experiments.arms(job.experiment) }
+                val labels = arms.map { it.label }
+                val references = arms.filter { it.values["backend"] == REFERENCE_BACKEND }.map { it.label }.toSet()
+                val rows = pairedResults(labels, OptimumClaims.qualify(store, store.plans.pageCases(id)), references)
                 PairedReport(labels[0], labels[1], rows)
             }
             call.respond(pairs)

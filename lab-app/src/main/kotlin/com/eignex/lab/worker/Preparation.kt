@@ -292,6 +292,8 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                     if (bench.frozenCases.isEmpty()) require(plan.cases.map(BenchCases::key).toSet() == canonical.map(BenchCases::key).toSet()) { "bench arms selected different workloads" }
                     armPlans[label] = BenchRuns.align(canonical, plan)
                 }
+                val baseline = armPlans.values.first()
+                for (other in armPlans.values.drop(1)) BenchRuns.requirePairedControls(baseline, other)
             }
             try { align() } catch (failure: IllegalArgumentException) {
                 // A planning arm disagrees with a reused plan: plan those arms too, so the cache never fails a job alone.

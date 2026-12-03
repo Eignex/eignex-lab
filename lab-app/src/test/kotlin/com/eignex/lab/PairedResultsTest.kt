@@ -78,6 +78,21 @@ class PairedResultsTest {
         assertEquals("optimum objective=16.0 elapsed=22ms", row.candidate)
     }
 
+    @Test
+    fun `mapped bounds name their units and refuted bounds are omitted`() {
+        val origin = CaseOrigin(1, "attempt-first")
+        val point = """"solver":"example","kind":"optimize","proven":true,"feasible":true,"objective":4,"optimalityBound":"8",
+            "objectiveMapping":{"scale":"2","offset":"1"},"elapsedMs":22,"timeToBestMs":8"""
+        val baseline = result(0, "before", origin).copy(record = Json.parseToJsonElement("{$point}"))
+        val candidate = result(1, "after", origin).copy(record = Json.parseToJsonElement(
+            """{$point,"labOptimumClaim":{"state":"contradicted","reason":"checked counterexample"}}""",
+        ))
+        val row = pairedResults(listOf("before", "after"), listOf(baseline, candidate), setOf("before")).single()
+
+        assertEquals("gap-bounded native-objective=4.0 source-bound=8 elapsed=22ms", row.baseline)
+        assertEquals("feasible native-objective=4.0 optimality claim contradicted best=8ms", row.candidate)
+    }
+
     private fun result(index: Int, arm: String, origin: CaseOrigin, host: RecordedHost = RecordedHost.Local,
                        repeat: Int = 0, status: Status = Status.DONE) =
         CaseResult(index, status, Problem("dimacs", "php4"), arm, 7,
