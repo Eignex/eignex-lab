@@ -128,17 +128,20 @@ class SharedInputsTest {
         val root = testDir("retried-input")
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         var gets = 0
+        val diagnostics = mutableListOf<String>()
         val transport = object : InputTransport by Transport() {
             override fun get(key: String, destination: Path, maxBytes: Long) {
                 gets++
-                if (gets == 1) { Files.writeString(destination, "partial"); throw java.io.IOException("shared input download HTTP 503") }
+                if (gets == 1) { Files.writeString(destination, "par"); throw java.io.IOException("shared input download HTTP 503") }
                 Files.writeString(destination, "model")
             }
         }
-        SharedInputs(root, transport, requests = InputRequestRetry(sleep = {})).acquire(listOf(SharedInput(InputFile("model", sha, 5), key))).use { lease ->
+        SharedInputs(root, transport, requests = InputRequestRetry(log = { diagnostics.add(it) }, sleep = {}))
+            .acquire(listOf(SharedInput(InputFile("model", sha, 5), key))).use { lease ->
             assertEquals("model", Files.readString(lease.directory.resolve("model")))
         }
         assertEquals(2, gets)
+        assertEquals(listOf("shared input retry: stage=download attempt=1 failure=IOException"), diagnostics)
     }
 
     private class Transport : InputTransport {

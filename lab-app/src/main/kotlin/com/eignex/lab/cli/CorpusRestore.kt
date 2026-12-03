@@ -1,6 +1,7 @@
 package com.eignex.lab.cli
 
 import com.eignex.lab.domain.Config
+import com.eignex.lab.execution.InputRequestRetry
 import com.eignex.lab.execution.RestoredCorpusFile
 import com.eignex.lab.execution.SharedInputs
 import com.eignex.lab.store.Store
@@ -20,7 +21,9 @@ internal object CorpusRestore {
             check(!System.getenv("LAB_SHARED_INPUT_SIGNER").isNullOrBlank()) {
                 "LAB_SHARED_INPUT_SIGNER is required for authenticated restoration"
             }
-            val inputs = checkNotNull(SharedInputs.environment()) { "shared input transport is not configured" }
+            val inputs = checkNotNull(SharedInputs.environment(requests = InputRequestRetry(log = System.err::println))) {
+                "shared input transport is not configured"
+            }
             check(Files.isRegularFile(config.database)) { "lab database must already exist" }
             check(Files.isSameFile(config.corpusDir, inputs.root)) { "LAB_CORPUS and LAB_SHARED_INPUT_ROOT must identify the same directory" }
             val preparation = checkNotNull(Store(config.database).execution.acceptedPreparation(job)) {

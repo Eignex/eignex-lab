@@ -338,11 +338,14 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
     private fun valid(path: Path, file: InputFile) = Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == file.bytes && hashFile(path) == file.sha256
 
     companion object {
-        fun environment(environment: Map<String, String> = System.getenv(), publishSignature: ((InputSignature) -> SignedInput)? = null): SharedInputs? {
+        fun environment(environment: Map<String, String> = System.getenv(),
+                        publishSignature: ((InputSignature) -> SignedInput)? = null,
+                        requests: InputRequestRetry = InputRequestRetry()): SharedInputs? {
             val root = environment["LAB_SHARED_INPUT_ROOT"] ?: return null
             val base = requireNotNull(environment["LAB_SHARED_INPUT_URL"])
             return SharedInputs(Path.of(root), HttpInputTransport(URI(base), environment["LAB_SHARED_INPUT_SIGNER"]?.let(URI::create), publishSignature),
-                maxBytes = environment["LAB_SHARED_INPUT_MAX_BYTES"]?.toLong() ?: 8L * 1024 * 1024 * 1024, identity = base)
+                maxBytes = environment["LAB_SHARED_INPUT_MAX_BYTES"]?.toLong() ?: 8L * 1024 * 1024 * 1024, identity = base,
+                requests = requests)
         }
     }
 }

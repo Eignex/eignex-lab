@@ -506,12 +506,12 @@ set +a
 
 The command uses the native loopback signer to read the accepted objects, bounds each transfer to its recorded
 stored size, and verifies stored and decoded sizes and SHA-256 digests. It installs only files missing from the
-existing collection and reports a JSON receipt of
-verified paths, sizes, digests and which files it restored. A conflicting local file, missing object or insufficient
+existing collection. Standard output contains a JSON receipt with verified paths, sizes, digests and which files
+it restored. A conflicting local file, missing object or insufficient
 space above the admission floor fails the command before the operator queues preparation. Each restored file is
 published atomically, and the same command can resume after an interruption by clearing that collection's
-abandoned staging. The accepted inventory covers that
-preparation's source closure. For a different selection, first obtain its approved source inventory from the corpus
+abandoned staging. The accepted inventory covers that preparation's source closure. For a different selection,
+first obtain its approved source inventory from the corpus
 owner. An automatic fresh planner can fetch by digest when its adapter declares the required inputs up front.
 
 Consumer adapters own their corpus formats, collection downloads and cache configuration.
