@@ -49,33 +49,6 @@ class PageEscapingTest {
         assertFalse("&amp;quot;" in rendered)
     }
 
-    @Test
-    fun `trend JSON stays inside its script and round trips hostile values in both chart layouts`() {
-        val hostile = "</script><script>alert(1)</script> & \"quoted\""
-        val run =
-            TrendRun(
-                job = 1,
-                sha = hostile,
-                spec = hostile,
-                at = 0,
-                finished = true,
-                cases = 1,
-                problems = 1,
-                solved = Estimate(1.0, 1.0, 1.0),
-                proven = 0.0,
-                unsupported = 0,
-                errors = 0,
-                par2 = Estimate(1.0, 1.0, 1.0),
-                suites = emptyMap(),
-            )
-        for (sample in listOf(run, run.copy(benchmark = BenchmarkTrend(1, 0, 0, 0, emptyList())))) {
-            val page = trendPage("sweep", listOf(sample), "https://example.com/repo").markup
-            assertFalse("<script>alert(1)</script>" in page)
-            val embedded = page.substringAfter("id=\"trend-data\">").substringBefore("</script>")
-            assertEquals(listOf(sample), Json.decodeFromString<List<TrendRun>>(embedded))
-        }
-    }
-
     private val host = HostReport("Test/Arm64", 4, "java")
     private val hostile = "\"><script>alert(1)</script>"
 
@@ -117,7 +90,6 @@ class PageEscapingTest {
                     "/jobs/$id?commands",
                     "/compare?jobs=$id,$other",
                     "/jobs/$id/files",
-                    "/trend",
                     "/references",
                     "/problem?collection=collection$hostile&problem=problem$hostile",
                     "/disk",

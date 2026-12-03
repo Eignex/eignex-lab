@@ -25,8 +25,6 @@ sealed interface Submission {
     /** Refused for what it names: an analysis of captures that are gone, or of a job that has not ended. */
     data class Refused(val reason: String) : Submission
 
-    /** A batch of an experiment still active, refused as one question split in two ([Experiments.splitOf]). */
-    data class SplitConflict(val message: String) : Submission
 }
 
 /** Submitting experiments: the checks a submission passes, where the lab places it, and queueing it as a job. */
@@ -40,7 +38,7 @@ class ExperimentService internal constructor(
     /**
      * Queue the experiment [input] describes, with defaults for an analysis ([analysisDefaults]). A malformed or
      * unplaceable one is refused as an [IllegalArgumentException]; one that conflicts with what the lab holds is a
-     * [Submission.Refused] or a [Submission.SplitConflict].
+     * [Submission.Refused].
      */
     suspend fun submit(input: JsonObject): Submission {
         // Public placement input is tags only; the lab records its resolved host in the stored recipe.
@@ -56,8 +54,6 @@ class ExperimentService internal constructor(
         val coreLimit = placement.coreLimit(spec)
         Experiments.validate(spec, if (spec.host == Experiments.AWS_HOST) coreLimit else config.cores, coreLimit)
         spec.work.analysis?.let { return analysis(spec, it) }
-        // One question is one experiment: a batch of an active one is refused ([Experiments.splitOf]).
-        Experiments.splitOf(spec, store.active(withCommands = false))?.let { return Submission.SplitConflict(Experiments.splitMessage(it)) }
         val arms = Experiments.arms(spec)
         for (ref in arms.map { it.ref }.distinct()) requireRef(ref, Repositories.source(spec.repository), trust(spec.repository))
         val id = store.create(spec.name, arms.first().ref, emptyList(), spec.vcpus ?: config.defaultParallel, spec.priority, spec)

@@ -31,7 +31,6 @@ class NomadQueue(
     private val config: Config, private val store: Store, private val backend: NomadBackend,
     private val artifacts: ArtifactStore, private val settings: NomadQueueSettings,
     private val allowed: () -> Boolean,
-    private val completed: (Job) -> Unit = Confirmations(config.local, config.paths, store)::queue,
     private val nativeAllowed: (Long) -> Boolean = { job -> !store.localBusy() && !Files.exists(config.nativeYield) },
     private val source: (Job, List<NomadQueueTarget>, NomadQueueSettings) -> Pair<List<PlannedArm>, List<WorkerBundle>>? =
         TrustedQueueSources(config, artifacts, store)::publish,
@@ -50,11 +49,6 @@ class NomadQueue(
     private val waitingForBuild = mutableMapOf<Long, Long>()
     fun reconcile() {
         if (!allowed()) return
-        for (id in store.execution.pendingDomainCompletion()) {
-            val job = store.job(id) ?: continue
-            completed(job)
-            store.execution.domainCompleted(id)
-        }
         val schedules = store.schedules.all()
         val active = store.active()
         publishedSources.retain(active)
@@ -545,10 +539,6 @@ class NomadQueue(
             CaseCommand(command, execution?.resources?.timeoutSeconds ?: Experiments.profileTimeoutSec(arm), execution?.resources?.cpus ?: arm.cores)
         }
         store.prepareNomad(job.id, recipe.arms, problems, cases, commands)
-        if (preparation.features.isNotEmpty()) {
-            val known = store.references.features(preparation.features.map { ProblemKey(it.collection, it.problem) }).keys
-            store.references.putFeatures(preparation.features.filter { ProblemKey(it.collection, it.problem) !in known })
-        }
     }
 }
 

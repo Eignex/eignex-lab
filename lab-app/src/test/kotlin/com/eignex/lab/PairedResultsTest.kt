@@ -1,0 +1,56 @@
+package com.eignex.lab
+
+import com.eignex.lab.web.pairedResults
+import com.eignex.lab.domain.CaseOrigin
+import com.eignex.lab.domain.CaseResult
+import com.eignex.lab.domain.Problem
+import com.eignex.lab.domain.RecordedHost
+import com.eignex.lab.domain.Status
+import kotlinx.serialization.json.Json
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class PairedResultsTest {
+    @Test
+    fun `report shows both outcomes in arm order across rows and includes a case failure`() {
+        val first = CaseOrigin(1, "attempt-first")
+        val second = CaseOrigin(1, "attempt-second")
+        val beta = RecordedHost.of("i-beta")
+        val rows = pairedResults(listOf("before", "after"), listOf(
+            result(0, "after", first, status = Status.FAILED),
+            result(1, "before", first),
+            result(2, "before", second, beta, repeat = 1),
+            result(3, "after", second, beta, repeat = 1),
+        ))
+
+        assertTrue(rows.all { it.paired })
+        assertEquals(listOf("local", beta.text), rows.map { it.host })
+        assertEquals(listOf(0, 1), rows.map { it.repeat })
+        assertEquals(7L, rows.first().seed)
+        assertEquals("dimacs/php4", rows.first().workload)
+        assertEquals("feasible 12ms", rows.first().baseline)
+        assertEquals("failed", rows.first().candidate)
+    }
+
+    @Test
+    fun `the same host without a common accepted attempt does not form a pair`() {
+        val first = CaseOrigin(1, "attempt-first")
+        val baseline = result(0, "before", first)
+        val candidate = result(1, "after", first.copy(attempt = "replacement"))
+        for (row in listOf(listOf(baseline, candidate), listOf(baseline, candidate.copy(origin = null)), listOf(baseline))) {
+            val reported = pairedResults(listOf("before", "after"), row).single()
+            assertFalse(reported.paired)
+            assertNull(reported.host)
+        }
+        assertEquals("missing", pairedResults(listOf("before", "after"), listOf(baseline)).single().candidate)
+    }
+
+    private fun result(index: Int, arm: String, origin: CaseOrigin, host: RecordedHost = RecordedHost.Local,
+                       repeat: Int = 0, status: Status = Status.DONE) =
+        CaseResult(index, status, Problem("dimacs", "php4"), arm, 7,
+            record = if (status == Status.DONE) Json.parseToJsonElement("""{"solver":"example","feasible":true,"timeToBestMs":12}""") else null,
+            repeat = repeat, host = host, origin = origin)
+}

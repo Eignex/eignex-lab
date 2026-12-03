@@ -48,6 +48,10 @@ internal fun inputTags(value: JsonElement?): NodeSelector {
 
 /** New submissions have one selector field; the internal recipe format remains compatible with pinned workers. */
 internal fun experimentInput(body: JsonObject): JsonObject {
+    val replay = (body["bench"] as? JsonObject)?.get("replayJobs")
+    require(replay == null || replay is JsonObject && replay.isEmpty()) {
+        "bench.replayJobs is retired; submit the baseline and candidate refs with a common case selection"
+    }
     val retired = body.keys.intersect(RETIRED_PLACEMENT)
     require(retired.isEmpty()) { "unsupported placement fields: ${retired.sorted().joinToString()}; use tags: [\"arch:x86_64\", \"!spot\"], or omit tags for auto placement" }
     // The stored recipe's key is not a public field: a submission naming it would set vcpus under another name.

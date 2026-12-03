@@ -146,7 +146,7 @@ data class Outcome(
 
         /**
          * Whether a bench check moved [fields]' claim aside: no claim of its own in the record, the solver's kept in
-         * `stats.reportedFeasible` and beside it. [of] reads it back; [Confirm] reads its exact objective back.
+         * `stats.reportedFeasible` and beside it. [of] reads it back.
          */
         internal fun withdrawn(fields: JsonObject): Boolean =
             (fields["feasible"] as? JsonPrimitive)?.booleanOrNull == null && stat(fields, "reportedFeasible") in setOf("true", "false")

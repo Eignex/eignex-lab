@@ -19,7 +19,7 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 
-/** The reference rows: searching them with the scoreboard, retiring a solver's, and one problem's runs. */
+/** The reference rows: searching them, retiring a solver's, and one problem's runs. */
 internal fun Route.referenceRoutes(services: ApiServices) {
     val config = services.config
     val store = services.store
@@ -34,8 +34,7 @@ internal fun Route.referenceRoutes(services: ApiServices) {
         val (found, total) = io { if (filter.isEmpty) emptyList<Pair<ProblemKey, Reference>>() to 0 else store.references.search(filter, SEARCH_LIMIT) }
         if (call.wantsHtml()) {
             val page = io {
-                val board = services.references.scoreboard(call.parameters)
-                referencesPage(services.references.coverage(), filter, found, total, services.references.conflicts(), board)
+                referencesPage(services.references.coverage(), filter, found, total, services.references.conflicts())
             }
             call.respondHtml(page)
         } else {

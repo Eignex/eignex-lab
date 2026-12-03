@@ -126,7 +126,7 @@ data class HostProgress(val host: RecordedHost, val done: Int, val running: Int,
 @Serializable
 data class PlannedArm(val arm: Arm, val sha: String)
 
-/** The store's job and accepted worker attempt for comparison qualification. */
+/** The store’s job and accepted worker attempt for a paired row. */
 data class CaseOrigin internal constructor(val job: Long, val attempt: String?)
 
 /** One case of an experiment, with the record its `solve-one` wrote once it ran. */

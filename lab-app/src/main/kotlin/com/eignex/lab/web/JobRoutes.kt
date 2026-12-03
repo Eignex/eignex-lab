@@ -55,12 +55,6 @@ internal fun Route.jobRoutes(services: ApiServices) {
                     if (job.backend == Backend.NOMAD) store.execution.reports(job.id)
                         .filter { it.session.executionClass == ExecutionClass.PREPARE }.takeLast(1) else emptyList()
                 }
-                val references = timings.measure("references") {
-                    store.references.matching(cases.map { it.problem.referenceKey }, sources = References.sources(cases))
-                }
-                val previous = timings.measure("previous") {
-                    if (job.origin is JobOrigin.Scheduled) services.pageQueries.previousRun(job) else null
-                }
                 val holds = timings.measure("holds") { store.holds.active().filter { it.job == job.id } }
                 val hosts = timings.measure("hosts") { store.hostProgress(listOf(job.id))[job.id].orEmpty() }
                 val nodes = timings.measure("nodes") {
@@ -74,7 +68,7 @@ internal fun Route.jobRoutes(services: ApiServices) {
                 }
                 timings.measure("render") {
                     jobPage(config.status, job, failedOnly, arms = arms, cases = cases, preparation = preparation,
-                        references = references, showCommands = showCommands, previous = previous, holds = holds,
+                        showCommands = showCommands, holds = holds,
                         hosts = hosts, nodes = nodes, files = files, parallelism = parallelism)
                 }
             }

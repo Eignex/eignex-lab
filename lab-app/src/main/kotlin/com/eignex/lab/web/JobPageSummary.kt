@@ -78,20 +78,6 @@ internal fun FlowContent.sectionLinks(model: JobPageModel) {
         a(href = "#job-details") {
             text("Execution details")
         }
-        model.previous?.let { previous ->
-            span(classes = "section-links-aside") {
-                a(href = "/jobs/${previous}") {
-                    text("Previous run ")
-                    emit(previous)
-                }
-                a(href = "/compare?jobs=${previous},${job.id}") {
-                    text("Compare with it")
-                }
-                a(href = "/trend${query("name" to job.origin.series)}") {
-                    text("Trend")
-                }
-            }
-        }
     }
 }
 

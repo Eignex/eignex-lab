@@ -108,7 +108,6 @@ internal fun Application.api(services: ApiServices) {
         experimentRoutes(services)
         scheduleRoutes(services)
         referenceRoutes(services)
-        trendRoutes(services)
         fileRoutes(services)
         corpusRoutes(CorpusIndexes(services.config.corpusDir))
         capacityRoutes(services)

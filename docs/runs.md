@@ -6,91 +6,40 @@ Use `deploy/lab` and the authenticated HTTP API at `https://lab.eignex.com` from
 SSH access, host discovery and server administration belong to agents explicitly working on eignex-lab
 operations. Report a concrete operational dependency to that owner instead of opening a server session.
 
-## Corpus catalog metadata
+## Run a paired experiment
 
-Fetch an existing catalog index over authenticated HTTP before selecting inputs:
-
-```sh
-deploy/lab corpus-index pb-comp-2024 > pb24-index.json
-deploy/lab corpus-index pb-comp-2025 > pb25-index.json
-jq -r '.files[] | [.path, .sha256, .bytes] | @tsv' pb24-index.json
-```
-
-The general endpoint is `GET /corpus/indexes/{collection}`; it uses the same HTTP Basic
-password as every lab call. Collection IDs contain letters, digits, `.`, `_` and `-`, start
-with a letter or digit, and have at most 200 characters. There is no PB-specific allowlist.
-An HTTP 200 response is versioned JSON:
+Save one request with the baseline first, the candidate second, and the repository's case selection shared by both arms.
+For example, `pair.json` selects one Klause case:
 
 ```json
 {
-  "version": 1,
-  "collection": "pb-comp-2024",
-  "files": [
-    {"path": "PB24/family/example.opb.xz", "sha256": "<64 lowercase hex digits>", "bytes": 123}
-  ]
-}
-```
-
-This example illustrates the schema, not an actual catalog member. `collection` and the
-collection-relative `path` identify a stored source; `sha256` and `bytes` bind its exact
-stored bytes, including compression. A `.xz` or `.zst` member's checksum describes the
-packed file, not its decompressed contents. PB24 and PB25 use collection IDs `pb-comp-2024`
-and `pb-comp-2025`; their source paths retain the `PB24/` and `PB25/` prefixes. Adapters own
-upstream provenance, normalization and any separate identity for materialized plain sources.
-
-Select members from this metadata, then declare only the selected corpus paths and hashes
-with the existing Bench SDK `BenchInput`/declared-input protocol. A corpus path includes
-its collection prefix, for example `pb-comp-2024/PB24/family/example.opb.xz`. The lab resolves
-declared bytes through its existing shared input store and verifies them at execution.
-An index alone does not guarantee that every member has been published as an individual
-input blob; ordinary preparation must materialize/publish a selected input that is missing
-there. The index request never falls back to a complete pack download or generates metadata.
-Capture and commit metadata before running a planner: `plan` and `describe` remain offline.
-
-HTTP 404 with `{"error":"no published corpus index for <collection>"}` means the configured
-backend has no index. Invalid collection IDs return 400. Storage, signing, authorization,
-transport, malformed-index and unsupported-version failures return 503, rather than an empty
-catalog or 404. Lab password failures retain 401/429. The client exits 0 on success, 3 only
-for that explicit missing-index response, 2 for bad arguments, and 1 for HTTP/transport
-failures (including an older server's bare route-not-found 404). A non-JSON success also
-fails. Inspect stderr; do not interpret every failure as an empty collection.
-
-The API service reads `<collection>.index.tar` (one `index.json`, at most 256 MiB) from
-`LAB_CORPUS_MIRROR`, or from `LAB_SHARED_INPUT_URL/corpus-packs` when no mirror is set.
-With `LAB_SHARED_INPUT_SIGNER`, the service obtains a short-lived GET capability for
-`corpus-packs/<collection>.index.tar`; without it the mirror must permit direct HTTPS reads.
-Only metadata crosses this route, and credentials and signed URLs stay on the service.
-When neither remote setting is present, the service reads the existing
-`$LAB_SHARED_INPUT_ROOT/.index/<collection>.json`, falling back to
-`$LAB_CORPUS/.index/<collection>.json`. A missing or unreadable local root is 503.
-Operators must configure these settings on the API service as well as the workers.
-This route reads existing sidecars; publication remains the adapter's responsibility.
-
-## Experiments
-
-Submit one experiment per question. Save this as `experiment.json`:
-
-```json
-{
-  "name": "policy-ab",
-  "description": "Compare two repository-owned policies",
-  "repository": "Eignex/example",
+  "name": "php4-ab",
+  "description": "Measure the candidate revision on php4",
+  "repository": "Eignex/klause",
   "bench": {
-    "manifest": "bench/lab.json",
-    "request": {"parameters": {"selection": "small"}}
+    "manifest": "klause-bench/lab/bench.json",
+    "request": {"parameters": {"suite": "dimacs-core", "name": "php4", "timeout-ms": "1000"}}
   },
-  "configs": [{"ref":"main","label":"before"}, {"ref":"candidate","label":"after"}],
-  "grid": {"param.policy": ["baseline", "new"]},
-  "repeats": 3
+  "configs": [{"label": "baseline", "ref": "main"}, {"label": "candidate", "ref": "my-pushed-branch"}]
 }
 ```
 
 ```sh
-deploy/lab run experiment.json
-deploy/lab show 7
-deploy/lab cases 7
-deploy/lab fetch 7
+job=$(deploy/lab run pair.json | jq -er .id) && deploy/lab wait "$job" && deploy/lab cases "$job" --paired
 ```
+
+Both arms execute fresh. A reference to an older commit works as the baseline. To compare settings at the same
+revision, set `base.ref` and give each configuration its own `param.<key>` overrides. The consuming repository
+owns the manifest, case selection, solver settings and seed expansion. Use `repeats` for repeated rows.
+
+Each workload, seed and repeat runs all arms on one machine in one worker attempt. The lab chooses compatible
+placement automatically and may use different machines for different rows or for preparation. When a worker is
+lost, the lab reruns the entire unfinished row and retains the failed attempt's costs. Accepted rows stay accepted.
+The paired report includes both case outcomes and the host of each accepted row. Pending, missing and older rows
+without a verifiable common attempt are marked unpaired. Submit two arms for this report. For complete case records,
+including witness checks and the accepted resource receipt, use `deploy/lab cases "$job" --json`.
+
+## Job records and execution
 
 `deploy/lab files 7 --json` includes the accepted preparation archives' stored `sha256` alongside their sizes.
 Regional archives are listed without downloading them. Reading their usual `preparation/<commit>.zip` file URL
@@ -107,15 +56,9 @@ case require a case-sensitive destination; the client refuses an incompatible de
 The HTTP service needs the same `LAB_SHARED_INPUT_URL` and loopback `LAB_SHARED_INPUT_SIGNER` configuration
 as the coordinator to retrieve regional archives. Already projected archives remain readable without that store.
 
-Replace `7` with the returned ID. `base` supplies shared arm values; `configs` overrides them and `grid` crosses
-combinations. `param.<key>` overrides an opaque repository request parameter. The repository manifest and
-planner own runtime controls and resource ceilings. The lab queues complete paired iterations automatically.
-
-Each case row groups one workload, seed and repetition across all configuration arms. Every arm in that
-row runs on the same machine within one worker attempt, under the row's resource budget. The scheduler
-may place other rows on different compatible machines; preparation can also run on a different machine
-from solving. A job's node changing between rows is normal and does not invalidate its paired comparison.
-Keep ordinary A/B placement automatic rather than pinning the entire job to a machine.
+The examples below use `7` as the job ID. Use `deploy/lab show 7` for job-level errors and `deploy/lab fetch 7`
+for the recorded artifacts. `base` supplies shared arm values, `configs` overrides them and `grid` crosses sets
+of values for experiments with several configurations.
 
 `vcpus` is the width of each of the job's worker sessions. Each session reserves that many and runs
 `max(1, vcpus - 1)` cases at once, divided by a case's CPUs when it needs more than one (at least one case), leaving
@@ -139,8 +82,7 @@ slot per arm: `arms × case CPUs + 1`, so `"vcpus": 5` for four CPU1 arms. Autom
 session only when its granted CPU and memory hold a whole row, and otherwise waits for such a grant instead of
 starting narrower. A worker never starts a row its free slots cannot hold, so every arm of a row starts at once.
 A job whose `vcpus` or the lab's limits can never grant that many slots is refused with the `vcpus` it needs;
-lowering `vcpus` below that on a running job refuses it the same way. With `comparison-series`, the setting is part
-of the measurement fingerprint.
+lowering `vcpus` below that on a running job is refused.
 
 A worker keeps its case slots full: each row runs as its own attempt, all arms together, and as soon as one
 row ends the worker claims the next row whose arms all fit the slots it has free, while its other rows keep
@@ -149,9 +91,8 @@ it never combines arm A from one machine or attempt with arm B from another. Acc
 Retain failed-attempt and preparation costs, and investigate repeated losses as an operational issue separately
 from the validity of completed same-machine pairs.
 
-Reference comparisons on a captured source require the same source identity and a recorded reference version.
-Historical rows without either stay visible as history but cannot establish coverage, disagreement or objective
-quality on known bytes.
+The reference catalog stores results with their source identities and solver versions. Reference refresh schedules
+use those records to select cases that still need a result.
 Use `deploy/lab references --json <query> [solver] [verdict]` to retain complete reference metadata, including
 source bindings, versions, validation and stale status. The default output is a compact table.
 MiniZinc reference cases retain the compiler binary hash and version, the selected solver's canonical ID,
@@ -161,8 +102,7 @@ markers are native claims, separate from independent assignment or proof validat
 Kissat and cvc5 reference records retain the reported solver version and executable SHA-256;
 Clasp records retain its immutable Docker image ID and execute that image rather than its mutable tag.
 These identities include the adapter policy and fixed solver options. Identity lookup must succeed and
-spends the case allowance before solving. Historical rows without an identity remain unqualified for
-comparisons on captured sources; rerun them with updated workers to obtain qualified reference rows.
+spends the case allowance before solving. Historical rows retain the identity fields available when they were recorded.
 For a focused reference receipt, the committed `com.eignex.lab.cli.MainKt reference` entry point accepts `OUT` from
 the lab when `out=` is omitted. `lab-solvers/src/test/resources/reference/affine-objective.mzn` is its deterministic source
 control; an instrumented capture establishes adapter consumption, not throughput or independent checking.
@@ -184,8 +124,6 @@ they do not reserve workers that require new capacity. An unallocated cloud work
 compatible native resources become available. A bound attempt keeps its machine through the complete row.
 `lab placement <id>` and the job page distinguish requested slots, executing claim concurrency and slots
 awaiting allocation. Preparation, transfers and idle reservations do not count as executing solver slots.
-A repository recipe can set priority 100 and its regression confirmations then use 101, ahead of ordinary jobs at 0.
-Ordinary reference runs also use priority 0, with their confirmations at 1.
 Lower-priority local workers yield between iterations when compatible higher-priority work arrives or is
 reprioritized, whether either job is automatic or local-only. Running paired iterations finish and accepted results
 are kept when the job resumes; cloud workers continue. Higher-priority work that is preparing on a cloud node, or whose
@@ -194,12 +132,6 @@ job waits for a worker again.
 Local-only placement, including a required `local` tag or excluded `cloud` tag, is reserved for sweeps and references.
 
 ## Repository benchmarks
-
-Bench adapters can declare `themes`, `logic` and `structure` in case attributes. Preparation publishes
-these source labels for theme and class views when the source has no stored classification. Approval
-matches their source collection and problem identity independently of runtime variants, seeds and repetitions. Labels do
-not require fetching source bytes during planning and do not certify a source's decidable fragment.
-Classification updates invalidate stored trend points that depend on the source, so their theme views are recomputed.
 
 Submit repository-owned benchmarks with `deploy/lab run experiment.json`. The experiment selects the repository
 and its committed `bench.manifest`; `bench.request.parameters` goes to that adapter. Its manifest owns build tasks
@@ -266,7 +198,7 @@ deploy/lab run --tags 'arch:x86_64,simd:avx2,!spot' experiment.json
 `--tags` requires comma-separated labels; `!` excludes one. Detected architecture/SIMD tags and custom node labels
 are supported. Capability tags do not prove which instructions a benchmark executed.
 
-To hold the CPU fixed across a comparison, require a `cpu:` tag. Each names one microarchitecture, which the lab
+Workloads that require a particular microarchitecture can declare a `cpu:` tag. Each names one microarchitecture, which the lab
 derives from what the machine itself reports, next to its `arch:` and `simd:` tags, never from an instance-type name:
 
 | Tag | Detected from |
@@ -302,9 +234,8 @@ To replace a job's tags before admission, use `deploy/lab tags 7 'arch:x86_64,!s
 `{"tags": ["arch:x86_64", "!spot"]}` to `/jobs/7/tags`. `deploy/lab tags 7` clears the selector and restores auto
 placement. Once source preparation or session admission starts, the recipe is frozen and tag edits are refused.
 
-Schedules use auto by default. Repository recipes can request `"tags": ["local"]`; reference runs and
-legacy confirmations keep their local-only execution policy. Repository bench confirmations preserve the original
-run's placement and pinned build platform. Schedule responses expose the same editable tags format.
+Schedules use auto by default. Repository recipes may require `"tags": ["local"]`. Reference runs default to
+local placement. Schedule responses expose the editable tags format.
 
 Spot interruption is normal worker replacement. A provider warning stops new claims immediately and gives
 the current row at most 45 seconds to finish inside the host's 60-second drain. Accepted rows remain accepted;
@@ -329,7 +260,7 @@ in path order) and every file below it is a declared input of the same case and 
 corpus directory from the declarations as the directory holding exactly those files, publishes and checks the files
 one by one, and needs no local bytes when the store already holds them; solve workers fetch the directory as those
 files. A tree checksum that does not match its declared files is a permanent preparation failure like a file
-checksum mismatch, and a directory that is read (in a replay, or from the source tree) must hold exactly them.
+checksum mismatch, and a directory read from the source tree must hold exactly them.
 A directory some case names without a checksum is still published from local bytes.
 
 The **Nodes** tab shows the local machine, cloud pools, active nodes, and their allocations. To start a specific
@@ -350,7 +281,7 @@ Verify the effective stored option and accepted receipt before using a measureme
 The case keeps `adapter-resources.txt` and `adapter-resources.json` beside its output directory. The coordinator
 projects them as `labAdapterResources` only after checking their accepted artifact hashes and command identity.
 Interrupted, missing, malformed or mismatched receipts stay unavailable, with raw partial captures retained.
-Optional adapter measurements remain separate from physical comparison frames. An unavailable receipt does not
+Adapter measurements and the accepted worker resource receipt are available with the case. An unavailable receipt does not
 invalidate an otherwise valid accepted paired row. Adapter CPU claims require complete verified receipts with
 matching timer identity and measurement scope. The opaque suite request and case allowances stay fixed.
 
@@ -374,17 +305,7 @@ files and collection limits. The authenticated failed attempt can publish only w
 fence; ordinary execution, lease renewal and result acceptance remain fenced. Read retained diagnostics through
 `lab files` and `lab fetch`. Missing evidence after abrupt worker loss or a failed upload remains unknown.
 
-## Plan and build reuse
-
-Set `bench.replayJobs` to a map from each new arm label to a completed or failed source job to reuse its
-durably accepted preparation and resolved arm plan. `bench.frozenCases` pins the requested workload subset. Each arm must match
-an original arm's revision and exact request, including selections and runtime settings, in the same
-repository and manifest. The retained input hashes must match; a failed job without accepted preparation
-cannot supply a replay.
-Replay reuses prepared builds and corpus inputs while executing the requested cases anew.
-Independent source checks run when requested.
-It does not copy earlier solver outcomes or reset the source job's spent allowance. Retain the source job's
-full preparation, failed work and retirement costs alongside the replay's own bounded costs.
+## Source and build reuse
 
 A bench manifest may opt into `"sourceHistory": "snapshot"` when its build and tools need only the selected
 revision. The coordinator exports its exact files and a shallow Git repository at the original commit ID;
@@ -557,124 +478,69 @@ The detail contains no file names, paths or exception text. `currentValidated=fa
 proof that this unavailable request passed validation. Reading these diagnostics does not probe storage or start
 another refresh; a new successful request still returns the complete ordinary inventory array.
 
-## Benchmark trends and confirmations
-
-Opt-in `metric-v1` benchmark sweeps show regression counts by exact engine and absolute timings
-for one selected workload, size and storage. Every workload uses its own positive timing and slowdown
-threshold in the first complete finished run of the same case/control series as its fixed baseline.
-Counts are candidates, not statistical confirmations; missing, failed or pending measurements leave gaps.
-Unsupported arms do not enter an engine's baseline coverage. Each workload retains its own runtime/hardware
-control digest; changing it withholds that workload's comparison even if the run's set of hosts is unchanged.
-Changed cases or controls start a separate series. The absolute graph keeps the original metric unit,
-shows every measured engine together, and exposes provider/kernel attribution and speed relative to the
-fastest measured engine. It never averages unlike workloads. Historical default-only Koblas runs remain
-labeled `jvm-default`; they do not imply timings for unmeasured engines.
-
-The case table lists every planned case and engine at the selected commit, with current absolute timing,
-historical target, relative slowdown, prior run count and measurement status. Its default target is the
-linearly interpolated 5th percentile of earlier comparable run medians (95th for higher-is-better metrics).
-An alternative selects the best observed earlier value. Samples require the same metric, unit, direction,
-case/control series and per-case runtime/hardware controls; failed, skipped, pending, nonpositive and
-instrumented measurements do not set targets. Neither the selected run nor later runs contribute.
-Percentile estimates based on fewer than 20 prior runs are marked as limited history, not presented as
-confidence bounds. Targets cover only the shown history, not an all-time record. Failed and unsupported
-cases stay visible with unavailable current values; cases link to the absolute timing graph. The table's
-target selector does not change the fixed-baseline graphs or paired confirmation policy.
-
-Clicking a commit or selecting it exposes affected engine/workload buttons; a button selects that
-workload's absolute graph. Koblas has the same regression-count graphs for dense and sparse BLAS Levels
-1, 2 and 3. Rings mark failed captures; a ring on the baseline means timing is unavailable, not zero.
-A failed capture does not identify an individual failing engine unless its retained record does so.
-The run table retains case outcomes, changes and paired confirmations. Paired confirmations compare their
-recorded neighboring revisions and are labeled separately from the fixed-baseline candidates; an engine
-confirmation is attached to a baseline candidate only when workload, metric and baseline revision match.
-Skipped and pending cases are never labeled incorrect. `lab trend <schedule-name>` reads the plotted
-points as JSON. Renaming a schedule preserves its job history.
-
-For local graph-model coverage, run `node --test lab-app/src/test/js/benchmark-history.test.cjs`.
-
-Klause's `matched-source-v1` records retain effective solver/compiler seeds,
-processor/memory/deadline controls and normalized runtime/compiler identities.
-Separate harness and library fingerprints retain bench class bytes and runtime dependencies;
-changing only the solver implementation does not substitute for either identity.
-Revision confirmations require equal complete controls, original-source hashes and,
-for MiniZinc, compiled-content/output-mapping hashes. FlatZinc raw hashes remain
-retained separately: content policy v1 elides only the two generated path-comment
-lines immediately after MiniZinc's version header, preserving every remaining byte.
-Missing historical controls remain
-unqualified. Rates and historical fingerprints stay available; `comparisonSeries`
-labels controlled runtime/compiler series and historical records explicitly.
-Migrations start separate trend segments and need a retained bounded old/current
-bridge before a solver-only attribution. A seed change cannot count as recovery.
-Different independent-checking policy labels also split controlled series and withhold revision attribution.
-An undecided record has no claim to check, so its absent label pairs with a checked claim.
-Retained-case rechecks invalidate finished trend points and confirmation counts without changing the original job's finish time.
-
-The coordinator attaches `labExecution` from the accepted iteration's checksum-verified
-worker resource artifact. Its frame retains the lab release, CPU model/features,
-JDK/platform, literal cgroup CPU/memory ceilings, session budget, iteration concurrency
-and paired case count. Resource counters stay in the linked receipt and do not split
-a series. Different frames split controlled series; missing or advisory observations
-withhold comparisons across runs. Repository output cannot supply this authority.
-Flips between successive scheduled runs are candidates: they need equal logical controls and source hashes but no
-execution frame, and only queue the paired confirmation that carries the attribution.
-Preparation resources are separate from these solve observations.
-
-Paired confirmations take their pairing from the coordinator's accepted worker attempt for each row (see
-[Experiments](#experiments)), not from repository records; missing CPU identity metadata does not invalidate it.
-
-Every feasibility/proof/objective vote uses a complete matching seed/repeat block;
-failed, duplicate or absent blocks cannot vote and remain in the denominator.
-Confirmations preserve each affected source's solver seeds and repeat the paired
-blocks three times. A persistent unproved objective loss is one worse than the same
-retained baseline in two successive runs; the bounded confirmation compares that
-baseline with the latest run, even when the worse objective plateaus. At most 40
-sources are selected; other losses remain unconfirmed. Occasional fixed multi-seed
-baselines are repository-owned recipes, separate from per-commit trend lines.
-Requests with `comparison-series` include `vcpus` in their measurement fingerprint; `vcpus=1` keeps the
-fingerprint of earlier `parallel=1` runs, while larger values start a new series.
-Canonical CPU1 controls use `vcpus=1`; preparation and solve grants
-are separate, and the actual iteration cgroup receipt controls physical accounting.
-Parallel CLI/JIT/harness processes share the aggregate group grant. Cgroup CPU
-counters can accumulate across iterations; sampled current memory is not a peak.
-Independent witness checks retain their policy and unsupported states. Native
-optimality/UNSAT flags remain distinct from independently checked source proofs.
-
 ## Schedules
 
-Schedules are listed by priority, highest first, with creation order breaking ties. Rename a schedule with
-`deploy/lab rename-schedule <id> <name>`. Its ID, last revision, check cadence and all scheduled run and confirmation
-history are retained; the renamed series continues comparing with its existing baseline.
+Schedules run repository-owned recipes when their configured ref advances. `deploy/lab schedules --json` lists
+saved recipes. `deploy/lab reschedule <id> <experiment.json>` updates one while preserving its ID and job history.
+`deploy/lab rename-schedule <id> <name>` also preserves cadence and the last revision. Use the job's ordinary
+results to inspect an individual scheduled execution.
 
-### Klause sweep placement
+## Corpus catalog metadata
 
-The committed recipe in `deploy/schedules/klause-sweep.json` runs the repository's sweep on the Mac, and its
-confirmations follow: a confirmation copies its run's node tags, and `local` matches only the native Mac worker
-and pins a confirmation to it, so no run or confirmation of this schedule goes to a cloud node. Schedule
-validation checks tags against the local machine's observed tags, which carry `local`, `arch:` and `simd:` but no
-`platform:` tag. It uses `klause-bench/lab/bench.json`,
-which declares no platform, and requests `vcpus=1`, so the Mac runs one case at a time. The Mac's CPU limits are
-advisory (`advisory-native` frames), so adapter resources, which need Linux, stay off.
-
-The recipe selects the repository's frozen `sweep-v2` roster and writes the `klause-sweep-mac-cpu1-v2`
-comparison series. It keeps the 10-second solver limit, seed and source validation. Follow **show them**
-when the trend page lists earlier runs to see the previous Mac and Linux CPU1 series. The v2 roster starts
-a fresh baseline, and paired confirmations still decide regression attribution.
-
-Apply a changed recipe to the existing schedule, preserving its ID and history:
+Fetch an existing catalog index over authenticated HTTP before selecting inputs:
 
 ```sh
-deploy/lab reschedule 2 deploy/schedules/klause-sweep.json
+deploy/lab corpus-index pb-comp-2024 > pb24-index.json
+deploy/lab corpus-index pb-comp-2025 > pb25-index.json
+jq -r '.files[] | [.path, .sha256, .bytes] | @tsv' pb24-index.json
 ```
 
-After applying it, check that the next run reports the Mac as its host in `lab cases`. Check the host for
-any confirmation the run triggers as well.
+The general endpoint is `GET /corpus/indexes/{collection}`; it uses the same HTTP Basic
+password as every lab call. Collection IDs contain letters, digits, `.`, `_` and `-`, start
+with a letter or digit, and have at most 200 characters. There is no PB-specific allowlist.
+An HTTP 200 response is versioned JSON:
 
-### Klause reference schedules
+```json
+{
+  "version": 1,
+  "collection": "pb-comp-2024",
+  "files": [
+    {"path": "PB24/family/example.opb.xz", "sha256": "<64 lowercase hex digits>", "bytes": 123}
+  ]
+}
+```
 
-Schedules 4–7 use the selection and reference filters from the `klause-reference*` recipes in
-[`klause-bench/lab/recipes`](https://github.com/Eignex/klause/tree/main/klause-bench/lab/recipes).
-Read the stored descriptors with `deploy/lab schedules --json` and apply selection and filter changes to
-each stored experiment with `deploy/lab reschedule`. Keep the stored placement, priority and other
-run controls. Omit the interval and next-check arguments to preserve the staggered check times.
-Verify the saved descriptors. To include earlier runs in a trend view, add `&all=1` to its URL.
+This example illustrates the schema, not an actual catalog member. `collection` and the
+collection-relative `path` identify a stored source; `sha256` and `bytes` bind its exact
+stored bytes, including compression. A `.xz` or `.zst` member's checksum describes the
+packed file, not its decompressed contents. PB24 and PB25 use collection IDs `pb-comp-2024`
+and `pb-comp-2025`; their source paths retain the `PB24/` and `PB25/` prefixes. Adapters own
+upstream provenance, normalization and any separate identity for materialized plain sources.
+
+Select members from this metadata, then declare only the selected corpus paths and hashes
+with the existing Bench SDK `BenchInput`/declared-input protocol. A corpus path includes
+its collection prefix, for example `pb-comp-2024/PB24/family/example.opb.xz`. The lab resolves
+declared bytes through its existing shared input store and verifies them at execution.
+An index alone does not guarantee that every member has been published as an individual
+input blob; ordinary preparation must materialize/publish a selected input that is missing
+there. The index request never falls back to a complete pack download or generates metadata.
+Capture and commit metadata before running a planner: `plan` and `describe` remain offline.
+
+HTTP 404 with `{"error":"no published corpus index for <collection>"}` means the configured
+backend has no index. Invalid collection IDs return 400. Storage, signing, authorization,
+transport, malformed-index and unsupported-version failures return 503, rather than an empty
+catalog or 404. Lab password failures retain 401/429. The client exits 0 on success, 3 only
+for that explicit missing-index response, 2 for bad arguments, and 1 for HTTP/transport
+failures (including an older server's bare route-not-found 404). A non-JSON success also
+fails. Inspect stderr; do not interpret every failure as an empty collection.
+
+The API service reads `<collection>.index.tar` (one `index.json`, at most 256 MiB) from
+`LAB_CORPUS_MIRROR`, or from `LAB_SHARED_INPUT_URL/corpus-packs` when no mirror is set.
+With `LAB_SHARED_INPUT_SIGNER`, the service obtains a short-lived GET capability for
+`corpus-packs/<collection>.index.tar`; without it the mirror must permit direct HTTPS reads.
+Only metadata crosses this route, and credentials and signed URLs stay on the service.
+When neither remote setting is present, the service reads the existing
+`$LAB_SHARED_INPUT_ROOT/.index/<collection>.json`, falling back to
+`$LAB_CORPUS/.index/<collection>.json`. A missing or unreadable local root is 503.
+Operators must configure these settings on the API service as well as the workers.
+This route reads existing sidecars; publication remains the adapter's responsibility.

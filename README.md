@@ -1,6 +1,7 @@
 # Eignex Lab
 
-Benchmark runner for Eignex repositories: repository-owned bench adapters and committed profiles.
+Run a baseline and candidate over the same selected cases. Eignex Lab executes each pair on one worker
+and returns the results in one job. Each repository owns its benchmark adapter and case selection.
 
 [Setup](deploy/SETUP.md) · [Usage](docs/runs.md) · [Bench SDK](lab-bench/README.md)
 
@@ -13,7 +14,7 @@ One Mac runs the controller and a native worker; Linux Spot instances on AWS (or
 
 - **API** (`eignex-lab api`) serves the web UI and the authenticated HTTP API that `deploy/lab` calls, behind Caddy
   (`deploy/proxy`). State is one SQLite database under `LAB_DATA`.
-- **Runner** (`eignex-lab runner`) is the local maintenance loop: schedules, confirmations, capture analysis,
+- **Runner** (`eignex-lab runner`) is the local maintenance loop: schedules, capture analysis,
   rechecks, retention and self-update from this checkout.
 - **Coordinator** (`eignex-lab nomad-coordinator`) prepares submitted experiments, admits Nomad batch jobs, serves the
   worker protocol (`/worker/v1`), accepts results and computes desired cloud capacity.
@@ -30,7 +31,7 @@ One Mac runs the controller and a native worker; Linux Spot instances on AWS (or
 
 | Path | Contents |
 | --- | --- |
-| `lab-app` | Coordinator, runner, API/web UI, worker and CLI (JVM 25). Packages under `com.eignex.lab`: `cli` entry points, `domain` models and settings, `execution` runner jobs and source/input handling, `nomad` queue, admission and reconciliation, `worker` worker session and preparation, `capacity` capacity policy and provider adapters, `store` SQLite repositories and artifact store, `web` routes and pages (assets in `src/main/resources/web`), `analysis` results, trends and confirmations, `util` I/O and process helpers |
+| `lab-app` | Coordinator, runner, API/web UI, worker and CLI (JVM 25). Packages under `com.eignex.lab`: `cli` entry points, `domain` models and settings, `execution` runner jobs and source/input handling, `nomad` queue, admission and reconciliation, `worker` worker session and preparation, `capacity` capacity policy and provider adapters, `store` SQLite repositories and artifact store, `web` routes and pages (assets in `src/main/resources/web`), `analysis` results and source checks, `util` I/O and process helpers |
 | `lab-bench` | Published Bench SDK and protocol (JVM 17) |
 | `lab-model` | Portable workload model shared by the app and solvers (JVM 25) |
 | `lab-solvers` | Independent source checkers and reference solvers (JVM 25) |
@@ -65,13 +66,12 @@ Temurin 25 setup. Test results are not cached because tests exercise host proces
 ```
 
 Open [localhost:8080](http://127.0.0.1:8080). The launcher serves the real UI and API on loopback, without a
-password, using fresh synthetic jobs, schedules, regression history, reference results, and an in-memory fake
+password, using fresh synthetic jobs, schedules, reference results, and an in-memory fake
 Nomad. It does not start workers, execute case commands, or use the Mac, Docker, SSH, or cloud credentials.
 It builds its own configuration instead of reading `LAB_*` deployment settings. The launcher and simulator live
 under `lab-app/src/test` and are excluded from production distributions.
 
 The `preview-bench` job includes a dense four-arm comparison with metrics and downloadable case artifacts.
-The regression samples include 12 themes across 96 problems, with improving, regressing, and plateauing histories.
 Job controls work against the local store; simulated paired rows progress every three seconds. Manual node
 requests pass through the real capacity collector and create fake nodes that boot after three seconds. Releasing
 a request lets idle fake nodes retire. Only the seeded fixture commands are simulated; new API submissions are

@@ -53,6 +53,14 @@ class SubmissionOptionsTest {
     }
 
     @Test
+    fun `saved replay jobs remain readable while new replay requests are refused`() {
+        val replay = """{"name":"replay","bench":{"manifest":"bench.json","replayJobs":{"baseline":15}}}"""
+        assertEquals(mapOf("baseline" to 15L), storedExperiment(replay).work.bench?.replayJobs)
+        assertContains(assertFailsWith<IllegalArgumentException> { input(replay) }.message.orEmpty(), "bench.replayJobs is retired")
+        assertTrue(spec("""{"name":"fresh","bench":{"manifest":"bench.json","replayJobs":{}}}""").work.bench!!.replayJobs.isEmpty())
+    }
+
+    @Test
     fun `schedule responses round trip through tags without changing pinned policy or measured identity`() = testApplication {
         val root = testDir("schedule tags")
         val queue = writeExampleQueue(root.resolve("queue.json"))

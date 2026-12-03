@@ -106,7 +106,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         val log = directory.resolve("setup.log"); val errors = directory.resolve("setup.err")
         fun run(tree: Path, command: String, output: Path = log, environment: Map<String, String> = env) {
             checkActive()
-            val exit = trace.step(if (output.fileName.toString().startsWith("features-")) "classification" else "selection") { supervisor.run(listOf("bash", "-c", command), tree, environment, output, errors, timeout,
+            val exit = trace.step("selection") { supervisor.run(listOf("bash", "-c", command), tree, environment, output, errors, timeout,
                 graceMs = Experiments.STOP_GRACE_SEC * 1000, runRemainingMs = remainingRunMs(), remainingLeaseMs = ::remaining) }
             checkPreparationExit(exit) { "preparation command failed (exit $exit): " + Files.readString(errors).takeLast(8192) }
         }
@@ -318,8 +318,6 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         } else require(selections == raw)
 
         println("worker selection verification: hashedFiles=${inputDigests.hashedFiles} reusedFiles=${inputDigests.reusedFiles} hashedBytes=${inputDigests.hashedBytes} reusedPlans=${reusedSelections.size}")
-        val features = selections.flatten().mapNotNull { it.benchCase?.let(BenchRuns::features) }
-            .distinctBy { it.collection to it.problem }
         val artifacts = mutableMapOf<String, String>()
         fun transfer(file: Path): String = trace.step("upload") { upload(file) }
         val plannedCases = armPlans.values.flatMap { it.cases }
@@ -404,8 +402,9 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         trace.ready()
         val timings = trace.snapshot().timings
         println("worker preparation timing: " + timings.entries.joinToString(" ") { "${it.key}Ms=${it.value}" })
-        return PreparationResult(selections, bundles, corpusBundle, features, artifacts, sharedInputs, benchPlan, descriptor, armPlans, selectionCache,
-            preparedBuilds)
+        return PreparationResult(selections, bundles, corpusBundle, artifacts = artifacts, sharedInputs = sharedInputs,
+            benchPlan = benchPlan, benchDescriptor = descriptor, armPlans = armPlans, selectionCache = selectionCache,
+            builds = preparedBuilds)
     }
 }
 

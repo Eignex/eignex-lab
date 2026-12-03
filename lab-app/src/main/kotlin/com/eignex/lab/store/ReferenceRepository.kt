@@ -149,39 +149,6 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
             }
     }
 
-    /** Keep the classifier's [features] of each problem, keyed by (collection, problem); a later classification wins. */
-    fun putFeatures(features: List<ProblemFeatures>) = synchronized(lock) {
-        if (features.isEmpty()) return@synchronized
-        transaction {
-            connection.sqlPrepared(
-                "INSERT OR REPLACE INTO problem_features (collection, problem, themes, structure, logic) VALUES (?, ?, ?, ?, ?)",
-            ) { upsert ->
-                for (f in features) {
-                    upsert.update(f.collection, f.problem, Json.encodeToString(f.themes), f.structure, f.logic)
-                }
-            }
-            val updated = features.map { ProblemKey(it.collection, it.problem) }.toSet()
-            val affected = connection.sqlRows("SELECT job_id, problems FROM trend_points") { row ->
-                row.getLong("job_id").takeIf {
-                    Json.decodeFromString<List<ProblemKey>>(row.getString("problems")).any { it in updated }
-                }
-            }.filterNotNull()
-            for (job in affected) update("DELETE FROM trend_points WHERE job_id = ?", job)
-        }
-    }
-
-    /** The classifier's features of each of [keys] that has them, keyed by (collection, problem). */
-    fun features(keys: Collection<ProblemKey>): Map<ProblemKey, ProblemFeatures> = synchronized(lock) {
-        connection.sqlPrepared("SELECT * FROM problem_features WHERE collection = ? AND problem = ?") { select ->
-            keys.distinct().mapNotNull { key ->
-                select.rows(key.collection, key.problem) { r ->
-                    key to ProblemFeatures(key.collection, key.problem, Json.decodeFromString(r.getString("themes")),
-                        r.getString("structure"), r.getString("logic"))
-                }.firstOrNull()
-            }.toMap()
-        }
-    }
-
     /** Every current (not stale) reference row of each of [keys], by solver, keyed by (collection, problem). */
     fun current(keys: Collection<ProblemKey>): Map<ProblemKey, List<Reference>> = synchronized(lock) {
         connection.sqlPrepared("SELECT * FROM reference_rows WHERE collection = ? AND problem = ? AND stale = 0") { select ->
@@ -192,20 +159,9 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
         }
     }
 
-    /** When any reference row last changed: what tells a cached comparison against the references that it is stale. */
+    /** When any reference row last changed: used to refresh catalog coverage and conflicts. */
     fun stamp(): Long? = synchronized(lock) {
         rows("SELECT MAX(updated_at) FROM reference_rows") { r -> r.getLong(1).takeUnless { r.wasNull() } }.firstOrNull()
-    }
-
-    /**
-     * The problems whose reference rows changed after [stamp] ([referencesStamp]), each with when it last changed: what
-     * tells a cached point which of its problems' comparisons moved. Read by the `updated_at` index.
-     */
-    fun changedSince(stamp: Long): Map<ProblemKey, Long> = synchronized(lock) {
-        rows(
-            "SELECT collection, problem, MAX(updated_at) FROM reference_rows WHERE updated_at > ? GROUP BY collection, problem",
-            stamp,
-        ) { r -> ProblemKey(r.getString(1), r.getString(2)) to r.getLong(3) }.toMap()
     }
 
     /** Per collection and solver, current rows only: rows, decided, proven, infeasible, and when last updated. */

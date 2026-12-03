@@ -19,10 +19,7 @@ object ValidationRequest {
 
     /**
      * [spec] as a schedule runs it: a solver experiment with [SCHEDULED] in its base, overriding any config or grid
-     * value of those keys, so every run and confirmation of a schedule asks for source validation whatever spec it was
-     * saved with. A reference run, a profile and an analysis are left as they are. The request is part of the
-     * [Experiments.fingerprint], so a checked run is never confirmed against an unchecked one; the trend leaves it out
-     * ([Experiments.trendFingerprint]), since the check changes nothing the solver does, and marks each run instead.
+     * value of those keys. Reference runs, profiles and analysis jobs keep their existing validation settings.
      * Repository-owned bench schedules preserve their explicit [BenchSpec.sourceValidation] policy instead of
      * adding solver runtime options to the lab-owned base. Applying it twice changes nothing.
      */
@@ -33,17 +30,10 @@ object ValidationRequest {
         return spec.copy(base = spec.base + SCHEDULED, configs = spec.configs.map { it - keys }, grid = spec.grid - keys)
     }
 
-    /** [spec] without the validation request, wherever it was set: what the solver itself was asked to do. */
-    fun unrequested(spec: ExperimentSpec): ExperimentSpec {
-        spec.work.bench?.let { return spec.withWork(Work.Bench(it.copy(sourceValidation = false))) }
-        val keys = SCHEDULED.keys
-        return spec.copy(base = spec.base - keys, configs = spec.configs.map { it - keys }, grid = spec.grid - keys)
-    }
-
     /** Whether an arm's [values] ask for source validation. */
     fun requested(values: Map<String, String>): Boolean = values[PARAM]?.toBooleanStrictOrNull() == true
 
-    /** Whether [spec]'s first arm, the one a trend reads, asks for source validation. */
+    /** Whether [spec]'s first arm asks for source validation. */
     fun requested(spec: ExperimentSpec): Boolean = spec.work.bench?.sourceValidation
         ?: (Experiments.arms(spec).firstOrNull()?.let { requested(it.values) } == true)
 

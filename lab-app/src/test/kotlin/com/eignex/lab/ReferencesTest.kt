@@ -41,32 +41,6 @@ class ReferencesTest {
     }
 
     @Test
-    fun `an arm proving infeasible what the reference solved is a disagreement`() {
-        val case = CaseResult(0, Status.DONE, Problem("s", "p", collection = "c"), "a", null,
-            Json.parseToJsonElement("""{"kind":"satisfy","feasible":false,"proven":true,"budgetMs":1000}"""))
-
-        val comparison = References.compare(listOf("a"), listOf(case), mapOf(ProblemKey("c", "p") to ref(true)))
-
-        assertEquals(listOf("a proves infeasible, cp-sat solved it"), comparison.disagreements.map { it.reason })
-    }
-
-    @Test
-    fun `a worse incumbent is listed with its gap, the largest first`() {
-        fun case(problem: String, objective: Int) = CaseResult(0, Status.DONE, Problem("s", problem, collection = "c"), "a", null,
-            Json.parseToJsonElement("""{"kind":"optimize","maximize":false,"feasible":true,"objective":$objective,"timeToBestMs":5,"budgetMs":1000}"""))
-        val proven = Reference("cp-sat", false, 10.0, true, true, 5, 1000)
-
-        val comparison = References.compare(
-            listOf("a"),
-            listOf(case("close", 11), case("far", 20), case("equal", 10)),
-            mapOf(ProblemKey("c", "close") to proven, ProblemKey("c", "far") to proven, ProblemKey("c", "equal") to proven),
-        )
-
-        assertEquals(listOf("far" to 1.0, "close" to 0.1), comparison.shortfalls.map { it.problem.problem to it.gap })
-        assertEquals(2, comparison.summaries.single().worse)
-    }
-
-    @Test
     fun `two reference solvers that contradict each other are a conflict, and agreeing ones are not`() {
         val unsat = Reference("clasp", false, null, false, true, 10, 60_000)
         val sat = Reference("kissat", false, null, true, true, 10, 60_000)
@@ -329,20 +303,6 @@ class ReferencesTest {
         assertEquals(listOf<String?>(null, null), listOf("""{"sourceHashes":{}}""", """{"sourceHashes":null}""").map { References.identity(Json.parseToJsonElement(it)) })
         assertEquals(identity("m"), References.of(Json.parseToJsonElement(
             """{"solver":"chuffed","budgetMs":1000,"feasible":true,"objective":3,"sourceHashes":{"model":"m"}}"""))?.sourceIdentity)
-    }
-
-    @Test
-    fun `a known source requires a bound reference for coverage and disagreements`() {
-        val bacp9 = Reference("chuffed", false, 38.0, true, true, 5, 1000, version = "chuffed-fixture", sourceIdentity = identity("bacp-9"))
-        val unbound = bacp9.copy(sourceIdentity = null)
-
-        val other = References.compare(listOf("a"), listOf(sourced("bacp", 30, "bacp-24")), mapOf(ProblemKey("c", "bacp") to bacp9))
-        val legacy = References.compare(listOf("a"), listOf(sourced("bacp", 30, "bacp-24")), mapOf(ProblemKey("c", "bacp") to unbound))
-        val same = References.compare(listOf("a"), listOf(sourced("bacp", 30, "bacp-9")), mapOf(ProblemKey("c", "bacp") to bacp9))
-        val neither = References.compare(listOf("a"), listOf(sourced("bacp", 30, null)), mapOf(ProblemKey("c", "bacp") to unbound))
-
-        assertEquals(listOf(0, 0, 1, 1), listOf(other, legacy, same, neither).map { it.summaries.single().covered })
-        assertEquals(listOf(0, 0, 1, 1), listOf(other, legacy, same, neither).map { it.disagreements.size })
     }
 
     @Test

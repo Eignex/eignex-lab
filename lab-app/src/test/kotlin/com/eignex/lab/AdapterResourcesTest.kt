@@ -87,8 +87,7 @@ class AdapterResourcesTest {
         val record = Json.parseToJsonElement(projected!!).jsonObject
 
         assertEquals("complete", record.getValue("labAdapterResources").jsonObject.getValue("state").jsonPrimitive.content)
-        assertNotNull(ComparisonExecution.frame(record))
-        assertEquals(ComparisonExecution.series(Json.parseToJsonElement(physical!!).jsonObject), ComparisonExecution.series(record))
+        assertEquals(Json.parseToJsonElement(physical!!).jsonObject.getValue("labExecution"), record.getValue("labExecution"))
     }
 
     @ParameterizedTest
@@ -150,15 +149,15 @@ class AdapterResourcesTest {
     }
 
     @Test
-    fun `a missing optional measurement preserves the physical comparison frame`() {
+    fun `a missing optional measurement preserves the accepted worker receipt`() {
         val observation = ResourceObservation("cgroup-v2-hard", ResourceBudget(1000, 4608, 1), "100000 100000", "4831838208",
             "25", "Linux", "amd64", emptyMap(), "b".repeat(64), 1, 2)
         val physical = ComparisonExecution.record("""{"solver":"klause"}""", observation, "c".repeat(64), "release")
 
-        val expected = assertNotNull(ComparisonExecution.frame(Json.parseToJsonElement(physical!!).jsonObject))
+        val expected = Json.parseToJsonElement(physical!!).jsonObject.getValue("labExecution")
 
         val projected = AdapterResources.project(physical, true, null, null, null, null, "adapter")
 
-        assertEquals(expected, ComparisonExecution.frame(Json.parseToJsonElement(projected!!).jsonObject))
+        assertEquals(expected, Json.parseToJsonElement(projected!!).jsonObject.getValue("labExecution"))
     }
 }

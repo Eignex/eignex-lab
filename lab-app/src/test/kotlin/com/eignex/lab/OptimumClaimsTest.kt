@@ -290,9 +290,6 @@ class OptimumClaimsTest {
         assertEquals(1, summary.witnesses[WitnessCheck.ACCEPTED])
         assertEquals(0, summary.proven)
         assertTrue(compared.disagreements.any { "contradicted" in it.reason })
-        val baseline = point("45650").copy(arm = Confirm.BEFORE)
-        val guardedClaim = OptimumClaims.qualify(listOf(claim.copy(arm = Confirm.AFTER)), listOf(better)).single()
-        assertTrue(Confirm.confirmed(listOf(baseline, guardedClaim)).proofGained.isEmpty())
     }
 
     @Test
@@ -304,23 +301,6 @@ class OptimumClaimsTest {
         val result = Compare.compare(listOf("claim", "infeasible"), listOf(optimum, infeasible))
         assertTrue(result.disagreements.any { "infeasible" in it.reason })
         assertEquals(0, result.arms.first().contradictedOptima)
-    }
-
-    @Test
-    fun `missing point checks do not suppress native completion gains`() {
-        fun fixture(case: CaseResult) = edit(scoped(case)) { put("solver", JsonPrimitive("fixture")); remove("comparisonControls") }
-        val before = fixture(point("7", proven = true, state = LabCheck.UNKNOWN)).copy(arm = Confirm.BEFORE)
-        val after = fixture(point("7", proven = true)).copy(arm = Confirm.AFTER)
-        val guarded = OptimumClaims.qualify(listOf(before, after))
-        val unavailable = OptimumClaims.qualify(listOf(before)).single()
-        val known = guarded.last()
-        assertEquals(OptimumAssessment.UNVERIFIED, OptimumClaims.assessment(unavailable.record)?.state)
-        val x = requireNotNull(Outcome.of(unavailable.record)); val y = requireNotNull(Outcome.of(known.record))
-        assertEquals(0.5, Compare.points(x, y))
-        assertEquals(0.5, Compare.points(y, x))
-        assertTrue(Confirm.flips(listOf(unavailable), listOf(known)).proofGained.isEmpty())
-        val ordinary = fixture(point("7")).copy(arm = Confirm.BEFORE)
-        assertEquals(1, Confirm.flips(listOf(ordinary), listOf(known)).proofGained.size)
     }
 
     @Test
@@ -372,38 +352,6 @@ class OptimumClaimsTest {
         assertEquals(evidence, result.evidenceJob)
         assertEquals(1, Compare.compare(listOf("claim"), listOf(guarded)).arms.single().contradictedOptima)
         assertEquals(true, store.plans.cases(claim).single().record!!.jsonObject["proven"]!!.jsonPrimitive.boolean)
-    }
-
-    @Test
-    fun `trend scoring shares retained evidence but sees evidence a later job retains`() {
-        val store = Store(testDir("optimum-trend-evidence").resolve("lab.db"))
-        val claim = retain(store, point("45650", proven = true))
-        val data = TrendData.of(store)
-        val before = OptimumClaims.assessment(data.scoringCases(claim).single().record)
-        assertNotEquals(OptimumAssessment.CONTRADICTED, before?.state)
-        val evidence = retain(store, point("43000").copy(seed = 3))
-        val after = requireNotNull(OptimumClaims.assessment(data.scoringCases(claim).single().record))
-        assertEquals(OptimumAssessment.CONTRADICTED, after.state, "a finished job invalidates the shared evidence")
-        assertEquals(evidence, after.evidenceJob)
-    }
-
-    @Test
-    fun `a witness rechecked through another store refreshes a cached historical claim`() {
-        val database = testDir("optimum-evidence-cache").resolve("lab.db")
-        val writer = Store(database)
-        retain(writer, point("7", proven = true), "sweep@claim")
-        val evidence = retain(writer, point("6", state = LabCheck.UNKNOWN), "witness@point")
-        val data = TrendData.of(Store(database))
-        TrendCache().use { cache ->
-            assertEquals(1.0, Trend.runs(data, "sweep", cache).single().proven)
-
-            writer.plans.caseCheck(evidence, 0, point("6").record!!.jsonObject.getValue("labCheck").toString())
-            val updated = Trend.runs(data, "sweep", cache).single()
-
-            assertEquals(1, updated.contradictedOptima)
-            assertEquals(0.0, updated.proven)
-            assertEquals(1.0, updated.solved.value)
-        }
     }
 
     @Test

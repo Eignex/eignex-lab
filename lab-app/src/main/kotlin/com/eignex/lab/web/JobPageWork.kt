@@ -34,32 +34,13 @@ internal fun FlowContent.workSection(model: JobPageModel) {
     when (spec.work) {
         is Work.Analysis -> emit(analysisSection(job, spec, model.files))
         is Work.Bench -> {
-            confirmedTransitions(model)
             if (model.solverRecords)
-                emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references, notes))
+                emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, notes))
             emit(benchSection(job, model.cases, model.arms))
         }
         is Work.Profile,
         is Work.Script -> emit(singleCaseSection(job, spec, model.files))
-        Work.Recipe -> emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references, notes))
-    }
-}
-
-/** An ended confirmation job's confirmed benchmark transitions, when its bench opted into them. */
-private fun FlowContent.confirmedTransitions(model: JobPageModel) {
-    val job = model.job
-    if (job.origin !is JobOrigin.Confirmation || !job.status.isTerminal || !BenchTransitions.enabled(model.cases)) return
-    val transitions = Confirm.confirmed(model.cases)
-    p {
-        text("Confirmed benchmark transitions: ")
-        emit(transitions.benchmarkFailed.size)
-        text(" failures, ")
-        emit(transitions.benchmarkRecovered.size)
-        text(" recoveries; ")
-        emit(transitions.metricLost.size)
-        text(" metric regressions, ")
-        emit(transitions.metricGained.size)
-        text(" improvements.")
+        Work.Recipe -> emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, notes))
     }
 }
 
@@ -214,7 +195,7 @@ private fun analysisSection(job: Job, spec: ExperimentSpec, files: JobDirView): 
             }
             text(": available source checkers check supported solution claims and retain a ")
             text(
-                "fresh verdict, which its pages, trend and comparisons then read. Nothing was built and no solver ran.",
+                "fresh verdict, which its case results then show. Nothing was built and no solver ran.",
             )
             text(" A checker is optional: unsupported formats are reported explicitly. Attempts without a replacement receipt retain earlier verdicts.")
         }

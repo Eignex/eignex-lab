@@ -66,7 +66,7 @@ are hot data that running jobs write and read file by file. A spinning external 
 data only, never a path running jobs write:
 
 - `LAB_JOBS_ARCHIVE` moves ended job directories there. Set it in the coordinator environment and native worker
-  templates too, so native snapshots, logs and results follow archived jobs, including confirmations that reuse an
+  templates too, so native snapshots, logs and results follow archived jobs, including jobs that reuse an
   ended job and retries of an archived one.
 - `LAB_ARTIFACT_ARCHIVE` makes `ArtifactArchiver` move each ended job's bundle directory from
   `$LAB_DATA/nomad/artifacts` there `LAB_ARTIFACT_ARCHIVE_GRACE_MIN` (default 60) minutes after the job ends,
@@ -117,7 +117,7 @@ JDKs are preserved. The latest report is `$LAB_DATA/maintenance/gradle-maintenan
 
 ## Native and cloud execution with Nomad
 
-Experiment execution uses Nomad exclusively; the local maintenance runner keeps schedules, confirmations, capture
+Experiment execution uses Nomad exclusively; the local maintenance runner keeps schedules, capture
 analysis and reference checking. Use the [Nomad runbook](nomad/README.md) for the native Mac client, process
 supervisor, queue admission and capacity services. Provider infrastructure is separate: [AWS and GCP
 modules](infra/README.md) supply disposable Spot workers, scoped identity and independent capacity expiry through the
@@ -125,7 +125,7 @@ same worker protocol.
 
 Set `LAB_NOMAD_QUEUE_SETTINGS` and `LAB_NOMAD_CAPACITY_SETTINGS` in the service environment after configuring the
 coordinator. The queue links to `/capacity/view` for live reservations and pool state. Placement and priorities for
-submissions are described in [usage](../docs/runs.md#experiments).
+submissions are described in [usage](../docs/runs.md#run-a-paired-experiment).
 
 Use shared vCPU and memory budgets, finite pool/global vCPU limits and Spot pools. Profiles and measurements share
 capacity within those budgets. On-demand requires an explicit selector. Local labels use `LAB_NODE_TAGS`; target

@@ -52,7 +52,7 @@ data class ExperimentSpec(
      * default below preserves historical specs and local schedules; submission placement is decided by [Placement].
      */
     val host: HostPlacement = HostPlacement.LOCAL,
-    /** Exact problems, as a plan recorded them, run instead of selecting: what a confirmation job ([Confirm]) reruns. */
+    /** Exact problems in stored recipes, run instead of selecting. */
     val problemList: List<Problem> = emptyList(),
     /** What the experiment tests and why, in a sentence or two: the queue, the history and the job page show it. */
     val description: String = "",
