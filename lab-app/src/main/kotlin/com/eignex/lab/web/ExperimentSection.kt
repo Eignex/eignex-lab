@@ -55,7 +55,9 @@ internal fun experimentSection(
             text(" as it lands, where a stronger one already there stays.")
         }
     }
-    if (comparison.arms.any { it.instrumented > 0 }) {
+    if (mixesInstrumented(comparison.arms)) {
+        p(classes = "error") { text("Some arms include instrumentation overhead. Use uninstrumented cases for timing comparisons.") }
+    } else if (comparison.arms.any { it.instrumented > 0 }) {
         p(classes = "note") {
             text(
                 "Instrumented runs (compilation measurement): every compilation was recorded, so times here include ",

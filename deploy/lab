@@ -235,9 +235,12 @@ cases)
   case "${2:-}" in
   --paired)
     curl -fsS "$url/experiments/$1/cases?paired=true" | jq -r '
-      ["workload", "seed", "repeat", "baseline", "candidate", "pair", "host"],
-      (.[] | [.workload, (.seed // "-"), .repeat, .baseline, .candidate,
-        (if .paired then "accepted" else "unpaired" end), (.host // "-")]) | @tsv' ;;
+      if type != "object" or (.rows | type) != "array" then error("this lab server did not return a paired report")
+      else
+        (["workload", "seed", "repeat", .baseline, .candidate, "pair", "host"],
+        (.rows[] | [.workload, (.seed // "-"), .repeat, .baseline, .candidate,
+          (if .paired then "accepted" else "unpaired" end), (.host // "-")])) | @tsv
+      end' ;;
   --json) curl -fsS -N "$url/experiments/$1/cases.jsonl" ;;
   '') curl -fsS "$url/experiments/$1/cases" | jq -r '.[] | [.index, .status, .arm, (if .problem.suite == "" then .problem.problem else "\(.problem.suite)/\(.problem.problem)" end),
       (.seed // "-"), (if .record == null then "-" else

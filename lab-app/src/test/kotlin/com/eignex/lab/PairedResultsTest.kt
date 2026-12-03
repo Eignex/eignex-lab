@@ -48,6 +48,21 @@ class PairedResultsTest {
         assertEquals("missing", pairedResults(listOf("before", "after"), listOf(baseline)).single().candidate)
     }
 
+    @Test
+    fun `exact objective text survives and instrumented timing is marked on its own arm`() {
+        val origin = CaseOrigin(1, "attempt-first")
+        fun optimum(decimal: String) = Json.parseToJsonElement(
+            """{"solver":"example","kind":"optimize","feasible":true,"proven":true,"objective":9007199254740992,"exactObjective":"$decimal","timeToBestMs":12}""",
+        )
+        val baseline = result(0, "before", origin).copy(record = optimum("9007199254740992"))
+        val candidate = result(1, "after", origin).copy(record = optimum("9007199254740993"), instrumented = true)
+        val row = pairedResults(listOf("before", "after"), listOf(baseline, candidate)).single()
+
+        assertTrue(row.paired)
+        assertEquals("optimum objective=9007199254740992 12ms", row.baseline)
+        assertEquals("optimum objective=9007199254740993 instrumented", row.candidate)
+    }
+
     private fun result(index: Int, arm: String, origin: CaseOrigin, host: RecordedHost = RecordedHost.Local,
                        repeat: Int = 0, status: Status = Status.DONE) =
         CaseResult(index, status, Problem("dimacs", "php4"), arm, 7,

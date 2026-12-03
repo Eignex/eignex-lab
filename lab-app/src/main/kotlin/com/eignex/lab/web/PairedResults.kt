@@ -8,6 +8,12 @@ import com.eignex.lab.domain.RecordedHost
 import com.eignex.lab.domain.Status
 import com.eignex.lab.execution.BenchRuns
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+@Serializable
+internal data class PairedReport(val baseline: String, val candidate: String, val rows: List<PairedResult>)
 
 /** A result row in the submitted arm order, even when the worker ran the candidate first. */
 @Serializable
@@ -41,18 +47,24 @@ private fun caseOutcome(case: CaseResult?): String {
     if (case.status != Status.DONE) return case.status.name.lowercase() +
         (bench?.message?.takeIf { case.status == Status.FAILED }?.let { ": $it" }.orEmpty())
     if (bench?.status == BenchStatus.SKIPPED) return "skipped: ${bench.message}"
-    val outcome = Outcome.of(case.record) ?: return if (bench == null) "no result" else "done"
+    val record = case.record as? JsonObject
+    val outcome = Outcome.of(record) ?: return if (bench == null) "no result" else "done"
     if (outcome.error) return "solver error"
     outcome.loadError?.let { return "load error: $it" }
     outcome.unsupported?.let { return "unsupported: $it" }
     if (SourceValidation.rejects(outcome.sourceValidation)) return "rejected by checker"
+    val objective = if (outcome.feasible == true && record != null) {
+        val exact = if (Outcome.withdrawn(record)) (record["stats"] as? JsonObject)?.get("reportedExactObjective")
+            else record["exactObjective"]
+        (exact as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content ?: outcome.objective?.toString()
+    } else null
     return listOfNotNull(
         when (outcome.feasible) {
             null -> "undecided"
             false -> "infeasible"
             true -> if (outcome.optimize && outcome.proven) "optimum" else "feasible"
         },
-        outcome.objective?.let { "objective=$it" },
-        (outcome.timeToBestMs ?: outcome.solveTimeMs ?: outcome.elapsedMs)?.let { "${it}ms" },
+        objective?.let { "objective=$it" },
+        if (case.instrumented) "instrumented" else (outcome.timeToBestMs ?: outcome.solveTimeMs ?: outcome.elapsedMs)?.let { "${it}ms" },
     ).joinToString(" ")
 }

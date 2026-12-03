@@ -41,8 +41,9 @@ internal fun Route.experimentRoutes(services: ApiServices) {
         if (call.parameters["paired"] == "true") {
             val pairs = io {
                 val job = call.job(store, withCommands = false)
-                val labels = Experiments.arms(job.experiment).map { it.label }
-                pairedResults(labels, OptimumClaims.qualify(store, store.plans.pageCases(id)))
+                val labels = store.plans.arms(id).map { it.arm.label }.ifEmpty { Experiments.arms(job.experiment).map { it.label } }
+                val rows = pairedResults(labels, OptimumClaims.qualify(store, store.plans.pageCases(id)))
+                PairedReport(labels[0], labels[1], rows)
             }
             call.respond(pairs)
         } else call.respond(io { store.plans.cases(id) })

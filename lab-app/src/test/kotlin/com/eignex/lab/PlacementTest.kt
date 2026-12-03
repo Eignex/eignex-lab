@@ -38,6 +38,7 @@ class PlacementTest {
             Placement.localOnly(spec, "status-sweep@abc123"),
             Placement.localOnly(spec, "e${JobOrigin.CONFIRM_SUFFIX}"),
             Placement.localOnly(reference, "r"),
+            Placement.localOnly(spec.copy(problemList = listOf(Problem("s", "p"))), "e"),
             Placement.localOnly(bounded, "p"),
             Placement.localOnly(spec, "e"),
         ))
@@ -136,6 +137,7 @@ class PlacementTest {
         assertEquals(Experiments.LAB_HOST, Placement.host(spec, "pinned@abc123", config.workers, schedules))
         assertEquals(Experiments.LAB_HOST, Placement.host(reference, "refs@abc123", config.workers, schedules))
         assertEquals(Experiments.LAB_HOST, Placement.host(spec, "ref~confirm@abc123-7", config.workers, schedules))
+        assertEquals(Experiments.AUTO_HOST, Placement.host(spec.copy(problemList = listOf(Problem("s", "p"))), "ref@abc123", config.workers, schedules))
         assertFailsWith<IllegalArgumentException> { Placement.host(spec, "ref@abc123", config(cloud = false).workers, schedules) }
         // A submitted job is placed without the schedules: a name alone does not take it off the local machine.
         assertEquals(Experiments.LAB_HOST, Placement.host(spec, "ref@abc123", config.workers))
