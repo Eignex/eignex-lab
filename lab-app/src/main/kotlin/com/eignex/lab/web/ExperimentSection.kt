@@ -55,17 +55,7 @@ internal fun experimentSection(
             text(" as it lands, where a stronger one already there stays.")
         }
     }
-    if (mixesInstrumented(comparison.arms)) {
-        p(classes = "error") {
-            text(
-                "This mixes instrumented runs (compilation measurement, marked below) with uninstrumented ones: their ",
-            )
-            text(
-                "times, PAR-2, time ratios and time-split scores measure the instrumentation, not the solver. Compare runtime ",
-            )
-            text("between uninstrumented runs only.")
-        }
-    } else if (comparison.arms.any { it.instrumented > 0 }) {
+    if (comparison.arms.any { it.instrumented > 0 }) {
         p(classes = "note") {
             text(
                 "Instrumented runs (compilation measurement): every compilation was recorded, so times here include ",

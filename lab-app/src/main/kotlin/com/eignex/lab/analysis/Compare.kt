@@ -204,12 +204,6 @@ data class ArmSummary(
  */
 fun mixesValidation(arms: List<ArmSummary>): Boolean = arms.any { it.validationMismatches > 0 }
 
-/** Whether [arms] mix instrumented and uninstrumented runs, whose times a comparison must not set side by side. */
-fun mixesInstrumented(arms: List<ArmSummary>): Boolean {
-    val counted = arms.filter { it.cases > 0 }
-    return counted.any { it.instrumented > 0 } && counted.any { it.instrumented < it.cases }
-}
-
 data class Comparison(val arms: List<ArmSummary>, val disagreements: List<Disagreement>)
 
 object Compare {

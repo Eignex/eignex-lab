@@ -282,23 +282,6 @@ class PagesTest {
     }
 
     @Test
-    fun `comparing an instrumented run with an uninstrumented one warns that their times measure the instrumentation`() {
-        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
-        val store = Store(config.database)
-        val instrumented = instrumentedJob(config, store)
-        val plain = store.create("plain", "main", emptyList(), experiment = ExperimentSpec("plain", listOf(mapOf("suite" to "s"))))
-        store.plan(plain, listOf(PlannedArm(Arm("baseline", emptyMap()), "abc")), listOf(Problem("s", "p")), Experiments.cases(1, 1, emptyList()), listOf("true" to 1L))
-        store.caseRecord(plain, 0, """{"kind":"optimize","feasible":true,"objective":3,"proven":true,"timeToBestMs":5,"budgetMs":1000}""")
-        testApplication {
-            application { api(config, store, host) }
-
-            val page = client.get("/compare?jobs=$plain,$instrumented") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
-
-            assertContains(page, "This mixes instrumented runs")
-        }
-    }
-
-    @Test
     fun `an analysis is queued on the local machine for a profiled job's captures and refused once they were trimmed`() {
         val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)

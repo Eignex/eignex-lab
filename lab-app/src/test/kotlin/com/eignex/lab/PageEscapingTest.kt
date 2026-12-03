@@ -74,13 +74,6 @@ class PageEscapingTest {
             .toFile()
             .writeText("x")
         store.schedules.create("s", "main", spec.copy(name = "s"), 3600)
-        val other =
-            store.create(
-                "f",
-                "main",
-                listOf("true" to 1L),
-                experiment = ExperimentSpec("f", description = "d"),
-            )
         testApplication {
             application { api(config, store, host) }
             for (path in
@@ -88,7 +81,6 @@ class PageEscapingTest {
                     "/",
                     "/jobs/$id",
                     "/jobs/$id?commands",
-                    "/compare?jobs=$id,$other",
                     "/jobs/$id/files",
                     "/references",
                     "/problem?collection=collection$hostile&problem=problem$hostile",

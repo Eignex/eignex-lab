@@ -411,7 +411,7 @@ class ReferencesTest {
     }
 
     @Test
-    fun `the scoreboard, coverage and comparisons leave retired rows out`() {
+    fun `coverage and reference selection leave retired rows out`() {
         val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("satcomp", "a")
         store.references.put(listOf(key to kissat(true, 300_000), ProblemKey("satcomp", "b") to kissat(true, 60_000)), "lab:1")

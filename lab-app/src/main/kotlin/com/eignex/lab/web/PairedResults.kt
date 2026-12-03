@@ -2,7 +2,6 @@ package com.eignex.lab.web
 
 import com.eignex.lab.analysis.Outcome
 import com.eignex.lab.analysis.SourceValidation
-
 import com.eignex.lab.bench.BenchStatus
 import com.eignex.lab.domain.CaseResult
 import com.eignex.lab.domain.RecordedHost
