@@ -78,6 +78,12 @@ internal fun FlowContent.sectionLinks(model: JobPageModel) {
         a(href = "#job-details") {
             text("Execution details")
         }
+        val schedule = when (val origin = job.origin) {
+            is JobOrigin.Scheduled -> origin.schedule
+            is JobOrigin.Confirmation -> origin.schedule
+            is JobOrigin.Submitted -> null
+        }
+        if (schedule != null) a(href = "/trend${query("name" to schedule)}") { text("Regression history") }
     }
 }
 

@@ -22,7 +22,13 @@ object Experiments {
      * An arm's `debug` is measured: `debug=false` turns the CLI's runtime statistics off, which changes what a solve
      * runs and records, so it starts another fingerprint. `debug=true` is the default, so saying it changes nothing.
      */
-    fun fingerprint(spec: ExperimentSpec): String {
+    fun fingerprint(spec: ExperimentSpec): String = fingerprint(spec, sweep = false)
+
+    /** Keep the measurement keys already stored for sweep history, including controlled CPU-width changes. */
+    fun sweepFingerprint(spec: ExperimentSpec): String = fingerprint(spec, sweep = true)
+
+    private fun fingerprint(spec: ExperimentSpec, sweep: Boolean): String {
+        val series = sweep && spec.work.bench?.request?.parameters?.containsKey("comparison-series") == true
         fun measured(values: Map<String, String>) = (if (values[DEBUG_KEY] == "true") values - DEBUG_KEY else values).toSortedMap()
         val measured = spec.copy(
             name = "",
@@ -31,7 +37,8 @@ object Experiments {
             base = measured(spec.base - "ref"),
             configs = spec.configs.map(::measured),
             grid = spec.grid.toSortedMap(),
-            vcpus = null,
+            vcpus = spec.vcpus.takeIf { series },
+            simultaneousArms = spec.simultaneousArms && (!sweep || series),
             priority = 0,
             confirm = false,
             host = LAB_HOST,
@@ -41,7 +48,8 @@ object Experiments {
             nodeTags = spec.nodeTags?.let { it.copy(require = it.require.toSortedSet(), exclude = it.exclude.toSortedSet()) }
                 ?.takeIf { it.require.isNotEmpty() || it.exclude.isNotEmpty() },
         )
-        return hash(Json.encodeToString(ExperimentSpec.serializer(), measured))
+        val text = Json.encodeToString(ExperimentSpec.serializer(), measured)
+        return hash(if (series && (spec.vcpus ?: 1) > 1) "$text\nvcpus" else text)
     }
 
     /** Cases a worker session of [vcpus] vCPUs runs at once, each holding [caseCpus]: all but one vCPU, which the
@@ -51,6 +59,22 @@ object Experiments {
 
     /** The CPUs [spec]'s largest arm asks of a case, before a bench plan states its own; one for a spec without arms. */
     fun caseCpus(spec: ExperimentSpec): Int = arms(spec).maxOfOrNull { it.cores } ?: 1
+
+    /** What a run of [spec] measured over [problems], the ones it planned: its [sweepFingerprint] and its problem set,
+     *  so a named set redrawn or a selection the reference filter shifts tells runs apart as an edited spec does. */
+    private fun sweepFingerprint(spec: ExperimentSpec, problems: Collection<Problem>): String =
+        hash(sweepFingerprint(spec) + "\n" + problems.map { "${it.suite}/${it.problem}" }.sorted().joinToString("\n"))
+
+    /**
+     * A schedule's trend line: the [sweepFingerprint] without the source-validation request ([ValidationRequest.unrequested]).
+     * The check runs after the solve and changes nothing it does, so checked and unchecked runs of one spec stay one
+     * line, each marked as it was checked; confirmations still compare only runs of the same [sweepFingerprint].
+     */
+    fun trendFingerprint(spec: ExperimentSpec): String = sweepFingerprint(ValidationRequest.unrequested(spec))
+
+    /** [trendFingerprint] over the [problems] a run planned, as [sweepFingerprint] with problems is. */
+    fun trendFingerprint(spec: ExperimentSpec, problems: Collection<Problem>): String =
+        sweepFingerprint(ValidationRequest.unrequested(spec), problems)
 
     private fun hash(text: String): String =
         sha256Hex(text).take(2 * FINGERPRINT_BYTES)

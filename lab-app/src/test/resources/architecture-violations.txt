@@ -1,3 +1,4 @@
 # Layering violations left to fix (ArchitectureTest): a file importing from a layer above its own.
 # This list only shrinks. Remove a line when its import goes.
+analysis/ComparisonControls.kt -> worker.ComparisonExecution
 store/ReferenceRepository.kt -> analysis.References

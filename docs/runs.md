@@ -479,12 +479,27 @@ The detail contains no file names, paths or exception text. `currentValidated=fa
 proof that this unavailable request passed validation. Reading these diagnostics does not probe storage or start
 another refresh; a new successful request still returns the complete ordinary inventory array.
 
-## Schedules
+## Scheduled sweeps and regressions
 
-Schedules run repository-owned recipes when their configured ref advances. `deploy/lab schedules --json` lists
-saved recipes. `deploy/lab reschedule <id> <experiment.json>` updates one while preserving its ID and job history.
-`deploy/lab rename-schedule <id> <name>` also preserves cadence and the last revision. Use the job's ordinary
-results to inspect an individual scheduled execution.
+Schedules run repository-owned recipes when their configured ref advances. The **Regression** tab shows the
+completed history, with case outcomes and confirmed transitions. Use `deploy/lab trend <schedule-name>` for
+JSON. The dashboard starts with the current recipe's series. Use **show them** to inspect earlier series.
+
+Solver sweeps require matching logical controls, source bytes, seed and repeat to nominate a regression.
+The lab queues a bounded confirmation on the relevant workloads with fresh solves of both revisions. Each
+confirmation row runs both arms on one worker attempt. Confirmations use the sweeps' retained preparation and
+respect their placement and source-checking policy. The job page shows the confirmed transitions.
+
+Bench adapters can opt in to timing and correctness regressions with `regressionPolicy=metric-v1`.
+Timing graphs show each engine against the first complete result for that workload and control series.
+The case table also shows historical targets based on earlier comparable runs. Missing, failed, skipped,
+and instrumented results do not set timing targets. A changed case or measurement control starts a new series.
+See the [bench adapter contract](../lab-bench/README.md#scheduled-regressions) for the case and result fields.
+
+`deploy/lab schedules --json` lists saved recipes. `deploy/lab reschedule <id> <experiment.json>` updates one
+while preserving its ID and job history. `deploy/lab rename-schedule <id> <name>` also preserves cadence and
+the last revision. The [Klause sweep recipe](../deploy/schedules/klause-sweep.json) selects the repository's
+`sweep-v2` roster and runs on the native Mac one case at a time.
 
 ## Corpus catalog metadata
 

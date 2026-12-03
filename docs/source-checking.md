@@ -46,7 +46,7 @@ An unverified assessment describes missing independent evidence and leaves nativ
 counterexamples supplies no independent proof. A contradiction withdraws optimum credit while retaining point
 validity and raw native flags. Stored claims and receipts remain unchanged. Retained checked points from other
 jobs, seeds, revisions and arms can contradict a claim without machine or runtime equality. Proof-performance
-comparisons retain their execution controls. Case and job summaries share these assessments.
+comparisons retain their execution controls. Case summaries and scheduled regression reports share these assessments.
 Receipt revisions and finished evidence jobs invalidate cached scoring records and trends across store connections.
 
 `bench/optimum-claims.json` replays bounded retained receipts through assessment and scoring, with no assignment

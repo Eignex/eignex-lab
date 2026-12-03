@@ -224,6 +224,18 @@ runtime parameters do not receive this lab policy. An unsupported checker or mis
 unchecked and records why; only an invalid witness withdraws the claim. The SDK envelope remains intact alongside
 the lab verdict. This does not add proof checking for infeasibility or optimality.
 
+### Scheduled regressions
+
+Bench schedules preserve the source-checking policy in their saved recipe. An eligible solver regression
+queues a confirmation with both revisions and the affected workloads. Confirmations reuse accepted preparation
+and run three paired blocks. A vote requires matching case inputs, seed and repeat within one accepted attempt.
+
+Metric suites opt in with `regressionPolicy=metric-v1` on the case, plus `regressionMetric=<name>` (or
+`regressionMetrics=<comma-separated names>`) and `regressionThreshold=<fraction>`. Comparable measurements
+carry the same nonempty `details.benchmarkControls`, metric, units and direction. Positive, successful timing
+samples and explicit correctness transitions can nominate confirmations. The lab selects at most 40 workloads
+and confirms a transition by majority of the three paired blocks.
+
 Bench schedules preserve these explicit controls without injecting legacy solver options. For a checked solver
 schedule, include `bench.sourceValidation: true` in its experiment. Timing suites can leave it false.
 
@@ -340,7 +352,7 @@ profile wrapper. Saved records and captures remain readable.
 ## Workflow regression coverage
 
 The regular CI gate covers paired arm/input alignment, reference plans and source-check semantics,
-schedule completion and paired worker attempts. The Mac worker gate also runs
+schedule completion, automatic regression confirmations and paired worker attempts. The Mac worker gate also runs
 `BenchWorkflowTest`, `BenchRunsTest` and `RunnerTest`. Portable worker tests execute declared Java
 and tool preflights, so missing prerequisites fail before entering a repository adapter.
 
