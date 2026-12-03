@@ -8,6 +8,7 @@ import com.eignex.lab.nomad.*
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import kotlin.test.*
 
 class RegionalBuildArchivesTest {
@@ -17,6 +18,38 @@ class RegionalBuildArchivesTest {
         override fun size(sha: String) = objects[sha]?.size?.toLong()
         override fun put(source: Path, sha: String) { objects[sha] = Files.readAllBytes(source) }
         override fun get(sha: String, destination: Path) { gets += sha; Files.write(destination, objects.getValue(sha)) }
+    }
+
+    @Test fun `regional fetch maintenance reclaims abandoned scratch without touching owned or recent files`() {
+        val root = testDir("regional-fetch-staging")
+        val now = 3 * 24 * 60 * 60_000L
+        try {
+            val reaper = RegionalFetchStaging(root)
+            val orphan = Files.createDirectory(root.resolve(".regional-fetch-17"))
+            Files.createFile(orphan.resolve("owner.lock"))
+            Files.writeString(orphan.resolve("payload.blob"), "interrupted fetch")
+            fun dated(name: String, at: Long): Path = Files.writeString(root.resolve(name), "fixture").also {
+                Files.setLastModifiedTime(it, FileTime.fromMillis(at))
+            }
+            val oldFetch = dated(".fetch-10.blob", 0)
+            val oldBuild = dated(".build-11.zip", 0)
+            val recent = dated(".fetch-12.blob", now - 60_000)
+            val unrelated = dated("accepted.blob", 0)
+            RegionalFetchStaging(root).use { active ->
+                Files.writeString(active, "active")
+                Files.setLastModifiedTime(active.parent, FileTime.fromMillis(0))
+                assertEquals(3, reaper.reap(now))
+                assertEquals("active", Files.readString(active))
+                assertTrue(Files.exists(recent))
+                assertTrue(Files.exists(unrelated))
+                assertFalse(Files.exists(orphan))
+                assertFalse(Files.exists(oldFetch))
+                assertFalse(Files.exists(oldBuild))
+            }
+            assertEquals(0, reaper.reap(now))
+            assertEquals(setOf("maintenance.lock", recent.fileName.toString(), unrelated.fileName.toString()),
+                Files.list(root).use { paths -> paths.map { it.fileName.toString() }.toList().toSet() })
+        } finally { root.toFile().deleteRecursively() }
     }
 
 

@@ -37,7 +37,8 @@ internal class CoordinatorClient(
     private val checkRun: () -> Unit,
     private val recorder: () -> PreparationRecorder?,
 ) {
-    fun request(path: String, method: String = "GET", body: HttpRequest.BodyPublisher = HttpRequest.BodyPublishers.noBody(), owner: AttemptOwner? = null, range: Long = 0): HttpResponse<ByteArray> {
+    fun request(path: String, method: String = "GET", body: HttpRequest.BodyPublisher = HttpRequest.BodyPublishers.noBody(),
+                owner: AttemptOwner? = null, range: Long = 0, transferRemainingMs: (() -> Long)? = null): HttpResponse<ByteArray> {
         val started = System.nanoTime()
         val timeout = when {
             path == "deadline-diagnostics" -> 5_000L
@@ -54,9 +55,10 @@ internal class CoordinatorClient(
                 minOf(5_000, lease)
             }
             else -> {
-                checkRun(); val lease = leaseRemainingMs()
-                if (lease <= 0) throw ExecutionFenced("worker lease expired")
-                minOf(30_000, runRemainingMs() ?: 30_000, lease).coerceAtLeast(1)
+                checkRun()
+                val remaining = transferRemainingMs?.invoke() ?: leaseRemainingMs()
+                if (remaining <= 0) throw ExecutionFenced("worker transfer allowance ended")
+                minOf(30_000, runRemainingMs() ?: 30_000, remaining).coerceAtLeast(1)
             }
         }
         val builder = HttpRequest.newBuilder(URI.create(api.toString().trimEnd('/') + "/worker/v1/sessions/${NomadClient.encode(id)}/$path"))
@@ -82,9 +84,11 @@ internal class CoordinatorClient(
         if (response.statusCode() in setOf(401, 403, 409)) throw ExecutionFenced("worker allocation fenced")
         if (response.statusCode() == 422) throw RegionalResultRefused("coordinator refused regional results on $path")
         if (path in setOf("commit-inline", "commit-packed", "commit-packed-large", "uploads-packed") && response.statusCode() in setOf(404, 405)) return response
+        if (response.statusCode() == 503 && response.headers().firstValue(STORAGE_HELD_HEADER).orElse("") == "true") throw WorkerStorageHeld()
         if (response.statusCode() in setOf(408, 429, 500, 502, 503, 504)) throw WorkerUnavailable(response.statusCode())
         check(response.statusCode() in 200..299) { "worker API HTTP ${response.statusCode()}" }
         return response
     }
-    fun json(path: String, body: String, owner: AttemptOwner? = null) = request(path, "POST", HttpRequest.BodyPublishers.ofString(body), owner)
+    fun json(path: String, body: String, owner: AttemptOwner? = null, transferRemainingMs: (() -> Long)? = null) =
+        request(path, "POST", HttpRequest.BodyPublishers.ofString(body), owner, transferRemainingMs = transferRemainingMs)
 }

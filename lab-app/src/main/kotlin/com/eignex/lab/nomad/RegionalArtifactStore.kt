@@ -15,7 +15,8 @@ import java.nio.file.Path
  * cross the internet.
  */
 internal class RegionalArtifactStore(private val local: ArtifactStore, private val builds: BuildArchives,
-                                     private val staging: Path, private val results: BuildArchives? = null) : ArtifactStore by local {
+                                     staging: Path, private val results: BuildArchives? = null) : ArtifactStore by local {
+    private val scratch = RegionalFetchStaging(staging)
     // Complete result publication belongs to the local CAS, not the regional preparation archive store.
     override fun putComplete(job: Long, blobs: List<ResultBlob>, source: (ResultBlob) -> InputStream) =
         local.putComplete(job, blobs, source)
@@ -43,13 +44,11 @@ internal class RegionalArtifactStore(private val local: ArtifactStore, private v
             if (held(job, sha)) return
             // Not held anywhere: leave the local read to fail as it always has.
             val (store, size) = builds.size(sha)?.let { builds to it } ?: results?.size(sha)?.let { results to it } ?: return
-            Files.createDirectories(staging)
-            val temporary = Files.createTempFile(staging, ".fetch-", ".blob")
-            try {
+            scratch.use { temporary ->
                 store.get(sha, temporary)
                 val offset = local.offset(job, sha)
                 Files.newInputStream(temporary).use { input -> input.skipNBytes(offset); local.put(job, sha, size, offset, input) }
-            } finally { Files.deleteIfExists(temporary) }
+            }
         }
     }
 }

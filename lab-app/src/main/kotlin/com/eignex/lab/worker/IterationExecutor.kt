@@ -30,6 +30,7 @@ internal class IterationExecutor(
     fun run(manifest: WorkManifest, indices: List<Int>, directory: Path, host: String, generation: Int,
             prepared: () -> Unit = {}, starting: (WorkCase) -> Unit = {}, remainingRunMs: () -> Long? = { null },
             trace: PreparationTrace = PreparationTrace(),
+            attemptInput: (WorkerBundle, PreparationTrace) -> java.io.InputStream = bundleInput,
             remainingLeaseMs: () -> Long): IterationResult {
         val runLimit = remainingRunMs() ?: Experiments.runTimeoutSec(manifest.experiment)?.times(1000)
         val runDeadline = runLimit?.let { System.nanoTime() + it.coerceAtLeast(0) * 1_000_000 }
@@ -62,7 +63,7 @@ internal class IterationExecutor(
         try {
         val corpus = inputs?.directory ?: directory.resolve("corpus")
         if (manifest.inputCorpus != null) {
-            withInput(manifest.inputCorpus, ::checkRun, trace) { input -> copyTree(input, corpus, ::checkRun) }
+            withInput(manifest.inputCorpus, ::checkRun, trace, attemptInput) { input -> copyTree(input, corpus, ::checkRun) }
         } else Files.createDirectories(corpus)
         val inputsReady = System.nanoTime()
         val concurrent = minOf(manifest.budget.parallel, selected.size)
@@ -88,7 +89,7 @@ internal class IterationExecutor(
                     val bundle = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
                     val local = if (bundle.tree == null) null else nativeTrees
                     if (local != null) local.use(bundle, check) { source, _ -> consume(source) }
-                    else withInput(bundle, check, trace) { source ->
+                    else withInput(bundle, check, trace, attemptInput) { source ->
                         fun stageWorkspace(tree: Path) = trace.step("workspace") { consume(tree) }
                         if (bundle.build == null) stageWorkspace(source) else requireNotNull(buildCache) { "source build cache is not configured" }
                             .withPrepared(bundle, source, manifest.budget, environment(), ::runRemaining, remainingLeaseMs, trace, use = ::stageWorkspace)
@@ -222,10 +223,11 @@ internal class IterationExecutor(
     }
 
     private fun environment(): Map<String, String> = workerExecutionEnvironment(os == "mac")
-    private fun <T> withInput(bundle: WorkerBundle, check: () -> Unit, trace: PreparationTrace, use: (Path) -> T): T =
+    private fun <T> withInput(bundle: WorkerBundle, check: () -> Unit, trace: PreparationTrace,
+                              input: (WorkerBundle, PreparationTrace) -> java.io.InputStream, use: (Path) -> T): T =
         trace.step("inputs") {
-            if (inputCache != null) inputCache.use(bundle, check, { bundleInput(bundle, trace) }, trace, use)
-            else use(cache.stage(bundle, check, { bundleInput(bundle, trace) }, trace))
+            if (inputCache != null) inputCache.use(bundle, check, { input(bundle, trace) }, trace, use)
+            else use(cache.stage(bundle, check, { input(bundle, trace) }, trace))
         }
     private fun copyTree(source: Path, destination: Path, checkActive: () -> Unit) {
         WorkerTrees.copy(source, destination, checkActive)

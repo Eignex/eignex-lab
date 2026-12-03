@@ -2389,9 +2389,43 @@ class NomadBackendTest {
         assertEquals(HttpStatusCode.OK, client.post("/worker/v1/sessions/session/renew") { credentials(); setBody(Json.encodeToString(claim.owner)) }.status)
         assertEquals(HttpStatusCode.NoContent, client.post("/worker/v1/sessions/session/phase") { credentials(); setBody(Json.encodeToString(WorkerPhase(claim.owner, "executing"))) }.status)
         assertEquals(HttpStatusCode.NoContent, client.post("/worker/v1/sessions/session/progress") { credentials(); setBody(Json.encodeToString(WorkerProgress(claim.owner, claim.indices.first()))) }.status)
-        assertEquals(HttpStatusCode.ServiceUnavailable, client.post("/worker/v1/sessions/session/claim") { credentials() }.status)
+        val blockedClaim = client.post("/worker/v1/sessions/session/claim") { credentials() }
+        assertEquals(HttpStatusCode.ServiceUnavailable, blockedClaim.status)
+        assertEquals("true", blockedClaim.headers[STORAGE_HELD_HEADER])
+        val blockedTransfer = client.get("/worker/v1/sessions/session/inputs/${"a".repeat(64)}") { credentials() }
+        assertEquals(HttpStatusCode.ServiceUnavailable, blockedTransfer.status)
+        assertEquals("true", blockedTransfer.headers[STORAGE_HELD_HEADER])
         store.requestCancel(session.jobId)
         assertEquals(HttpStatusCode.Conflict, client.post("/worker/v1/sessions/session/renew") { credentials(); setBody(Json.encodeToString(claim.owner)) }.status)
+    }
+
+    @Test fun `a preparation commit reports storage hold and resumes with the same owner`() = testApplication {
+        val id = setup(preparation = true)
+        val backend = backend()
+        var allowed = true
+        application { workerApi(store, backend, artifacts) { allowed } }
+        client.post("/worker/v1/sessions/session/register") { credentials(); setBody(Json.encodeToString(WorkerRegistration("release"))) }
+        val claim = Json.decodeFromString<IterationClaim>(client.post("/worker/v1/sessions/session/claim") { credentials() }.bodyAsText())
+        val bytes = "prepared source".toByteArray()
+        val sha = sha256Hex(bytes)
+        artifacts.put(id, sha, bytes.size.toLong(), 0, ByteArrayInputStream(bytes))
+        val bundle = manifest.bundles.single().copy(sha256 = sha)
+        val outputs = mapOf("preparation/${bundle.commit}.zip" to sha)
+        store.execution.phase(claim.owner, "preparing")
+        val selections = backend.selectPreparation(claim.owner, listOf(listOf(benchProblem("p"))))
+        val preparation = benchPreparation(selections, listOf(bundle), artifacts = outputs)
+        store.execution.phase(claim.owner, "uploading")
+        val receipt = Json.encodeToString(WorkerCommit(claim.owner, IterationResult(emptyList(), outputs, preparation = preparation)))
+        suspend fun commit() = client.post("/worker/v1/sessions/session/commit") { credentials(); setBody(receipt) }
+
+        allowed = false
+        val held = commit()
+        assertEquals(HttpStatusCode.ServiceUnavailable, held.status)
+        assertEquals("true", held.headers[STORAGE_HELD_HEADER])
+        assertTrue(store.execution.accepted(id).isEmpty())
+        allowed = true
+        assertEquals(HttpStatusCode.NoContent, commit().status)
+        assertEquals(preparation, store.execution.accepted(id).single().second.preparation)
     }
 
     @Test fun `named claims over the worker API run rows side by side while unnamed replies keep their old shape`() = testApplication {

@@ -33,7 +33,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                     drainFile: Path? = System.getenv("LAB_WORKER_DRAIN_FILE")?.let(Path::of)) {
     init { require(api.scheme == "https" || (api.scheme == "http" && (privateTransport || api.host in setOf("127.0.0.1", "localhost", "::1")))); require(api.userInfo == null && api.rawQuery == null) }
     private val runDeadline = AtomicLong(Long.MAX_VALUE)
-    /** Each running attempt's local lease deadline: retries last no longer than the latest of them. */
+    /** Session-level requests use the latest attempt deadline. Owned transfers use their own. */
     private val retryLeaseDeadlines = java.util.concurrent.ConcurrentHashMap<AttemptOwner, Long>()
     private val retries = WorkerRetry()
     private val interruption = WorkerInterruption(drainFile)
@@ -44,10 +44,10 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     private fun runRemainingMs(): Long? = runDeadline.get().takeIf { it != Long.MAX_VALUE }?.let { (it - System.nanoTime()) / 1_000_000 }
     private fun checkRun() { if (runRemainingMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded() }
     private val coordinator = CoordinatorClient(api, id, token, allocation, identityFile, client, ::leaseRemainingMs, ::runRemainingMs, ::checkRun) { preparationRecorder }
-    private fun <T> retry(ignoreRunDeadline: Boolean = false, operation: () -> T): T = retries.run({
-        minOf(leaseRemainingMs(),
-            if (ignoreRunDeadline) Long.MAX_VALUE else runRemainingMs() ?: Long.MAX_VALUE)
-    }, operation)
+    private fun <T> retry(ignoreRunDeadline: Boolean = false, transferRemainingMs: (() -> Long)? = null, operation: () -> T): T =
+        retries.run({
+            minOf(transferRemainingMs?.invoke() ?: leaseRemainingMs(), if (ignoreRunDeadline) Long.MAX_VALUE else runRemainingMs() ?: Long.MAX_VALUE)
+        }, waitForStorage = { transferRemainingMs != null }, operation = operation)
     private fun <T> publicationRetry(operation: () -> T): T = retries.runWhileOwned({
         minOf(leaseRemainingMs(), runRemainingMs() ?: Long.MAX_VALUE)
     }, operation)
@@ -182,7 +182,10 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             checkpoint()
             val heartbeat = Executors.newSingleThreadScheduledExecutor { Thread(it, "worker-lease").apply { isDaemon = true } }
             heartbeat.scheduleWithFixedDelay({
-                try { renew() } catch (_: ExecutionFenced) { deadline.set(0) } catch (_: Exception) { /* Existing monotonic deadline remains authoritative. */ }
+                try { renew() } catch (_: ExecutionFenced) {
+                    deadline.set(0)
+                    retryLeaseDeadlines.computeIfPresent(claim.owner) { _, _ -> 0L }
+                } catch (_: Exception) { /* Existing monotonic deadline remains authoritative. */ }
             }, 10, 10, TimeUnit.SECONDS)
             fun remaining() = minOf(interruption.remainingMs(), (deadline.get() - System.nanoTime()) / 1_000_000)
             fun phase(value: String) { if (remaining() <= 0) throw LeaseLost("attempt lease ended"); retry { coordinator.json("phase", Json.encodeToString(WorkerPhase(claim.owner, value))) } }
@@ -207,7 +210,11 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                 val preparationStarted = System.nanoTime()
                 var executionStarted = preparationStarted
                 phase("preparing")
-                val result = if (manifest.preparationTimeoutSec != null) {
+                val preparationDeadline = manifest.preparationTimeoutSec?.let { System.nanoTime() + TimeUnit.SECONDS.toNanos(it) }
+                val preparationRemaining: (() -> Long)? = preparationDeadline?.let { expires ->
+                    { minOf(remaining(), (expires - System.nanoTime()) / 1_000_000) }
+                }
+                val result = if (preparationRemaining != null) {
                     val trace = PreparationTrace()
                     val recorder = PreparationRecorder(observation, trace)
                     preparationRecorder = recorder
@@ -225,13 +232,13 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                     }
                     reporter.scheduleWithFixedDelay(::reportPreparation, 0, 1, TimeUnit.SECONDS)
                     try {
-                        fun signature(input: InputSignature): SignedInput = retry {
+                        fun signature(input: InputSignature): SignedInput = retry(transferRemainingMs = preparationRemaining) {
                             val payload = Json.encodeToString(InputSignature.serializer(), input)
-                            Json.decodeFromString<SignedInput>(String(coordinator.request("input-signature", "POST", HttpRequest.BodyPublishers.ofString(payload), owner = claim.owner).body()))
+                            Json.decodeFromString<SignedInput>(String(coordinator.json("input-signature", payload, claim.owner, preparationRemaining).body()))
                         }
                         val preparation = InputSigningRelay(::signature).use { relay ->
                             PreparationExecutor(ProcessSupervisor(supervisorSocket), VerifiedCache(root.resolve("cache")),
-                                builds, { download(it, trace) }, if (CliMeasurements.localMacOs) "mac" else "linux", workerArch(),
+                                builds, { download(it, trace, preparationRemaining) }, if (CliMeasurements.localMacOs) "mac" else "linux", workerArch(),
                                 SharedInputs.environment(publishSignature = ::signature), relay.address, inputCache, workspaceStorage.workspaces, trace, archives = WorkerArchiveCache(cacheRoot.resolve("archives")),
                                 nativeTrees = NativePreparedTrees.environment(), nativeJob = System.getenv("LAB_WORKER_EXPERIMENT")?.toLong(),
                                 acceptedBuilds = regionalBuilds?.let { regional -> object : AcceptedBuildStore {
@@ -240,15 +247,22 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                                     override fun open(bundle: WorkerBundle) = regionalDownload(bundle, trace)
                                 } })
                                 .run(manifest, directory, ::runRemainingMs, ::remaining, selectProblems = { selected ->
-                                    retry { Json.decodeFromString<List<List<Problem>>>(String(coordinator.json("selection", Json.encodeToString(WorkerSelection(claim.owner, selected))).body())) }
+                                    retry(transferRemainingMs = preparationRemaining) {
+                                        val body = Json.encodeToString(WorkerSelection(claim.owner, selected))
+                                        Json.decodeFromString<List<List<Problem>>>(String(coordinator.json("selection", body, transferRemainingMs = preparationRemaining).body()))
+                                    }
                                 }, cachedSelections = { keys ->
-                                    retry { Json.decodeFromString<List<BenchSelectionEntry>>(String(coordinator.json("bench-selections", Json.encodeToString(WorkerBenchSelections(claim.owner, keys))).body())) }
-                                }) { file ->
+                                    retry(transferRemainingMs = preparationRemaining) {
+                                        val body = Json.encodeToString(WorkerBenchSelections(claim.owner, keys))
+                                        Json.decodeFromString<List<BenchSelectionEntry>>(String(coordinator.json("bench-selections", body, transferRemainingMs = preparationRemaining).body()))
+                                    }
+                                }, preparationDeadline = preparationDeadline) { file ->
                                     val regional = if (file.fileName.toString().endsWith(".zip")) BuildArchives.worker(publishSignature = ::signature) else null
                                     // A store that refuses the archive (not yet granted, say) leaves it to the coordinator.
                                     regional?.let { runCatching { publishBuild(it, file, trace) }
                                         .onFailure { failure -> println("regional build archive refused, using the coordinator: ${failure.message}") }.getOrNull() }
-                                        ?: upload(file, claim.owner, reusable = file.fileName.toString().endsWith(".zip"), trace = trace)
+                                        ?: upload(file, claim.owner, reusable = file.fileName.toString().endsWith(".zip"),
+                                            trace = trace, transferRemainingMs = preparationRemaining)
                                 }
                         }
                         reportPreparation()
@@ -272,7 +286,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                             executionStarted = System.nanoTime()
                         },
                         starting = { case -> retry { coordinator.json("progress", Json.encodeToString(WorkerProgress(claim.owner, case.index))) } },
-                        remainingRunMs = ::runRemainingMs, trace = trace, remainingLeaseMs = ::remaining)
+                        remainingRunMs = ::runRemainingMs, trace = trace,
+                        attemptInput = { bundle, staging -> download(bundle, staging, ::remaining) }, remainingLeaseMs = ::remaining)
                 }
                 val outputStarted = System.nanoTime()
                 phase("uploading")
@@ -291,7 +306,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                 Files.writeString(resourceFile, Json.encodeToString(observation.copy(counters = ResourceObservation.counters(),
                     iterationParallel = claim.parallel, iterationCases = claim.indices.size)))
                 outputs["nomad/${claim.owner.iteration.replace(':', '-')}-${claim.owner.generation}-resources.json"] = resourceFile
-                val mode = commitResult(claim.owner, result, outputs)
+                val mode = commitResult(claim.owner, result, outputs, preparationRemaining)
                 println("worker timing: session=$id iteration=${claim.owner.iteration} preparation=${manifest.preparationTimeoutSec != null} stagingMs=${(executionStarted - preparationStarted) / 1_000_000} executionMs=${(outputStarted - executionStarted) / 1_000_000} outputMs=${(System.nanoTime() - outputStarted) / 1_000_000} outputBytes=${outputs.values.sumOf(Files::size)} mode=$mode")
                 // Only the durable acceptance acknowledgement permits removing the private worktree and captures.
                 logs.close()
@@ -455,8 +470,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
 
     /** Range retries retain only one response chunk. Extraction verifies the entire object and every file as it writes. */
     internal fun download(bundle: WorkerBundle): java.io.InputStream = download(bundle, null)
-    private fun download(bundle: WorkerBundle, trace: PreparationTrace?): java.io.InputStream =
-        regionalDownload(bundle, trace) ?: coordinatorDownload(bundle, trace)
+    private fun download(bundle: WorkerBundle, trace: PreparationTrace?, transferRemainingMs: (() -> Long)? = null): java.io.InputStream =
+        regionalDownload(bundle, trace) ?: coordinatorDownload(bundle, trace, transferRemainingMs)
 
     private val regionalBuilds: BuildArchives? by lazy { BuildArchives.worker() }
 
@@ -481,7 +496,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         }
     }
 
-    private fun coordinatorDownload(bundle: WorkerBundle, trace: PreparationTrace?): java.io.InputStream = object : java.io.InputStream() {
+    private fun coordinatorDownload(bundle: WorkerBundle, trace: PreparationTrace?, transferRemainingMs: (() -> Long)?): java.io.InputStream = object : java.io.InputStream() {
         private var chunk = java.io.ByteArrayInputStream(byteArrayOf())
         private var offset = 0L
         private var total: Long? = null
@@ -493,7 +508,9 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             if (length == 0) return 0
             if (chunk.available() == 0) {
                 if (total == offset) return -1
-                fun transfer() = retry { coordinator.request("inputs/${bundle.sha256}", range = offset) }
+                fun transfer() = retry(transferRemainingMs = transferRemainingMs) {
+                    coordinator.request("inputs/${bundle.sha256}", range = offset, transferRemainingMs = transferRemainingMs)
+                }
                 val response = trace?.step("download", ::transfer) ?: transfer()
                 val range = requireNotNull(response.headers().firstValue("Content-Range").orElse(null))
                 val match = requireNotNull(Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(range))
@@ -513,7 +530,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     /** Set once this session's coordinator refused regional outputs it was sent, so later results skip the wasted uploads. */
     @Volatile private var regionalResultsRefused = false
 
-    internal fun commitResult(owner: AttemptOwner, result: IterationResult, files: Map<String, Path>): String {
+    internal fun commitResult(owner: AttemptOwner, result: IterationResult, files: Map<String, Path>,
+                              preparationRemaining: (() -> Long)? = null): String {
         val hashes = mutableMapOf<Path, String>()
         val regional = if (result.preparation == null) publishResultBlobs(owner, files, hashes) else emptyMap()
         if (regional.isNotEmpty()) try {
@@ -522,7 +540,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             println("regional outputs refused, sending them to the coordinator: ${failure.message}")
             regionalResultsRefused = true
         }
-        return commitOutputs(owner, result, files, hashes)
+        return commitOutputs(owner, result, files, hashes, preparationRemaining)
     }
 
     /**
@@ -555,7 +573,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         return Json.decodeFromString<SignedInput>(String(coordinator.request("input-signature", "POST", HttpRequest.BodyPublishers.ofString(payload), owner = owner).body()))
     }
 
-    private fun commitOutputs(owner: AttemptOwner, result: IterationResult, files: Map<String, Path>, hashes: MutableMap<Path, String>): String {
+    private fun commitOutputs(owner: AttemptOwner, result: IterationResult, files: Map<String, Path>, hashes: MutableMap<Path, String>,
+                              preparationRemaining: (() -> Long)? = null): String {
         val outputs = result.artifacts.toMutableMap()
         val sources = linkedMapOf<String, Path>()
         if (result.preparation == null) for ((name, file) in files) {
@@ -608,12 +627,15 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             if (supported) flushBatch()
             // Deduplicate fallback requests too, including when the coordinator lacks the packed upload route.
             for ((sha, file) in remaining) uploadVerified(file, owner, sha, Files.size(file), 0, publication = true)
-        } else for ((name, file) in files) outputs[name] = upload(file, owner)
+        } else for ((name, file) in files) outputs[name] = upload(file, owner, transferRemainingMs = preparationRemaining)
         val body = Json.encodeToString(WorkerCommit(owner, result.copy(artifacts = outputs)))
         val bytes = body.toByteArray().size
         require(bytes <= LARGE_RESULT_BYTES) { "result manifest exceeds the 64 MiB transport limit" }
         val path = if (result.preparation == null && bytes > PACKED_HEADER_BYTES) "commit-large" else "commit"
-        if (result.preparation == null) publicationRetry { coordinator.json(path, body) } else retry { coordinator.json(path, body) }
+        if (result.preparation == null) publicationRetry { coordinator.json(path, body) }
+        else retry(transferRemainingMs = preparationRemaining) {
+            coordinator.json(path, body, transferRemainingMs = preparationRemaining)
+        }
         return mode
     }
 
@@ -636,32 +658,37 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         return sha
     }
 
-    internal fun upload(file: Path, owner: AttemptOwner, reusable: Boolean = false, trace: PreparationTrace? = null, publication: Boolean = false): String {
+    internal fun upload(file: Path, owner: AttemptOwner, reusable: Boolean = false, trace: PreparationTrace? = null,
+                        publication: Boolean = false, transferRemainingMs: (() -> Long)? = null): String {
         val verificationStarted = System.nanoTime()
         val sha = hashFile(file); val size = Files.size(file)
         val verificationMs = (System.nanoTime() - verificationStarted) / 1_000_000
-        return uploadVerified(file, owner, sha, size, verificationMs, reusable, trace, publication)
+        return uploadVerified(file, owner, sha, size, verificationMs, reusable, trace, publication, transferRemainingMs)
     }
     private fun uploadVerified(file: Path, owner: AttemptOwner, sha: String, size: Long, verificationMs: Long,
-                               reusable: Boolean = false, trace: PreparationTrace? = null, publication: Boolean = false): String {
+                               reusable: Boolean = false, trace: PreparationTrace? = null, publication: Boolean = false,
+                               transferRemainingMs: (() -> Long)? = null): String {
         var sent = false
         var resumed = false
         val reuse = if (reusable) "reuse=true&" else ""
         var offset: Long? = null
-        fun <T> transfer(operation: () -> T): T = if (publication) publicationRetry(operation) else retry(operation = operation)
+        fun <T> transfer(operation: () -> T): T =
+            if (publication) publicationRetry(operation) else retry(transferRemainingMs = transferRemainingMs, operation = operation)
         while (true) {
             val complete = transfer {
                 try {
                     // Query progress only initially or after an ambiguous response; successful PUTs carry the next offset.
                     val queriedOffset = offset == null
-                    val from = offset ?: Json.decodeFromString<UploadReply>(String(coordinator.request("uploads/$sha" + if (reusable) "?reuse=true" else "", owner = owner).body())).offset
+                    val from = offset ?: Json.decodeFromString<UploadReply>(String(coordinator.request("uploads/$sha" + if (reusable) "?reuse=true" else "",
+                        owner = owner, transferRemainingMs = transferRemainingMs).body())).offset
                     require(from in 0..size)
                     if (from == size && size > 0) return@transfer true
                     if (queriedOffset && from > 0) resumed = true
                     val count = minOf(size - from, 8L * 1024 * 1024).toInt()
                     val bytes = Files.newInputStream(file).use { input -> input.skipNBytes(from); input.readNBytes(count) }
                     sent = true
-                    val reply = coordinator.request("uploads/$sha?${reuse}bytes=$size&offset=$from", "PUT", HttpRequest.BodyPublishers.ofByteArray(bytes), owner)
+                    val reply = coordinator.request("uploads/$sha?${reuse}bytes=$size&offset=$from", "PUT",
+                        HttpRequest.BodyPublishers.ofByteArray(bytes), owner, transferRemainingMs = transferRemainingMs)
                     val next = Json.decodeFromString<UploadReply>(String(reply.body())).offset
                     require(next in from..size && (next > from || size == 0L))
                     offset = next
