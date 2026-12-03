@@ -492,6 +492,28 @@ active inputs can temporarily exceed the quota. Old interrupted transfers are re
 is free. Consumer-owned collections, remote input objects and historical job artifacts are outside this cleanup.
 Evicted views can be reconstructed from the job's saved input inventory.
 
+For an incomplete native collection whose planner uses a POSIX lock at `.locks/<collection>.lock` (such as
+Klause's MiniZinc corpus), lab operators can restore the selected source closure before planning. Choose an
+accepted preparation that contains the exact required source members and has the approved source identities.
+On the lab host, load the installed service environment and run the installed launcher:
+
+```sh
+set -a
+. "$HOME/.config/eignex-lab/lab.env"
+set +a
+"${LAB_DATA:-$HOME/eignex-lab-data}/releases/current/bin/eignex-lab" corpus-restore ACCEPTED_PREPARATION_JOB COLLECTION
+```
+
+The command uses the native loopback signer to read the accepted objects, bounds each transfer to its recorded
+stored size, and verifies stored and decoded sizes and SHA-256 digests. It installs only files missing from the
+existing collection. Standard output contains a JSON receipt with verified paths, sizes, digests and which files
+it restored. A conflicting local file, missing object or insufficient
+space above the admission floor fails the command before the operator queues preparation. Each restored file is
+published atomically, and the same command can resume after an interruption by clearing that collection's
+abandoned staging. The accepted inventory covers that preparation's source closure. For a different selection,
+first obtain its approved source inventory from the corpus
+owner. An automatic fresh planner can fetch by digest when its adapter declares the required inputs up front.
+
 Consumer adapters own their corpus formats, collection downloads and cache configuration.
 The lab supplies `LAB_WORKTREE`, `LAB_CORPUS`, `LAB_REPOSITORY` and the output directory.
 Optional generic corpus transport settings are `LAB_CORPUS_MIRROR`, `LAB_CORPUS_MIRROR_WRITE`,

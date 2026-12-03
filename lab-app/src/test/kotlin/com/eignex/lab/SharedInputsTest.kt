@@ -14,8 +14,15 @@ import com.eignex.lab.cli.*
 import com.eignex.lab.bench.BenchCase
 import com.eignex.lab.bench.BenchInput
 import com.eignex.lab.bench.BenchInputRoot
+import com.sun.net.httpserver.HttpServer
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import kotlin.test.*
 
 class SharedInputsTest {
@@ -33,7 +40,7 @@ class SharedInputsTest {
                 }
                 override fun matches(key: String, file: InputFile, md5: String) = error("unexpected local lookup")
                 override fun put(key: String, source: Path, sha: String) = error("stored bytes must not be uploaded")
-                override fun get(key: String, destination: Path) = error("publication must not fetch bytes")
+                override fun get(key: String, destination: Path, maxBytes: Long) = error("publication must not fetch bytes")
             }
             val declared = mapOf("a" to failing, "b" to healthy)
             val result = SharedInputs(root, transport, requests = InputRequestRetry {}).publish(declared.keys.toList(), declared = declared)
@@ -61,7 +68,7 @@ class SharedInputsTest {
                 }
                 override fun matches(key: String, file: InputFile, md5: String) = error("unexpected local lookup")
                 override fun put(key: String, source: Path, sha: String) = error("stored bytes must not be uploaded")
-                override fun get(key: String, destination: Path) = error("publication must not fetch bytes")
+                override fun get(key: String, destination: Path, maxBytes: Long) = error("publication must not fetch bytes")
             }
             val declared = (0..19).associate { "collection/$it" to ExecutionStore.digest("input-$it") } +
                 ("collection/alias" to ExecutionStore.digest("input-0"))
@@ -88,7 +95,7 @@ class SharedInputsTest {
                 }
                 override fun matches(key: String, file: InputFile, md5: String) = error("unexpected local lookup")
                 override fun put(key: String, source: Path, sha: String) = error("cancelled publication uploaded bytes")
-                override fun get(key: String, destination: Path) = error("unexpected download")
+                override fun get(key: String, destination: Path, maxBytes: Long) = error("unexpected download")
             }
             val declared = mapOf("a" to ExecutionStore.digest("a"), "b" to ExecutionStore.digest("b"))
             assertFailsWith<java.util.concurrent.CancellationException> {
@@ -121,17 +128,20 @@ class SharedInputsTest {
         val root = testDir("retried-input")
         val sha = ExecutionStore.digest("model"); val key = "input-blobs/$sha"
         var gets = 0
+        val diagnostics = mutableListOf<String>()
         val transport = object : InputTransport by Transport() {
-            override fun get(key: String, destination: Path) {
+            override fun get(key: String, destination: Path, maxBytes: Long) {
                 gets++
-                if (gets == 1) { Files.writeString(destination, "partial"); throw java.io.IOException("shared input download HTTP 503") }
+                if (gets == 1) { Files.writeString(destination, "par"); throw java.io.IOException("shared input download HTTP 503") }
                 Files.writeString(destination, "model")
             }
         }
-        SharedInputs(root, transport, requests = InputRequestRetry(sleep = {})).acquire(listOf(SharedInput(InputFile("model", sha, 5), key))).use { lease ->
+        SharedInputs(root, transport, requests = InputRequestRetry(log = { diagnostics.add(it) }, sleep = {}))
+            .acquire(listOf(SharedInput(InputFile("model", sha, 5), key))).use { lease ->
             assertEquals("model", Files.readString(lease.directory.resolve("model")))
         }
         assertEquals(2, gets)
+        assertEquals(listOf("shared input retry: stage=download attempt=1 failure=IOException"), diagnostics)
     }
 
     private class Transport : InputTransport {
@@ -145,7 +155,12 @@ class SharedInputsTest {
             sha256Hex(it) == sha
         }?.size?.toLong()
         override fun put(key: String, source: Path, sha: String) { puts += key; objects[key] = Files.readAllBytes(source) }
-        override fun get(key: String, destination: Path) { gets += key; Files.write(destination, objects.getValue(key)) }
+        override fun get(key: String, destination: Path, maxBytes: Long) {
+            gets += key
+            val bytes = objects.getValue(key)
+            check(bytes.size <= maxBytes)
+            Files.write(destination, bytes)
+        }
     }
 
     @Test fun `declared inputs already stored by content hash publish without local bytes`() {
@@ -320,5 +335,102 @@ class SharedInputsTest {
         val outside = testFile("outside-input", ".txt"); Files.writeString(outside, "private")
         Files.createSymbolicLink(root.resolve("link"), outside)
         assertFailsWith<IllegalArgumentException> { SharedInputs(root, Transport()).publish(listOf("link")) }
+    }
+
+    @Test fun `an incomplete native collection recovers only missing accepted source bytes`() {
+        val root = testDir("restore-native-corpus")
+        val collection = Files.createDirectory(root.resolve("mini"))
+        val modelPath = Files.writeString(collection.resolve("model.mzn"), "accepted model")
+        val model = InputFile("mini/model.mzn", hashFile(modelPath), Files.size(modelPath))
+        val data = InputFile("mini/sets/data.dzn", ExecutionStore.digest("accepted data"), 13)
+        val packed = com.github.luben.zstd.Zstd.compress("accepted data".toByteArray())
+        val dataObject = SharedInput(data, "corpus/mini/sets/data.dzn.zst", "zstd", sha256Hex(packed), packed.size.toLong())
+        val other = SharedInput(data.copy(path = "other/data.dzn"), "input-blobs/${data.sha256}")
+        val accepted = listOf(SharedInput(model, "input-blobs/${model.sha256}"), dataObject, other)
+        val transport = Transport().apply { objects[dataObject.key] = packed }
+        val sharing = SharedInputs(root, transport)
+        val abandoned = Files.createDirectories(root.resolve(".lab-corpus-restore/mini"))
+        Files.writeString(abandoned.resolve(".restore-abandoned.partial"), "interrupted download")
+        val otherStage = Files.createDirectory(abandoned.resolveSibling("other"))
+        val otherPartial = Files.writeString(otherStage.resolve(".restore-live.partial"), "other collection")
+
+        assertEquals(
+            listOf(RestoredCorpusFile(model.path, model.sha256, model.bytes, false),
+                RestoredCorpusFile(data.path, data.sha256, data.bytes, true)),
+            sharing.restoreCollection("mini", accepted, 0)
+        )
+        assertEquals("accepted model", Files.readString(modelPath))
+        assertEquals("accepted data", Files.readString(root.resolve(data.path)))
+        assertTrue(sharing.restoreCollection("mini", accepted, 0).none { it.restored })
+        assertEquals(listOf(dataObject.key), transport.gets)
+        assertEquals(emptyList(), transport.puts)
+        assertFalse(Files.exists(abandoned))
+        assertTrue(Files.exists(otherPartial))
+        assertFalse(Files.exists(root.resolve("other")))
+    }
+
+    @Test fun `a chunked response cannot write more than its accepted stored size`() {
+        val destination = testFile("oversized-input", ".partial")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/input") { exchange ->
+            exchange.use {
+                it.sendResponseHeaders(200, 0)
+                it.responseBody.write(ByteArray(16))
+            }
+        }
+        server.start()
+        try {
+            val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.address.port}/input"))
+                .timeout(Duration.ofSeconds(5)).GET().build()
+            HttpClient.newHttpClient().use { client ->
+                val failure = assertFailsWith<IOException> { client.send(request, storedInputBody(destination, 4)) }
+                assertContains(failure.message.orEmpty(), "body exceeds capacity")
+            }
+            assertTrue(Files.size(destination) <= 4L)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun `native collection repair diagnoses corrupted stored and decoded data before publication`() {
+        val root = testDir("restore-corrupt-native-data")
+        val collection = Files.createDirectory(root.resolve("mini"))
+        val data = InputFile("mini/data.dzn", ExecutionStore.digest("expected"), 8)
+        val key = "corpus/mini/data.dzn.zst"
+        val packed = com.github.luben.zstd.Zstd.compress("wrong".toByteArray())
+        val transport = Transport().apply { objects[key] = packed }
+        val sharing = SharedInputs(root, transport)
+        val input = SharedInput(data, key, "zstd", sha256Hex(packed), packed.size.toLong())
+        val storedMismatch = assertFailsWith<IllegalStateException> {
+            sharing.restoreCollection("mini", listOf(input.copy(storedSha256 = data.sha256)), 0)
+        }
+        assertContains(storedMismatch.message.orEmpty(), "stored input checksum mismatch")
+        val decodedMismatch = assertFailsWith<IllegalStateException> { sharing.restoreCollection("mini", listOf(input), 0) }
+        assertContains(decodedMismatch.message.orEmpty(), "decoded input checksum or size mismatch")
+        assertContains(decodedMismatch.message.orEmpty(), data.path)
+        assertContains(decodedMismatch.message.orEmpty(), data.sha256)
+        assertEquals(0L, Files.list(collection).use { it.count() })
+    }
+
+    @Test fun `native collection repair respects existing contents and the admission floor`() {
+        val root = testDir("restore-conflicting-native-data")
+        val collection = Files.createDirectory(root.resolve("mini"))
+        val model = Files.writeString(collection.resolve("model.mzn"), "local conflict")
+        val expected = InputFile("mini/model.mzn", ExecutionStore.digest("expected"), 8)
+        val missing = expected.copy(path = "mini/data.dzn")
+        val transport = Transport()
+        val sharing = SharedInputs(root, transport)
+        val modelInput = SharedInput(expected, "input-blobs/${expected.sha256}")
+        val dataInput = modelInput.copy(file = missing)
+
+        val conflict = assertFailsWith<IllegalStateException> {
+            sharing.restoreCollection("mini", listOf(dataInput, modelInput), 0)
+        }
+        assertContains(conflict.message.orEmpty(), expected.path)
+        assertEquals("local conflict", Files.readString(model))
+        val floor = assertFailsWith<IllegalStateException> { sharing.restoreCollection("mini", listOf(dataInput), Long.MAX_VALUE) }
+        assertContains(floor.message.orEmpty(), "insufficient space above the admission floor")
+        assertFalse(Files.exists(root.resolve(missing.path)))
+        assertEquals(emptyList(), transport.gets)
     }
 }

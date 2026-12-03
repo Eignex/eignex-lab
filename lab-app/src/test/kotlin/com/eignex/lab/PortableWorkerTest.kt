@@ -446,7 +446,7 @@ class PortableWorkerTest {
             override fun stored(key: String, sha: String): Long? = null
             override fun matches(key: String, file: InputFile, md5: String) = error("unexpected local publication")
             override fun put(key: String, source: Path, sha: String) = error("mismatched input must not be uploaded")
-            override fun get(key: String, destination: Path) = error("preparation must not fetch case inputs")
+            override fun get(key: String, destination: Path, maxBytes: Long) = error("preparation must not fetch case inputs")
         }
         for (materialize in listOf(false, true)) {
             val corpus = Files.createDirectories(root.resolve("corpus-$materialize"))
@@ -500,7 +500,7 @@ class PortableWorkerTest {
             override fun stored(key: String, sha: String): Long? = stored[sha]
             override fun matches(key: String, file: InputFile, md5: String) = error("a declared tree must not be published from local bytes")
             override fun put(key: String, source: Path, sha: String) = error("stored inputs must not be uploaded")
-            override fun get(key: String, destination: Path) = error("preparation must not fetch case inputs")
+            override fun get(key: String, destination: Path, maxBytes: Long) = error("preparation must not fetch case inputs")
         }
         val corpus = Files.createDirectories(root.resolve("tree-corpus"))
         val result = PreparationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),

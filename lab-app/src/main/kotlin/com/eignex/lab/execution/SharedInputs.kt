@@ -16,10 +16,14 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.Base64
@@ -35,7 +39,7 @@ internal interface InputTransport {
     /** The size of the object at [key] when published with content hash [sha], else null. Called concurrently during publication. */
     fun stored(key: String, sha: String): Long?
     fun put(key: String, source: Path, sha: String)
-    fun get(key: String, destination: Path)
+    fun get(key: String, destination: Path, maxBytes: Long = Long.MAX_VALUE)
 }
 
 /** [identity] names the remote store (its URL): a cached selection's inputs are reused only against the store that holds them. */
@@ -161,6 +165,89 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         catch (failure: Throwable) { pin.close(); throw failure }
     }
 
+    /** Restore the accepted members of one native planner collection under its consumer's POSIX lock. */
+    fun restoreCollection(collection: String, inventory: List<SharedInput>, minFreeBytes: Long,
+                          checkActive: () -> Unit = {}): List<RestoredCorpusFile> {
+        require(collection.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]*"))) { "invalid collection name" }
+        require(minFreeBytes >= 0)
+        val selected = inventory.filter { it.file.path.startsWith("$collection/") }.sortedBy { it.file.path }
+        require(selected.isNotEmpty()) { "no accepted input files for collection $collection" }
+        require(selected.distinctBy { it.file.path }.size == selected.size) { "ambiguous accepted collection inventory" }
+        val canonical = root.toRealPath()
+        val locks = restoreDirectory(canonical, Path.of(".locks"))
+        return ProcessFilePin.withLock(locks.resolve("$collection.lock"), checkActive, pollMs = 100) {
+            check(Files.isDirectory(canonical.resolve(collection), NOFOLLOW_LINKS)) {
+                "native planner collection $collection must already exist as a directory"
+            }
+            val stagingDir = restoreDirectory(canonical, Path.of(".lab-corpus-restore")).resolve(collection)
+            // A terminated restore can strand staging bytes. No other restore of this collection holds the lock.
+            if (Files.exists(stagingDir, NOFOLLOW_LINKS)) {
+                check(Files.isDirectory(stagingDir, NOFOLLOW_LINKS)) { "unsafe corpus staging directory" }
+                deleteTree(stagingDir)
+            }
+            val files = selected.map { input ->
+                val file = input.file
+                val relative = safeRelative(file.path)
+                require(relative.joinToString("/") == file.path) { "noncanonical accepted input path ${file.path}" }
+                val target = restoreDirectory(canonical, relative.parent).resolve(relative.fileName)
+                check(!Files.exists(target, NOFOLLOW_LINKS) || valid(target, file)) {
+                    "existing corpus file conflicts with accepted input ${file.path} (SHA-256 ${file.sha256})"
+                }
+                input to target
+            }
+            Files.createDirectory(stagingDir)
+            try {
+                files.map { (input, target) ->
+                    checkActive()
+                    val file = input.file
+                    val missing = !Files.exists(target, NOFOLLOW_LINKS)
+                    if (missing) restoreMember(input, target, stagingDir, minFreeBytes, checkActive)
+                    check(valid(target, file)) { "restored input failed readback: ${file.path} (SHA-256 ${file.sha256})" }
+                    RestoredCorpusFile(file.path, file.sha256, file.bytes, missing)
+                }
+            } finally {
+                deleteTree(stagingDir)
+            }
+        }
+    }
+
+    private fun restoreMember(input: SharedInput, target: Path, stagingDir: Path, minFreeBytes: Long, checkActive: () -> Unit) {
+        val file = input.file
+        val volume = Files.getFileStore(stagingDir)
+        check(Files.getFileStore(target.parent) == volume) { "cannot atomically restore across volumes: ${file.path}" }
+        val available = volume.usableSpace - minFreeBytes
+        check(available >= input.storedBytes && available - input.storedBytes >= file.bytes) {
+            "insufficient space above the admission floor to restore ${file.path}"
+        }
+        val staging = Files.createTempFile(stagingDir, ".restore-", ".partial")
+        try {
+            fetch(input, staging, checkActive)
+            check(valid(staging, file)) { "decoded input checksum or size mismatch" }
+            checkActive()
+            FileChannel.open(staging, WRITE).use { it.force(true) }
+            // Link only a verified file and fail if another writer already published this name.
+            Files.createLink(target, staging)
+            FileChannel.open(target.parent, READ).use { it.force(true) }
+        } catch (failure: Exception) {
+            throw IllegalStateException(
+                "cannot restore ${file.path} (SHA-256 ${file.sha256}): ${failure.message ?: failure.javaClass.simpleName}",
+                failure
+            )
+        } finally {
+            Files.deleteIfExists(staging)
+        }
+    }
+
+    private fun restoreDirectory(canonical: Path, relative: Path): Path {
+        var directory = canonical
+        for (part in relative) {
+            directory = directory.resolve(part)
+            try { Files.createDirectory(directory) } catch (_: FileAlreadyExistsException) { }
+            check(Files.isDirectory(directory, NOFOLLOW_LINKS)) { "unsafe corpus directory ${canonical.relativize(directory)}" }
+        }
+        return directory
+    }
+
     fun resolve(inputs: List<SharedInput>, checkActive: () -> Unit = {}, required: List<String>? = null): Path {
         val view = view(inputs)
         val canonical = root.toRealPath()
@@ -231,7 +318,7 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
             val local = root.resolve(safeRelative(input.file.path + ".zst"))
             val source = if (input.encoding == "zstd" && local.toRealPathOrNull()?.startsWith(root.toRealPath()) == true &&
                 valid(local, input.file.copy(sha256 = input.storedSha256, bytes = input.storedBytes))) local else {
-                requests.run("download", checkActive) { transport.get(input.key, packed) }
+                requests.run("download", checkActive) { transport.get(input.key, packed, input.storedBytes) }
                 packed
             }
             check(Files.size(source) == input.storedBytes && hashFile(source) == input.storedSha256) { "stored input checksum mismatch" }
@@ -251,14 +338,20 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
     private fun valid(path: Path, file: InputFile) = Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == file.bytes && hashFile(path) == file.sha256
 
     companion object {
-        fun environment(environment: Map<String, String> = System.getenv(), publishSignature: ((InputSignature) -> SignedInput)? = null): SharedInputs? {
+        fun environment(environment: Map<String, String> = System.getenv(),
+                        publishSignature: ((InputSignature) -> SignedInput)? = null,
+                        requests: InputRequestRetry = InputRequestRetry()): SharedInputs? {
             val root = environment["LAB_SHARED_INPUT_ROOT"] ?: return null
             val base = requireNotNull(environment["LAB_SHARED_INPUT_URL"])
             return SharedInputs(Path.of(root), HttpInputTransport(URI(base), environment["LAB_SHARED_INPUT_SIGNER"]?.let(URI::create), publishSignature),
-                maxBytes = environment["LAB_SHARED_INPUT_MAX_BYTES"]?.toLong() ?: 8L * 1024 * 1024 * 1024, identity = base)
+                maxBytes = environment["LAB_SHARED_INPUT_MAX_BYTES"]?.toLong() ?: 8L * 1024 * 1024 * 1024, identity = base,
+                requests = requests)
         }
     }
 }
+
+@Serializable
+internal data class RestoredCorpusFile(val path: String, val sha256: String, val bytes: Long, val restored: Boolean)
 
 /** [bytes] is the size a solve declares for a result upload ([ResultBlobs]); the store's signer never sees it. */
 @Serializable internal data class InputSignature(val method: String, val key: String, val sha256: String? = null, val bytes: Long? = null)
@@ -326,12 +419,20 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
         val response = send("upload", request, HttpResponse.BodyHandlers.discarding())
         check(response.statusCode() in setOf(200, 201, 204, 412)) { "shared input publication unavailable (${response.statusCode()})" }
     }
-    override fun get(key: String, destination: Path) {
+    override fun get(key: String, destination: Path, maxBytes: Long) {
         // Transient statuses surface as IOException for the caller's retry; each try writes [destination] afresh, so a
         // retry never leaves an earlier try's partial or error body ahead of or behind the bytes.
-        val response = send("download", request("GET", key).GET().build(), HttpResponse.BodyHandlers.ofFile(destination,
-            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING))
+        val response = send("download", request("GET", key).GET().build(), storedInputBody(destination, maxBytes))
         check(response.statusCode() == 200) { "shared input download unavailable (${response.statusCode()})" }
+    }
+}
+
+internal fun storedInputBody(destination: Path, maxBytes: Long): HttpResponse.BodyHandler<Path> {
+    val file = HttpResponse.BodyHandlers.ofFile(destination, java.nio.file.StandardOpenOption.CREATE, WRITE,
+        java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)
+    val bounded = HttpResponse.BodyHandlers.limiting(file, maxBytes)
+    return HttpResponse.BodyHandler { response ->
+        if (response.statusCode() == 200) bounded.apply(response) else HttpResponse.BodySubscribers.replacing(destination)
     }
 }
 
