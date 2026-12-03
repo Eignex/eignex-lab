@@ -29,6 +29,29 @@ class WorkerTransferTest {
         URI.create("http://127.0.0.1:${server.address.port}"), "session", token, "allocation",
         root.resolve("identity").also { Files.writeString(it, identity) }, "release", root, root.resolve("unused.sock"), "unused")
 
+    @Test fun `a held preparation commit cannot retry after its own allowance ends`() {
+        val root = testDir("worker-held-preparation")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val remaining = java.util.concurrent.atomic.AtomicLong(30_000)
+        val calls = AtomicInteger()
+        server.createContext("/worker/v1/sessions/session/commit") { exchange ->
+            try {
+                exchange.requestBody.readAllBytes()
+                calls.incrementAndGet()
+                remaining.set(0)
+                exchange.responseHeaders.set(STORAGE_HELD_HEADER, "true")
+                exchange.sendResponseHeaders(503, -1)
+            } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val owner = AttemptOwner("session", "allocation", "iteration", 1, "attempt-token")
+            val result = IterationResult(emptyList(), preparation = PreparationResult(emptyList(), emptyList()))
+            assertFailsWith<WorkerStorageHeld> { worker(server, root).commitResult(owner, result, emptyMap(), remaining::get) }
+            assertEquals(1, calls.get())
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
     @Test fun `packed data batches also split at the byte limit without buffering their payloads`() {
         val root = testDir("worker-byte-batches")
         val files = (0 until 17).associate { index -> "cases/$index/capture" to root.resolve("capture-$index").also {

@@ -59,10 +59,11 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
      */
     fun run(manifest: WorkManifest, directory: Path, remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long,
             selectProblems: (List<List<Problem>>) -> List<List<Problem>> = { it },
-            cachedSelections: (List<String>) -> List<BenchSelectionEntry> = { emptyList() }, upload: (Path) -> String): PreparationResult =
+            cachedSelections: (List<String>) -> List<BenchSelectionEntry> = { emptyList() },
+            preparationDeadline: Long? = null, upload: (Path) -> String): PreparationResult =
         builds.withDependenciesPinned {
             try {
-                runPinned(manifest, directory, remainingRunMs, remainingLeaseMs, selectProblems, cachedSelections, upload)
+                runPinned(manifest, directory, remainingRunMs, remainingLeaseMs, selectProblems, cachedSelections, preparationDeadline, upload)
             } catch (failure: SharedInputs.DeclaredInputMismatch) {
                 // Replacing the worker cannot repair the recipe's input identity. Report it through the
                 // permanent preparation-failure path instead of spending the worker-crash retry budget.
@@ -72,10 +73,11 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
 
     private fun runPinned(manifest: WorkManifest, directory: Path, remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long,
                           selectProblems: (List<List<Problem>>) -> List<List<Problem>>,
-                          cachedSelections: (List<String>) -> List<BenchSelectionEntry>, upload: (Path) -> String): PreparationResult {
+                          cachedSelections: (List<String>) -> List<BenchSelectionEntry>, preparationDeadline: Long?,
+                          upload: (Path) -> String): PreparationResult {
         Files.createDirectories(directory)
         val timeout = requireNotNull(manifest.preparationTimeoutSec)
-        val expires = System.nanoTime() + timeout * 1_000_000_000
+        val expires = preparationDeadline ?: System.nanoTime() + timeout * 1_000_000_000
         fun remaining(): Long = minOf(remainingLeaseMs(), (expires - System.nanoTime()) / 1_000_000)
         fun checkActive() {
             if (remainingLeaseMs() <= 0) throw LeaseLost("preparation lease expired")

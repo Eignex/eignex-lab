@@ -245,7 +245,8 @@ fun Application.workerApi(
             }
             post("/commit") {
                 withContext(CoordinatorIo.artifacts) {
-                    val s = call.session; val body = Json.decodeFromString<WorkerCommit>(call.bodyText(if (s.executionClass == ExecutionClass.PREPARE) 64 * 1024 * 1024 else 4 * 1024 * 1024)); s.requireOwns(body.owner)
+                    requireWritableStorage(); val s = call.session
+                    val body = Json.decodeFromString<WorkerCommit>(call.bodyText(if (s.executionClass == ExecutionClass.PREPARE) 64 * 1024 * 1024 else 4 * 1024 * 1024)); s.requireOwns(body.owner)
                     backend.commit(body.owner, body.result); call.respond(HttpStatusCode.NoContent)
                 }
             }
