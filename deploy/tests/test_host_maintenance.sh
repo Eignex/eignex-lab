@@ -23,6 +23,17 @@ setup_home() {
   mkdir -p "$cache"
   lock="$cache/build-cache-1.lock"
   printf 'Gradle lock protocol must remain unchanged' > "$lock"
+  fake_mdutil "Indexing disabled."  # the runner's own Spotlight state must not decide a maintenance run's result
+}
+fake_mdutil() {  # fake_mdutil <state line>: what mdutil -s says for every volume, from here on in this test
+  mkdir -p "$root/bin"
+  printf '%s\n' "$1" > "$root/spotlight-state"
+  cat > "$root/bin/mdutil" <<EOF
+#!/bin/sh
+printf '%s:\n\t' "\$2"; cat '$root/spotlight-state'
+EOF
+  chmod 755 "$root/bin/mdutil"
+  PATH="$root/bin:$PATH"
 }
 clean() {  # clean [active pids...]: the home's report with a 10 byte cache, 8 byte logs, 3 copies and 7 days
   local active=" "
@@ -202,6 +213,20 @@ test_spotlight_check_names_each_indexed_lab_volume_once() {
     "the indexed volume, once"
   spotlight_state() { echo "Indexing disabled."; }
   equal "" "$(indexed_volumes "$root/ssd/data" "$root/hdd/jobs")" "nothing while indexing is off"
+}
+
+test_maintenance_reports_a_lab_volume_spotlight_indexes() {
+  setup_home
+  local data="$root/data" out status
+  mkdir -p "$data/logs"
+  fake_mdutil "Indexing enabled."
+  out="$(LAB_JOBS="$data" bash "$deploy/host-maintenance.sh" --data "$data" --gradle-home "$home" --quiet \
+    --dns-settings "$root/none.json")"
+  status=$?
+  equal 1 "$status" "exit status"
+  equal 1 "$(jq '.errors | length' <<< "$out")" "one error for the one volume"
+  equal "$(volume_of "$data")" "$(jq -r '.errors[0].spotlight' <<< "$out")" "names the data volume"
+  check "says how to turn it off" grep -q "sudo mdutil -i off" <<< "$(jq -r '.errors[0].error' <<< "$out")"
 }
 
 setup_address() {
