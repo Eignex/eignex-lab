@@ -296,7 +296,7 @@ parse() {
 maintain() {
   parse "$@"
   local directory="$data/maintenance" errors="" homes_report="" logs_report="" address_report="" rollout_report="" report
-  local active now home seen=$'\n' out temporary
+  local active now home seen=$'\n' out temporary volume
   reason="$(mktemp "${TMPDIR:-/tmp}/host-maintenance.XXXXXX")" || exit 1
   trap 'rm -f "$reason"' EXIT
   active="$(active_daemons)" || fail "cannot read the process inventory"  # fail closed
@@ -334,6 +334,16 @@ maintain() {
       errors+=",{\"workerRollout\":$(json_string "$(failure "$reason")")}"
     fi
   fi
+  # Spotlight indexing the lab's churning job files grew its index on the data volume to 67 GB and filled it
+  # (2026-12-04). install.sh turns indexing off; this reports a lab volume it has come back to, as after an OS update.
+  if command -v mdutil >/dev/null; then
+    while IFS= read -r volume; do
+      [[ -n "$volume" ]] || continue
+      errors+=",{\"spotlight\":$(json_string "$volume"),\"error\":$(json_string "Spotlight indexes this lab volume; \
+turn it off and drop its index: sudo mdutil -i off '$volume' && sudo mdutil -X '$volume'")}"
+    done <<< "$(indexed_volumes "$data" "${LAB_JOBS:-}" "${LAB_CORPUS:-}" "${LAB_JOBS_ARCHIVE:-}" \
+      "${LAB_ARTIFACT_ARCHIVE:-}")"
+  fi
   report="{\"at\":$now,\"homes\":[${homes_report#,}],\"errors\":[${errors#,}]"
   [[ -z "$logs_report" ]] || report+=",\"logs\":$logs_report"
   [[ -z "$address_report" ]] || report+=",\"publicAddress\":$address_report"
@@ -344,6 +354,28 @@ maintain() {
   mv -f "$temporary" "$directory/gradle-maintenance.json" || { rm -f "$temporary"; fail "cannot write the report"; }
   if [[ -z "$quiet" || -n "$errors" ]]; then json_format compact <<< "$report"; echo; fi
   [[ -z "$errors" ]]
+}
+
+# volume_of <dir>: the mount point of the volume holding <dir>; mdutil reports no state for a directory inside one.
+volume_of() {
+  df -P "$1" 2>/dev/null | awk 'NR == 2 { line = $0; for (i = 1; i < 6; i++) sub(/^[^ ]+ +/, "", line); print line }'
+}
+
+# spotlight_state <volume>: mdutil's state line for <volume>, such as "Indexing enabled."
+spotlight_state() {
+  mdutil -s "$1" 2>/dev/null | awk 'NR > 1 && NF { sub(/^[ \t]+/, ""); print; exit }'
+}
+
+# indexed_volumes <dir>...: each volume holding an existing <dir> that Spotlight indexes, once, one per line.
+indexed_volumes() {
+  local dir volume seen=$'\n'
+  for dir in "$@"; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    volume="$(volume_of "$dir")"
+    [[ -n "$volume" && "$seen" != *$'\n'"$volume"$'\n'* ]] || continue
+    seen+="$volume"$'\n'
+    [[ "$(spotlight_state "$volume")" != "Indexing enabled"* ]] || printf '%s\n' "$volume"
+  done
 }
 
 # failure <file>: a command's error output as one line.

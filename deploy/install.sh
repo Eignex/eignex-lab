@@ -216,6 +216,25 @@ Darwin)
   done
   rm -rf "$stage"
   sudo pmset -a sleep 0 disksleep 0
+  # Spotlight indexing the lab's churning job files grew its index on the data volume to 67 GB and filled it
+  # (2026-12-04): keep indexing off on every volume the lab writes to, and drop an index that was being kept. The
+  # maintenance job reports a lab volume it comes back to.
+  seen=$'\n'
+  for dir in / "$LAB_DATA" "${LAB_JOBS:-}" "${LAB_CORPUS:-}" "${LAB_JOBS_ARCHIVE:-}" "${LAB_ARTIFACT_ARCHIVE:-}"; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    # The mount point: mdutil reports no state for a directory inside a volume.
+    volume="$(df -P "$dir" |
+      awk 'NR == 2 { line = $0; for (i = 1; i < 6; i++) sub(/^[^ ]+ +/, "", line); print line }')" || continue
+    [[ -n "$volume" && "$seen" != *$'\n'"$volume"$'\n'* ]] || continue
+    seen+="$volume"$'\n'
+    state="$(mdutil -s "$volume" 2>/dev/null | awk 'NR > 1 && NF { sub(/^[ \t]+/, ""); print; exit }')" || state=""
+    [[ "$state" == "Indexing enabled"* ]] || continue
+    if sudo mdutil -i off "$volume" >/dev/null && { [[ "$volume" == / ]] || sudo mdutil -X "$volume" >/dev/null; }; then
+      echo "turned Spotlight indexing off on $volume"
+    else
+      echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume'" >&2
+    fi
+  done
   ;;
 Linux)
   units="$HOME/.config/systemd/user"
