@@ -115,6 +115,13 @@ evicting older outputs once Gradle's cache lock is free, and stopped daemons' lo
 These are periodic limits; active logs and busy caches may temporarily exceed them. Other caches, dependencies and
 JDKs are preserved. The latest report is `$LAB_DATA/maintenance/gradle-maintenance.json`.
 
+Installation also turns Spotlight indexing off on every volume the lab writes to (`/`, and those holding `LAB_DATA`,
+`LAB_JOBS`, `LAB_CORPUS`, `LAB_JOBS_ARCHIVE` and `LAB_ARTIFACT_ARCHIVE`) and drops an index that was being kept: the
+lab's job files change constantly, and on 2026-12-04 an index on the data volume had grown to 67 GB and filled it. The
+index sits in a root-only directory that a user's `du` does not count. A reboot or an OS update can turn indexing
+back on, so the maintenance job reports a `spotlight` error naming any lab volume it indexes again, with the commands
+that turn it off.
+
 ## Native and cloud execution with Nomad
 
 Experiment execution uses Nomad exclusively; the local maintenance runner keeps schedules, capture

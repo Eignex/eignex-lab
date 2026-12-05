@@ -189,6 +189,21 @@ test_maintenance_reports_errors_and_fails() {
   equal '{"at": ' "${out:0:7}" "printed in Python's layout"
 }
 
+test_spotlight_check_names_each_indexed_lab_volume_once() {
+  root="$(mktemp -d)"
+  root="$(cd "$root" && pwd -P)"
+  mkdir -p "$root/ssd/data" "$root/ssd/jobs" "$root/hdd/jobs"
+  check "a real directory's volume is a mount point" test -d "$(volume_of "$root")"
+  volume_of() { case "$1" in "$root"/ssd*) echo "$root/ssd" ;; *) echo "$root/hdd" ;; esac; }
+  spotlight_state() {
+    case "$1" in "$root/ssd") echo "Indexing enabled." ;; *) echo "Indexing and searching disabled." ;; esac
+  }
+  equal "$root/ssd" "$(indexed_volumes "$root/ssd/data" "$root/ssd/jobs" "$root/hdd/jobs" "$root/missing" "")" \
+    "the indexed volume, once"
+  spotlight_state() { echo "Indexing disabled."; }
+  equal "" "$(indexed_volumes "$root/ssd/data" "$root/hdd/jobs")" "nothing while indexing is off"
+}
+
 setup_address() {
   root="$(mktemp -d)"
   data="$root/data"
