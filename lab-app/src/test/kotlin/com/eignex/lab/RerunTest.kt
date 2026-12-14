@@ -37,7 +37,7 @@ class RerunTest {
             configs = listOf(mapOf("label" to "before", "ref" to sha), mapOf("label" to "after", "ref" to sha)))
         val id = create(spec.name, sha, emptyList(), experiment = spec)
         plan(id, Experiments.arms(spec).map { PlannedArm(it, sha) }, workloads.map(BenchRuns::problem),
-            Experiments.cases(workloads.size, 2, emptyList()), workloads.map { "true" to 1L })
+            Experiments.cases(workloads.size, 2, emptyList()), List(workloads.size * 2) { "true" to 1L })
         setup(id, sha)
         casePlan(id).forEach { case -> commandFinished(id, case.index, if (failing && case.problem.benchCase == workloads[1]) 66 else 0) }
         if (ended) finish(id, Status.DONE)
