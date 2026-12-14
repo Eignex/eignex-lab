@@ -132,7 +132,15 @@ internal class IterationExecutor(
                     val problem = case.problem.copy(model = case.problem.model?.let { portablePath(it, worktree, corpus).toString() },
                         data = case.problem.data?.let { portablePath(it, worktree, corpus).toString() },
                         includeDirs = case.problem.includeDirs.map { portablePath(it, worktree, corpus).toString() })
-                    benchCase?.let { BenchRuns.validateInputs(it, worktree, corpus) }
+                    val unusable = benchCase?.let { bench ->
+                        try { BenchRuns.validateInputs(bench, worktree, corpus); null }
+                        catch (failure: IllegalArgumentException) { BenchRuns.inputFailure(bench, failure) }
+                    }
+                    if (unusable != null) {
+                        val at = now()
+                        Files.writeString(directory.resolve("${case.index}.exit"), "${unusable.exit}\n")
+                        return@Callable ExecutionCaseResult(case.index, unusable.exit, at, at, unusable.json.takeIf { !reference })
+                    }
                     val command = if (reference) Experiments.referenceCommand(launcher, problem, arm, case.seed, case.index)
                         else when (val work = manifest.experiment.work) {
                             is Work.Bench -> {

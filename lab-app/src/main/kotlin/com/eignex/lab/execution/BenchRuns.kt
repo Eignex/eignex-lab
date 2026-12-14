@@ -198,6 +198,8 @@ internal object BenchRuns {
             val root = if (input.root == BenchInputRoot.SOURCE) source else corpus
             val path = root.resolve(safeRelative(input.path))
             if (trustDeclared && input.sha256 != null) continue
+            // Missing bytes are the plan's or its preparation's fault, not the filesystem's: as permanent as a mismatch.
+            require(Files.exists(path)) { "bench input missing: ${input.root.name.lowercase()}/${input.path}" }
             require(path.toRealPath().startsWith(root.toRealPath())) { "bench input escapes its root" }
             // A declared tree's files are inputs of their own, each checked against its checksum.
             if (input in trees) { require(Files.isDirectory(path)) { "declared input tree is not a directory: ${input.path}" }; continue }
@@ -267,6 +269,17 @@ internal object BenchRuns {
     }
 
     data class ExecutionRecord(val exit: Int, val json: String)
+
+    /** EX_NOINPUT: the case's staged inputs failed [validateInputs], so it never ran. */
+    const val INPUT_UNUSABLE_EXIT = 66
+
+    /**
+     * The failed record of a case whose staged inputs failed [validateInputs]. Every attempt stages the same verified
+     * bytes, so the case fails once instead of ending its session for another attempt to repeat.
+     */
+    fun inputFailure(case: BenchCase, failure: IllegalArgumentException): ExecutionRecord =
+        ExecutionRecord(INPUT_UNUSABLE_EXIT, BenchProtocol.json.encodeToString(BenchResult(
+            case.id, BenchStatus.FAILED, message = "Unusable bench input: ${failure.message}")))
 
     fun executionRecord(text: String?, case: BenchCase, exit: Int): ExecutionRecord = runCatching {
         require(text != null) { "bench exited without its result (exit $exit)" }

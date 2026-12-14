@@ -227,6 +227,23 @@ class BenchRunsTest {
         } finally { root.toFile().deleteRecursively() }
     }
 
+    @Test fun `a missing bench input fails its case instead of looking like a transient filesystem error`() {
+        val root = testDir("bench-missing-input")
+        try {
+            val source = Files.createDirectories(root.resolve("source"))
+            val corpus = Files.createDirectories(root.resolve("corpus"))
+            val case = BenchCase("p", inputs = listOf(BenchInput("build/lab-inputs/x/model.opb", BenchInputRoot.SOURCE, "model", "a".repeat(64))))
+            val failure = assertFailsWith<IllegalArgumentException> { BenchRuns.validateInputs(case, source, corpus) }
+            assertEquals("bench input missing: source/build/lab-inputs/x/model.opb", failure.message)
+            val record = BenchRuns.inputFailure(case, failure)
+            assertEquals(BenchRuns.INPUT_UNUSABLE_EXIT, record.exit)
+            val result = BenchProtocol.json.decodeFromString(BenchResult.serializer(), record.json)
+            assertEquals(BenchStatus.FAILED, result.status)
+            assertEquals("p", result.caseId)
+            assertEquals("Unusable bench input: bench input missing: source/build/lab-inputs/x/model.opb", result.message)
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `bench manifests explicitly fence workers that only understand solver manifests`() {
         val spec = ExperimentSpec("bench", bench = BenchSpec("bench.json"))
         val arm = PlannedArm(Experiments.arms(spec).single(), "a".repeat(40))

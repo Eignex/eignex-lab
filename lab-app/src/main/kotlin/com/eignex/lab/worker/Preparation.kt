@@ -351,6 +351,23 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
             if (corpusPaths.isEmpty()) entry
             else BenchSelections.covering(sharedInputs, corpusPaths)?.let { entry.copy(sharedInputs = it) }
         }
+        /**
+         * Whether an accepted archive reused for [sha] holds every source-root input its arms' plans name. A plan made
+         * here may name files the bench wrote beside the build (generated inputs under build/): only an archive of
+         * this tree carries those to the solves.
+         */
+        fun holdsPlannedSources(bundle: WorkerBundle, sha: String): Boolean {
+            val held = bundle.files.associate { it.path to it.sha256 }
+            val missing = manifest.arms.filter { it.sha == sha }.mapNotNull { armPlans[it.arm.label] }
+                .flatMap { plan -> plan.cases.flatMap { it.inputs } }
+                .filter { it.root == com.eignex.lab.bench.BenchInputRoot.SOURCE }.distinct()
+                .filterNot { input ->
+                    held[input.path]?.let { input.sha256 == null || it == input.sha256 }
+                        ?: held.keys.any { it.startsWith(input.path + "/") }
+                }
+            if (missing.isNotEmpty()) println("worker accepted build lacks ${missing.size} planned source input(s): archiving this workspace")
+            return missing.isEmpty()
+        }
         val bundles = prepared.map { (sha, tree) ->
             val original = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
             val output = output(original)
@@ -362,7 +379,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                 artifacts["preparation/$sha.zip"] = transfer(zip)
                 return built
             }
-            val reused = reusedBundles[sha]
+            val reused = reusedBundles[sha]?.takeIf { holdsPlannedSources(it, sha) }
             if (reused != null) {
                 // The accepted archive stays in the regional store under its hash: nothing to archive or upload.
                 artifacts[preparationArtifact(reused)] = reused.sha256
