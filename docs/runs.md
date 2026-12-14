@@ -375,7 +375,10 @@ The worker uses it only when its own build identity (the recipe plus its JDK, pl
 equal and the archive is in the regional store, stages it with every byte checked against the accepted bundle, and
 reports it as its prepared archive without compiling, archiving or uploading. Its cache report shows a `Build` hit
 with reason `reused-accepted`. Plans on a reused workspace are keyed by the plan source the accepting preparation
-computed on its complete build, so excluded `planInputs` keep their identity. Any other outcome is an ordinary build.
+computed on its complete build, so excluded `planInputs` keep their identity. When a plan made on the reused
+workspace names a source-root input the accepted archive lacks, such as one the bench generated under `build/` while
+planning, the preparation archives and uploads its own workspace instead, so the solves receive that input. Any other
+outcome is an ordinary build.
 When an identical build is being prepared for another job on the same platform, a preparation waits for its archive
 up to ten minutes before building itself. Enable this setting only after every pinned cloud worker image supports
 protocol 9; its default is false and frozen queue recipes keep theirs. Native preparations are unaffected.

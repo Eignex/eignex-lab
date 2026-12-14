@@ -550,11 +550,13 @@ are fingerprinted by worker release, request and failure site; three matching er
 across coordinator restart and replacement workers. IO failures, admission holds and cancellation do not count.
 
 Updated workers use process exit `70` (`EX_SOFTWARE`) for unhandled software failures and `75` for transport,
-explicit temporary dependency failure or cancellation; a fenced worker exits successfully. After three positively
-observed unsignalled software exits at the same preparation stage and worker release, without accepted preparation,
-the job fails with the exit, stage and release recorded. Nomad kill/eviction, lost nodes, lease expiry, signals,
-OOM, missing task evidence and ambiguous exit `1` remain infrastructure recovery. Manual job retry resets
-both counters and retains accepted results.
+explicit temporary dependency failure or cancellation; a fenced worker exits successfully. A solve case whose
+staged bench inputs are missing or differ from their declared checksums fails as that case, with exit `66`
+(`EX_NOINPUT`) and a `FAILED` result naming the input, instead of ending its session: every replacement attempt
+would stage the same bytes. After three positively observed unsignalled software exits at the same preparation stage
+and worker release, without accepted preparation, the job fails with the exit, stage and release recorded. Nomad
+kill/eviction, lost nodes, lease expiry, signals, OOM, missing task evidence and ambiguous exit `1` remain
+infrastructure recovery. Manual job retry resets both counters and retains accepted results.
 
 Targeted tests exercise real Git bundle export/checkout, trust rejection, build reuse/corruption recovery, helper
 budgets and fenced failures. The connected Nomad test builds its fixture from source in the Docker allocation,

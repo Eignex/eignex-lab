@@ -37,6 +37,13 @@ class AcceptedBuildReuseTest {
         public class Bench {
             public static void main(String[] args) throws Exception {
                 if (args[0].equals("describe")) System.out.print("{\"id\":\"reuse\",\"description\":\"accepted build reuse\"}");
+                else if (args[0].equals("plan") && new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(args[1]))).contains("generated")) {
+                    // A generated input: written beside the build while planning, as klause-bench writes build/lab-inputs.
+                    java.nio.file.Path generated = java.nio.file.Paths.get(System.getenv("LAB_WORKTREE"), "build", "lab-inputs", "g", "model.txt");
+                    java.nio.file.Files.createDirectories(generated.getParent());
+                    java.nio.file.Files.write(generated, "generated".getBytes());
+                    System.out.print("{\"cases\":[{\"id\":\"p\",\"inputs\":[{\"path\":\"build/lab-inputs/g/model.txt\",\"role\":\"model\"}]}]}");
+                }
                 else if (args[0].equals("plan")) System.out.print("{\"cases\":[{\"id\":\"p\",\"inputs\":[{\"path\":\"model.txt\",\"role\":\"model\"}]}]}");
                 else throw new IllegalArgumentException(args[0]);
             }
@@ -70,7 +77,8 @@ class AcceptedBuildReuseTest {
     private class Prepared(val result: PreparationResult, val trace: PreparationProgress, val uploaded: List<String>)
 
     private fun prepare(socket: Path, name: String, offered: List<ReusableBuild>?, store: AcceptedBuildStore?,
-                        sources: Map<String, String> = emptyMap(), cached: (List<String>) -> List<BenchSelectionEntry> = { emptyList() }): Prepared {
+                        sources: Map<String, String> = emptyMap(), spec: ExperimentSpec = this.spec,
+                        cached: (List<String>) -> List<BenchSelectionEntry> = { emptyList() }): Prepared {
         val manifest = WorkManifest(name, "release", spec, Experiments.arms(spec).map { PlannedArm(it, source.commit) },
             emptyList(), listOf(source), ResourceBudget(1000, 2048), reusableBuilds = offered, selectionSources = sources, preparationTimeoutSec = 120)
         val trace = PreparationTrace()
@@ -161,5 +169,26 @@ class AcceptedBuildReuseTest {
         val altered = offer.bundle.files.map { if (it.path.endsWith("Bench.class")) it.copy(sha256 = "0".repeat(64)) else it }
         assertNotEquals(offer.bundle.files, altered)
         builds("altered", offer.copy(bundle = offer.bundle.copy(files = altered)), Regional(uploads))
+    }
+
+    @Test fun `a plan that writes source inputs beside a reused build publishes this workspace for the solves`(): Unit = service { socket ->
+        val first = prepare(socket, "plain", emptyList(), null)
+        val generating = ExperimentSpec("reuse", bench = BenchSpec("bench.json", com.eignex.lab.bench.BenchRequest(mapOf("generated" to "true"))))
+        val second = prepare(socket, "generating", listOf(hint(first.result)), Regional(uploads), spec = generating)
+        assertFalse("compilation" in second.trace.timings, "the accepted build still replaces compilation")
+        assertEquals("hit" to "reused-accepted", second.trace.caches.getValue("build").let { it.outcome to it.reason })
+        val input = second.result.armPlans.values.single().cases.single().inputs.single()
+        assertEquals("build/lab-inputs/g/model.txt", input.path)
+        assertFalse(first.result.bundles.single().files.any { it.path == input.path }, "the accepted archive predates the input")
+        val bundle = second.result.bundles.single()
+        assertNotEquals(first.result.bundles.single().sha256, bundle.sha256)
+        assertEquals(ExecutionStore.digest("generated"), bundle.files.single { it.path == input.path }.sha256)
+        assertEquals(bundle.sha256, second.result.artifacts[preparationArtifact(source)])
+        assertTrue(second.uploaded.any { it.endsWith(".zip") }, "the solves need this workspace's archive")
+
+        // A plan whose source inputs the accepted archive holds keeps reusing it.
+        val plain = prepare(socket, "plain-again", listOf(hint(first.result)), Regional(uploads))
+        assertEquals(first.result.bundles, plain.result.bundles)
+        assertFalse(plain.uploaded.any { it.endsWith(".zip") })
     }
 }
