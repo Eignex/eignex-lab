@@ -43,9 +43,37 @@ class ExperimentService internal constructor(
     suspend fun submit(input: JsonObject): Submission {
         // Public placement input is tags only; the lab records its resolved host in the stored recipe.
         val body = analysisDefaults(experimentInput(input))
-        // Jobs eligible for the local machine are capped to it; cloud-only tag requests use compatible cloud capacity.
-        val submitted = Json.decodeFromJsonElement(ExperimentSpec.serializer(), body).copy(capped = emptyList())
+        val submitted = Json.decodeFromJsonElement(ExperimentSpec.serializer(), body)
         Experiments.requirePlainName(submitted.name)
+        return queue(submitted)
+    }
+
+    /**
+     * Queue, as a new job, the workloads of ended bench job [id]'s cases [indices], or of its failed cases when none are
+     * named: its recipe at the same commits with those workloads frozen ([BenchSpec.frozenCases]), every arm of each.
+     * The new job plans afresh and is placed like any submission. Null when there is no such job.
+     */
+    suspend fun rerun(id: Long, indices: List<Int>): Submission? {
+        val (job, cases) = withContext(Dispatchers.IO) { store.job(id)?.let { it to store.plans.casePlan(id) } } ?: return null
+        if (job.status.isActive) return Submission.Refused("job $id has not ended")
+        val original = job.experiment
+        val bench = original.work.bench ?: return Submission.Refused("only a bench job's cases can be rerun; resubmit its experiment instead")
+        val chosen = if (indices.isEmpty()) cases.filter { it.status == Status.FAILED } else {
+            val byIndex = cases.associateBy { it.index }
+            indices.distinct().map { requireNotNull(byIndex[it]) { "job $id has no case $it" } }
+        }
+        val frozen = chosen.mapNotNull { it.problem.benchCase }.distinctBy(BenchCases::key)
+        if (frozen.isEmpty()) return Submission.Refused(if (indices.isEmpty()) "job $id has no failed cases" else "those cases name no bench workload")
+        // Scheduled runs and confirmations carry '@' and '~' in their names; a rerun is an ordinary job.
+        val name = original.name.substringBefore('@').substringBefore('~')
+        return queue(original.copy(name = "$name-rerun-$id", confirm = false,
+            description = "Reruns ${frozen.size} workload(s) of job $id. ${original.description}".trim())
+            .withWork(Work.Bench(bench.copy(frozenCases = frozen, replayJobs = emptyMap()))))
+    }
+
+    private suspend fun queue(recipe: ExperimentSpec): Submission {
+        // Jobs eligible for the local machine are capped to it; cloud-only tag requests use compatible cloud capacity.
+        val submitted = recipe.copy(capped = emptyList())
         val given = if (NodeTags.matches(submitted.nodeTags, config.localNodeTags))
             Experiments.capToLocal(submitted, config.cores) else submitted
         val spec = given.copy(host = placement.resolve(given, JobOrigin.Submitted(given.name), checked = false))

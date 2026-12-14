@@ -33,6 +33,15 @@ internal fun Route.experimentRoutes(services: ApiServices) {
             is Submission.Refused -> throw ApiError.Conflict(submission.reason)
         }
     }
+    // A new job with an ended bench job's recipe, frozen to some of its workloads; the ended job itself is unchanged.
+    post("/jobs/{id}/rerun") {
+        val id = call.longParam()
+        val spec = call.receive<RerunSpec>()
+        when (val submission = services.experiments.rerun(id, spec.cases) ?: throw ApiError.NotFound("no such job")) {
+            is Submission.Queued -> call.respond(HttpStatusCode.Created, submission.created)
+            is Submission.Refused -> throw ApiError.Conflict(submission.reason)
+        }
+    }
     get("/experiments/{id}/metrics.csv") {
         call.respondText(io { BenchRuns.metricsCsv(store.plans.cases(call.longParam())) }, ContentType.Text.CSV)
     }
