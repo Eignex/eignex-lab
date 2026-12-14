@@ -46,8 +46,16 @@ class RerunTest {
 
     private fun Store.casePlan(id: Long) = plans.casePlan(id)
 
+    /** A lab with a cloud pool, so automatic placement accepts ordinary jobs. */
+    private fun lab(name: String): Config {
+        val root = testDir(name)
+        val queue = root.resolve("queue.json")
+        writeWideExampleQueue(queue)
+        return Config(dataDir = root, auth = Auth.Disabled, nomadQueueSettings = queue)
+    }
+
     @Test fun `a rerun queues the failed workloads of an ended bench job as a new frozen job`() = testApplication {
-        val config = Config(dataDir = testDir("rerun api"), auth = Auth.Disabled)
+        val config = lab("rerun api")
         val store = Store(config.database)
         application { api(config, store, HostReport("test", 4, "java")) }
         val original = store.ended("census~confirm@abc")
@@ -63,13 +71,14 @@ class RerunTest {
         assertContains(rerun.experiment.description, "Reruns 1 workload(s) of job $original. fixture census")
         assertEquals(Status.DONE, store.job(original)!!.status)
 
-        val chosen = client.post("/jobs/$original/rerun") { contentType(ContentType.Application.Json); setBody("""{"cases":[0,1,0]}""") }
+        val oneEach = store.casePlan(original).distinctBy { it.problem.benchCase }.map { it.index }
+        val chosen = client.post("/jobs/$original/rerun") { contentType(ContentType.Application.Json); setBody("""{"cases":${oneEach + oneEach.first()}}""") }
         assertEquals(HttpStatusCode.Created, chosen.status, chosen.bodyAsText())
-        assertEquals(2, store.active().count { it.experiment.work.bench!!.frozenCases == workloads })
+        assertEquals(workloads, store.active().single { it.id != rerun.id }.experiment.work.bench!!.frozenCases)
     }
 
     @Test fun `a rerun refuses unknown cases, running jobs and jobs without failures`() = testApplication {
-        val config = Config(dataDir = testDir("rerun refusals"), auth = Auth.Disabled)
+        val config = lab("rerun refusals")
         val store = Store(config.database)
         application { api(config, store, HostReport("test", 4, "java")) }
         suspend fun rerun(id: Long, cases: String) =
