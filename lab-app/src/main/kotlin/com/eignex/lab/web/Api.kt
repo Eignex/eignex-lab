@@ -33,6 +33,10 @@ data class VcpusSpec(val vcpus: Int)
 @Serializable
 data class PrioritySpec(val priority: Int)
 
+/** Which of an ended job's cases `POST /jobs/{id}/rerun` queues again: their indices, or its failed cases when empty. */
+@Serializable
+data class RerunSpec(val cases: List<Int> = emptyList())
+
 @Serializable
 data class DescriptionSpec(val description: String)
 

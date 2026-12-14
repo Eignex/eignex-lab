@@ -94,6 +94,14 @@ it never combines arm A from one machine or attempt with arm B from another. Acc
 Retain failed-attempt and preparation costs, and investigate repeated losses as an operational issue separately
 from the validity of completed same-machine pairs.
 
+`lab retry <id>` queues a failed or cancelled job again and runs its unfinished cases. To run some workloads of an
+ended bench job again, for example its failed cases after a fix, `lab rerun <id> [case...]` (`POST /jobs/<id>/rerun`
+with `{"cases": [...]}`) queues a new job, `<name>-rerun-<id>`, with the same recipe and commits and its
+`bench.frozenCases` set to those cases' workloads, every arm of each; without case indices it takes the job's failed
+cases. The original job keeps its records. The new job plans afresh and is placed automatically. When the planner now
+resolves different input bytes for a frozen workload, preparation refuses it and names the expected and planned input
+paths and SHA-256 digests.
+
 The reference catalog stores results with their source identities and solver versions. Reference refresh schedules
 use those records to select cases that still need a result.
 Use `deploy/lab references --json <query> [solver] [verdict]` to retain complete reference metadata, including

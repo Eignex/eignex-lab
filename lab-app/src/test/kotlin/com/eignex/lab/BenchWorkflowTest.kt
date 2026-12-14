@@ -35,6 +35,16 @@ class BenchWorkflowTest {
         }
     }
 
+    @Test fun `a refused frozen workload names the input bytes that moved`() {
+        fun input(sha: Char) = BenchInput("build/lab-inputs/$sha/model.opb.zst", BenchInputRoot.SOURCE, "model", sha.toString().repeat(64))
+        val frozen = workload().copy(inputs = listOf(input('a')))
+        val moved = assertFailsWith<IllegalArgumentException> { BenchRuns.align(listOf(frozen), BenchPlan(listOf(workload().copy(inputs = listOf(input('b')))))) }
+        assertEquals("bench arms resolved different input bytes for model/7/0: expected source/build/lab-inputs/a/model.opb.zst (${"a".repeat(64)}), " +
+            "planned source/build/lab-inputs/b/model.opb.zst (${"b".repeat(64)})", moved.message)
+        val digest = assertFailsWith<IllegalArgumentException> { BenchRuns.align(listOf(workload()), BenchPlan(listOf(workload(digest = "changed")))) }
+        assertContains(digest.message.orEmpty(), "input digest input became changed")
+    }
+
     @Test fun `paired planning refuses a different seed or repeat under the same comparison key`() {
         val original = workload().let { it.copy(attributes = it.attributes + mapOf("seed" to "7", "repeat" to "0")) }
         for (different in listOf("seed" to "8", "repeat" to "1")) {

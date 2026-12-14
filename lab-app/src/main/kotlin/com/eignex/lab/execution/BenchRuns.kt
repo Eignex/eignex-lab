@@ -94,10 +94,23 @@ internal object BenchRuns {
         return BenchPlan(canonical.map { frozen ->
             val candidate = requireNotNull(byKey[BenchCases.key(frozen)]?.singleOrNull()) { "bench revision omitted workload ${BenchCases.key(frozen)}" }
             require(candidate.inputs == frozen.inputs && candidate.attributes["labInputDigest"] == frozen.attributes["labInputDigest"]) {
-                "bench arms resolved different input bytes for ${BenchCases.key(frozen)}"
+                "bench arms resolved different input bytes for ${BenchCases.key(frozen)}: ${inputDifference(frozen, candidate)}"
             }
             candidate
         })
+    }
+
+    /** How [planned]'s inputs differ from [expected]'s, by path and declared sha256, so a refusal says which bytes moved. */
+    internal fun inputDifference(expected: BenchCase, planned: BenchCase): String {
+        fun describe(inputs: List<BenchInput>) = inputs.joinToString { "${it.root.name.lowercase()}/${it.path} (${it.sha256 ?: "no sha256"})" }
+        val expectedOnly = expected.inputs.filter { it !in planned.inputs }
+        val plannedOnly = planned.inputs.filter { it !in expected.inputs }
+        return when {
+            expectedOnly.isNotEmpty() || plannedOnly.isNotEmpty() ->
+                "expected ${describe(expectedOnly).ifEmpty { "no other input" }}, planned ${describe(plannedOnly).ifEmpty { "no other input" }}"
+            expected.inputs != planned.inputs -> "the same inputs in a different order"
+            else -> "input digest ${expected.attributes["labInputDigest"]} became ${planned.attributes["labInputDigest"]}"
+        }
     }
 
     /** Check declared row controls after selection, against another resolved plan. */

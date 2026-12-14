@@ -85,6 +85,9 @@
 #                                                            empty tags restore auto; local-only is reserved for sweeps/references
 #   lab describe <id> <text>                                 set or change what an experiment is for
 #   lab retry <id>...                                       queue a failed or cancelled job again: its unfinished cases rerun
+#   lab rerun <id> [case...]                                queue a new job with an ended bench job's recipe, frozen to the
+#                                                            workloads of the given case indices (default: its failed cases),
+#                                                            every arm of each; it plans afresh and is placed automatically
 #   lab rm <id>...                                          delete ended jobs: their records, files and leftover worktrees
 #   lab files <id> [--json]                                  list job files; JSON includes accepted archive SHA-256 hashes
 #   lab cat <id> <path> [tail-bytes]                         print one of them (job.log, setup.log, cases/<n>/record.json…)
@@ -378,6 +381,12 @@ host|machines) echo "lab $cmd is retired: use lab tags <id> [comma-separated tag
 describe) jq -n --arg description "${*:2}" '{description: $description}' |
   curl -sS -H 'Content-Type: application/json' --data-binary @- "$url/jobs/$1/description"; echo ;;
 retry) for id in "$@"; do printf '%s\t' "$id"; curl -sS -X POST "$url/jobs/$id/retry"; echo; done ;;
+rerun)
+  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] || { echo 'usage: lab rerun <id> [case...]' >&2; exit 2; }
+  id="$1"; shift
+  for index in "$@"; do [[ "$index" =~ ^[0-9]+$ ]] || { echo "lab rerun: case index must be a number: $index" >&2; exit 2; }; done
+  jq -n '{cases: ($ARGS.positional | map(tonumber))}' --args "$@" |
+    curl -sS --fail-with-body -H 'Content-Type: application/json' --data-binary @- "$url/jobs/$id/rerun"; echo ;;
 rm) for id in "$@"; do printf '%s\t' "$id"; curl -sS -X POST "$url/jobs/$id/delete"; echo; done ;;
 unschedule) curl -sS -X POST "$url/schedules/$1/delete"; echo ;;
 rename-schedule) jq -n --arg name "$2" '{name: $name}' |
