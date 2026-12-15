@@ -38,9 +38,10 @@ internal object StoredRecords {
 
     /**
      * Record [text] as it is to be stored, or null when it is stored as it is: one already compacted, one with neither
-     * a provenance nor a producer record to cut, or one that is not a JSON object. Each key keeps its place.
+     * a provenance nor a producer record to cut, or one that is not a JSON object. Each key keeps its place. Without
+     * [trimProducer] the producer record stays whole, so [inflate] gives back the record itself: what a worker sends.
      */
-    fun compact(text: String): Compacted? {
+    fun compact(text: String, trimProducer: Boolean = true): Compacted? {
         val record = recordOf(text) as? JsonObject ?: return null
         var provenance: Pair<String, String>? = null
         var changed = false
@@ -54,8 +55,8 @@ internal object StoredRecords {
                     stored[PROVENANCE_REF] = JsonPrimitive(sha)
                     changed = true
                 }
-                key == "stats" && value is JsonObject -> {
-                    val stats = trimProducer(value)
+                key == "stats" && value is JsonObject && trimProducer -> {
+                    val stats = trimmed(value)
                     if (stats !== value) changed = true
                     stored[key] = stats
                 }
@@ -64,14 +65,14 @@ internal object StoredRecords {
         }
         // A solver record's envelope repeats the whole domain record as its details, often most of the record's bytes.
         // Kept once: the envelope names the top-level keys the lab added since, and [inflate] puts the details back.
-        (stored[BENCH] as? JsonObject)?.let { bench -> withoutDetails(bench, stored)?.let { stored[BENCH] = it; changed = true } }
+        (stored[BENCH] as? JsonObject)?.let { bench -> withoutDetails(bench, stored, trimProducer)?.let { stored[BENCH] = it; changed = true } }
         if (!changed) return null
         return Compacted(Json.encodeToString(JsonElement.serializer(), JsonObject(stored)), provenance)
     }
 
     /** [stats] with its producer record cut to its time to the best solution, or [stats] itself when there is nothing
      *  to cut: no producer record, one already cut, or one that is not a JSON object. */
-    private fun trimProducer(stats: JsonObject): JsonObject {
+    private fun trimmed(stats: JsonObject): JsonObject {
         val text = (stats[PRODUCER_RECORD] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return stats
         val producer = recordOf(text) as? JsonObject ?: return stats
         val trimmed = Json.encodeToString(JsonElement.serializer(), JsonObject(producer.filterKeys { it == TIME_TO_BEST }))
@@ -81,10 +82,10 @@ internal object StoredRecords {
 
     /**
      * [bench] without its `details` when they are the domain record [stored] holds at its top level (with stats cut as
-     * [trimProducer] cuts them, and the provenance by its reference), naming the top-level keys the details lack; null
+     * [trimmed] cuts them when [trimProducer], and the provenance by its reference), naming the top-level keys the details lack; null
      * when there are no details or they differ, so nothing is lost.
      */
-    private fun withoutDetails(bench: JsonObject, stored: Map<String, JsonElement>): JsonObject? {
+    private fun withoutDetails(bench: JsonObject, stored: Map<String, JsonElement>, trimProducer: Boolean): JsonObject? {
         val details = bench[DETAILS] as? JsonObject ?: return null
         if (DETAILS_OMITTED in bench) return null
         val reference = (stored[PROVENANCE_REF] as? JsonPrimitive)?.content
@@ -92,7 +93,7 @@ internal object StoredRecords {
             val same = when {
                 key == PROVENANCE && value is JsonObject && reference != null ->
                     sha256Hex(Json.encodeToString(JsonElement.serializer(), value)) == reference
-                key == "stats" && value is JsonObject -> stored[key] == trimProducer(value)
+                key == "stats" && value is JsonObject && trimProducer -> stored[key] == trimmed(value)
                 else -> stored[key] == value
             }
             if (!same || key == BENCH) return null

@@ -789,6 +789,18 @@ stay those of the decoded body, and an encoded body is also refused past the wor
 window above 16 MiB. Resumable `/uploads/<sha>` ranges and the worker console stay
 raw. Older workers ignore the header and older coordinators never send it, so no queue setting gates it.
 
+The same cloud sessions get `X-Lab-Accept-Records: compact`. A worker that sees it sends each case record as the lab
+stores it (`StoredRecords.compact`), but with the producer record in its stats left whole. The build provenance goes as
+its `buildProvenanceRef`, and the bench envelope goes without the `details` that repeat the record. Each distinct
+provenance goes ahead once per session: `GET provenances/<sha>` asks whether the coordinator keeps it, and
+`PUT provenances/<sha>` sends it. The coordinator refuses a record whose reference it does not keep, then inflates every
+compact record before reading it. Projections, the stored record and every reader see the record the worker had. A bench
+case's `out/result.json` is left out when its record holds the whole content. The coordinator writes it from the record
+as that case's artifact, so `lab files`, `lab cat` and `lab fetch` keep serving it. Its content is the adapter's. Its
+bytes are those of the lab-bench writer, which an adapter with another JSON writer may not match. Retries offer the same
+compact result and are matched against it. A coordinator rolled back below this release refuses the compact commits of
+cloud sessions that registered with it, so drain or replace those sessions first.
+
 Signing keys are cached for at most thirty seconds; token signatures, expiry and allocation ownership are checked on every
 request. Unknown key ids trigger a bounded refresh for rotation, and expired key sets cannot authenticate during a failed
 refresh. Background completion wakes admission and reconciliation immediately instead of waiting for the polling interval.

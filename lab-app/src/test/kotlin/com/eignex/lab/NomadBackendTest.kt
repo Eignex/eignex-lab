@@ -1373,6 +1373,57 @@ class NomadBackendTest {
         } finally { journal.close() }
     }
 
+    @Test fun `compact records are accepted as the records they inflate to and their result files are written from them`() = testApplication {
+        val spec = ExperimentSpec("fixed-work", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO,
+            configs = listOf(mapOf("label" to "before"), mapOf("label" to "after")))
+        val id = setup(1, spec); register()
+        val claim = store.execution.claim(session.id, token, "allocation")!!
+        assertEquals(listOf(0, 1), claim.indices.sorted())
+        store.execution.phase(claim.owner, "uploading")
+        application { workerApi(store, backend(), artifacts) { true } }
+        val (record, file) = solverResult("fixed-work-sat", 7)
+        val compact = assertNotNull(RecordTransfer.compact(record))
+        val (sha, provenanceJson) = assertNotNull(compact.provenance)
+        val fileBytes = file.toByteArray(); val fileSha = sha256Hex(fileBytes)
+        // Case 0 goes compact with its result file left to the coordinator; case 1 goes as an older worker sends it.
+        val result = IterationResult(listOf(ExecutionCaseResult(0, 0, 1, 2, compact.text, compactRecord = true, derivedResult = true),
+            ExecutionCaseResult(1, 0, 1, 2, record)), mapOf("cases/1/out/result.json" to fileSha))
+        val body = WorkerInlineCommit(claim.owner, result, mapOf(fileSha to Base64.getEncoder().encodeToString(fileBytes)))
+        suspend fun commit() = client.post("/worker/v1/sessions/${session.id}/commit-inline") { credentials(); setBody(Json.encodeToString(body)) }
+        suspend fun sendProvenance(verb: HttpMethod, text: String? = null) = client.request("/worker/v1/sessions/${session.id}/provenances/$sha") {
+            method = verb; credentials(); header("X-Lab-Attempt", Json.encodeToString(claim.owner))
+            if (text != null) setBody(text)
+        }
+        // A record naming a provenance the coordinator does not keep is refused, and nothing is accepted.
+        assertEquals(HttpStatusCode.NotFound, sendProvenance(HttpMethod.Get).status)
+        assertEquals(HttpStatusCode.BadRequest, commit().status)
+        assertTrue(store.execution.accepted(id).isEmpty())
+        assertEquals(HttpStatusCode.BadRequest, sendProvenance(HttpMethod.Put, provenanceJson.replace("solver", "other")).status)
+        assertEquals(HttpStatusCode.NoContent, sendProvenance(HttpMethod.Put, provenanceJson).status)
+        assertEquals(HttpStatusCode.NoContent, sendProvenance(HttpMethod.Get).status)
+        // A lost acknowledgement's retry offers the same compact result and is accepted again.
+        repeat(2) { assertEquals(HttpStatusCode.NoContent, commit().status) }
+
+        val stored = store.executionTransaction { db -> db.sqlRows("SELECT record FROM cases WHERE job_id = ? ORDER BY idx", id) { it.getString(1) } }
+        assertEquals(stored[1], stored[0], "a compact record is stored as the old path stores the whole one")
+        assertEquals(store.plans.caseRecordText(id, 1), store.plans.caseRecordText(id, 0))
+        val accepted = store.execution.accepted(id).single().second
+        assertTrue(accepted.cases.none { it.compactRecord || it.derivedResult })
+        assertEquals(fileSha, accepted.artifacts["cases/1/out/result.json"])
+        val derived = assertNotNull(accepted.artifacts["cases/0/out/result.json"])
+        artifacts.open(id, derived).use { assertContentEquals(fileBytes, it.readAllBytes()) }
+    }
+
+    @Test fun `derived result files are refused outside bench jobs`() = testApplication {
+        val id = setup(1); register()
+        val claim = store.execution.claim(session.id, token, "allocation")!!
+        store.execution.phase(claim.owner, "uploading")
+        val (record, _) = solverResult("case", 1)
+        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2, record, derivedResult = true) })
+        assertFailsWith<IllegalArgumentException> { backend().commit(claim.owner, result) }
+        assertTrue(store.execution.accepted(id).isEmpty())
+    }
+
     @ParameterizedTest @ValueSource(booleans = [false, true])
     fun `registration keeps repetition ordering in the coordinator and off the worker wire`(preparation: Boolean) = testApplication {
         setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, host = HostPlacement.AUTO),
