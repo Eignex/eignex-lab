@@ -133,7 +133,7 @@ internal class IterationExecutor(
                         data = case.problem.data?.let { portablePath(it, worktree, corpus).toString() },
                         includeDirs = case.problem.includeDirs.map { portablePath(it, worktree, corpus).toString() })
                     val unusable = benchCase?.let { bench ->
-                        try { BenchRuns.validateInputs(bench, worktree, corpus); null }
+                        try { BenchRuns.validateInputs(bench, worktree, corpus, sharedCorpus = inputs != null); null }
                         catch (failure: IllegalArgumentException) { BenchRuns.inputFailure(bench, failure) }
                     }
                     if (unusable != null) {

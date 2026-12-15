@@ -205,7 +205,7 @@ internal object BenchRuns {
         (if (input.root == BenchInputRoot.CORPUS) "lab-corpus/" else "lab-source/") + input.path
 
     fun validateInputs(case: BenchCase, source: Path, corpus: Path, digests: BenchInputDigests = BenchInputDigests(),
-                       trustDeclared: Boolean = false) {
+                       trustDeclared: Boolean = false, sharedCorpus: Boolean = false) {
         val trees = declaredTrees(case)
         for (input in case.inputs) {
             val root = if (input.root == BenchInputRoot.SOURCE) source else corpus
@@ -216,7 +216,12 @@ internal object BenchRuns {
             require(path.toRealPath().startsWith(root.toRealPath())) { "bench input escapes its root" }
             // A declared tree's files are inputs of their own, each checked against its checksum.
             if (input in trees) { require(Files.isDirectory(path)) { "declared input tree is not a directory: ${input.path}" }; continue }
-            input.sha256?.let { require(Files.isRegularFile(path) && digests.checksum(root, path) == it) { "bench input checksum mismatch" } }
+            input.sha256?.let {
+                val retryOnMetadataChange = sharedCorpus && input.root == BenchInputRoot.CORPUS
+                require(Files.isRegularFile(path) && digests.checksum(root, path, retryOnMetadataChange = retryOnMetadataChange) == it) {
+                    "bench input checksum mismatch"
+                }
+            }
         }
     }
 
