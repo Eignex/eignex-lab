@@ -2,8 +2,8 @@
 
 The lab checks retained assignments against original source bytes through pinned external checkers: the official
 XCSP3 solution checker, Dolmen for SMT-LIB models and VeriPB for OPB and WCNF points. The only lab-owned evaluator
-is the complete DIMACS SAT assignment check. MiniZinc, MPS and WBO have no lab assignment checker. Reference solver
-reports retain their native claims; MPS assignments are neither evaluated nor repaired by the lab.
+is the complete DIMACS SAT assignment check. MiniZinc, MPS, LP, AMPL NL and WBO have no lab assignment checker.
+LP and AMPL NL reference cases report witness checking as unsupported separately from the solver's native verdict.
 
 `SourceChecker` binds a complete witness and objective to original model bytes through `sourceHashes`; source
 mismatches and missing artifacts stay unchecked. A valid point supplies feasibility evidence, never an optimum,

@@ -61,11 +61,11 @@ object ScipReference {
      * (at or beyond infinity when it has none), a `Dual Bound` and a `Gap`; `display solution` then lists the
      * solution's nonzero values after `objective value:`, or says `no solution available`.
      */
-    fun parseClaim(stdout: String): MpsReference.Claim {
+    fun parseClaim(stdout: String, infinity: Double = SCIP_INFINITY): MpsReference.Claim {
         val lines = lines(stdout)
         val status = lines.lastOrNull { it.startsWith("SCIP Status") }.orEmpty()
         fun bound(name: String) = lines.lastOrNull { it.startsWith(name) }
-            ?.substringAfter(":")?.trim()?.substringBefore(' ')?.toDoubleOrNull()?.takeIf { abs(it) < SCIP_INFINITY }
+            ?.substringAfter(":")?.trim()?.substringBefore(' ')?.toDoubleOrNull()?.takeIf { abs(it) < infinity }
         val start = lines.indexOfLast { it.startsWith("objective value:") }
         val assignment = if (start < 0) {
             null

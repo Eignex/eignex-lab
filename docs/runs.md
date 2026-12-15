@@ -118,6 +118,19 @@ For a focused reference receipt, the committed `com.eignex.lab.cli.MainKt refere
 the lab when `out=` is omitted. `lab-solvers/src/test/resources/reference/affine-objective.mzn` is its deterministic source
 control; an instrumented capture establishes adapter consumption, not throughput or independent checking.
 
+For an LP or AMPL NL pair, use the repository's ordinary bench manifest and add a config with
+`"backend": "reference", "solver": "scip"`. Use the same input selection, seed and solve budget for both arms.
+The SCIP reference runner uses absolute feasibility tolerance `1e-7`, zero absolute and relative optimality gaps,
+SCIP epsilon `1e-9` and infinity `1e20`. Set the corresponding Klause feasibility and optimality tolerances
+explicitly. Klause reads LP and AMPL NL coefficients and bounds literally, so use fixtures whose declared nonzero
+coefficients and finite bounds are well inside SCIP's numerical limits.
+
+The reference runner passes the original model bytes to SCIP, retains the native verdict and keeps its solution
+in `.sol` and `finalWitness`. LP retains the solver's original names. For AMPL NL, `xN` denotes the zero-based
+original variable ordinal. Reader rejections appear in `stats.unsupported`. Unavailable witness checking is
+reported separately and leaves the native verdict available. Omit `tags` so the lab selects a compatible worker
+with the SCIP image.
+
 **Auto placement is preferred and is the default for ordinary experiments, profiles and bench-adapter runs.**
 Omit `tags`, or use `"tags": []`; the lab chooses placement automatically. Idle local capacity
 is used first: a job the local machine could run waits for it, and the lab starts a cloud node for that job only once it

@@ -13,7 +13,8 @@ class ReferenceSolveTest {
         assertEquals(
             mapOf(
                 Format.MINIZINC to "cp-sat", Format.XCSP3 to "cp-sat", Format.DIMACS to "clasp", Format.OPB to "clasp",
-                Format.WCNF to "clasp", Format.SMTLIB to "z3", Format.MPS to "scip",
+                Format.WCNF to "clasp", Format.SMTLIB to "z3", Format.MPS to "scip", Format.LP to "scip",
+                Format.AMPL_NL to "scip",
             ),
             defaults,
         )
