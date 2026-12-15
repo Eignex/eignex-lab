@@ -120,7 +120,7 @@ control; an instrumented capture establishes adapter consumption, not throughput
 
 For an LP or AMPL NL pair, use the repository's ordinary bench manifest and add a config with
 `"backend": "reference", "solver": "scip"`. Use the same input selection, seed and solve budget for both arms.
-The SCIP reference runner uses absolute feasibility tolerance `1e-7`, zero absolute and relative optimality gaps,
+The SCIP reference runner uses absolute feasibility tolerance `1e-8`, absolute optimality gap `1e-7`, zero relative gap,
 SCIP epsilon `1e-9` and infinity `1e20`. Set the corresponding Klause feasibility and optimality tolerances
 explicitly. Klause reads LP and AMPL NL coefficients and bounds literally, so use fixtures whose declared nonzero
 coefficients and finite bounds are well inside SCIP's numerical limits.

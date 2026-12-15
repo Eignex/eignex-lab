@@ -52,6 +52,7 @@ object ReferenceSolve {
         processors: Int = 1,
         seed: Long = DEFAULT_SEED,
         free: Boolean = true,
+        modelSha256: String? = null,
     ): Run {
         val id = solverIdFor(instance.format, solver)
         return when (instance.format) {
@@ -86,7 +87,7 @@ object ReferenceSolve {
                 Run(id, r, optimize = true, maximize = r.stats["maximize"].toBoolean())
             }
 
-            Format.LP, Format.AMPL_NL -> ScipSourceReference.run(instance, budget, processors, seed)
+            Format.LP, Format.AMPL_NL -> ScipSourceReference.run(instance, budget, processors, seed, modelSha256)
 
             Format.MINIZINC -> {
                 val (optimize, maximize) = MiniZincReference.solveKind(instance)

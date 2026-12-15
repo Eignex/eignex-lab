@@ -22,6 +22,8 @@ object ScipReference {
 
     private val docker = DockerReference(IMAGE, CONTAINER_LABEL, "scip")
 
+    internal fun containerName(): String = docker.containerName()
+
     /** SCIP's tolerances and gap limit, its defaults: recorded with every row and part of its cache identity. */
     internal const val OPTIONS = "numerics/feastol=1e-06,numerics/epsilon=1e-09,limits/gap=0"
 
@@ -38,7 +40,7 @@ object ScipReference {
         val text = CorpusFiles.readText(instance.model)
         val maximize = MpsReference.maximize(text)
         val timeoutSec = (budget.timeoutMillis / 1000).coerceAtLeast(1)
-        val name = docker.containerName()
+        val name = containerName()
         val cmd = docker.command(name, arguments = listOf(
             "-c", "set limits time $timeoutSec",
             "-c", "set limits memory $MEMORY_LIMIT_MB",
@@ -61,7 +63,7 @@ object ScipReference {
      * (at or beyond infinity when it has none), a `Dual Bound` and a `Gap`; `display solution` then lists the
      * solution's nonzero values after `objective value:`, or says `no solution available`.
      */
-    fun parseClaim(stdout: String, infinity: Double = SCIP_INFINITY): MpsReference.Claim {
+    fun parseClaim(stdout: String, infinity: Double = SCIP_INFINITY, uniqueNames: Boolean = false): MpsReference.Claim {
         val lines = lines(stdout)
         val status = lines.lastOrNull { it.startsWith("SCIP Status") }.orEmpty()
         fun bound(name: String) = lines.lastOrNull { it.startsWith(name) }
@@ -70,11 +72,11 @@ object ScipReference {
         val assignment = if (start < 0) {
             null
         } else {
-            val values = lines.drop(start + 1).map { SOLUTION_LINE.matchEntire(it) }.takeWhile { it != null }
-            values.filterNotNull().associate { match ->
+            val values = lines.drop(start + 1).map { SOLUTION_LINE.matchEntire(it) }.takeWhile { it != null }.filterNotNull()
+            values.associate { match ->
                 val (name, value) = match.destructured
                 name to value.toDouble()
-            }
+            }.takeIf { !uniqueNames || it.size == values.size }
         }
         return MpsReference.Claim(
             status = when {
