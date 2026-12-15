@@ -12,7 +12,7 @@ files="$(jq -n --slurpfile capacity "$1" --slurpfile queue "$2" --slurpfile adap
   if ($spot | length) == 0 or any($spot[]; $fleet[0][$map[.id].id] == null) then error("missing provisioned on-demand fallback pools") else . end |
   if any($spot[]; .onDemandFallback != null) or any($capacity[0].pools[]; .id as $id | any($map[]; .id == $id)) then error("fallback already configured") else . end |
   ($spot | map(.id as $source | . + {id: $map[$source].id, nodeClass: $map[$source].nodeClass,
-    market: "on-demand", warmNodes: 0, sustainedMs: 0})) as $pools |
+    market: "on-demand", warmNodes: 0, sustainedMs: 0} | del(.hourlyUsd))) as $pools |
   ($queue[0].targets | map(select(.template.nodeClass as $class | any($spot[]; .nodeClass == $class)) |
     .template.nodeClass as $class | ($spot | map(select(.nodeClass == $class)) | .[0].id) as $source |
     .market = "on-demand" | .template.nodeClass = $map[$source].nodeClass)) as $targets |

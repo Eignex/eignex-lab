@@ -857,6 +857,18 @@ class NomadQueueTest {
         assertEquals("preferred", store.execution.placement(store.execution.sessions(both).single().id).nodeClass, "no pool to prefer: the usual order")
     }
 
+    @Test fun `cloud work goes to the pool where it costs least unless its provider cannot fill it`() {
+        val (policy, unpriced) = twoSpotClasses()
+        val capacity = unpriced.copy(pools = unpriced.pools.map { it.copy(hourlyUsd = if (it.id == "other-spot") 0.05 else 0.10) })
+        fun placed(name: String, short: Set<String>): String {
+            val id = job(ExperimentSpec(name, problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+            queue(policy = policy, capacity = capacity, shortages = { short }).reconcile()
+            return store.execution.placement(store.execution.sessions(id).single().id).nodeClass
+        }
+        assertEquals("other", placed("cheapest", emptySet()))
+        assertEquals("preferred", placed("cheapest-short", setOf("other-spot")))
+    }
+
     @Test fun `pending solves keep the Spot move cooldown across a restarted admission queue`() {
         val (policy, capacity) = twoSpotClasses()
         var short = emptySet<String>()
