@@ -22,10 +22,44 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.time.Duration
 import kotlin.test.*
 
 class SharedInputsTest {
+    @Test fun `staging another view during verification preserves a hash pinned corpus input`() {
+        val source = testDir("concurrent-corpus-source")
+        val sha = ExecutionStore.digest("model")
+        Files.writeString(source.resolve("model"), "model")
+        Files.writeString(source.resolve("other"), "other")
+        val transport = Transport()
+        val inventory = SharedInputs(source, transport).publish(listOf("model", "other"))
+        val model = inventory.single { it.file.path == "model" }
+        val case = BenchCase("fixture", inputs = listOf(BenchInput("model", BenchInputRoot.CORPUS, "model", sha)))
+        val cold = testDir("concurrent-corpus-cold")
+        for (root in listOf(source, cold)) {
+            val shared = SharedInputs(root, transport)
+            shared.acquire(listOf(model)).use { first ->
+                val file = first.directory.resolve("model")
+                val modified = FileTime.fromMillis(0)
+                Files.setLastModifiedTime(file, modified)
+                val changed = Files.getAttribute(file, "unix:ctime")
+                var reads = 0
+                val digests = BenchInputDigests(hash = { path, check ->
+                    hashFile(path, check).also {
+                        if (++reads == 1) shared.acquire(inventory, required = listOf("model")).use { second ->
+                            assertTrue(Files.isSameFile(file, second.directory.resolve("model")))
+                            assertNotEquals(changed, Files.getAttribute(file, "unix:ctime"))
+                            assertEquals(root == cold, modified != Files.getLastModifiedTime(file))
+                        }
+                    }
+                })
+                BenchRuns.validateInputs(case, source, first.directory, digests, sharedCorpus = true)
+                assertEquals(2, reads)
+            }
+        }
+    }
+
     @Test fun `publication retries only a failed presence check and preserves the verified inventory`() {
         val root = testDir("retry-input-presence")
         try {

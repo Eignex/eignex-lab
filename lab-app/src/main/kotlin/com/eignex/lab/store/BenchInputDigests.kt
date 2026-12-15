@@ -28,7 +28,7 @@ internal class BenchInputDigests(private val checkActive: () -> Unit = {},
         receipts[root.toAbsolutePath().normalize()] = TreeVerification().checksums(root, path)
     }
 
-    fun checksum(root: Path, file: Path, observed: MacDirectoryEntries.Entry? = null): String {
+    fun checksum(root: Path, file: Path, observed: MacDirectoryEntries.Entry? = null, retryOnMetadataChange: Boolean = false): String {
         checkActive()
         observed?.let { require(it.regular && it.name == file.fileName.toString()); bulkFiles++ }
         val reliable = roots.getOrPut(root) { reliableRoot(root) }
@@ -38,12 +38,23 @@ internal class BenchInputDigests(private val checkActive: () -> Unit = {},
             if (observed == null) require(stamp(file) == before) { "bench input changed during verification" }
             files[file] = Entry(before, sha); reusedFiles++; return sha
         }
-        val sha = hash(file, checkActive)
-        hashedFiles++; hashedBytes = Math.addExact(hashedBytes, before?.size ?: Files.size(file))
+        val sha = hashAndCount(file, before?.size)
         if (before != null) {
-            require(stamp(file) == before) { "bench input changed during verification" }
-            files[file] = Entry(before, sha)
+            val after = stamp(file)
+            if (after != before) {
+                // Staging or retiring another hard-linked corpus view can change ctime. Staging a cached blob can
+                // also touch mtime. Require the same bytes from one stable reread before accepting either change.
+                require(retryOnMetadataChange && after != null && after.key == before.key && after.size == before.size &&
+                    hashAndCount(file, after.size) == sha && stamp(file) == after) { "bench input changed during verification" }
+            }
+            files[file] = Entry(checkNotNull(after), sha)
         }
+        return sha
+    }
+
+    private fun hashAndCount(file: Path, size: Long?): String {
+        val sha = hash(file, checkActive)
+        hashedFiles++; hashedBytes = Math.addExact(hashedBytes, size ?: Files.size(file))
         return sha
     }
 

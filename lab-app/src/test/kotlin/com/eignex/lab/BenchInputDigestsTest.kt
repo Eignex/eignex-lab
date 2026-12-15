@@ -230,10 +230,39 @@ class BenchInputDigestsTest {
             digests.checksum(root, file)
             val wrong = BenchCase("fixture", inputs = listOf(BenchInput("model", sha256 = "a".repeat(64))))
             assertFailsWith<IllegalArgumentException> { BenchRuns.pinned(wrong, root, root, digests = digests) }
+            val mismatch = assertFailsWith<IllegalArgumentException> {
+                BenchRuns.validateInputs(wrong, root, root, sharedCorpus = true)
+            }
+            assertEquals("bench input checksum mismatch", mismatch.message)
             val changing = BenchInputDigests(hash = { path, _ ->
                 val sha = hashFile(path); Files.writeString(path, "other"); sha
             })
             assertFailsWith<IllegalArgumentException> { changing.checksum(root, file) }
         } finally { deleteTree(root) }
+    }
+
+    @Test fun `shared corpus checksum retry detects writes with restored mtime in either read`() {
+        for (writeOnRead in 1..2) {
+            val root = testDir("bench-shared-write")
+            val file = Files.writeString(root.resolve("model"), "first")
+            val modified = Files.getLastModifiedTime(file)
+            val case = BenchCase("fixture", inputs = listOf(
+                BenchInput("model", BenchInputRoot.CORPUS, "model", ExecutionStore.digest("first"))))
+            var reads = 0
+            val digests = BenchInputDigests(hash = { path, check ->
+                hashFile(path, check).also {
+                    if (++reads == 1) Files.createLink(root.resolve("alias"), path)
+                    if (reads == writeOnRead) {
+                        Files.writeString(path, "other")
+                        Files.setLastModifiedTime(path, modified)
+                    }
+                }
+            })
+            val failure = assertFailsWith<IllegalArgumentException> {
+                BenchRuns.validateInputs(case, root, root, digests, sharedCorpus = true)
+            }
+            assertEquals("bench input changed during verification", failure.message)
+            assertEquals(2, reads)
+        }
     }
 }
