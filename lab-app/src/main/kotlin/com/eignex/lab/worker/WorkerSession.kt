@@ -597,7 +597,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         }
         val uniqueBytes = sources.values.sumOf(Files::size)
         // Transport limits count distinct blobs, not all the artifact names that may refer to the same bytes.
-        fun inline(): Boolean {
+        fun commitInline(): Boolean {
             if (result.preparation != null || sources.size > INLINE_FILES || uniqueBytes > INLINE_BYTES) return false
             val blobs = sources.mapValues { Base64.getEncoder().encodeToString(Files.readAllBytes(it.value)) }
             val body = Json.encodeToString(WorkerInlineCommit(owner, result.copy(artifacts = outputs), blobs))
@@ -606,7 +606,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             val reply = publicationRetry { coordinator.json("commit-inline", body, encode = encodeResults) }
             return reply.statusCode() in 200..299
         }
-        fun packed(): Boolean {
+        fun commitPacked(): Boolean {
             if (result.preparation != null || sources.size !in 1..INLINE_FILES || uniqueBytes > PACKED_BYTES) return false
             val manifest = WorkerPackedCommit(owner, result.copy(artifacts = outputs), sources.map { ResultBlob(it.key, Files.size(it.value)) })
             manifest.validate()
@@ -619,9 +619,9 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             return reply.statusCode() in 200..299
         }
         // Encoded, raw blobs side by side compress far better than base64 strings, so an encoding worker tries packed first.
-        if (!encodeResults && inline()) return "inline"
-        if (packed()) return "packed"
-        if (encodeResults && inline()) return "inline"
+        if (!encodeResults && commitInline()) return "inline"
+        if (commitPacked()) return "packed"
+        if (encodeResults && commitInline()) return "inline"
         var mode = "resumable"
         if (result.preparation == null) {
             val remaining = sources.toMutableMap()

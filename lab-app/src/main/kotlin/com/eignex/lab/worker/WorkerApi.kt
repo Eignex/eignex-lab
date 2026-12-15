@@ -381,7 +381,7 @@ private suspend fun ApplicationCall.bodyBytes(limit: Int): ByteArray {
 private suspend fun ApplicationCall.bodyText(limit: Int = 4 * 1024 * 1024): String = String(bodyBytes(limit))
 
 /** The request's decoded body as a stream whose reader reads at most [limit] decoded bytes, which bounds an encoded one too. */
-private fun ApplicationCall.bodyStream(limit: Long): java.io.InputStream {
+private suspend fun ApplicationCall.bodyStream(limit: Long): java.io.InputStream {
     val encoded = encodedBody()
     val raw = receiveChannel().toInputStream()
     return if (encoded) RequestEncoding.decoding(raw, limit) else raw
