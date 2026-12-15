@@ -302,7 +302,7 @@ class NomadBackend(
             accepted.cases.associate { case ->
                 val (metadata, metadataSha) = if (measured) capture("cases/${case.index}/${AdapterResources.RECEIPT}", AdapterResources.LIMIT * 2) else null to null
                 val (raw, rawSha) = if (measured) capture("cases/${case.index}/${AdapterResources.RAW}", AdapterResources.LIMIT) else null to null
-                val physical = ComparisonExecution.record(case.record, observation, receipt, session.release)
+                val physical = ComparisonExecution.record(case.record, observation, receipt, session.release, case.maxRssKiB)
                 case.index to if (measured) AdapterResources.project(physical, true, metadata, metadataSha, raw, rawSha, case.command) else physical
             }
         } else emptyMap()

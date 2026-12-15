@@ -48,7 +48,8 @@ import kotlin.io.path.readText
  * (answered `{"reserved":true}` once `--local-lock` is free, then kept by any bytes within 80 s, ended by EOF);
  * otherwise the line is a launch request (`argv`, `directory`, `environment`, `stdout`, `stderr`, `timeoutSec`,
  * `graceMs`, `leaseMs`, `experiment`, optional `runRemainingMs`), followed by newline-delimited remaining lease
- * milliseconds, and answered `{"exitCode":N,"runTimedOut":B,"signal":S}` or `{"error":...}`.
+ * milliseconds, and answered `{"exitCode":N,"runTimedOut":B,"signal":S,"maxRssKiB":K}` (K null when unmeasured, [LAUNCHER]) or
+ * `{"error":...}`.
  *
  * Java can neither start a process in a new session nor tell a signal from an exit code of 128 + N, so every
  * process starts under a small perl launcher ([LAUNCHER]): it calls setsid, sets umask 077, starts the command,
@@ -67,10 +68,29 @@ object ProcessSupervisorService {
      * Runs ARGV[1..] in a new session with umask 077 and writes its wait status to ARGV[0]: `exit N`, `signal N`, or
      * `exec ERRNO` when it could not start. Terminating signals to the launcher itself do not end it; only the
      * supervisor's SIGKILL does, and then no status is written.
+     *
+     * Once the command has started and ended, and after its status is written, the launcher writes its peak resident
+     * memory in KiB to ARGV[0] + `.rss` ([RSS_SUFFIX]): `getrusage(RUSAGE_CHILDREN)`'s `ru_maxrss`, the largest
+     * resident set among the command and the descendants it waited for, as GNU time's `%M` reports it. The command is
+     * the launcher's only child, so the figure is that command's alone. Perl reaches getrusage only as a raw system call
+     * (117 on macOS, 98 on Linux x86_64, 165 on Linux arm64); `ru_maxrss` follows the two 16-byte timevals as a long,
+     * in KiB on Linux and bytes on macOS. Elsewhere, or when the call fails, no file is written. Nothing of this runs
+     * while the command does: what it times is unchanged.
      */
     val LAUNCHER = """use strict; use POSIX ();
 my ${'$'}status = shift @ARGV;
-sub report { my ${'$'}f; open(${'$'}f, '>', "${'$'}status.part") and print(${'$'}f "${'$'}_[0]\n") and close(${'$'}f) and rename("${'$'}status.part", ${'$'}status); }
+sub put { my ${'$'}f; open(${'$'}f, '>', "${'$'}_[0].part") and print(${'$'}f "${'$'}_[1]\n") and close(${'$'}f) and rename("${'$'}_[0].part", ${'$'}_[0]); }
+sub report { put(${'$'}status, ${'$'}_[0]) }
+sub peak {
+my %call = (darwin => 117, 'linux x86_64' => 98, 'linux aarch64' => 165);
+my ${'$'}n = ${'$'}call{${'$'}^O eq 'darwin' ? 'darwin' : "${'$'}^O " . (POSIX::uname())[4]} or return undef;
+local ${'$'}SIG{SYS} = 'IGNORE';
+my ${'$'}usage = "\0" x 256;
+syscall(${'$'}n, -1, ${'$'}usage) == 0 or return undef;
+my ${'$'}rss = unpack('x32 l!', ${'$'}usage);
+${'$'}rss > 0 or return undef;
+return ${'$'}^O eq 'darwin' ? int((${'$'}rss + 1023) / 1024) : ${'$'}rss;
+}
 defined(POSIX::setsid()) or do { report("exec " . (${'$'}! + 0)); exit 0 };
 umask 077;
 pipe(my ${'$'}r, my ${'$'}w) or do { report("exec " . (${'$'}! + 0)); exit 0 };
@@ -87,8 +107,12 @@ do { ${'$'}done = waitpid(${'$'}pid, 0) } while (${'$'}done == -1 && ${'$'}!{EIN
 if (${'$'}failed ne '') { report("exec ${'$'}failed") }
 elsif (${'$'}? & 127) { report("signal " . (${'$'}? & 127)) }
 else { report("exit " . (${'$'}? >> 8)) }
+if (${'$'}failed eq '') { my ${'$'}peak = eval { peak() }; put("${'$'}status$RSS_SUFFIX", ${'$'}peak) if defined ${'$'}peak; }
 exit 0;
 """
+
+    /** Appended to a launch's status file: the file the launcher writes its command's peak resident memory to. */
+    private const val RSS_SUFFIX = ".rss"
 
     /** Takes an exclusive, non-blocking flock on ARGV[0], prints `ok`, and holds it until its standard input ends. */
     val FLOCK = """use Fcntl qw(:flock); umask 077;
@@ -405,7 +429,7 @@ ${'$'}| = 1; print "ok\n";
                 cleaned = true
                 if (!started.waitFor(10, TimeUnit.SECONDS)) throw java.util.concurrent.TimeoutException("process did not end")
                 val ended = ended(started, status)
-                connection.send("{\"exitCode\": ${code ?: ended.exitCode}, \"runTimedOut\": $runTimedOut, \"signal\": ${ended.signal}}\n")
+                connection.send("{\"exitCode\": ${code ?: ended.exitCode}, \"runTimedOut\": $runTimedOut, \"signal\": ${ended.signal}, \"maxRssKiB\": ${peak(status)}}\n")
                 // Keep the read side open until the worker consumes the result. Closing with an unread
                 // heartbeat can reset a Unix socket and hide an otherwise completed process's exit.
                 channel.shutdownOutput()
@@ -429,6 +453,8 @@ ${'$'}| = 1; print "ok\n";
                 if (cleaned) registry.resolve(marker).deleteIfExists()
                 status.deleteIfExists()
                 statuses.resolve("$marker.part").deleteIfExists()
+                statuses.resolve("$marker$RSS_SUFFIX").deleteIfExists()
+                statuses.resolve("$marker$RSS_SUFFIX.part").deleteIfExists()
                 synchronized(launchLock) { experimentMarkers.remove(marker) }
                 connection.close()
             }
@@ -444,6 +470,10 @@ ${'$'}| = 1; print "ok\n";
                 else -> throw java.io.IOException("cannot start the command: $text")
             }
         }
+
+        /** The launched command's peak resident memory in KiB, as the launcher wrote it next to [status]; null when it did not. */
+        private fun peak(status: Path): Long? =
+            runCatching { status.resolveSibling(status.name + RSS_SUFFIX).readText().trim().toLong() }.getOrNull()?.takeIf { it > 0 }
     }
 
     private fun JsonObject.text(name: String): String =

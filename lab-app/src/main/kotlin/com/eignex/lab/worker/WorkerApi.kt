@@ -94,10 +94,11 @@ fun Application.workerApi(
                 val manifest = backend.register(c.session, c.token, c.allocation, c.identity, body.release)
                 // Cloud workers then encode their result requests, which leave the provider as metered egress. The native
                 // worker's never leave the machine and stay raw, sparing the CPU its benchmarks measure on.
+                // Every worker sends its cases' peak memory to this coordinator, which keeps it in their records.
                 if (!store.execution.placement(c.session).native) {
                     call.response.header(RequestEncoding.ACCEPT_HEADER, RequestEncoding.ZSTD)
-                    call.response.header(RecordTransfer.HEADER, RecordTransfer.COMPACT)
-                }
+                    call.response.header(RecordTransfer.HEADER, "${RecordTransfer.COMPACT}, ${RecordTransfer.PEAK_MEMORY}")
+                } else call.response.header(RecordTransfer.HEADER, RecordTransfer.PEAK_MEMORY)
                 // Row ordering belongs to the coordinator; pinned workers decode the experiment strictly.
                 call.respond(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM)))
             }

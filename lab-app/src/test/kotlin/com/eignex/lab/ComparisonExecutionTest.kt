@@ -34,6 +34,22 @@ class ComparisonExecutionTest {
         assertEquals(2, frame.getValue("iterationCases").jsonPrimitive.int)
         assertEquals("release", frame.getValue("release").jsonPrimitive.content)
         assertNull(frame["counters"])
+        assertNull(receipt["resources"], "an unmeasured case has no peak memory")
+    }
+
+    @Test
+    fun `a case's peak memory sits beside the frame, leaving its execution series alone`() {
+        val plain = Json.parseToJsonElement(ComparisonExecution.record(source, observation, "a".repeat(64), "release")!!).jsonObject
+        val measured = Json.parseToJsonElement(ComparisonExecution.record(source, observation, "a".repeat(64), "release", 2_621_440)!!).jsonObject
+        val receipt = measured.getValue("labExecution").jsonObject
+        assertEquals(2_621_440L, receipt.getValue("resources").jsonObject.getValue("maxRssKiB").jsonPrimitive.long)
+        assertEquals(plain.getValue("labExecution").jsonObject.getValue("frame"), receipt.getValue("frame"))
+        assertEquals(ComparisonExecution.series(plain), ComparisonExecution.series(measured))
+
+        // Without an accepted receipt the measurement is still kept, and the record stays execution-unqualified.
+        val unqualified = Json.parseToJsonElement(ComparisonExecution.record(source, null, null, "release", 1024)!!).jsonObject
+        assertEquals(buildJsonObject { put("resources", buildJsonObject { put("maxRssKiB", 1024) }) }, unqualified["labExecution"])
+        assertNull(ComparisonExecution.frame(unqualified))
     }
 
     @ParameterizedTest

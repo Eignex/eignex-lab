@@ -28,11 +28,14 @@ import java.nio.file.Path
 internal object RecordTransfer {
     const val HEADER = "X-Lab-Accept-Records"
     const val COMPACT = "compact"
+    /** Also listed in [HEADER]: the coordinator takes each case's peak resident memory ([ExecutionCaseResult.maxRssKiB]), which
+     *  a worker otherwise leaves out, an older coordinator refusing a result with a field it does not know. */
+    const val PEAK_MEMORY = "peak-memory"
     /** The most a build provenance sent ahead of its records may be. */
     const val PROVENANCE_BYTES = 4 * 1024 * 1024
 
-    /** Whether a registration reply's [HEADER] lists [COMPACT]. */
-    fun accepted(header: String?): Boolean = header.orEmpty().split(',').any { it.trim().equals(COMPACT, ignoreCase = true) }
+    /** Whether a registration reply's [HEADER] lists [token], [COMPACT] unless named. */
+    fun accepted(header: String?, token: String = COMPACT): Boolean = header.orEmpty().split(',').any { it.trim().equals(token, ignoreCase = true) }
 
     /** The name of case [index]'s adapter result among its artifacts. */
     fun resultName(index: Int) = "cases/$index/out/result.json"

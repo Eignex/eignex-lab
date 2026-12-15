@@ -12,13 +12,21 @@ import com.eignex.lab.util.*
 
 import kotlinx.serialization.json.*
 
-/** Accepted worker observations, separate from repository-reported controls and changing resource counters. */
+/**
+ * Accepted worker observations, separate from repository-reported controls and changing resource counters.
+ *
+ * `labExecution.resources.maxRssKiB` is the case process's peak resident memory in KiB, as its worker measured it
+ * ([ExecutionCaseResult.maxRssKiB]). It sits beside the frame, not in it: it differs from case to case, and the frame
+ * names the execution series ([series]) that paired cases share. A record without it was not measured.
+ */
 internal object ComparisonExecution {
-    fun record(text: String?, observation: ResourceObservation?, receipt: String?, release: String): String? {
+    fun record(text: String?, observation: ResourceObservation?, receipt: String?, release: String, maxRssKiB: Long? = null): String? {
         val record = text?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() } ?: return text
         // Provenance belongs to the accepted attempt, independent of the adapter's result schema.
         val clean = record - setOf("labExecution", "labAdapterResources")
-        if (observation == null || receipt == null) return JsonObject(clean).toString()
+        val resources = maxRssKiB?.takeIf { it > 0 }?.let { buildJsonObject { put("maxRssKiB", it) } }
+        if (observation == null || receipt == null) return JsonObject(
+            if (resources == null) clean else clean + ("labExecution" to buildJsonObject { put("resources", resources) })).toString()
         val frame = buildJsonObject {
             put("enforcement", observation.enforcement)
             put("budget", buildJsonObject {
@@ -40,6 +48,7 @@ internal object ComparisonExecution {
             put("policy", "worker-receipt-v1")
             put("receiptSha256", receipt)
             put("frame", frame)
+            resources?.let { put("resources", it) }
         })).toString()
     }
 

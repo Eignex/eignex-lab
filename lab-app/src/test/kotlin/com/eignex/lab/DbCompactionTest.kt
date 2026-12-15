@@ -63,6 +63,17 @@ class DbCompactionTest {
         assertNull(StoredRecords.compact(compacted.text), "a compacted record stays as it is")
     }
 
+    @Test fun `a stored record keeps its case's peak memory`() {
+        val execution = Json.parseToJsonElement("""{"policy":"worker-receipt-v1","receiptSha256":"${"a".repeat(64)}",
+            "frame":{"os":"Linux"},"resources":{"maxRssKiB":2621440}}""")
+        val written = JsonObject(solverRecord() + ("labExecution" to execution))
+        val compacted = assertNotNull(StoredRecords.compact(written.toString()))
+        val stored = Json.parseToJsonElement(compacted.text).jsonObject
+        assertEquals(execution, stored["labExecution"])
+        val provenances = mapOf(compacted.provenance!!.first to written.getValue(StoredRecords.PROVENANCE))
+        assertEquals(written, StoredRecords.inflate(stored, provenances::get))
+    }
+
     @Test fun `details that differ from the record are kept, and a cut producer record is cut in both`() {
         val written = solverRecord()
         val bench = written.getValue(StoredRecords.BENCH).jsonObject

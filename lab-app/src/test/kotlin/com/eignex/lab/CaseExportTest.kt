@@ -114,6 +114,38 @@ class CaseExportTest {
     }
 
     @Test
+    fun `the memory summary reads each case's peak memory, overall and by arm`() {
+        val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
+        val store = Store(config.database)
+        val id = store.create("memory", "main", emptyList(), experiment = ExperimentSpec("memory", listOf(mapOf("suite" to "s"))))
+        val arms = listOf(PlannedArm(Arm("base", emptyMap()), "abc"), PlannedArm(Arm("next", emptyMap()), "def"))
+        store.plan(id, arms, (0 until 10).map { Problem("s", "p$it") }, Experiments.cases(10, 2, emptyList()), List(20) { "true" to 1L })
+        val armOf = store.plans.cases(id).associate { it.index to it.arm }
+        // Base cases peak at 1..10 MiB; next's at 102..109 MiB, its first record not JSON and its last unmeasured.
+        var base = 0; var next = 0
+        for (index in 0 until 20) {
+            val peak = if (armOf.getValue(index) == "base") 1024L * ++base else 1024L * (100 + ++next)
+            val record = when {
+                armOf.getValue(index) == "next" && next == 10 -> """{"labExecution":{"policy":"worker-receipt-v1"}}"""
+                armOf.getValue(index) == "next" && next == 1 -> "not json"
+                else -> """{"kind":"satisfy","labExecution":{"resources":{"maxRssKiB":$peak}}}"""
+            }
+            store.caseRecord(id, index, record)
+        }
+        testApplication {
+            application { api(config, store, host) }
+
+            val memory = Json.decodeFromString<PeakMemory>(client.get("/experiments/$id/memory").bodyAsText())
+
+            assertEquals(20, memory.cases); assertEquals(18, memory.measured)
+            assertEquals(PeakMemory(10, 10, 5, 10, 10), memory.arms.getValue("base"))
+            assertEquals(PeakMemory(10, 8, 105, 109, 109), memory.arms.getValue("next"))
+            assertEquals(listOf(9L, 109L, 109L), listOf(memory.p50MiB, memory.p95MiB, memory.maxMiB))
+            assertEquals(PeakMemory(0, 0), PeakMemory.of(emptyList()))
+        }
+    }
+
+    @Test
     fun `a job with no cases exports nothing`() {
         val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val store = Store(config.database)

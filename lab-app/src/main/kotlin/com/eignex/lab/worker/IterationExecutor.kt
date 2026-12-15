@@ -166,6 +166,8 @@ internal class IterationExecutor(
                             supervisor, { minOf((caseDeadline - System.nanoTime()) / 1_000_000,
                                 runRemaining() ?: Long.MAX_VALUE, remainingLeaseMs()).coerceAtLeast(0) }, os == "mac")
                     } else null
+                    // Its peak resident memory, which the supervisor reads only after it has ended: nothing runs beside it to measure.
+                    var peak: Long? = null
                     var exit = try { capture.use {
                         val timeout = if (it == null) case.timeoutSec else NativeStartupCapture.remainingCaseSeconds(caseDeadline, System.nanoTime())
                         if (timeout == 0L) {
@@ -173,7 +175,8 @@ internal class IterationExecutor(
                             124
                         } else supervisor.run(it?.argv ?: listOf("bash", "-c", command), worktree, env,
                             directory.resolve("${case.index}.out"), directory.resolve("${case.index}.err"), timeout,
-                            graceMs = graceMs, runRemainingMs = runRemaining(), remainingLeaseMs = remainingLeaseMs)
+                            graceMs = graceMs, runRemainingMs = runRemaining(), observeTermination = { ended -> peak = ended.maxRssKiB },
+                            remainingLeaseMs = remainingLeaseMs)
                     }
                     } catch (_: RunDeadlineExceeded) {
                         timedOut.set(true)
@@ -190,7 +193,7 @@ internal class IterationExecutor(
                         processed.json
                     } else directory.resolve("cases/${case.index}").toFile().listFiles { f -> f.extension == "json" }?.singleOrNull()?.readText()
                     Files.writeString(directory.resolve("${case.index}.exit"), "$exit\n")
-                    ExecutionCaseResult(case.index, exit, start, finish, record, recordedCommand(directory, case.index, command))
+                    ExecutionCaseResult(case.index, exit, start, finish, record, recordedCommand(directory, case.index, command), maxRssKiB = peak)
                 } finally { trees.put(worktree); cpu.release(permits) }
             } }).map { future ->
                 try { future.get() } catch (error: java.util.concurrent.ExecutionException) {

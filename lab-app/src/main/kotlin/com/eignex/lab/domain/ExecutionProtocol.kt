@@ -90,11 +90,17 @@ data class IterationClaim(val owner: AttemptOwner, val indices: List<Int>, val l
  * send [record] compacted ([compactRecord]) and leave out its `out/result.json` for the coordinator to write from the
  * record ([derivedResult]); the coordinator puts the record back whole and accepts the result with both unset, so
  * neither is ever stored. Unset, both are left out of the JSON, which then reads as it always has.
+ *
+ * [maxRssKiB] is the case process's peak resident memory ([com.eignex.lab.util.ProcessTermination.maxRssKiB]), sent only
+ * to a coordinator that takes it ([com.eignex.lab.worker.RecordTransfer.PEAK_MEMORY]); unmeasured, it is left out too.
  */
 @Serializable
 data class ExecutionCaseResult(val index: Int, val exitCode: Int, val startedAt: Long, val finishedAt: Long, val record: String? = null, val command: String? = null,
-                               val compactRecord: Boolean = false, val derivedResult: Boolean = false) {
-    init { require(index >= 0 && finishedAt >= startedAt); require(command == null || command.length <= 65536 && '\u0000' !in command) }
+                               val compactRecord: Boolean = false, val derivedResult: Boolean = false, val maxRssKiB: Long? = null) {
+    init {
+        require(index >= 0 && finishedAt >= startedAt); require(command == null || command.length <= 65536 && '\u0000' !in command)
+        require(maxRssKiB == null || maxRssKiB > 0)
+    }
 }
 
 /**
