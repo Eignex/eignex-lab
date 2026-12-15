@@ -1,6 +1,5 @@
 package com.eignex.lab.reference
 
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -14,7 +13,6 @@ import kotlin.math.abs
 internal object ScipSourceReference {
     private const val VERSION = "scip-lp-nl-native-report-1"
     private const val INFINITY = 1e20
-    private const val HEADER_BYTES = 4096
     private val controls = mapOf(
         "numerics/feastol" to "1e-8",
         "numerics/epsilon" to "1e-9",
@@ -72,35 +70,43 @@ internal object ScipSourceReference {
 
     /** Retain the count fields without buffering arbitrary comments or decoding bytes in the NL body. */
     internal fun copyNl(input: InputStream, output: OutputStream): NlHeader? {
-        val header = ByteArrayOutputStream()
-        for (limit in listOf(1, HEADER_BYTES)) {
-            var captured = 0
-            while (true) {
-                val byte = input.read()
-                if (byte < 0) break
-                output.write(byte)
-                if (byte == '\n'.code) {
-                    header.write(byte)
-                    break
-                }
-                if (captured < limit) {
-                    header.write(byte)
-                    captured++
+        var format = 0
+        copyLine(input, output) { if (format == 0) format = it }
+        val counts = IntArray(3)
+        var count = 0
+        var value: Int? = null
+        var valid = true
+        copyLine(input, output) { byte ->
+            if (valid && count < counts.size) {
+                when (byte.toChar()) {
+                    in '0'..'9' -> {
+                        val digit = byte - '0'.code
+                        val prefix = value ?: 0
+                        if (prefix > (Int.MAX_VALUE - digit) / 10) valid = false
+                        else value = prefix * 10 + digit
+                    }
+                    ' ', '\t', '\r', '\u000b', '\u000c', '#' -> {
+                        value?.let { counts[count++] = it }
+                        value = null
+                        if (byte == '#'.code && count < counts.size) valid = false
+                    }
+                    else -> valid = false
                 }
             }
         }
+        if (count < counts.size) value?.let { counts[count++] = it }
         input.copyTo(output)
-        return nlHeader(header.toByteArray())
+        return NlHeader(counts[0], counts[2]).takeIf { valid && count == counts.size && format.toChar() in setOf('g', 'b') }
     }
 
-    /** Both text and binary NL start with the same ASCII count lines. SCIP decodes the body. */
-    internal fun nlHeader(prefix: ByteArray): NlHeader? {
-        val lines = prefix.toString(Charsets.ISO_8859_1).lineSequence().iterator()
-        if (!lines.hasNext() || lines.next().firstOrNull() !in setOf('g', 'b') || !lines.hasNext()) return null
-        val counts = lines.next().substringBefore('#').trim().split(Regex("\\s+"), limit = 4)
-        val variables = counts.getOrNull(0)?.toIntOrNull()?.takeIf { it >= 0 } ?: return null
-        val objectives = counts.getOrNull(2)?.toIntOrNull()?.takeIf { it >= 0 } ?: return null
-        return NlHeader(variables, objectives)
+    private fun copyLine(input: InputStream, output: OutputStream, capture: (Int) -> Unit) {
+        while (true) {
+            val byte = input.read()
+            if (byte < 0) return
+            output.write(byte)
+            if (byte == '\n'.code) return
+            capture(byte)
+        }
     }
 
     internal fun reported(
@@ -153,10 +159,9 @@ internal object ScipSourceReference {
                     ?: "SCIP did not report complete solve metadata (exit ${run.exit})")
             }
         }
-        val raw = if (run.stderr.isBlank()) stdout else "$stdout\nSCIP stderr:\n${run.stderr}"
         val result = ReferenceResult(feasible = feasible, objective = (incumbent ?: claim.primal).takeIf { optimize && feasible == true },
             timeToBestMs = null, proven = status == "optimal" || status == "infeasible", stats = stats,
-            rawOutput = raw, command = command, elapsedMs = run.elapsedMs,
+            rawOutput = stdout, command = command, elapsedMs = run.elapsedMs,
             assignment = assignment?.entries?.joinToString("\n", postfix = "\n") { "${it.key} ${it.value}" })
         return ReferenceSolve.Run("scip", result, optimize, maximize = optimize && sense == "maximize")
     }

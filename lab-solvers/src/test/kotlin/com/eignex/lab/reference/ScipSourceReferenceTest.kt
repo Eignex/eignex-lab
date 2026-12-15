@@ -53,7 +53,8 @@ class ScipSourceReferenceTest {
 
     @Test
     fun `NL uses ordinals across variable types and ignores solver-generated coordinates`() {
-        val source = ("b3 2 1 0 #" + "x".repeat(5_000) + "\n 3 1 1 0 0 # counts\n").toByteArray() + 0xff.toByte()
+        val source = ("b3 2 1 0 #" + "x".repeat(5_000) + "\n" + " ".repeat(5_000) + "3 1 1 0 0 # counts\n")
+            .toByteArray() + 0xff.toByte()
         val transferred = ByteArrayOutputStream()
         val header = ScipSourceReference.copyNl(source.inputStream(), transferred)
         assertContentEquals(source, transferred.toByteArray())
