@@ -140,10 +140,10 @@ reprioritized, whether either job is automatic or local-only. Running paired ite
 are kept when the job resumes; cloud workers continue. Higher-priority work that is preparing on a cloud node, or whose
 rows cloud workers are running, does not hold the local machine idle: lower-priority local work keeps it until that
 job waits for a worker again. Nor does higher-priority work already running locally at its full width (its local
-sessions hold its `vcpus`, such as a one-vCPU sweep): lower-priority work backfills the rest of the machine, leaving
-`nativeHeadroomCores` cores (default 2) free while a scheduled run or confirmation ranked above it runs locally, and
-yields between rows again when that job needs more room. A confirmation keeps the local machine to itself while any of
-its rows wait, since it decides whether a regression is real.
+sessions hold its `vcpus`, such as a one-vCPU sweep or confirmation): lower-priority work backfills the rest of the
+machine, and yields between rows again when that job needs more room. While a scheduled run ranked above it runs
+locally, backfill leaves `nativeHeadroomCores` cores (default 2) free; beside a confirmation, which decides whether a
+regression is real, it leaves `confirmationHeadroomCores` (default 4).
 Local-only placement, including a required `local` tag or excluded `cloud` tag, is reserved for sweeps and references.
 
 ## Repository benchmarks

@@ -34,6 +34,8 @@ class NomadBackend(
     private val nativeNodeTags: Set<String>? = null,
     /** Cores work leaves free on the native worker while a measured run ranked above it runs there ([NativePriority]). */
     private val nativeHeadroomCores: Int = 0,
+    /** [nativeHeadroomCores] while that run is a confirmation. */
+    private val confirmationHeadroomCores: Int = 0,
     private val selectProblems: (Store, ExperimentSpec, List<List<Problem>>, () -> Unit) -> List<List<Problem>> = ::preparationSelection,
     private val solveAllowed: () -> Boolean = { true },
     private val pendingPlacement: (JsonObject, ResourceBudget) -> JsonObject = { job, _ -> job },
@@ -358,7 +360,7 @@ class NomadBackend(
      * worker holds ([NativePriority.headroom]); null when it may not.
      */
     private fun nativeHeadroom(jobId: Long): Long? =
-        if (store.localBusy() || !nativeMayClaim(jobId)) null else NativePriority(store, nativeHeadroomCores).headroom(jobId, nativeNodeTags)
+        if (store.localBusy() || !nativeMayClaim(jobId)) null else NativePriority(store, nativeHeadroomCores, confirmationHeadroomCores).headroom(jobId, nativeNodeTags)
 
     /**
      * Whether a native session of job [jobId] may take a new row: the native worker may take up the job, and all it holds
