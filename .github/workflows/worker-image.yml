@@ -79,7 +79,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.source.outputs.sha }}
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: eignex-lab-distribution
           run-id: ${{ env.RUN_ID }}
