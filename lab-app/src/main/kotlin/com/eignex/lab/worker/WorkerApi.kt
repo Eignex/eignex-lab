@@ -82,10 +82,6 @@ fun Application.workerApi(
         val bundle = store.execution.manifest(session).bundles.first { it.build != null }
         return cache.partition(bundle.repository, bundle.os, bundle.arch, bundle.toolchain)
     }
-    suspend fun ApplicationCall.bodyText(limit: Int = 4 * 1024 * 1024): String = receiveChannel().let { channel ->
-        val bytes = channel.readRemaining(limit.toLong() + 1).readByteArray()
-        require(bytes.size <= limit); String(bytes)
-    }
     routing {
         route("/worker/v1/sessions/{id}") {
             intercept(ApplicationCallPipeline.Call) {
@@ -96,6 +92,9 @@ fun Application.workerApi(
                 // Its credentials are checked as the session is bound to them; a registration is a release name, no more.
                 val c = call.credentials(); val body = Json.decodeFromString<WorkerRegistration>(call.bodyText(REGISTRATION_BYTES))
                 val manifest = backend.register(c.session, c.token, c.allocation, c.identity, body.release)
+                // Cloud workers then encode their result requests, which leave the provider as metered egress. The native
+                // worker's never leave the machine and stay raw, sparing the CPU its benchmarks measure on.
+                if (!store.execution.placement(c.session).native) call.response.header(RequestEncoding.ACCEPT_HEADER, RequestEncoding.ZSTD)
                 // Row ordering belongs to the coordinator; pinned workers decode the experiment strictly.
                 call.respond(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM)))
             }
@@ -174,8 +173,7 @@ fun Application.workerApi(
                     requireWritableStorage(); val s = call.session
                     val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
                     s.requireOwns(owner)
-                    val bytes = call.receiveChannel().readRemaining((WorkerLogs.CHUNK_BYTES + 1).toLong()).readByteArray()
-                    require(bytes.size <= WorkerLogs.CHUNK_BYTES)
+                    val bytes = call.bodyBytes(WorkerLogs.CHUNK_BYTES)
                     val offset = backend.logs.append(owner, call.parameters["index"]!!.toInt(), call.parameters["stream"]!!,
                         call.request.queryParameters["offset"]!!.toLong(), bytes)
                     call.respond(UploadReply(offset))
@@ -185,6 +183,7 @@ fun Application.workerApi(
                 // The worker's own console, appended at an offset like a case log; any session state may still send it.
                 withContext(CoordinatorIo.artifacts) {
                     val s = call.session
+                    require(!call.encodedBody())
                     val bytes = call.receiveChannel().readRemaining((WorkerLogs.CHUNK_BYTES + 1).toLong()).readByteArray()
                     require(bytes.size <= WorkerLogs.CHUNK_BYTES)
                     call.respond(UploadReply(backend.logs.appendWorker(s, call.request.queryParameters["offset"]!!.toLong(), bytes)))
@@ -279,9 +278,13 @@ fun Application.workerApi(
             }
             for ((path, headerLimit) in listOf("commit-packed" to PACKED_HEADER_BYTES, "commit-packed-large" to LARGE_RESULT_BYTES)) post("/$path") {
                 if (artifacts !is ResultJournal) { call.respond(HttpStatusCode.NotFound); return@post }
-                withContext(CoordinatorIo.packedResults) {
+                // A body no larger than an inline commit's (an encoding worker sends its small results here) shares the small
+                // commits' slots; larger or unsized senders keep their own, so a slow upload cannot hold the small ones up.
+                val small = (call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: Long.MAX_VALUE) <= INLINE_BYTES
+                withContext(if (small) CoordinatorIo.results else CoordinatorIo.packedResults) {
                     requireWritableStorage(); val session = call.session
-                    call.receiveChannel().toInputStream().use { input ->
+                    // Reading stops at the header and its declared blobs, which bounds an encoded body as well.
+                    call.bodyStream(4L + headerLimit + PACKED_BYTES).use { input ->
                         require(session.executionClass == ExecutionClass.SOLVE)
                         val body = WorkerPackedCommit.read(input, headerLimit)
                         require(body.owner.session == session.id && body.owner.allocation == session.allocation)
@@ -297,7 +300,7 @@ fun Application.workerApi(
                 withContext(CoordinatorIo.packedResults) {
                     requireWritableStorage(); val session = call.session
                     require(session.executionClass == ExecutionClass.SOLVE)
-                    call.receiveChannel().toInputStream().use { input ->
+                    call.bodyStream(4L + PACKED_HEADER_BYTES + PACKED_BYTES).use { input ->
                         val body = WorkerPackedArtifacts.read(input)
                         session.requireOwns(body.owner); store.execution.authorize(body.owner)
                         // A batch acknowledges only durable data. The complete row still needs its final commit.
@@ -344,6 +347,8 @@ fun Application.workerApi(
                 withContext(CoordinatorIo.artifacts) {
                     requireWritableStorage(); val s = call.session; val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
                     s.requireOwns(owner); store.execution.authorize(owner)
+                    // Ranged uploads stay raw: their offsets count the stored bytes.
+                    require(!call.encodedBody())
                     val bytes = call.request.queryParameters["bytes"]!!.toLong(); val offset = call.request.queryParameters["offset"]!!.toLong()
                     val result = call.receiveChannel().toInputStream().use { artifacts.put(s.jobId, call.parameters["sha"]!!, bytes, offset, it) }
                     if (result == bytes && call.request.queryParameters["reuse"] == "true") artifacts.remember(s.jobId, call.parameters["sha"]!!)
@@ -352,6 +357,34 @@ fun Application.workerApi(
             }
         }
     }
+}
+
+/**
+ * Whether the request's body is zstd-encoded ([RequestEncoding]); any other encoding but identity is refused. Routes
+ * that read their body through [bodyBytes], [bodyText] or [bodyStream] decode it; the others refuse an encoded one.
+ */
+private fun ApplicationCall.encodedBody(): Boolean = when (request.headers[HttpHeaders.ContentEncoding]?.trim()?.lowercase()) {
+    null, "", "identity" -> false
+    RequestEncoding.ZSTD -> true
+    else -> throw IllegalArgumentException("unsupported request encoding")
+}
+
+/** The request's decoded body, refused past [limit] bytes; an encoded one is also refused past its own limit. */
+private suspend fun ApplicationCall.bodyBytes(limit: Int): ByteArray {
+    val encoded = encodedBody()
+    val received = if (encoded) RequestEncoding.encodedLimit(limit.toLong()) else limit.toLong()
+    val bytes = receiveChannel().readRemaining(received + 1).readByteArray()
+    require(bytes.size <= received)
+    return if (encoded) RequestEncoding.decode(bytes, limit) else bytes
+}
+
+private suspend fun ApplicationCall.bodyText(limit: Int = 4 * 1024 * 1024): String = String(bodyBytes(limit))
+
+/** The request's decoded body as a stream whose reader reads at most [limit] decoded bytes, which bounds an encoded one too. */
+private fun ApplicationCall.bodyStream(limit: Long): java.io.InputStream {
+    val encoded = encodedBody()
+    val raw = receiveChannel().toInputStream()
+    return if (encoded) RequestEncoding.decoding(raw, limit) else raw
 }
 
 /** The most a registration's body, a release name, may be. */

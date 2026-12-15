@@ -297,6 +297,109 @@ class WorkerTransferTest {
         } finally { server.stop(0) }
     }
 
+    @ParameterizedTest @ValueSource(booleans = [false, true])
+    fun `packed results are encoded only when that makes them smaller and retries resend the same bytes`(compressible: Boolean) {
+        val root = testDir("worker-encoded-packed")
+        val bytes = if (compressible) "c 1 2 3 4 5 6 7 8 9\n".repeat(100_000).toByteArray()
+            else ByteArray(2 * 1024 * 1024).also { java.util.Random(7).nextBytes(it) }
+        val file = root.resolve("capture").also { Files.write(it, bytes) }
+        val encodings = mutableListOf<String?>(); val sizes = mutableListOf<Int>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/commit-packed") { exchange ->
+            try {
+                val encoding = exchange.requestHeaders.getFirst("Content-Encoding")
+                val body = exchange.requestBody.readAllBytes()
+                encodings += encoding; sizes += body.size
+                val input = if (encoding == null) body.inputStream() else RequestEncoding.decoding(body.inputStream(), 2L * PACKED_BYTES)
+                val packed = WorkerPackedCommit.read(input)
+                assertEquals(listOf(ResultBlob(hashFile(file), bytes.size.toLong())), packed.blobs)
+                assertContentEquals(bytes, input.readAllBytes())
+                exchange.sendResponseHeaders(if (encodings.size == 1) 503 else 204, -1)
+            } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val worker = worker(server, root).apply { encodeResults = true }
+            val owner = AttemptOwner("session", "allocation", "iteration", 1, "attempt-token")
+            assertEquals("packed", worker.commitResult(owner, IterationResult(listOf(ExecutionCaseResult(0, 0, 1, 2))), mapOf("0.out" to file)))
+            assertEquals(List(2) { if (compressible) RequestEncoding.ZSTD else null }, encodings)
+            assertEquals(1, sizes.distinct().size)
+            if (compressible) assertTrue(sizes.first() < bytes.size / 10) else assertTrue(sizes.first() > bytes.size)
+            Files.list(root).use { files -> assertTrue(files.noneMatch { it.fileName.toString().startsWith(".request-") }) }
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = [false, true])
+    fun `inline results are encoded only for a coordinator that decodes them`(encode: Boolean) {
+        // This coordinator has no packed acceptance (404), which an encoding worker tries first.
+        val root = testDir("worker-encoded-inline")
+        val bytes = "c 1 2 3 4 5 6 7 8 9\n".repeat(20_000).toByteArray()
+        val file = root.resolve("capture").also { Files.write(it, bytes) }
+        val encodings = mutableListOf<String?>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/commit-inline") { exchange ->
+            try {
+                val encoding = exchange.requestHeaders.getFirst("Content-Encoding"); encodings += encoding
+                val raw = exchange.requestBody.readAllBytes()
+                val body = Json.decodeFromString<WorkerInlineCommit>(String(if (encoding == null) raw else RequestEncoding.decode(raw, PACKED_HEADER_BYTES)))
+                assertContentEquals(bytes, body.decoded().getValue(hashFile(file)))
+                exchange.sendResponseHeaders(204, -1)
+            } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val worker = worker(server, root).apply { encodeResults = encode }
+            val owner = AttemptOwner("session", "allocation", "iteration", 1, "attempt-token")
+            assertEquals("inline", worker.commitResult(owner, IterationResult(listOf(ExecutionCaseResult(0, 0, 1, 2))), mapOf("0.out" to file)))
+            assertEquals(listOf(if (encode) RequestEncoding.ZSTD else null), encodings)
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
+    @Test fun `an encoding worker packs small results by name in one stream that matches a result against its embedded record`() {
+        val root = testDir("worker-encoded-order")
+        val random = java.util.Random(11)
+        val record = "{\"buildProvenance\":\"" + (0 until 150_000).joinToString("") { "%02x".format(random.nextInt(256)) } + "\"}"
+        val files = linkedMapOf(
+            "cases/1/out/result.json" to "{\"details\":$record,\"case\":1}",
+            "cases/0/out/report/p.json" to record,
+            "cases/0/out/result.json" to "{\"details\":$record,\"case\":0}",
+        ).mapValues { (name, text) -> root.resolve(name.replace('/', '-')).also { Files.writeString(it, text) } }
+        val blobs = mutableListOf<List<ResultBlob>>(); val sizes = mutableListOf<Int>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/commit-packed") { exchange ->
+            try {
+                assertEquals(RequestEncoding.ZSTD, exchange.requestHeaders.getFirst("Content-Encoding"))
+                val body = exchange.requestBody.readAllBytes(); sizes += body.size
+                val input = RequestEncoding.decoding(body.inputStream(), 2L * PACKED_BYTES)
+                val packed = WorkerPackedCommit.read(input); blobs += packed.blobs
+                for (blob in packed.blobs) assertEquals(blob.sha, sha256Hex(input.readNBytes(blob.bytes.toInt())))
+                assertEquals(-1, input.read()); exchange.sendResponseHeaders(204, -1)
+            } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val worker = worker(server, root).apply { encodeResults = true }
+            val owner = AttemptOwner("session", "allocation", "iteration", 1, "attempt-token")
+            assertEquals("packed", worker.commitResult(owner, IterationResult(listOf(ExecutionCaseResult(0, 0, 1, 2))), files))
+            assertEquals(files.keys.sorted().map { hashFile(files.getValue(it)) }, blobs.single().map { it.sha })
+            // The random record costs its own entropy once; its two embedded copies add almost nothing.
+            assertTrue(sizes.single() < record.length * 3 / 4, "encoded ${sizes.single()} bytes")
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
+    @Test fun `request decoding refuses bodies past either limit and data that is not zstd`() {
+        assertTrue(RequestEncoding.accepted("zstd")); assertTrue(RequestEncoding.accepted("gzip, ZSTD"))
+        assertFalse(RequestEncoding.accepted(null)); assertFalse(RequestEncoding.accepted("gzip"))
+        val bytes = ByteArray(1024) { (it % 7).toByte() }
+        val encoded = assertNotNull(RequestEncoding.encode(bytes))
+        assertContentEquals(bytes, RequestEncoding.decode(encoded, 1024))
+        assertFailsWith<IllegalArgumentException> { RequestEncoding.decode(encoded, 1023) }
+        assertFailsWith<IllegalArgumentException> { RequestEncoding.decode(bytes, 1024) }
+        assertFailsWith<IllegalArgumentException> { RequestEncoding.decode(encoded.copyOf(encoded.size - 1), 1024) }
+        assertFailsWith<IllegalArgumentException> { RequestEncoding.decode(ByteArray(RequestEncoding.encodedLimit(16).toInt() + 1), 16) }
+        assertNull(RequestEncoding.encode(byteArrayOf(1, 2, 3)), "a body encoding would grow stays raw")
+    }
+
     @Test fun `small result files use one acceptance request including empty and duplicate blobs`() {
         val root = testDir("worker-inline")
         val one = root.resolve("one").also { Files.writeString(it, "capture") }
