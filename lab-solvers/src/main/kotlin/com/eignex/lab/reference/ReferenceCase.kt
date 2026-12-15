@@ -43,7 +43,8 @@ class ReferenceCase(
             record(
                 solverId = run.solver, timestamp = timestamp, hashes = hashes,
                 kind = if (run.optimize) "optimize" else "satisfy", maximize = run.maximize, result = r,
-                finalWitness = if (r.feasible == true) Witness.final(instance.format, r.rawOutput) else null,
+                finalWitness = if (instance.format.usesScipSourceReader) r.assignment
+                    else if (r.feasible == true) Witness.final(instance.format, r.rawOutput) else null,
                 outputSha256 = sha256Hex(r.rawOutput.toByteArray()),
             )
         }.getOrElse { failure ->
@@ -87,7 +88,11 @@ class ReferenceCase(
         put("timeToBestMs", result.timeToBestMs)
         put("timeToFirstFeasibleMs", result.timeToFirstFeasibleMs)
         put("proven", result.proven)
-        put("stats", JsonObject(result.stats.mapValues { JsonPrimitive(it.value) }))
+        val checking = if (instance.format.usesScipSourceReader) mapOf(
+            "sourceValidation" to LabCheck.UNSUPPORTED,
+            "sourceValidationReason" to "no independent source checker is registered for format ${instance.format}",
+        ) else emptyMap()
+        put("stats", JsonObject((result.stats + checking).mapValues { JsonPrimitive(it.value) }))
         put("attribution", buildJsonArray { })
         put("timestamp", timestamp)
         put("command", result.command)
@@ -101,7 +106,7 @@ class ReferenceCase(
 
     /** The kind of a run that failed before a solver could say: optimisation for the formats that always are. */
     private fun kindOnFailure(): String = when (instance.format) {
-        Format.MPS, Format.OPB, Format.WCNF -> "optimize"
+        Format.MPS, Format.OPB, Format.WCNF, Format.LP -> "optimize"
         Format.MINIZINC -> if (runCatching { MiniZincReference.solveKind(instance).first }.getOrDefault(false)) {
             "optimize"
         } else {

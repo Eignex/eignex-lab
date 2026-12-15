@@ -1,5 +1,6 @@
 package com.eignex.lab.reference
 
+import java.io.OutputStream
 import java.io.Writer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,13 +36,21 @@ internal class WatchedProcess private constructor(val process: Process) : AutoCl
             timeoutMillis: Long,
             input: ((Writer) -> Unit)? = null,
             onTimeout: () -> Unit = {},
+        ): WatchedProcess = startBytes(builder, timeoutMillis,
+            input?.let { write -> { output -> output.bufferedWriter().use(write) } }, onTimeout)
+
+        fun startBytes(
+            builder: ProcessBuilder,
+            timeoutMillis: Long,
+            input: ((OutputStream) -> Unit)?,
+            onTimeout: () -> Unit,
         ): WatchedProcess {
             val watched = WatchedProcess(builder.start())
             val process = watched.process
             if (input == null) {
                 process.outputStream.close()
             } else {
-                watched.writer = daemon { runCatching { process.outputStream.bufferedWriter().use(input) } }
+                watched.writer = daemon { runCatching { process.outputStream.use(input) } }
             }
             watched.watchdog = daemon {
                 runCatching {

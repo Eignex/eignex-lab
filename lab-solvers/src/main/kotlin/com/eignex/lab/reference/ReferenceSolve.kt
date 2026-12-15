@@ -24,6 +24,8 @@ object ReferenceSolve {
         Format.WCNF to listOf("clasp"),
         Format.SMTLIB to listOf("z3", "cvc5"),
         Format.MPS to listOf("scip", "highs"),
+        Format.LP to listOf("scip"),
+        Format.AMPL_NL to listOf("scip"),
         Format.XCSP3 to listOf("cp-sat"),
     )
 
@@ -83,6 +85,8 @@ object ReferenceSolve {
                 val r = if (id == "highs") HighsReference.run(instance, budget) else ScipReference.run(instance, budget)
                 Run(id, r, optimize = true, maximize = r.stats["maximize"].toBoolean())
             }
+
+            Format.LP, Format.AMPL_NL -> ScipSourceReference.run(instance, budget, processors, seed)
 
             Format.MINIZINC -> {
                 val (optimize, maximize) = MiniZincReference.solveKind(instance)

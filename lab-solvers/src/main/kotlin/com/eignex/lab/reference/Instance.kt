@@ -3,7 +3,10 @@ package com.eignex.lab.reference
 import java.io.File
 
 /** The source formats a reference solver reads, named in solver-v1 records. */
-enum class Format { MINIZINC, XCSP3, DIMACS, OPB, WCNF, SMTLIB, MPS }
+enum class Format { MINIZINC, XCSP3, DIMACS, OPB, WCNF, SMTLIB, MPS, LP, AMPL_NL;
+
+    val usesScipSourceReader: Boolean get() = this == LP || this == AMPL_NL
+}
 
 /**
  * One problem as the repository manifest resolves it: its [model] file (plain or zstd-compressed), the

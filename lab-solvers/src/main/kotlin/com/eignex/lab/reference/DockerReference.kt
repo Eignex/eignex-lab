@@ -1,6 +1,7 @@
 package com.eignex.lab.reference
 
 import java.io.File
+import java.io.OutputStream
 import java.io.Writer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -17,23 +18,29 @@ class DockerReference(private val image: String, private val label: String, priv
         interactive: Boolean = false,
         cpus: Int = 1,
         mounts: List<String> = emptyList(),
+        entrypoint: String? = null,
     ): List<String> = buildList {
         addAll(listOf("docker", "run", "--rm", "--log-driver", "none"))
         if (interactive) add("-i")
         addAll(listOf("--name", name, "--memory", MEMORY_LIMIT, "--memory-swap", MEMORY_LIMIT,
             "--cpus", cpus.toString(), "--label", label))
         mounts.forEach { addAll(listOf("-v", it)) }
+        entrypoint?.let { addAll(listOf("--entrypoint", it)) }
         add(image)
         addAll(arguments)
     }
 
-    fun exec(command: List<String>, name: String, timeoutMillis: Long, input: ((Writer) -> Unit)? = null): Run {
+    fun exec(command: List<String>, name: String, timeoutMillis: Long, input: ((Writer) -> Unit)? = null): Run =
+        execBytes(command, name, timeoutMillis, input = input?.let { write -> { output -> output.bufferedWriter().use(write) } })
+
+    fun execBytes(command: List<String>, name: String, timeoutMillis: Long, errorTailChars: Int = ERROR_TAIL_CHARS,
+                  input: ((OutputStream) -> Unit)?): Run {
         // Parser chatter must be drained separately from stdout, which carries the solver's verdict.
         val stderr = File.createTempFile("$label-", ".err")
         try {
             val started = System.nanoTime()
             // Killing only the Docker client would leave the container running.
-            val watched = WatchedProcess.start(ProcessBuilder(command).redirectError(stderr), timeoutMillis, input) {
+            val watched = WatchedProcess.startBytes(ProcessBuilder(command).redirectError(stderr), timeoutMillis, input) {
                 kill(name)
             }
             val process = watched.process
@@ -42,7 +49,7 @@ class DockerReference(private val image: String, private val label: String, priv
                 process.waitFor(EXIT_WAIT_MS, TimeUnit.MILLISECONDS)
                 val elapsedMs = (System.nanoTime() - started) / 1_000_000
                 val exit = runCatching { process.exitValue() }.getOrNull()
-                val error = stderr.readText().takeLast(ERROR_TAIL_CHARS)
+                val error = stderr.readText().takeLast(errorTailChars)
                 // Docker launch failures must be retried rather than cached as undecided solver results.
                 check(exit !in DOCKER_RUN_FAILED) { "$solver: docker run exited $exit: $error" }
                 return Run(stdout, error, exit, elapsedMs, watched.timedOut)

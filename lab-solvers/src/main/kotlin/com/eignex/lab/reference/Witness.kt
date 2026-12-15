@@ -9,6 +9,7 @@ object Witness {
         Format.SMTLIB -> smtModel(raw)
         Format.XCSP3 -> xcsp3(raw)?.let { "v $it" }
         Format.OPB, Format.DIMACS, Format.WCNF, Format.MPS -> raw.lineSequence().lastOrNull { it.startsWith("v ") }
+        Format.LP, Format.AMPL_NL -> null // These adapters retain the parsed assignment separately.
     }
 
     /** The `v`-prefixed `<instantiation>` block, when the last one printed is complete. */
