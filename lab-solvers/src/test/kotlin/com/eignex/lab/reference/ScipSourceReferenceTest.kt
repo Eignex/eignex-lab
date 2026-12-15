@@ -1,7 +1,11 @@
 package com.eignex.lab.reference
 
+import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -19,8 +23,40 @@ class ScipSourceReferenceTest {
     }
 
     @Test
+    fun `LP drops reader-generated variables and preserves a declared column with a reserved name`() {
+        val auxiliaries = "[nonlinear] <quadobj>: 0.5*(<x>)^2-<quadobjvar> <= 0;\n" +
+            "[indicator] <row>: <b> = 1 -> <indslack_row> = 0 (<indlin_row>);\n"
+        val solution = "quadobjvar 2 (obj:1)\nindslack_row 1 (obj:0)\nx 0 (obj:1)\n"
+        val run = ScipSourceReference.reported(DockerReference.Run(auxiliaries + OPTIMUM + solution, "", 0, 3,
+            timedOut = false), "scip", optimize = true, nlVariables = null, evidence = emptyMap()) { candidates ->
+            assertEquals(setOf("quadobjvar", "indslack_row"), candidates)
+            setOf("quadobjvar")
+        }
+
+        assertEquals("quadobjvar 2.0\nx 0.0\n", run.result.assignment)
+    }
+
+    @Test
+    fun `LP name lookup distinguishes source columns from labels and comments and verifies source bytes`() {
+        val file = File.createTempFile("lp-source", ".lp")
+        try {
+            file.writeText("minimize\n 2quadobjvar\n subject to\n indslack_row: x <= 2 \\ indslack_comment\nend\n")
+            val digest = CorpusFiles.sha256(file)
+            val candidates = setOf("quadobjvar", "indslack_row", "indslack_comment")
+            assertEquals(setOf("quadobjvar"), ScipSourceReference.declaredLpNames(file, digest, candidates))
+            file.appendText("\n")
+            assertFailsWith<IllegalStateException> { ScipSourceReference.declaredLpNames(file, digest, candidates) }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun `NL uses ordinals across variable types and ignores solver-generated coordinates`() {
-        val header = ScipSourceReference.nlHeader("b3 2 1 0\n 3 1 1 0 0 # counts\n".toByteArray() + 0xff.toByte())
+        val source = ("b3 2 1 0 #" + "x".repeat(5_000) + "\n 3 1 1 0 0 # counts\n").toByteArray() + 0xff.toByte()
+        val transferred = ByteArrayOutputStream()
+        val header = ScipSourceReference.copyNl(source.inputStream(), transferred)
+        assertContentEquals(source, transferred.toByteArray())
         assertEquals(ScipSourceReference.NlHeader(3, 1), header)
         val run = report(OPTIMUM + "b2 0 (obj:1)\ni0 2 (obj:1)\nx1 0 (obj:1)\nobjconstant 1 (obj:1)\n",
             nlVariables = header!!.variables)
@@ -36,6 +72,16 @@ class ScipSourceReferenceTest {
         assertEquals("unsupported construct: numberof expression", run.result.stats["unsupported"])
         assertNull(run.result.stats["loadError"])
         assertNull(run.result.feasible)
+        assertNull(run.result.assignment)
+        assertFalse(run.result.proven)
+    }
+
+    @Test
+    fun `an LP with colliding reader and source names has no usable native verdict`() {
+        val variables = "VARIABLES\n[continuous] <quadobjvar>: obj=1\n[continuous] <quadobjvar>: obj=1\n"
+        val run = report(variables + OPTIMUM + "quadobjvar 2 (obj:1)\n")
+
+        assertEquals("unsupported", run.result.stats["claimedStatus"])
         assertNull(run.result.assignment)
         assertFalse(run.result.proven)
     }

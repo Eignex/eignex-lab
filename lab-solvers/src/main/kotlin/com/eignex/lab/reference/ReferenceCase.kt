@@ -27,15 +27,15 @@ class ReferenceCase(
     private val free: Boolean,
     private val out: File,
 ) {
-    fun run(solve: () -> ReferenceSolve.Run = { ReferenceSolve.run(instance, budget, solver, processors, seed, free) }):
-        JsonObject {
+    fun run(solve: (() -> ReferenceSolve.Run)? = null): JsonObject {
         out.mkdirs()
         val name = instance.name.replace('/', '_')
         val timestamp = Instant.now().toString()
         var hashes: Map<String, String> = emptyMap()
         val record = runCatching {
             hashes = CorpusFiles.sourceHashes(instance)
-            val run = solve()
+            val run = solve?.invoke() ?: ReferenceSolve.run(instance, budget, solver, processors, seed, free,
+                modelSha256 = hashes.getValue("model"))
             check(hashes == CorpusFiles.sourceHashes(instance)) { "reference source changed during solve" }
             val r = run.result
             r.assignment?.let { File(out, "$name.sol").writeText(it) }
