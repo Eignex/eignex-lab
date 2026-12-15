@@ -70,6 +70,8 @@
 #   lab check <id>                                          check a schedule's ref now instead of at its next interval
 #   lab launch <id>                                         queue a schedule's run now, even if its ref has not moved
 #   lab execution <id>                                   Nomad session, allocation, generation and phase diagnostics
+#   lab memory <id>                                      its case processes' peak resident memory (max RSS): cases measured,
+#                                                        p50, p95 and max MiB, overall and by arm
 #   lab capacity [show|leases|request <pool> <nodes> [ttl-sec]|release <lease>]
 #                                                        provider-neutral shared capacity; requests expire within one hour
 #   lab ls [n]                                              every queued and running job, however old, then the newest n (30)
@@ -286,6 +288,7 @@ show)
     jq --argjson p "$placement" '. + {placement: $p.placement, waiting: $p.waiting}' <<< "$job"
   else jq . <<< "$job"; fi ;;
 execution) curl -fsS "$url/jobs/$1/execution" | jq . ;;
+memory) curl -fsS "$url/experiments/$1/memory" | jq . ;;
 capacity)
   action="${1:-show}"; [[ $# -eq 0 ]] || shift
   case "$action" in

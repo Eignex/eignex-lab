@@ -804,7 +804,7 @@ class NomadBackendTest {
         val bytes = Json.encodeToString(observation).toByteArray()
         val hash = ExecutionStore.digest(String(bytes))
         val record = """{"schemaVersion":1,"caseId":"fixed-work-sat","metrics":{"nodes":100},"labExecution":{"policy":"spoofed"}}"""
-        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2, record) },
+        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2, record, maxRssKiB = 1_048_576L * (it + 1)) },
             mapOf("nomad/${claim.owner.iteration.replace(':', '-')}-${claim.owner.generation}-resources.json" to hash))
         val body = WorkerInlineCommit(claim.owner, result, mapOf(hash to Base64.getEncoder().encodeToString(bytes)))
         application { workerApi(store, backend(), artifacts) { true } }
@@ -814,15 +814,20 @@ class NomadBackendTest {
                 setBody(Json.encodeToString(body))
             }.status)
         }
-        val records = Store(file).plans.cases(id).map { assertNotNull(it.record).jsonObject }
+        val cases = Store(file).plans.cases(id)
+        val records = cases.map { assertNotNull(it.record).jsonObject }
         assertEquals(2, records.size)
-        for (accepted in records) {
+        for ((case, accepted) in cases.zip(records)) {
             assertEquals("fixed-work-sat", accepted.getValue("caseId").jsonPrimitive.content)
             assertEquals(100, accepted.getValue("metrics").jsonObject.getValue("nodes").jsonPrimitive.int)
             assertEquals(hash, accepted.getValue("labExecution").jsonObject.getValue("receiptSha256").jsonPrimitive.content)
             assertEquals("cgroup-v2-hard", accepted.getValue("labExecution").jsonObject.getValue("frame").jsonObject.getValue("enforcement").jsonPrimitive.content)
+            assertEquals(1_048_576L * (case.index + 1),
+                accepted.getValue("labExecution").jsonObject.getValue("resources").jsonObject.getValue("maxRssKiB").jsonPrimitive.long)
         }
-        assertEquals(records[0]["labExecution"], records[1]["labExecution"])
+        // Each case's own peak memory, beside the attempt's shared frame.
+        assertEquals(records[0]["labExecution"]!!.jsonObject["frame"], records[1]["labExecution"]!!.jsonObject["frame"])
+        assertEquals(cases.map { it.arm to 1_048_576L * (it.index + 1) }, Store(file).plans.peakMemory(id))
         assertEquals(1, store.execution.accepted(id).size)
     }
 
@@ -1335,6 +1340,10 @@ class NomadBackendTest {
         }
         assertEquals(HttpStatusCode.OK, response.status)
         assertEquals(if (native) null else "zstd", response.headers[RequestEncoding.ACCEPT_HEADER])
+        // Every worker sends its cases' peak memory; only cloud workers send compact records.
+        val records = response.headers[RecordTransfer.HEADER]
+        assertTrue(RecordTransfer.accepted(records, RecordTransfer.PEAK_MEMORY))
+        assertEquals(!native, RecordTransfer.accepted(records))
     }
 
     @Test fun `encoded result requests store the decoded bytes and refuse bodies past their limits`() = testApplication {

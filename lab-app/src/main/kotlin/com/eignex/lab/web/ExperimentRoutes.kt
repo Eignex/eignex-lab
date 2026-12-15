@@ -76,6 +76,10 @@ internal fun Route.experimentRoutes(services: ApiServices) {
             }
         }
     }
+    // Its case processes' peak resident memory, overall and by arm ([PeakMemory]), to size the memory a case reserves.
+    get("/experiments/{id}/memory") {
+        call.respond(io { PeakMemory.of(store.plans.peakMemory(call.existingJobId(store))) })
+    }
     get("/experiments/{id}/cases.csv") {
         call.respondText(io { Results.casesCsv(OptimumClaims.qualify(store, store.plans.cases(call.longParam()))) }, ContentType.Text.CSV)
     }

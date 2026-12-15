@@ -48,6 +48,22 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         ) { r -> Json.decodeFromString<Problem>(r.getString(1)) to Json.decodeFromString<Arm>(r.getString(2)) }.firstOrNull()
     }
 
+    /**
+     * Each case of [jobId], in order, as its arm's label and its process's peak resident memory in KiB, null when its
+     * record holds none: `labExecution.resources.maxRssKiB` ([com.eignex.lab.worker.ComparisonExecution]). SQLite reads
+     * the one field, so no record is parsed here.
+     */
+    fun peakMemory(jobId: Long): List<Pair<String, Long?>> = reading {
+        rows(
+            """SELECT a.label, CASE WHEN json_valid(c.record) THEN
+                 CASE WHEN json_type(c.record, '$.labExecution.resources.maxRssKiB') = 'integer'
+                 THEN json_extract(c.record, '$.labExecution.resources.maxRssKiB') END END AS peak
+               FROM cases c JOIN arms a ON a.job_id = c.job_id AND a.idx = c.arm_idx
+               WHERE c.job_id = ? ORDER BY c.idx""",
+            jobId,
+        ) { r -> r.getString(1) to r.longOrNull("peak")?.takeIf { it > 0 } }
+    }
+
     /** The solver commit case [index] of [jobId] ran: the one its arm was planned at. */
     fun caseSha(jobId: Long, index: Int): String? = reading {
         rows(

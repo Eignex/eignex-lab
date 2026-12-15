@@ -470,6 +470,31 @@ class WorkerTransferTest {
         } finally { server.stop(0); deleteTree(root) }
     }
 
+    @Test fun `a case's peak memory goes only to a coordinator that takes it`() {
+        assertTrue(RecordTransfer.accepted("compact, peak-memory", RecordTransfer.PEAK_MEMORY))
+        assertTrue(RecordTransfer.accepted("compact, peak-memory"))
+        assertFalse(RecordTransfer.accepted("compact", RecordTransfer.PEAK_MEMORY))
+        assertFalse(RecordTransfer.accepted("peak-memory"))
+        val root = testDir("worker-peak-memory")
+        val bodies = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/commit-inline") { exchange ->
+            try { bodies += String(exchange.requestBody.readAllBytes()); exchange.sendResponseHeaders(204, -1) } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val worker = worker(server, root)
+            val owner = AttemptOwner("session", "allocation", "iteration", 1, "attempt-token")
+            val result = IterationResult(listOf(ExecutionCaseResult(0, 0, 1, 2, "{}", maxRssKiB = 2_621_440)))
+            for (takes in listOf(false, true)) {
+                worker.peakMemory = takes
+                assertEquals("inline", worker.commitResult(owner, result, emptyMap()))
+            }
+            assertFalse("maxRssKiB" in bodies[0], "an older coordinator would refuse the field")
+            assertEquals(2_621_440L, Json.decodeFromString<WorkerInlineCommit>(bodies[1]).result.cases.single().maxRssKiB)
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
     @Test fun `request decoding refuses bodies past either limit and data that is not zstd`() {
         assertTrue(RequestEncoding.accepted("zstd")); assertTrue(RequestEncoding.accepted("gzip, ZSTD"))
         assertFalse(RequestEncoding.accepted(null)); assertFalse(RequestEncoding.accepted("gzip"))

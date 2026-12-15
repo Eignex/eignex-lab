@@ -36,8 +36,11 @@ private class ChannelWait(channel: SocketChannel) : AutoCloseable {
     }
 }
 
-/** Supervised exit code and, when supplied by the supervisor, the actual child signal (zero means none). */
-data class ProcessTermination(val exitCode: Int, val signal: Int?, val runTimedOut: Boolean)
+/**
+ * Supervised exit code and, when supplied by the supervisor, the actual child signal (zero means none) and the command's
+ * peak resident memory in KiB ([ProcessSupervisorService.LAUNCHER]; null from a supervisor that does not measure it).
+ */
+data class ProcessTermination(val exitCode: Int, val signal: Int?, val runTimedOut: Boolean, val maxRssKiB: Long? = null)
 
 /** Process ownership lives in an independent, same-user service. Closing the connection relinquishes the tree. */
 class ProcessSupervisor(private val socket: Path, private val experiment: String? = System.getenv("LAB_WORKER_EXPERIMENT")) {
@@ -110,7 +113,8 @@ class ProcessSupervisor(private val socket: Path, private val experiment: String
                             val json = Json.parseToJsonElement(response.toString().substringBefore('\n')).jsonObject
                             val exit = json["exitCode"]?.jsonPrimitive?.int ?: error("process supervision failed")
                             val timedOut = json["runTimedOut"]?.jsonPrimitive?.content == "true"
-                            observeTermination(ProcessTermination(exit, json["signal"]?.jsonPrimitive?.content?.toIntOrNull(), timedOut))
+                            observeTermination(ProcessTermination(exit, json["signal"]?.jsonPrimitive?.content?.toIntOrNull(), timedOut,
+                                json["maxRssKiB"]?.jsonPrimitive?.content?.toLongOrNull()?.takeIf { it > 0 }))
                             if (timedOut) throw RunDeadlineExceeded()
                             return exit
                         }

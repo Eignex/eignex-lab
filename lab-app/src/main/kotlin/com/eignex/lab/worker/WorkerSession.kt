@@ -43,6 +43,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     @Volatile internal var encodeResults = false
     /** Whether the coordinator takes compact case records, as its registration reply said ([RecordTransfer]). */
     @Volatile internal var compactRecords = false
+    /** Whether the coordinator takes cases' peak memory, as its registration reply said ([RecordTransfer.PEAK_MEMORY]). */
+    @Volatile internal var peakMemory = false
     /** The build provenances this session's coordinator is known to keep, so that each is sent at most once. */
     private val keptProvenances: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private fun leaseRemainingMs(): Long = minOf(interruption.remainingMs(), retryLeaseDeadlines.values.maxOrNull()
@@ -125,6 +127,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             // An older coordinator names no encodings: its result requests stay raw.
             encodeResults = RequestEncoding.accepted(reply.headers().firstValue(RequestEncoding.ACCEPT_HEADER).orElse(null))
             compactRecords = RecordTransfer.accepted(reply.headers().firstValue(RecordTransfer.HEADER).orElse(null))
+            peakMemory = RecordTransfer.accepted(reply.headers().firstValue(RecordTransfer.HEADER).orElse(null), RecordTransfer.PEAK_MEMORY)
             Json.decodeFromString<WorkManifest>(String(reply.body()))
         }
         require(manifest.session == id && manifest.release == release)
@@ -545,8 +548,9 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     /** Set once this session's coordinator refused regional outputs it was sent, so later results skip the wasted uploads. */
     @Volatile private var regionalResultsRefused = false
 
-    internal fun commitResult(owner: AttemptOwner, offered: IterationResult, offeredFiles: Map<String, Path>,
+    internal fun commitResult(owner: AttemptOwner, measured: IterationResult, offeredFiles: Map<String, Path>,
                               preparationRemaining: (() -> Long)? = null): String {
+        val offered = if (peakMemory) measured else measured.copy(cases = measured.cases.map { it.copy(maxRssKiB = null) })
         val (result, files) = if (compactRecords && offered.preparation == null) compactTransfer(owner, offered, offeredFiles) else offered to offeredFiles
         val hashes = mutableMapOf<Path, String>()
         val regional = if (result.preparation == null) publishResultBlobs(owner, files, hashes) else emptyMap()

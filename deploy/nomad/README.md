@@ -690,6 +690,15 @@ and the worker's one. The coordinator logs at startup each cloud target whose me
 as wide as the target runs, with what its pool could hold: give such a target its pool's memory, or a pool with at
 least `caseMemoryMiB` per vCPU, or the rest of each of its nodes idles.
 
+Each solve case's record keeps its process's peak resident memory as `labExecution.resources.maxRssKiB`: the process
+supervisor's launcher reads `getrusage(RUSAGE_CHILDREN)` after the case process exits (the largest resident set among
+it and the descendants it waited for, as GNU time's `%M`), so nothing extra runs while the case is timed. A case whose
+launcher was killed (one that outlived its stop grace), a platform other than macOS or Linux x86_64/arm64, and a
+supervisor or worker older than this leave it out. Cloud workers start their supervisor from the worker image; the
+Mac's runs from `supervisorLauncher`, so its cases are measured only once that names a release with this launcher.
+`lab memory ID` (`GET /experiments/ID/memory`) gives the measured count and the p50, p95 and maximum in MiB, overall
+and by arm, to size `caseMemoryMiB` from.
+
 Cold compilation uses the worker's CPU/memory reservation, Gradle worker and JVM
 processor limits, and at most `maxConcurrentBuildsPerNode` compilers per node
 (default 2). Shared cache locks deduplicate builds and warm hits bypass compiler
