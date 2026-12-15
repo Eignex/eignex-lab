@@ -773,6 +773,18 @@ Workers fall back to the original protocol when a coordinator does not support i
 validated before each bounded batch, and accepted-manifest retries retain the same fencing and idempotency rules.
 Small commits use a separate bounded I/O dispatcher so bulk input/output streams cannot occupy all their execution slots.
 
+Cloud workers compress their results in transit, which AWS bills as egress. A coordinator that decodes zstd request
+bodies says so in its registration reply's `X-Lab-Accept-Encoding: zstd` header, for sessions on cloud targets only.
+A worker that sees it sends `/commit-inline`, `/commit-packed(-large)`, `/uploads-packed`, `/commit(-large)` and live
+`/logs` chunks with `Content-Encoding: zstd`, only when that makes the body smaller. Each body is one zstd stream with a
+16 MiB window, its blobs ordered by artifact name, so a case's `result.json` matches the solve record it embeds and a
+batch's cases match their repeated build provenance. Such a worker tries `/commit-packed` before `/commit-inline`,
+since raw blobs encode far better than base64. A packed body is encoded once into a temporary file that every retry
+resends. The coordinator decodes before reading anything else. Blobs, their sha256, stored bytes and every size limit
+stay those of the decoded body, and an encoded body is also refused past the worst-case size of its limit or a zstd
+window above 16 MiB. Resumable `/uploads/<sha>` ranges and the worker console stay
+raw. Older workers ignore the header and older coordinators never send it, so no queue setting gates it.
+
 Signing keys are cached for at most thirty seconds; token signatures, expiry and allocation ownership are checked on every
 request. Unknown key ids trigger a bounded refresh for rotation, and expired key sets cannot authenticate during a failed
 refresh. Background completion wakes admission and reconciliation immediately instead of waiting for the polling interval.

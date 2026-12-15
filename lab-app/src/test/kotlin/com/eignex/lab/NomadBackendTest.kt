@@ -1325,6 +1325,55 @@ class NomadBackendTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = [false, true])
+    fun `registration offers encoded result requests to cloud workers only`(native: Boolean) = testApplication {
+        setup(platform = if (native) NomadPlatform.MAC else NomadPlatform.LINUX)
+        assertEquals(native, store.execution.placement(session.id).native)
+        application { workerApi(store, backend(), artifacts) { true } }
+        val response = client.post("/worker/v1/sessions/${session.id}/register") {
+            credentials()
+            setBody(Json.encodeToString(WorkerRegistration("release")))
+        }
+        assertEquals(HttpStatusCode.OK, response.status)
+        assertEquals(if (native) null else "zstd", response.headers[RequestEncoding.ACCEPT_HEADER])
+    }
+
+    @Test fun `encoded result requests store the decoded bytes and refuse bodies past their limits`() = testApplication {
+        val id = setup(1); register()
+        val claim = store.execution.claim(session.id, token, "allocation")!!
+        store.execution.phase(claim.owner, "uploading")
+        val journal = ResultJournal(root.resolve("encoded-journal"), artifacts, start = false)
+        val durableBackend = NomadBackend(store, control, journal, { root.resolve("jobs/$it") })
+        application { workerApi(store, durableBackend, journal) { true } }
+        val bytes = "c 1 2 3 4 5 6 7 8 9\n".repeat(100_000).toByteArray()
+        val sha = sha256Hex(bytes)
+        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) }, mapOf("0.out" to sha))
+        val record = Json.encodeToString(WorkerPackedCommit(claim.owner, result, listOf(ResultBlob(sha, bytes.size.toLong())))).toByteArray()
+        val packed = java.nio.ByteBuffer.allocate(4 + record.size + bytes.size).putInt(record.size).put(record).put(bytes).array()
+        suspend fun send(path: String, body: ByteArray, encoding: String? = "zstd") = client.post("/worker/v1/sessions/${session.id}/$path") {
+            credentials()
+            if (encoding != null) header(HttpHeaders.ContentEncoding, encoding)
+            setBody(body)
+        }
+        try {
+            // Raw bytes that claim to be zstd, an encoding the coordinator does not decode, trailing data past the declared
+            // blobs, and a small body that decodes past the 4 MiB request limit are all refused before acceptance.
+            assertEquals(HttpStatusCode.BadRequest, send("commit-packed", packed).status)
+            assertEquals(HttpStatusCode.BadRequest, send("commit-packed", com.github.luben.zstd.Zstd.compress(packed, 3), "gzip").status)
+            assertEquals(HttpStatusCode.BadRequest, send("commit-packed", com.github.luben.zstd.Zstd.compress(packed + byteArrayOf(0), 3)).status)
+            val bomb = com.github.luben.zstd.Zstd.compress(ByteArray(16 * 1024 * 1024), 3)
+            assertTrue(bomb.size < 64 * 1024)
+            assertEquals(HttpStatusCode.BadRequest, send("commit-inline", bomb).status)
+            assertEquals(0, journal.status().batches); assertTrue(store.execution.accepted(id).isEmpty())
+
+            val encoded = com.github.luben.zstd.Zstd.compress(packed, 3)
+            assertTrue(encoded.size < packed.size / 10)
+            repeat(2) { assertEquals(HttpStatusCode.NoContent, send("commit-packed", encoded).status) }
+            assertEquals(1, journal.status().batches); assertEquals(1, store.execution.accepted(id).size)
+            journal.open(id, sha).use { assertContentEquals(bytes, it.readAllBytes()) }
+        } finally { journal.close() }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = [false, true])
     fun `registration keeps repetition ordering in the coordinator and off the worker wire`(preparation: Boolean) = testApplication {
         setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, host = HostPlacement.AUTO),
             preparation = preparation)

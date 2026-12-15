@@ -39,6 +39,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     private val interruption = WorkerInterruption(drainFile)
     private val lifecycle = WorkerLifecycle()
     @Volatile internal var preparationRecorder: PreparationRecorder? = null
+    /** Whether the coordinator decodes zstd result requests, as its registration reply said ([RequestEncoding]). */
+    @Volatile internal var encodeResults = false
     private fun leaseRemainingMs(): Long = minOf(interruption.remainingMs(), retryLeaseDeadlines.values.maxOrNull()
         ?.let { (it - System.nanoTime()) / 1_000_000 } ?: Long.MAX_VALUE)
     private fun runRemainingMs(): Long? = runDeadline.get().takeIf { it != Long.MAX_VALUE }?.let { (it - System.nanoTime()) / 1_000_000 }
@@ -114,7 +116,12 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     }
 
     private fun runSession() {
-        val manifest = retry { Json.decodeFromString<WorkManifest>(String(coordinator.json("register", Json.encodeToString(WorkerRegistration(release))).body())) }
+        val manifest = retry {
+            val reply = coordinator.json("register", Json.encodeToString(WorkerRegistration(release)))
+            // An older coordinator names no encodings: its result requests stay raw.
+            encodeResults = RequestEncoding.accepted(reply.headers().firstValue(RequestEncoding.ACCEPT_HEADER).orElse(null))
+            Json.decodeFromString<WorkManifest>(String(reply.body()))
+        }
         require(manifest.session == id && manifest.release == release)
         val observation = ResourceObservation.read(manifest.budget)
         lifecycle.registered(observation)
@@ -458,7 +465,10 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                         input.seek(offset); ByteArray(count).also { input.readFully(it) }
                     }
                     if (bytes.isNotEmpty()) {
-                        val response = coordinator.request("logs/$index/$stream?offset=$offset", "PUT", HttpRequest.BodyPublishers.ofByteArray(bytes), claim.owner)
+                        // Each chunk is encoded on its own; offsets stay those of the raw output.
+                        val encoded = if (encodeResults) RequestEncoding.encode(bytes) else null
+                        val response = coordinator.request("logs/$index/$stream?offset=$offset", "PUT", HttpRequest.BodyPublishers.ofByteArray(encoded ?: bytes),
+                            claim.owner, encoding = encoded?.let { RequestEncoding.ZSTD })
                         val accepted = Json.decodeFromString<UploadReply>(String(response.body())).offset
                         require(accepted in offset..minOf(offset + bytes.size, WorkerLogs.MAX_BYTES)); offsets[name] = accepted
                     }
@@ -577,30 +587,41 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                               preparationRemaining: (() -> Long)? = null): String {
         val outputs = result.artifacts.toMutableMap()
         val sources = linkedMapOf<String, Path>()
-        if (result.preparation == null) for ((name, file) in files) {
-            val sha = hashes.getOrPut(file) { hashFile(file) }; outputs[name] = sha
-            if (sha !in result.regionalBlobs) sources.putIfAbsent(sha, file)
+        if (result.preparation == null) {
+            for ((name, file) in files) outputs[name] = hashes.getOrPut(file) { hashFile(file) }
+            // By name, so each case's files sit side by side and an encoded body matches a result against the record it embeds.
+            for ((_, file) in files.entries.sortedBy { it.key }) {
+                val sha = hashes.getValue(file)
+                if (sha !in result.regionalBlobs) sources.putIfAbsent(sha, file)
+            }
         }
         val uniqueBytes = sources.values.sumOf(Files::size)
         // Transport limits count distinct blobs, not all the artifact names that may refer to the same bytes.
-        if (result.preparation == null && sources.size <= INLINE_FILES && uniqueBytes <= INLINE_BYTES) {
+        fun inline(): Boolean {
+            if (result.preparation != null || sources.size > INLINE_FILES || uniqueBytes > INLINE_BYTES) return false
             val blobs = sources.mapValues { Base64.getEncoder().encodeToString(Files.readAllBytes(it.value)) }
             val body = Json.encodeToString(WorkerInlineCommit(owner, result.copy(artifacts = outputs), blobs))
             // File bytes alone do not bound the request: full assignment records can exceed them by megabytes.
-            if (body.toByteArray().size <= PACKED_HEADER_BYTES) {
-                val reply = publicationRetry { coordinator.json("commit-inline", body) }
-                if (reply.statusCode() in 200..299) return "inline"
-            }
+            if (body.toByteArray().size > PACKED_HEADER_BYTES) return false
+            val reply = publicationRetry { coordinator.json("commit-inline", body, encode = encodeResults) }
+            return reply.statusCode() in 200..299
         }
-        if (result.preparation == null && sources.size in 1..INLINE_FILES && uniqueBytes <= PACKED_BYTES) {
+        fun packed(): Boolean {
+            if (result.preparation != null || sources.size !in 1..INLINE_FILES || uniqueBytes > PACKED_BYTES) return false
             val manifest = WorkerPackedCommit(owner, result.copy(artifacts = outputs), sources.map { ResultBlob(it.key, Files.size(it.value)) })
             manifest.validate()
             val header = Json.encodeToString(manifest).toByteArray()
             require(header.size <= LARGE_RESULT_BYTES) { "result manifest exceeds the 64 MiB transport limit" }
             val path = if (header.size <= PACKED_HEADER_BYTES) "commit-packed" else "commit-packed-large"
-            val reply = publicationRetry { coordinator.request(path, "POST", packedBody(header, sources)) }
-            if (reply.statusCode() in 200..299) return "packed"
+            val reply = packedBody(header, sources).use { body ->
+                publicationRetry { coordinator.request(path, "POST", body.publisher(), encoding = body.encoding) }
+            }
+            return reply.statusCode() in 200..299
         }
+        // Encoded, raw blobs side by side compress far better than base64 strings, so an encoding worker tries packed first.
+        if (!encodeResults && inline()) return "inline"
+        if (packed()) return "packed"
+        if (encodeResults && inline()) return "inline"
         var mode = "resumable"
         if (result.preparation == null) {
             val remaining = sources.toMutableMap()
@@ -610,7 +631,9 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                 val header = Json.encodeToString(WorkerPackedArtifacts(owner,
                     batch.map { ResultBlob(it.key, Files.size(it.value)) })).toByteArray()
                 require(header.size <= PACKED_HEADER_BYTES)
-                val reply = publicationRetry { coordinator.request("uploads-packed", "POST", packedBody(header, batch)) }
+                val reply = packedBody(header, batch).use { packed ->
+                    publicationRetry { coordinator.request("uploads-packed", "POST", packed.publisher(), encoding = packed.encoding) }
+                }
                 if (reply.statusCode() !in 200..299) return false // Older coordinators retain ordinary uploads.
                 batch.keys.forEach { remaining.remove(it) }; batch.clear(); batchBytes = 0; mode = "packed-batches"
                 return true
@@ -632,17 +655,17 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         val bytes = body.toByteArray().size
         require(bytes <= LARGE_RESULT_BYTES) { "result manifest exceeds the 64 MiB transport limit" }
         val path = if (result.preparation == null && bytes > PACKED_HEADER_BYTES) "commit-large" else "commit"
-        if (result.preparation == null) publicationRetry { coordinator.json(path, body) }
+        if (result.preparation == null) publicationRetry { coordinator.json(path, body, encode = encodeResults) }
         else retry(transferRemainingMs = preparationRemaining) {
-            coordinator.json(path, body, transferRemainingMs = preparationRemaining)
+            coordinator.json(path, body, transferRemainingMs = preparationRemaining, encode = encodeResults)
         }
         return mode
     }
 
-    private fun packedBody(header: ByteArray, sources: Map<String, Path>): HttpRequest.BodyPublisher {
+    /** The length-prefixed [header] and the [sources]' bytes, encoded once into a file under [root] when the coordinator decodes it. */
+    private fun packedBody(header: ByteArray, sources: Map<String, Path>): RequestBody {
         val prefix = java.nio.ByteBuffer.allocate(4 + header.size).putInt(header.size).put(header).array()
-        return HttpRequest.BodyPublishers.concat(HttpRequest.BodyPublishers.ofByteArray(prefix),
-            *sources.values.map { HttpRequest.BodyPublishers.ofFile(it) }.toTypedArray())
+        return RequestEncoding.body(prefix, sources.values, root, encodeResults)
     }
 
     /** Keep a cloud build archive in the regional store, by content hash, instead of sending it to the coordinator. */

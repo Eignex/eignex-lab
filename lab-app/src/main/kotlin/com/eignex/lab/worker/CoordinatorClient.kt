@@ -38,7 +38,8 @@ internal class CoordinatorClient(
     private val recorder: () -> PreparationRecorder?,
 ) {
     fun request(path: String, method: String = "GET", body: HttpRequest.BodyPublisher = HttpRequest.BodyPublishers.noBody(),
-                owner: AttemptOwner? = null, range: Long = 0, transferRemainingMs: (() -> Long)? = null): HttpResponse<ByteArray> {
+                owner: AttemptOwner? = null, range: Long = 0, transferRemainingMs: (() -> Long)? = null,
+                encoding: String? = null): HttpResponse<ByteArray> {
         val started = System.nanoTime()
         val timeout = when {
             path == "deadline-diagnostics" -> 5_000L
@@ -67,6 +68,7 @@ internal class CoordinatorClient(
             .header("Content-Type", if (path.startsWith("commit-packed") || path == "uploads-packed") "application/octet-stream" else "application/json")
         if (owner != null) builder.header("X-Lab-Attempt", Json.encodeToString(owner))
         if (range > 0) builder.header("Range", "bytes=$range-")
+        if (encoding != null) builder.header("Content-Encoding", encoding)
         val upload = Regex("uploads/([0-9a-f]{64})(?:\\?(.*))?").matchEntire(path)
         fun record(status: Int?, responseOffset: Long? = null, failure: String? = null) {
             if (upload == null) return
@@ -89,6 +91,13 @@ internal class CoordinatorClient(
         check(response.statusCode() in 200..299) { "worker API HTTP ${response.statusCode()}" }
         return response
     }
-    fun json(path: String, body: String, owner: AttemptOwner? = null, transferRemainingMs: (() -> Long)? = null) =
-        request(path, "POST", HttpRequest.BodyPublishers.ofString(body), owner, transferRemainingMs = transferRemainingMs)
+    /** POST [body]; with [encode], zstd-encoded when that is smaller ([RequestEncoding]). */
+    fun json(path: String, body: String, owner: AttemptOwner? = null, transferRemainingMs: (() -> Long)? = null,
+             encode: Boolean = false): HttpResponse<ByteArray> {
+        if (!encode) return request(path, "POST", HttpRequest.BodyPublishers.ofString(body), owner, transferRemainingMs = transferRemainingMs)
+        val bytes = body.toByteArray()
+        val encoded = RequestEncoding.encode(bytes)
+        return request(path, "POST", HttpRequest.BodyPublishers.ofByteArray(encoded ?: bytes), owner,
+            transferRemainingMs = transferRemainingMs, encoding = encoded?.let { RequestEncoding.ZSTD })
+    }
 }
