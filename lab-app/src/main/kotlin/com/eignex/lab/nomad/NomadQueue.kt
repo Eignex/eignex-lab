@@ -459,11 +459,13 @@ class NomadQueue(
     /**
      * The most native CPU, in thousandths of a core, the native worker may hold in all once job [id] takes a share of
      * [target]: the local cores, less the headroom it leaves a measured run ranked above it
-     * ([NomadQueueSettings.nativeHeadroomCores], [NativePriority.headroom]). Null when it may not use [target] now.
+     * ([NomadQueueSettings.nativeHeadroomCores], [NomadQueueSettings.confirmationHeadroomCores], [NativePriority.headroom]).
+     * Null when it may not use [target] now.
      */
     private fun nativeCeiling(id: Long, target: NomadQueueTarget): Long? =
         if (!nativeAllowed(id)) null
-        else NativePriority(store, this.settings.nativeHeadroomCores).headroom(id, target.capabilities)?.let { config.cores * 1000L - it }
+        else NativePriority(store, this.settings.nativeHeadroomCores, this.settings.confirmationHeadroomCores)
+            .headroom(id, target.capabilities)?.let { config.cores * 1000L - it }
 
     /** The node classes of the pools in [spotShortages]. */
     private fun shortClasses(): Set<String> {

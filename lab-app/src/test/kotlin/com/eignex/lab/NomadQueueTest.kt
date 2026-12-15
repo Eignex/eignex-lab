@@ -643,13 +643,23 @@ class NomadQueueTest {
         assertEquals(8000, liveSolves(ordinary).sumOf { it.budget.cpuMillis })
     }
 
-    @Test fun `a running confirmation keeps the native worker to itself`() {
+    @Test fun `a running confirmation lets lower priority work backfill within its larger headroom`() {
         val policy = nativeSolveSettings()
-        runningSweep(policy, "status-sweep~confirm@abc")
-        val ordinary = job()
-        assertNull(NativePriority(store, policy.nativeHeadroomCores).headroom(ordinary))
-        repeat(2) { queue(policy = policy).reconcile() }
-        assertTrue(store.execution.sessions(ordinary).isEmpty())
+        assertEquals(4, policy.confirmationHeadroomCores, "the default confirmation headroom")
+        val confirmation = runningSweep(policy, "status-sweep~confirm@abc")
+        val ordinary = job(wide)
+        assertEquals(4000L, NativePriority(store, policy.nativeHeadroomCores, policy.confirmationHeadroomCores).headroom(ordinary))
+        queue(policy = policy).reconcile()
+        // Eight local cores less four of headroom, beside the confirmation's one, leave three.
+        val preparation = store.execution.sessions(ordinary).single()
+        assertTrue(store.execution.placement(preparation.id).native)
+        assertEquals(3000, preparation.budget.cpuMillis)
+        prepare(ordinary, 6); backend.reconcile(); queue(policy = policy).reconcile()
+        val solves = liveSolves(ordinary)
+        assertTrue(solves.isNotEmpty() && solves.all { store.execution.placement(it.id).native })
+        assertEquals(3000, solves.sumOf { it.budget.cpuMillis })
+        assertEquals(4000L, store.execution.nativeReservation().first)
+        assertEquals(listOf(1000), liveSolves(confirmation).map { it.budget.cpuMillis })
     }
 
     @Test fun `a higher priority job waiting for native capacity still holds lower priority work off`() {

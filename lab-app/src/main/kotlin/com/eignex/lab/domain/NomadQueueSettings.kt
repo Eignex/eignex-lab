@@ -39,10 +39,12 @@ data class NomadQueueSettings(
     /** How long a job the local machine could run waits for it before a cloud node is started for its work. A cloud
      *  node that already has room takes it at once; 0 starts cloud nodes as soon as the local machine is full. */
     val localFirstMs: Long = 600_000,
-    /** Cores lower-ranked work leaves unreserved on the native worker while a measured run ranked above it, a schedule's
-     *  run or confirmation, holds a session there and lets it backfill ([com.eignex.lab.capacity.NativePriority]): the
-     *  run's timed cases keep spare CPU and memory bandwidth. 0 lets backfill fill the machine. */
+    /** Cores lower-ranked work leaves unreserved on the native worker while a schedule's run ranked above it holds a
+     *  session there and lets it backfill ([com.eignex.lab.capacity.NativePriority]): the run's timed cases keep spare
+     *  CPU and memory bandwidth. 0 lets backfill fill the machine. */
     val nativeHeadroomCores: Int = 2,
+    /** [nativeHeadroomCores] beside a confirmation, which decides whether a regression is real, so it keeps more. */
+    val confirmationHeadroomCores: Int = 4,
     /** Explicitly approved infrastructure releases this worker can replace, preserving consumer inputs. */
     val workerReplaces: Set<String> = emptySet(),
     /** Enable only after every pinned target supports worker protocol 7. Frozen older recipes keep their format. */
@@ -62,7 +64,7 @@ data class NomadQueueSettings(
         require(preparationTimeoutSec in 1..7200 && preparationBudget.parallel == 1)
         require(maxVcpusPerJob in 1..1024 && (perHostParallel == null || perHostParallel > 0) && maxConcurrentBuildsPerNode in 1..64)
         require(localFirstMs >= 0)
-        require(nativeHeadroomCores in 0..1024)
+        require(nativeHeadroomCores in 0..1024 && confirmationHeadroomCores in 0..1024)
         require(caseMemoryMiB >= 512 && sessionMemoryMiB >= 256 && maxSessionsPerJob in 1..1024)
         val api = java.net.URI.create(workerApi)
         require(api.scheme in setOf("https", "http") && api.userInfo == null && api.rawQuery == null)

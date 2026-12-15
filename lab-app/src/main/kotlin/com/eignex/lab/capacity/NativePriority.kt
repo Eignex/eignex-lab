@@ -16,19 +16,21 @@ import com.eignex.lab.util.*
  * cloud workers gone), it comes first again, and native work yields between rows.
  *
  * A job whose native solve sessions already hold its vCPUs cannot use more of the machine, so lower-ranked work
- * backfills the rest: a one-vCPU sweep no longer keeps the machine to itself. While a measured run (a schedule's run or
- * a confirmation) ranked above it holds a native session, backfilled work leaves [headroomCores] cores unreserved, so
- * the run's timed cases keep spare CPU and memory bandwidth ([headroom]). A confirmation, which decides whether a
- * regression is real, keeps the machine to itself while any of its rows wait, whatever its width.
+ * backfills the rest: a one-vCPU sweep or confirmation no longer keeps the machine to itself. While a measured run
+ * ranked above it holds a native session, backfilled work leaves cores unreserved, so the run's timed cases keep spare
+ * CPU and memory bandwidth ([headroom]): [headroomCores] beside a schedule's run, [confirmationHeadroomCores] beside a
+ * confirmation, which decides whether a regression is real.
  */
-internal class NativePriority(private val store: Store, private val headroomCores: Int = 0) {
+internal class NativePriority(private val store: Store, private val headroomCores: Int = 0,
+                              private val confirmationHeadroomCores: Int = 0) {
     /** Whether job [id] may start native work now on a worker with [tags] (every native worker when null). */
     fun allows(id: Long, tags: Set<String>? = null): Boolean = headroom(id, tags) != null
 
     /**
      * The native CPU, in thousandths of a core, job [id] must leave unreserved beside everything the native worker
-     * holds: [headroomCores] while a measured run ranked above it holds a native session, else 0. Null when a job
-     * ranked above it needs the native worker, so it may not start native work at all.
+     * holds: the most any measured run ranked above it that holds a native session asks for ([confirmationHeadroomCores]
+     * for a confirmation, [headroomCores] for another schedule's run), else 0. Null when a job ranked above it needs the
+     * native worker, so it may not start native work at all.
      */
     fun headroom(id: Long, tags: Set<String>? = null): Long? {
         val active = store.active(withCommands = false)
@@ -51,10 +53,14 @@ internal class NativePriority(private val store: Store, private val headroomCore
                 !it.setupDone -> it.id !in cloud.first
                 it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
                 // Running at its full width natively, it has no use for more of the machine.
-                else -> it.origin is JobOrigin.Confirmation || (native[it.id] ?: 0L) < it.vcpus * 1000L
+                else -> (native[it.id] ?: 0L) < it.vcpus * 1000L
             }
         }
         if (needed) return null
-        return if (above.any { it.origin !is JobOrigin.Submitted && it.id in native }) headroomCores * 1000L else 0L
+        return above.filter { it.id in native }.maxOfOrNull { when (it.origin) {
+            is JobOrigin.Confirmation -> confirmationHeadroomCores
+            is JobOrigin.Scheduled -> headroomCores
+            is JobOrigin.Submitted -> 0
+        } * 1000L } ?: 0L
     }
 }
