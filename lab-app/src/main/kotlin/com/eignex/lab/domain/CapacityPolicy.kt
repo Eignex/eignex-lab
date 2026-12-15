@@ -36,8 +36,16 @@ data class CapacityPool(
     val onDemandAfterJobs: Int = 3,
     /** How long a backlog of [onDemandAfterJobs] jobs waits first, so a launch the provider's next attempt fills buys nothing. */
     val onDemandBacklogMs: Long = 300_000,
+    /**
+     * The waiting work, in vCPUs, that must fit the pool before a new node starts, so a node starts for a backlog that
+     * fills it rather than for each small job; 0 starts one for any sustained backlog. Smaller pools still take smaller work.
+     */
+    val minLaunchVcpus: Int = 0,
+    /** How long the pool's backlog may stay below [minLaunchVcpus] before a node starts for it anyway, so work only the cloud can run is never stranded. */
+    val minLaunchAfterMs: Long = 3_600_000,
 ) {
     init {
+        require(minLaunchVcpus in 0..vcpus && minLaunchAfterMs >= 0) { "minLaunchVcpus must be within the pool's vCPUs" }
         require(onDemandAfterJobs >= 1 && onDemandAfterMs >= 0 && onDemandBacklogMs >= 0)
         require(id.matches(Regex("[a-z][a-z0-9-]{0,47}")) && nodeClass.isNotBlank())
         require(vcpus in 1..1024 && memoryMiB > 0 && maxNodes in 1..1000)
@@ -187,6 +195,14 @@ object CapacityPolicy {
             val old = previous[p.id] ?: CapacityHistory()
             history[p.id] = old.copy(pressureSince = if (qualified) old.pressureSince ?: at else null)
         }
+        // Work this decision placed on a node it started no longer counts toward the next node's launch minimum.
+        val placedOnGrowth = mutableSetOf<String>()
+        fun enoughToLaunch(p: CapacityPool): Boolean {
+            val since = history.getValue(p.id).pressureSince
+            if (p.minLaunchVcpus == 0 || since != null && at - since >= p.minLaunchAfterMs) return true
+            return remaining.filter { it.id !in placedOnGrowth && compatible(it, p) && (it.priority >= p.minPriority || !it.localEligible) }
+                .sumOf { it.budget.cpuMillis.toLong() } >= p.minLaunchVcpus * 1000L
+        }
         for (d in remaining) {
             // Fit warm and booting bins before considering growth.
             var bin = bestFit(d)
@@ -195,12 +211,13 @@ object CapacityPolicy {
                     .sortedWith(compareByDescending<CapacityPool> { it.vcpus }.thenByDescending { it.memoryMiB }.thenBy { it.id })
                 // The cooldown runs from the previous decision's growth: one decision adds as many nodes as its
                 // backlog needs (each filled before the next), rather than one per cooldown.
-                val p = candidates.firstOrNull { p ->
+                fun mayGrow(p: CapacityPool): Boolean {
                     val h = history.getValue(p.id)
                     val increased = previous[p.id]?.lastIncrease
-                    p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) && h.pressureSince != null && at - h.pressureSince >= p.sustainedMs &&
+                    return p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) && h.pressureSince != null && at - h.pressureSince >= p.sustainedMs &&
                         (increased == null || at - increased >= p.cooldownMs) && counts.getValue(p.id) < p.maxNodes && quota >= p.vcpus && (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
                 }
+                val p = candidates.firstOrNull { mayGrow(it) && enoughToLaunch(it) }
                 if (p != null) {
                     val node = CapacityNode("new:${p.id}:${counts.getValue(p.id)}", p.id, CapacityNodeState.BOOTING)
                     bin = Bin(node, mutableListOf()); bins += bin
@@ -210,10 +227,11 @@ object CapacityPolicy {
                     candidates.isEmpty() -> "no compatible ${d.market.tag} pool"
                     candidates.all { it.id in growthBlocked } -> "startup replacement circuit open"
                     candidates.all { counts.getValue(it.id) >= it.maxNodes || quota < it.vcpus } -> "capacity or vCPU limit"
+                    candidates.any { mayGrow(it) } -> "waiting vCPUs below the pool's launch minimum"
                     else -> "sustained pressure or cooldown"
                 })
             }
-            if (bin != null) place(d, bin)
+            if (bin != null) { place(d, bin); placedOnGrowth += d.id }
         }
         for (p in settings.pools) {
             val floor = maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
