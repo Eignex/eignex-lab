@@ -1339,9 +1339,10 @@ class PortableWorkerTest {
         fun run(code: String) = supervisor.run(listOf("bash", "-c", code), root, System.getenv(), root.resolve("signal.out"), root.resolve("signal.err"),
             5, observeTermination = { observed = it }) { 10000 }
         assertEquals(137, run("kill -KILL \$\$"))
-        assertEquals(ProcessTermination(137, 9, false), observed)
+        assertEquals(ProcessTermination(137, 9, false), observed?.copy(maxRssKiB = null))
         assertEquals(137, run("exit 137"))
-        assertEquals(ProcessTermination(137, 0, false), observed)
+        assertEquals(ProcessTermination(137, 0, false), observed?.copy(maxRssKiB = null))
+        assertTrue(checkNotNull(observed?.maxRssKiB) > 0, "the launcher measures the ended command's peak memory")
     }
 
     @Test fun `supervisor reports bounded timeout and worker refuses an expired lease`(): Unit = service { socket ->
