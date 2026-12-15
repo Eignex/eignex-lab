@@ -94,7 +94,10 @@ fun Application.workerApi(
                 val manifest = backend.register(c.session, c.token, c.allocation, c.identity, body.release)
                 // Cloud workers then encode their result requests, which leave the provider as metered egress. The native
                 // worker's never leave the machine and stay raw, sparing the CPU its benchmarks measure on.
-                if (!store.execution.placement(c.session).native) call.response.header(RequestEncoding.ACCEPT_HEADER, RequestEncoding.ZSTD)
+                if (!store.execution.placement(c.session).native) {
+                    call.response.header(RequestEncoding.ACCEPT_HEADER, RequestEncoding.ZSTD)
+                    call.response.header(RecordTransfer.HEADER, RecordTransfer.COMPACT)
+                }
                 // Row ordering belongs to the coordinator; pinned workers decode the experiment strictly.
                 call.respond(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM)))
             }
@@ -306,6 +309,23 @@ fun Application.workerApi(
                         // A batch acknowledges only durable data. The complete row still needs its final commit.
                         artifacts.putPacked(session.jobId, body.blobs, input)
                     }
+                    call.respond(HttpStatusCode.NoContent)
+                }
+            }
+            get("/provenances/{sha}") {
+                // Whether a build provenance a compact record names is kept ([RecordTransfer]): 404 asks the worker for it.
+                val s = call.session; require(s.executionClass == ExecutionClass.SOLVE)
+                val sha = call.parameters["sha"]!!; require(sha.matches(SHA256))
+                val kept = withContext(CoordinatorIo.artifacts) { store.plans.hasProvenance(sha) }
+                call.respond(if (kept) HttpStatusCode.NoContent else HttpStatusCode.NotFound)
+            }
+            put("/provenances/{sha}") {
+                withContext(CoordinatorIo.artifacts) {
+                    requireWritableStorage(); val s = call.session; require(s.executionClass == ExecutionClass.SOLVE)
+                    val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
+                    s.requireOwns(owner); store.execution.authorize(owner)
+                    val sha = call.parameters["sha"]!!; require(sha.matches(SHA256))
+                    store.plans.putProvenance(sha, call.bodyText(RecordTransfer.PROVENANCE_BYTES))
                     call.respond(HttpStatusCode.NoContent)
                 }
             }

@@ -472,13 +472,16 @@ class ExecutionStore internal constructor(private val store: Store) {
         db.event(a.jobId, owner.session, "case-start:$index:${owner.generation}", at)
     }
 
-    /** Artifacts must have been checksum-verified before this transaction. A lost acknowledgement is idempotent. */
+    /**
+     * Artifacts must have been checksum-verified before this transaction. A lost acknowledgement is idempotent: a retry
+     * must offer what [offered] was, the result as the worker sent it, when the coordinator accepts it as [result].
+     */
     internal fun commit(owner: AttemptOwner, result: IterationResult, at: Long = now(),
                         projectRecord: (ExecutionCaseResult) -> String? = { it.record },
-                        benchSelections: List<BenchSelectionEntry> = emptyList()): Boolean = store.executionTransaction { db ->
+                        benchSelections: List<BenchSelectionEntry> = emptyList(), offered: IterationResult = result): Boolean = store.executionTransaction { db ->
         val a = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
         if (a.state == AttemptState.COMMITTED) {
-            if (!a.accepts(result)) throw ExecutionFenced("result differs from accepted manifest")
+            if (!a.accepts(offered)) throw ExecutionFenced("result differs from accepted manifest")
             return@executionTransaction true
         }
         db.attempt(owner, at)
@@ -496,8 +499,8 @@ class ExecutionStore internal constructor(private val store: Store) {
                 if (case.exitCode == 0) "DONE" else "FAILED", case.exitCode, case.startedAt, case.finishedAt, node, case.command, a.jobId, case.index)
             db.sqlUpdate("UPDATE cases SET record = ?, lab_check = NULL WHERE job_id = ? AND idx = ?", record?.let(store.plans::storedRecord), a.jobId, case.index)
         }
-        // The case records went to `cases` above: the attempt keeps the rest of the result and the digest of all of it.
-        val whole = Json.encodeToString(result)
+        // The case records went to `cases` above: the attempt keeps the rest of the result and the digest of all it was offered.
+        val whole = Json.encodeToString(offered)
         db.sqlUpdate("UPDATE iteration_attempts SET state = 'committed', result = ?, result_sha256 = ?, finished_at = ? WHERE job_id = ? AND iteration_id = ? AND generation = ?",
             db.splitResult(Json.encodeToString(slim(result))), digest(whole), at, a.jobId, owner.iteration, owner.generation)
         db.event(a.jobId, owner.session, "committed:${owner.iteration}:${owner.generation}", at)

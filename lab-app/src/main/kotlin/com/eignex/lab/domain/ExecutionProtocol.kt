@@ -85,8 +85,15 @@ data class AttemptOwner(val session: String, val allocation: String, val iterati
 @Serializable
 data class IterationClaim(val owner: AttemptOwner, val indices: List<Int>, val leaseUntil: Long, val parallel: Int = 1, val claim: String? = null)
 
+/**
+ * A case's outcome. A worker that its coordinator takes compact records from ([com.eignex.lab.worker.RecordTransfer]) may
+ * send [record] compacted ([compactRecord]) and leave out its `out/result.json` for the coordinator to write from the
+ * record ([derivedResult]); the coordinator puts the record back whole and accepts the result with both unset, so
+ * neither is ever stored. Unset, both are left out of the JSON, which then reads as it always has.
+ */
 @Serializable
-data class ExecutionCaseResult(val index: Int, val exitCode: Int, val startedAt: Long, val finishedAt: Long, val record: String? = null, val command: String? = null) {
+data class ExecutionCaseResult(val index: Int, val exitCode: Int, val startedAt: Long, val finishedAt: Long, val record: String? = null, val command: String? = null,
+                               val compactRecord: Boolean = false, val derivedResult: Boolean = false) {
     init { require(index >= 0 && finishedAt >= startedAt); require(command == null || command.length <= 65536 && '\u0000' !in command) }
 }
 

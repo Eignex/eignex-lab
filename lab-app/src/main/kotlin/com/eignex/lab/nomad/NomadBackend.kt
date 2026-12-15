@@ -176,11 +176,12 @@ class NomadBackend(
         return store.execution.approvePreparationSelection(owner, hash, selected)
     }
 
-    fun commit(owner: AttemptOwner, result: IterationResult): Boolean {
+    fun commit(owner: AttemptOwner, offered: IterationResult): Boolean {
         check(workAllowed()) { "coordinator volumes unavailable" }
+        val session = store.execution.session(owner.session) ?: throw ExecutionFenced("unknown session")
+        val result = expandTransfer(session, offered)
         var accepted = result
         val reusableSelections = mutableListOf<BenchSelectionEntry>()
-        val session = store.execution.session(owner.session) ?: throw ExecutionFenced("unknown session")
         require((session.executionClass == ExecutionClass.PREPARE) == (result.preparation != null))
         result.preparation?.let { preparation ->
             val manifest = store.execution.manifest(session.id)
@@ -303,7 +304,34 @@ class NomadBackend(
         } else emptyMap()
         return store.execution.commit(owner, accepted, projectRecord = { case ->
             if (case.index in projected) projected[case.index] else case.record
-        }, benchSelections = reusableSelections).also { changed() }
+        }, benchSelections = reusableSelections, offered = if (result === offered) accepted else offered).also { changed() }
+    }
+
+    /**
+     * [offered] as a worker that sends compact records ([RecordTransfer]) meant it: each compact record whole again, its
+     * provenance one this coordinator keeps, and each derived `out/result.json` written from its record as that case's
+     * artifact. Both marks are unset in what is returned, which is accepted as if the worker had sent it so.
+     */
+    private fun expandTransfer(session: ExecutionSession, offered: IterationResult): IterationResult {
+        if (offered.cases.none { it.compactRecord || it.derivedResult }) return offered
+        require(session.executionClass == ExecutionClass.SOLVE && offered.preparation == null) { "only solves send compact records" }
+        val bench = offered.cases.any { it.derivedResult } && store.execution.manifest(session.id).experiment.isBench
+        val named = offered.artifacts.toMutableMap()
+        val cases = offered.cases.map { case ->
+            val record = if (case.compactRecord) RecordTransfer.inflate(requireNotNull(case.record), store.plans::provenanceOf) else case.record
+            if (case.derivedResult) {
+                require(bench) { "only bench results are written from their records" }
+                val name = RecordTransfer.resultName(case.index)
+                require(name !in named) { "a derived result was also sent" }
+                val bytes = requireNotNull(record?.let(RecordTransfer::resultFile)) { "the record holds no bench result" }
+                require(bytes.size <= INLINE_BYTES) { "a derived result exceeds an inline output" }
+                val sha = sha256Hex(bytes)
+                artifacts.putAll(session.jobId, mapOf(sha to bytes))
+                named[name] = sha
+            }
+            case.copy(record = record, compactRecord = false, derivedResult = false)
+        }
+        return offered.copy(cases = cases, artifacts = named)
     }
 
     /**

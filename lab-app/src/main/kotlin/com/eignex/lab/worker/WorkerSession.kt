@@ -41,6 +41,10 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     @Volatile internal var preparationRecorder: PreparationRecorder? = null
     /** Whether the coordinator decodes zstd result requests, as its registration reply said ([RequestEncoding]). */
     @Volatile internal var encodeResults = false
+    /** Whether the coordinator takes compact case records, as its registration reply said ([RecordTransfer]). */
+    @Volatile internal var compactRecords = false
+    /** The build provenances this session's coordinator is known to keep, so that each is sent at most once. */
+    private val keptProvenances: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private fun leaseRemainingMs(): Long = minOf(interruption.remainingMs(), retryLeaseDeadlines.values.maxOrNull()
         ?.let { (it - System.nanoTime()) / 1_000_000 } ?: Long.MAX_VALUE)
     private fun runRemainingMs(): Long? = runDeadline.get().takeIf { it != Long.MAX_VALUE }?.let { (it - System.nanoTime()) / 1_000_000 }
@@ -120,6 +124,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             val reply = coordinator.json("register", Json.encodeToString(WorkerRegistration(release)))
             // An older coordinator names no encodings: its result requests stay raw.
             encodeResults = RequestEncoding.accepted(reply.headers().firstValue(RequestEncoding.ACCEPT_HEADER).orElse(null))
+            compactRecords = RecordTransfer.accepted(reply.headers().firstValue(RecordTransfer.HEADER).orElse(null))
             Json.decodeFromString<WorkManifest>(String(reply.body()))
         }
         require(manifest.session == id && manifest.release == release)
@@ -540,8 +545,9 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     /** Set once this session's coordinator refused regional outputs it was sent, so later results skip the wasted uploads. */
     @Volatile private var regionalResultsRefused = false
 
-    internal fun commitResult(owner: AttemptOwner, result: IterationResult, files: Map<String, Path>,
+    internal fun commitResult(owner: AttemptOwner, offered: IterationResult, offeredFiles: Map<String, Path>,
                               preparationRemaining: (() -> Long)? = null): String {
+        val (result, files) = if (compactRecords && offered.preparation == null) compactTransfer(owner, offered, offeredFiles) else offered to offeredFiles
         val hashes = mutableMapOf<Path, String>()
         val regional = if (result.preparation == null) publishResultBlobs(owner, files, hashes) else emptyMap()
         if (regional.isNotEmpty()) try {
@@ -551,6 +557,39 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             regionalResultsRefused = true
         }
         return commitOutputs(owner, result, files, hashes, preparationRemaining)
+    }
+
+    /**
+     * [result] and [files] as a coordinator that takes compact records is sent them ([RecordTransfer]): each record that
+     * inflates back to itself compacted, its build provenance sent ahead unless the coordinator keeps it, and each case's
+     * `out/result.json` that its record holds whole left for the coordinator to write.
+     */
+    private fun compactTransfer(owner: AttemptOwner, result: IterationResult, files: Map<String, Path>): Pair<IterationResult, Map<String, Path>> {
+        val sent = LinkedHashMap(files)
+        val provenances = linkedMapOf<String, String>()
+        val cases = result.cases.map { case ->
+            val record = case.record ?: return@map case
+            val compact = RecordTransfer.compact(record)
+            compact?.provenance?.let { (sha, json) -> provenances[sha] = json }
+            val name = RecordTransfer.resultName(case.index)
+            val derived = sent[name]?.let { RecordTransfer.derives(record, it) } == true
+            if (derived) sent.remove(name)
+            case.copy(record = compact?.text ?: record, compactRecord = compact != null, derivedResult = derived)
+        }
+        for ((sha, json) in provenances) {
+            if (sha in keptProvenances) continue
+            val kept = publicationRetry { coordinator.request("provenances/$sha", owner = owner) }.statusCode() in 200..299
+            if (!kept) {
+                val bytes = json.toByteArray()
+                val encoded = if (encodeResults) RequestEncoding.encode(bytes) else null
+                publicationRetry {
+                    coordinator.request("provenances/$sha", "PUT", HttpRequest.BodyPublishers.ofByteArray(encoded ?: bytes), owner,
+                        encoding = encoded?.let { RequestEncoding.ZSTD })
+                }
+            }
+            keptProvenances += sha
+        }
+        return result.copy(cases = cases) to sent
     }
 
     /**

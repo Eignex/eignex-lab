@@ -387,6 +387,89 @@ class WorkerTransferTest {
         } finally { server.stop(0); deleteTree(root) }
     }
 
+    @Test fun `a compacting worker sends each provenance once a session and leaves out result files its records hold`() {
+        val root = testDir("worker-compact-records")
+        val gets = AtomicInteger(); val kept = linkedMapOf<String, String>()
+        val commits = mutableListOf<WorkerInlineCommit>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/provenances/") { exchange ->
+            try {
+                val sha = exchange.requestURI.path.substringAfterLast('/')
+                if (exchange.requestMethod == "GET") {
+                    gets.incrementAndGet(); exchange.sendResponseHeaders(if (sha in kept) 204 else 404, -1)
+                } else {
+                    assertNotNull(exchange.requestHeaders.getFirst("X-Lab-Attempt"))
+                    kept[sha] = String(exchange.requestBody.readAllBytes()); exchange.sendResponseHeaders(204, -1)
+                }
+            } finally { exchange.close() }
+        }
+        server.createContext("/worker/v1/sessions/session/commit-inline") { exchange ->
+            try {
+                commits += Json.decodeFromString<WorkerInlineCommit>(String(exchange.requestBody.readAllBytes()))
+                exchange.sendResponseHeaders(204, -1)
+            } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val worker = worker(server, root).apply { compactRecords = true }
+            val originals = mutableMapOf<String, String>()
+            for (iteration in 0 until 2) {
+                val directory = root.resolve("iteration-$iteration")
+                val files = linkedMapOf<String, Path>(); val cases = mutableListOf<ExecutionCaseResult>()
+                for (index in 0 until 2) {
+                    val (record, file) = solverResult("case-$iteration-$index", iteration * 2 + index)
+                    // The second case's adapter wrote a field its record does not keep: that file still goes.
+                    val written = if (index == 1) file.replaceFirst("{", "{\"extra\":1,") else file
+                    files["cases/$index/out/result.json"] = directory.resolve("cases/$index/out/result.json").also {
+                        Files.createDirectories(it.parent); Files.writeString(it, written)
+                    }
+                    files["$index.out"] = directory.resolve("$index.out").also { Files.writeString(it, "stdout $iteration $index") }
+                    cases += ExecutionCaseResult(index, 0, 1, 2, record); originals["$iteration:$index"] = record
+                }
+                val owner = AttemptOwner("session", "allocation", "iteration-$iteration", 1, "attempt-token")
+                assertEquals("inline", worker.commitResult(owner, IterationResult(cases), files))
+            }
+            val sha = sha256Hex(Json.encodeToString(kotlinx.serialization.json.JsonElement.serializer(), buildProvenance()))
+            assertEquals(listOf(sha), kept.keys.toList(), "one provenance, sent once")
+            assertEquals(1, gets.get(), "the session remembers what its coordinator keeps")
+            assertEquals(2, commits.size)
+            for ((iteration, commit) in commits.withIndex()) {
+                assertEquals(setOf("0.out", "1.out", "cases/1/out/result.json"), commit.result.artifacts.keys)
+                for (case in commit.result.cases) {
+                    val record = assertNotNull(case.record)
+                    assertTrue(case.compactRecord); assertEquals(case.index == 0, case.derivedResult)
+                    assertFalse("\"buildProvenance\"" in record); assertTrue(record.length < originals.getValue("$iteration:${case.index}").length / 3)
+                    val inflated = RecordTransfer.inflate(record) { if (it == sha) Json.parseToJsonElement(kept.getValue(it)) else null }
+                    assertEquals(Json.parseToJsonElement(originals.getValue("$iteration:${case.index}")), Json.parseToJsonElement(inflated))
+                    if (case.derivedResult) assertContentEquals(Files.readAllBytes(root.resolve("iteration-$iteration/cases/0/out/result.json")),
+                        RecordTransfer.resultFile(inflated))
+                }
+            }
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
+    @Test fun `a worker whose coordinator takes no compact records sends them whole`() {
+        val root = testDir("worker-whole-records")
+        val commits = mutableListOf<WorkerInlineCommit>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/commit-inline") { exchange ->
+            try {
+                val text = String(exchange.requestBody.readAllBytes())
+                assertFalse("compactRecord" in text || "derivedResult" in text)
+                commits += Json.decodeFromString<WorkerInlineCommit>(text); exchange.sendResponseHeaders(204, -1)
+            } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val (record, file) = solverResult("case", 1)
+            val files = mapOf("cases/0/out/result.json" to root.resolve("result.json").also { Files.writeString(it, file) })
+            val owner = AttemptOwner("session", "allocation", "iteration", 1, "attempt-token")
+            assertEquals("inline", worker(server, root).commitResult(owner, IterationResult(listOf(ExecutionCaseResult(0, 0, 1, 2, record))), files))
+            assertEquals(record, commits.single().result.cases.single().record)
+            assertEquals(setOf("cases/0/out/result.json"), commits.single().result.artifacts.keys)
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
     @Test fun `request decoding refuses bodies past either limit and data that is not zstd`() {
         assertTrue(RequestEncoding.accepted("zstd")); assertTrue(RequestEncoding.accepted("gzip, ZSTD"))
         assertFalse(RequestEncoding.accepted(null)); assertFalse(RequestEncoding.accepted("gzip"))

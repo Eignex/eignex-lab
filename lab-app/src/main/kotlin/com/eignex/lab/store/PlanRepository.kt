@@ -64,6 +64,20 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         return compacted.text
     }
 
+    /** Whether a build provenance is kept under [sha]. */
+    fun hasProvenance(sha: String): Boolean = synchronized(lock) {
+        rows("SELECT 1 FROM provenances WHERE sha = ?", sha) { true }.isNotEmpty()
+    }
+
+    /** The build provenance kept under [sha], as a record's `buildProvenanceRef` names it; null when none is. */
+    fun provenanceOf(sha: String): JsonElement? = synchronized(lock) { provenance(sha) }
+
+    /** Keep build provenance [json] under [sha], the sha256 of [json], as a worker sends it ahead of the records naming it. */
+    fun putProvenance(sha: String, json: String) {
+        require(sha256Hex(json) == sha && recordOf(json) is JsonObject) { "build provenance differs from its sha256" }
+        synchronized(lock) { transaction { keepProvenance(sha, json) } }
+    }
+
     /** Case [index]'s whole record, final witness and provenance and all: what a source check reads. */
     fun caseRecordText(jobId: Long, index: Int): String? = synchronized(lock) {
         rows("SELECT record FROM cases WHERE job_id = ? AND idx = ?", jobId, index) { it.getString(1) }.firstOrNull()?.let { text ->
