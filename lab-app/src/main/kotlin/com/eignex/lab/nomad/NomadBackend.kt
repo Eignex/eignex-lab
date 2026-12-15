@@ -32,6 +32,8 @@ class NomadBackend(
     private val writeLog: (Long, () -> Unit) -> Boolean = { _, work -> work(); true },
     private val changed: () -> Unit = {},
     private val nativeNodeTags: Set<String>? = null,
+    /** Cores work leaves free on the native worker while a measured run ranked above it runs there ([NativePriority]). */
+    private val nativeHeadroomCores: Int = 0,
     private val selectProblems: (Store, ExperimentSpec, List<List<Problem>>, () -> Unit) -> List<List<Problem>> = ::preparationSelection,
     private val solveAllowed: () -> Boolean = { true },
     private val pendingPlacement: (JsonObject, ResourceBudget) -> JsonObject = { job, _ -> job },
@@ -133,7 +135,7 @@ class NomadBackend(
         val session = store.execution.session(id) ?: throw ExecutionFenced("unknown session")
         // A retried claim must retain its current iteration even if priorities changed meanwhile. A native session that
         // must yield takes no new row; it drains once its last attempt has ended.
-        val yielding = store.execution.placement(id).native && !nativeMayRun(session.jobId)
+        val yielding = store.execution.placement(id).native && !nativeMayClaimRow(session.jobId)
         if (yielding && !store.execution.hasActiveAttempt(id)) {
             store.execution.drain(id)
             return null
@@ -350,9 +352,24 @@ class NomadBackend(
         return cpu to memory
     }
 
-    /** Whether the native worker may take up job [jobId] now: the runner is idle, no update waits, and it comes first. */
-    private fun nativeMayRun(jobId: Long): Boolean =
-        !store.localBusy() && nativeMayClaim(jobId) && NativePriority(store).allows(jobId, nativeNodeTags)
+    /**
+     * Whether the native worker may take up job [jobId] now: the runner is idle, no update waits, and it comes first
+     * ([NativePriority]). Then the CPU, in thousandths of a core, it must leave unreserved beside everything the native
+     * worker holds ([NativePriority.headroom]); null when it may not.
+     */
+    private fun nativeHeadroom(jobId: Long): Long? =
+        if (store.localBusy() || !nativeMayClaim(jobId)) null else NativePriority(store, nativeHeadroomCores).headroom(jobId, nativeNodeTags)
+
+    /**
+     * Whether a native session of job [jobId] may take a new row: the native worker may take up the job, and all it holds
+     * leaves the job's headroom free. Work admitted before a measured run ranked above it started then yields between
+     * rows, and comes back within the headroom.
+     */
+    private fun nativeMayClaimRow(jobId: Long): Boolean {
+        val headroom = nativeHeadroom(jobId) ?: return false
+        val capacity = nativeCapacity?.cpuMillis?.toLong() ?: return true
+        return headroom == 0L || store.execution.nativeReservation().first + headroom <= capacity
+    }
 
     /** Keep the persisted runtime when no approved launchers are available for readmission across targets. */
     internal fun retryPreparationOnPriorTarget(retry: PreparationRetry) {
@@ -369,13 +386,13 @@ class NomadBackend(
         if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
         val previousPool = store.execution.placement(previous.id).pool
         if (previousPool is WorkerPool.Native) {
-            if (!nativeMayRun(previous.jobId)) return
+            val headroom = nativeHeadroom(previous.jobId) ?: return
             val limit = nativeLimits(previousPool)
             if (limit == null) {
                 if (store.execution.nativeOwnedByAnother(previous.jobId)) return
             } else {
                 val held = store.execution.nativeReservation()
-                if (held.first + previous.budget.cpuMillis > limit.first || held.second + previous.budget.memoryMiB > limit.second) return
+                if (held.first + previous.budget.cpuMillis + headroom > limit.first || held.second + previous.budget.memoryMiB > limit.second) return
             }
         }
         val submitted = Json.parseToJsonElement(store.execution.submission(previous.id)).jsonObject

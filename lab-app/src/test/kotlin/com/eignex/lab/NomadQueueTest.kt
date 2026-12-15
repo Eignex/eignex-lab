@@ -608,6 +608,107 @@ class NomadQueueTest {
         assertTrue(native())
     }
 
+    /** A one-vCPU sweep, ranked above ordinary work, whose single solve session runs on the native worker while its other rows wait. */
+    private fun runningSweep(policy: NomadQueueSettings, name: String = "status-sweep@abc"): Long {
+        val sweep = job(ExperimentSpec(name, problems = listOf(mapOf("suite" to "s")), vcpus = 1, host = Experiments.LAB_HOST))
+        store.setPriority(sweep, 100)
+        queue(policy = policy).reconcile(); prepare(sweep, 6); backend.reconcile(); queue(policy = policy).reconcile()
+        val solves = liveSolves(sweep)
+        assertEquals(listOf(1000), solves.map { it.budget.cpuMillis })
+        assertTrue(solves.all { store.execution.placement(it.id).native })
+        return sweep
+    }
+    private fun liveSolves(id: Long) = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
+
+    @Test fun `a sweep running at its one vCPU width lets lower priority work backfill the native worker within the headroom`() {
+        val policy = nativeSolveSettings()
+        assertEquals(2, policy.nativeHeadroomCores, "the default headroom")
+        val sweep = runningSweep(policy)
+        val ordinary = job(wide)
+        assertEquals(2000L, NativePriority(store, policy.nativeHeadroomCores).headroom(ordinary))
+        queue(policy = policy).reconcile()
+        // Eight local cores less the two of headroom, beside the sweep's one: its eight-vCPU preparation takes the five left.
+        val preparation = store.execution.sessions(ordinary).single()
+        assertTrue(store.execution.placement(preparation.id).native)
+        assertEquals(5000, preparation.budget.cpuMillis)
+        prepare(ordinary, 6); backend.reconcile(); queue(policy = policy).reconcile()
+        val solves = liveSolves(ordinary)
+        assertTrue(solves.isNotEmpty() && solves.all { store.execution.placement(it.id).native })
+        assertEquals(5000, solves.sumOf { it.budget.cpuMillis }, "fewer slots than its eight vCPUs ask for")
+        assertEquals(6000L, store.execution.nativeReservation().first)
+        assertEquals(listOf(1000), liveSolves(sweep).map { it.budget.cpuMillis })
+        // Once the sweep is gone, the backfilled job grows into the whole machine.
+        store.requestCancel(sweep); backend.reconcile(); queue(policy = policy).reconcile()
+        assertEquals(0L, NativePriority(store, policy.nativeHeadroomCores).headroom(ordinary))
+        assertEquals(8000, liveSolves(ordinary).sumOf { it.budget.cpuMillis })
+    }
+
+    @Test fun `a running confirmation keeps the native worker to itself`() {
+        val policy = nativeSolveSettings()
+        runningSweep(policy, "status-sweep~confirm@abc")
+        val ordinary = job()
+        assertNull(NativePriority(store, policy.nativeHeadroomCores).headroom(ordinary))
+        repeat(2) { queue(policy = policy).reconcile() }
+        assertTrue(store.execution.sessions(ordinary).isEmpty())
+    }
+
+    @Test fun `a higher priority job waiting for native capacity still holds lower priority work off`() {
+        val policy = nativeSolveSettings()
+        val sweep = job(ExperimentSpec("status-sweep@abc", problems = listOf(mapOf("suite" to "s")), vcpus = 1, host = Experiments.LAB_HOST))
+        store.setPriority(sweep, 100)
+        solveAdmissionAllowed = false
+        queue(policy = policy).reconcile(); prepare(sweep, 6); backend.reconcile(); queue(policy = policy).reconcile()
+        assertTrue(store.job(sweep)!!.setupDone)
+        assertTrue(liveSolves(sweep).isEmpty())
+        // Prepared, with rows waiting and no session to run them, the sweep needs the machine.
+        val ordinary = job()
+        assertFalse(NativePriority(store, policy.nativeHeadroomCores).allows(ordinary))
+        queue(policy = policy).reconcile()
+        assertTrue(store.execution.sessions(ordinary).isEmpty())
+        // Admitted first, at its full width, it lets the ordinary job backfill.
+        solveAdmissionAllowed = true
+        queue(policy = policy).reconcile()
+        assertEquals(listOf(1000), liveSolves(sweep).map { it.budget.cpuMillis })
+        assertTrue(store.execution.placement(store.execution.sessions(ordinary).single().id).native)
+    }
+
+    @Test fun `a backfilled native worker yields at its next claim when the sweep needs room again`() {
+        val policy = nativeSolveSettings()
+        val sweep = runningSweep(policy)
+        val ordinary = job()
+        queue(policy = policy).reconcile(); prepare(ordinary, 6); backend.reconcile(); queue(policy = policy).reconcile()
+        val solve = liveSolves(ordinary).single()
+        assertTrue(store.execution.placement(solve.id).native)
+        val token = solveToken(solve)
+        store.execution.bind(solve.id, token, "backfill", "native", "release")
+        val first = "1".repeat(32); val second = "2".repeat(32)
+        val claim = assertNotNull(backend.claim(solve.id, token, "backfill", claimId = first))
+        // The sweep's worker is lost: its rows wait for a native session again.
+        store.execution.loseSession(liveSolves(sweep).single().id, "infrastructure:lost")
+        assertFalse(NativePriority(store).allows(ordinary))
+        assertEquals(claim, backend.claim(solve.id, token, "backfill", claimId = first), "a retried claim keeps its row")
+        assertNull(backend.claim(solve.id, token, "backfill", claimId = second))
+        assertEquals(Desired.RUN, store.execution.session(solve.id)!!.desired, "its running row is not killed")
+    }
+
+    @Test fun `native work admitted beyond a measured run's headroom yields between rows until the total fits`() {
+        val sweep = runningSweep(nativeSolveSettings())
+        // Admitted as if before the headroom applied: six vCPUs beside the sweep's one leave a single core free.
+        val unlimited = nativeSolveSettings().copy(nativeHeadroomCores = 0)
+        val ordinary = job(ExperimentSpec("portable", vcpus = 6, host = HostPlacement.AUTO))
+        queue(policy = unlimited).reconcile(); prepare(ordinary, 6); backend.reconcile(); queue(policy = unlimited).reconcile()
+        val solve = liveSolves(ordinary).single()
+        assertEquals(6000, solve.budget.cpuMillis)
+        assertEquals(7000L, store.execution.nativeReservation().first)
+        val token = solveToken(solve)
+        store.execution.bind(solve.id, token, "backfill", "native", "release")
+        val headroom = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            nativeCapacity = ResourceBudget(8000, 8192), nativeHeadroomCores = 2)
+        assertNull(headroom.claim(solve.id, token, "backfill"))
+        assertEquals(Desired.DRAIN, store.execution.session(solve.id)!!.desired)
+        assertTrue(liveSolves(sweep).all { it.desired == Desired.RUN }, "the measured run keeps its session")
+    }
+
     @Test fun `paused reserved work lets idle native capacity contribute to auto jobs`() {
         val sweep = job(ExperimentSpec("status-sweep@abc", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
         store.setPaused(sweep, true)

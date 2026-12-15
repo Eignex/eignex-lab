@@ -99,6 +99,21 @@ class ExecutionStore internal constructor(private val store: Store) {
         preparing to solving
     }
 
+    /**
+     * The jobs with native (advisory) sessions not yet stopped, each with the CPU, in thousandths of a core, its solve
+     * sessions there reserve together: 0 for a job that only prepares there. One read through the partial index on
+     * live sessions.
+     */
+    internal fun nativeWork(): Map<Long, Long> = store.executionRead { db ->
+        val held = HashMap<Long, Long>()
+        db.sqlRows("SELECT job_id, execution_class, json_extract(budget, '$.cpuMillis') FROM execution_sessions INDEXED BY session_live WHERE desired != 'stop' AND cpu_enforcement = ?",
+            CpuEnforcement.ADVISORY_NATIVE.stored) { row ->
+            val solving = if (row.getString(2) == ExecutionClass.SOLVE.stored) row.getLong(3) else 0L
+            held[row.getLong(1)] = (held[row.getLong(1)] ?: 0L) + solving
+        }
+        held
+    }
+
     internal fun activePreparations(): List<ExecutionSession> = store.executionRead { db ->
         db.sqlRows("SELECT $SESSION_COLUMNS FROM execution_sessions WHERE desired != 'stop' AND execution_class IN ('prepare', 'build')", map = ::sessionRow)
     }

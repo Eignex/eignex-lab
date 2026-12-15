@@ -187,7 +187,7 @@ internal class NomadCoordinator(
             placementPolicy = NomadPlacementPolicy(queueSettings)::apply, workerRuntime = NomadWorkerRuntime(queueSettings)::replace,
             nativeMayClaim = { _ -> !Files.exists(config.nativeYield) }, nativeCapacity = nativeCapacity,
             admit = { manifest, template -> Placement.admit(cluster, manifest, template, config.cores, config.maxParallel) },
-            nativeNodeTags = config.localNodeTags)
+            nativeNodeTags = config.localNodeTags, nativeHeadroomCores = queueSettings.nativeHeadroomCores)
     }
 
     /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */

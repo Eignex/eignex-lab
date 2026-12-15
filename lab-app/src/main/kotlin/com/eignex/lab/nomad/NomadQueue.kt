@@ -98,17 +98,25 @@ class NomadQueue(
                 // with more than its own vCPUs on a node that would otherwise wait for it ([idlePreparationBudget]).
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
                 fun preparationBudget(target: NomadQueueTarget): ResourceBudget {
-                    val floor = settings.preparationBudget(target, job, if (target.native) config.cores * 1000 else Int.MAX_VALUE)
-                    if (target.native) return floor
+                    if (target.native) {
+                        // A native preparation waits for its whole budget, except beside a measured run ranked above it:
+                        // then it takes the room the headroom leaves (at least the least preparation), rather than wait
+                        // for that run to end.
+                        val cores = config.cores * 1000L
+                        val room = nativeCeiling(job.id, target)?.takeIf { it < cores }
+                            ?.let { maxOf(it - store.execution.nativeReservation().first, settings.preparationBudget.cpuMillis.toLong()) }
+                        return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt())
+                    }
+                    val floor = settings.preparationBudget(target, job, Int.MAX_VALUE)
                     return settings.idlePreparationBudget(target, floor, idle.getOrPut(target.template.nodeClass) { idleCapacity(target) },
                         this.settings.maxConcurrentBuildsPerNode)
                 }
                 fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean): Boolean {
                     val budget = preparationBudget(target)
                     return cloudMayRun(target, job, budget, localCandidate) && backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) &&
-                        (!target.native || mayUseNative(job.id, target) && store.execution.nativeReservation().let { held ->
-                            held.first + budget.cpuMillis <= config.cores * 1000L && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
-                        })
+                        (!target.native || nativeCeiling(job.id, target)?.let { ceiling -> store.execution.nativeReservation().let { held ->
+                            held.first + budget.cpuMillis <= ceiling && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
+                        } } == true)
                 }
                 // Retain the configured targets until a prepared simultaneous row can diagnose a static mismatch.
                 val preparedSimultaneous = acceptedPreparation != null && spec.simultaneousArms
@@ -232,19 +240,21 @@ class NomadQueue(
                 // Existing sessions may have shrunk to fit prior capacity. Admit by actual remaining resources below,
                 // not an assumed ideal session width; every useful session still needs a whole pending paired row.
                 val limit = minOf(this.settings.maxSessionsPerJob, pending)
-                fun fittingNative(target: NomadQueueTarget, remainingCpu: Int, reservedCpu: Long, reservedMemory: Long,
+                // [ceiling] is the most the native worker may hold in all with this session ([nativeCeiling]).
+                fun fittingNative(target: NomadQueueTarget, ceiling: Long, remainingCpu: Int, reservedCpu: Long, reservedMemory: Long,
                                   jobNativeCpu: Long, jobNativeParallel: Int): ResourceBudget? {
                     val remainingParallel = perHostParallel?.let { (it - jobNativeParallel).coerceAtLeast(0) } ?: Int.MAX_VALUE
                     return settings.solveBudget(target, current, preparedBench, minOf(config.maxParallel, remainingParallel),
-                        cpuCeiling = minOf(remainingCpu.toLong(), config.cores * 1000L - reservedCpu, nativeLimit - jobNativeCpu)
+                        cpuCeiling = minOf(remainingCpu.toLong(), ceiling - reservedCpu, nativeLimit - jobNativeCpu)
                             .coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
                         memoryCeiling = (target.template.budget.memoryMiB - reservedMemory).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
                         minCases = rowWidth)
                 }
                 // Unbound cloud intent must not occupy the last slot while compatible native capacity is idle.
                 // Retirement races registration under the store lock: a bound/claimed attempt is never moved.
-                val native = targets.firstOrNull { it.native && mayUseNative(job.id, it) }
+                val native = targets.asSequence().filter { it.native }.mapNotNull { target -> nativeCeiling(job.id, target)?.let { target to it } }.firstOrNull()
                 if (native != null) {
+                    val (nativeTarget, ceiling) = native
                     var (reservedCpu, reservedMemory) = store.execution.nativeReservation()
                     val liveSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                     val (nativeSolves, cloudSolves) = liveSolves.partition { store.execution.placement(it.id).native }
@@ -252,7 +262,7 @@ class NomadQueue(
                     var jobNativeCpu = nativeSolves.sumOf { it.budget.cpuMillis.toLong() }
                     var jobNativeParallel = nativeSolves.sumOf { it.budget.parallel }
                     for (waiting in cloudSolves.filter { it.desired == Desired.RUN && it.allocation == null }) {
-                        val budget = fittingNative(native, cpuLimit - jobCpu + waiting.budget.cpuMillis, reservedCpu, reservedMemory,
+                        val budget = fittingNative(nativeTarget, ceiling, cpuLimit - jobCpu + waiting.budget.cpuMillis, reservedCpu, reservedMemory,
                             jobNativeCpu, jobNativeParallel) ?: continue
                         if (store.execution.loseUnallocatedSession(waiting.id, "placement-native-capacity")) {
                             reservedCpu += budget.cpuMillis
@@ -288,20 +298,21 @@ class NomadQueue(
                     val nativeSessions = solving(CpuEnforcement.ADVISORY_NATIVE)
                     val jobNativeCpu = nativeSessions.sumOf { it.budget.cpuMillis.toLong() }
                     val jobNativeParallel = nativeSessions.sumOf { it.budget.parallel }
+                    val ceilings = ordered.filter { it.native }.associateWith { nativeCeiling(job.id, it) }
                     fun fitting(target: NomadQueueTarget): ResourceBudget? = if (!target.native)
                         settings.solveBudget(target, current, preparedBench, cpuCeiling = remainingCpu, minCases = rowWidth)
                     else
-                        fittingNative(target, remainingCpu, reserved.first, reserved.second, jobNativeCpu, jobNativeParallel)
+                        ceilings[target]?.let { fittingNative(target, it, remainingCpu, reserved.first, reserved.second, jobNativeCpu, jobNativeParallel) }
                     val available = ordered.mapNotNull { target -> fitting(target)?.takeIf { it.cpuMillis <= remainingCpu }?.let { target to it } }
                         .filter { (target, _) ->
                             // A per-host cap needs the previous cloud placement bound before deciding which hosts still have
                             // parallel slots. Without one, the job's sessions place together, bounded by its CPU limit.
                             if (!target.native) this.settings.perHostParallel == null || cloudSessions().none { it.node == null }
-                            else mayUseNative(job.id, target)
+                            else ceilings[target] != null
                         }
                     val (target, budget) = available.firstOrNull { (target, budget) ->
                         if (!target.native) cloudMayRun(target, current, budget, targets.any { it.native }) else {
-                            reserved.first + budget.cpuMillis <= config.cores * 1000L &&
+                            reserved.first + budget.cpuMillis <= checkNotNull(ceilings[target]) &&
                                 reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         }
                     } ?: break
@@ -445,8 +456,14 @@ class NomadQueue(
     private fun nativeCapacity(target: NomadQueueTarget): ResourceBudget? =
         if (target.native) ResourceBudget(config.cores * 1000, target.template.budget.memoryMiB) else null
 
-    private fun mayUseNative(id: Long, target: NomadQueueTarget): Boolean =
-        nativeAllowed(id) && NativePriority(store).allows(id, target.capabilities)
+    /**
+     * The most native CPU, in thousandths of a core, the native worker may hold in all once job [id] takes a share of
+     * [target]: the local cores, less the headroom it leaves a measured run ranked above it
+     * ([NomadQueueSettings.nativeHeadroomCores], [NativePriority.headroom]). Null when it may not use [target] now.
+     */
+    private fun nativeCeiling(id: Long, target: NomadQueueTarget): Long? =
+        if (!nativeAllowed(id)) null
+        else NativePriority(store, this.settings.nativeHeadroomCores).headroom(id, target.capabilities)?.let { config.cores * 1000L - it }
 
     /** The node classes of the pools in [spotShortages]. */
     private fun shortClasses(): Set<String> {

@@ -294,7 +294,15 @@ runner still waits for the supervisor's collective reservation to end. The owner
 cleaned recorded processes. Closing an experiment's last reservation cleans up only its processes. The collective lock is released when all experiments finish.
 A missing or damaged supervisor holds native execution rather than granting unchecked ownership.
 
-Native sessions drain for a pause or an update; priority orders admission without making an otherwise idle host exclusive. The runner takes the lock
+Native sessions drain for a pause or an update; priority orders admission without making an otherwise idle host exclusive.
+A higher-priority job holds lower-priority native work off only while it needs the machine: it waits to prepare
+natively, or its rows wait and its native solve sessions hold fewer than its vCPUs. Running at its full width (a
+one-vCPU sweep, say), it lets lower-priority work backfill the rest. While that job is a scheduled run or confirmation
+with a native session, backfill keeps the native reservation `nativeHeadroomCores` (queue settings, default 2) below
+`LAB_CORES`: a backfilled job's preparation and solve sessions shrink to the room left, and a session admitted before
+the run started yields between rows until the total fits. A confirmation holds the machine while any of its rows wait,
+whatever its width. Set `nativeHeadroomCores` only once a release that reads it is live: an older API, runner or
+coordinator refuses the unknown queue settings key. The runner takes the lock
 before updating or executing local work; remote Linux allocations continue. Ordinary updates restart only the
 API/runner/coordinator. They leave the Nomad agents and supervisor running. Changing those services requires the
 explicit `native-services.sh --install --restart-agents` maintenance option after draining native work. In-flight
