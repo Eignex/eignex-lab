@@ -9,6 +9,7 @@
       "maxNodes": 4,
       "tags": ["arch:x86_64", "simd:avx2"],
       "market": "spot",
+      "hourlyUsd": 0.19,
       "reserveMemoryMiB": 1024,
       "minPriority": 0,
       "sustainedMs": 30000,

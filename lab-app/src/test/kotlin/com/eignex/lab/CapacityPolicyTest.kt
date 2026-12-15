@@ -143,6 +143,30 @@ class CapacityPolicyTest {
         assertEquals(0, plan.desired[pool.id]); assertEquals(1, plan.desired[small.id])
     }
 
+    @Test fun `a new node starts in the pool where the work costs least, not the cheapest node or the first name`() {
+        val sve = pool.copy(id = "a-sve", nodeClass = "sve", vcpus = 8, memoryMiB = 32768, reserveMemoryMiB = 3584, hourlyUsd = 0.098)
+        val neon = sve.copy(id = "z-neon", nodeClass = "neon", hourlyUsd = 0.072)
+        // The cheapest node, but its memory holds so few cases that each costs the most.
+        val lean = sve.copy(id = "b-lean", nodeClass = "lean", memoryMiB = 16384, hourlyUsd = 0.069)
+        val priced = settings.copy(pools = listOf(sve, lean, neon))
+        val case = demand("case", 1000, 4608)
+        fun started(configuration: CapacitySettings, blocked: Set<String> = emptySet()) =
+            CapacityPolicy.evaluate(configuration, emptyList(), listOf(case), at = 1000, growthBlocked = blocked).placements.single().pool
+        assertEquals(neon.id, started(priced))
+        assertEquals(sve.id, started(priced, setOf(neon.id)), "the next cheapest when the cheapest cannot grow")
+        assertEquals(sve.id, started(priced.copy(pools = priced.pools.map { it.copy(hourlyUsd = null) })), "without prices the previous order holds")
+        val warm = CapacityNode("warm", sve.id, CapacityNodeState.READY)
+        assertEquals(sve.id, CapacityPolicy.evaluate(priced, listOf(warm), listOf(case), at = 1000).placements.single().pool, "a running node is reused first")
+    }
+
+    @Test fun `pool prices are positive and cover a whole market`() {
+        assertFailsWith<IllegalArgumentException> { pool.copy(hourlyUsd = 0.0) }
+        val other = pool.copy(id = "other", nodeClass = "other")
+        val failure = assertFailsWith<IllegalArgumentException> { settings.copy(pools = listOf(pool.copy(hourlyUsd = 0.1), other)) }
+        assertContains(failure.message.orEmpty(), "other has no price")
+        settings.copy(pools = listOf(pool.copy(hourlyUsd = 0.1), other.copy(market = CapacityMarket.ON_DEMAND)))
+    }
+
     @Test fun `a launch minimum larger than the pool's node is refused`() {
         assertFailsWith<IllegalArgumentException> { pool.copy(minLaunchVcpus = 17) }
     }

@@ -495,17 +495,20 @@ class NomadQueue(
     }
 
     /**
-     * Reuse compatible running capacity, then pools whose Spot capacity the provider can fill, then prefer larger nodes
-     * so sessions share host and build overhead.
+     * Reuse compatible running capacity, then pools whose Spot capacity the provider can fill, then the pool where the
+     * job's cases cost least ([CapacityPool.hourlyCostPerCase]), then prefer larger nodes so sessions share host and build
+     * overhead.
      */
     private fun ordered(targets: List<NomadQueueTarget>, budget: (NomadQueueTarget) -> ResourceBudget): List<NomadQueueTarget> {
         val short = shortClasses()
+        val pools = capacitySettings?.pools.orEmpty().associateBy { it.nodeClass }
         return targets.sortedWith(compareBy<NomadQueueTarget> { when {
             it.native -> 0
             backend.hasCapacity(it.template, budget(it)) -> 1
             it.template.nodeClass !in short -> 2
             else -> 3
-        } }.thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })
+        } }.thenBy(nullsLast<Double>()) { pools[it.template.nodeClass]?.hourlyCostPerCase(budget(it)) }
+            .thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })
     }
 
     private fun plan(job: Job, recipe: WorkManifest, preparation: PreparationResult) {

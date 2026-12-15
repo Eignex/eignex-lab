@@ -351,6 +351,15 @@ backlog that stays below the minimum for the pool's `minLaunchAfterMs` (default 
 only the cloud can run is never stranded. `lab capacity` names the wait. CPU packing uses all logical vCPU quota;
 Nomad's MHz conversion already incorporates its host reserve. A settings file that still names the retired
 `localCores`, `localPressureHours` or a pool's `reserveCpuMillis` is refused with the key and file to fix.
+
+Set each pool's `hourlyUsd`, the price you expect one of its nodes to cost per hour, to send cloud work where it costs
+least. Admission and node growth then rank compatible pools by what one case costs: the node's price times the larger of
+the CPU and memory shares the session takes, over its cases. A cheap node with little memory therefore does not win work
+it holds few cases of. Running nodes with room still come first and pools in a Spot shortage last, and equal costs fall
+back to the larger node, then the name. The price ignores how fast the CPU is and is not read from the provider: update it
+when Spot prices move (`aws ec2 describe-spot-price-history`). A market's pools must all have a price or none; without
+prices the largest node wins, then the first name. A release that predates the key refuses the file, so deploy the
+coordinator and API before setting it and remove it before rolling back.
 Inventory and Nomad observations must remain within 30 seconds, including collection time. Missing/stale inventory,
 unavailable local volumes or an expired monotonic sample return no growth authorization. Capacity collectors never
 provision instances. Control credentials and purchasing-specific operations stay in provider adapters.

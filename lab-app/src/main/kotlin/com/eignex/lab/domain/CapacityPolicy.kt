@@ -43,8 +43,11 @@ data class CapacityPool(
     val minLaunchVcpus: Int = 0,
     /** How long the pool's backlog may stay below [minLaunchVcpus] before a node starts for it anyway, so work only the cloud can run is never stranded. */
     val minLaunchAfterMs: Long = 3_600_000,
+    /** The expected price of one node per hour, which ranks compatible pools by [hourlyCostPerCase]. Every pool of a market has one, or none does. */
+    val hourlyUsd: Double? = null,
 ) {
     init {
+        require(hourlyUsd == null || hourlyUsd.isFinite() && hourlyUsd > 0) { "hourlyUsd must be a positive price" }
         require(minLaunchVcpus in 0..vcpus && minLaunchAfterMs >= 0) { "minLaunchVcpus must be within the pool's vCPUs" }
         require(onDemandAfterJobs >= 1 && onDemandAfterMs >= 0 && onDemandBacklogMs >= 0)
         require(id.matches(Regex("[a-z][a-z0-9-]{0,47}")) && nodeClass.isNotBlank())
@@ -59,6 +62,13 @@ data class CapacityPool(
     }
     val cpuMillis get() = vcpus * 1000
     val availableMemoryMiB get() = memoryMiB - reserveMemoryMiB
+    /**
+     * What a case of [budget] costs per hour here: its part of the node's price, by whichever of CPU and memory [budget]
+     * takes more of, so a cheap node that holds few cases does not look cheap. Null without [hourlyUsd].
+     */
+    fun hourlyCostPerCase(budget: ResourceBudget): Double? = hourlyUsd?.let { price ->
+        price * maxOf(budget.cpuMillis.toDouble() / cpuMillis, budget.memoryMiB.toDouble() / availableMemoryMiB) / budget.parallel
+    }
     val capabilities get() = tags + setOf("cloud", "platform:linux", market.tag)
 }
 
@@ -97,6 +107,9 @@ data class CapacitySettings(val pools: List<CapacityPool>, val maxVcpus: Int) {
     init {
         require(pools.isNotEmpty() && pools.map { it.id }.distinct().size == pools.size && pools.map { it.nodeClass }.distinct().size == pools.size)
         require(maxVcpus > 0)
+        for ((market, priced) in pools.groupBy { it.market }) require(priced.all { it.hourlyUsd == null } || priced.none { it.hourlyUsd == null }) {
+            "set hourlyUsd on every ${market.tag} pool or on none: ${priced.filter { it.hourlyUsd == null }.joinToString { it.id }} has no price"
+        }
         for (source in pools.filter { it.onDemandFallback != null }) {
             val fallback = requireNotNull(pools.singleOrNull { it.id == source.onDemandFallback }) { "on-demand fallback pool is missing" }
             require(source.market == CapacityMarket.SPOT && fallback.market == CapacityMarket.ON_DEMAND && fallback.onDemandFallback == null) {
@@ -208,7 +221,8 @@ object CapacityPolicy {
             var bin = bestFit(d)
             if (bin == null) {
                 val candidates = settings.pools.filter { compatible(d, it) }
-                    .sortedWith(compareByDescending<CapacityPool> { it.vcpus }.thenByDescending { it.memoryMiB }.thenBy { it.id })
+                    .sortedWith(compareBy<CapacityPool, Double?>(nullsLast<Double>()) { it.hourlyCostPerCase(d.budget) }
+                        .thenByDescending { it.vcpus }.thenByDescending { it.memoryMiB }.thenBy { it.id })
                 // The cooldown runs from the previous decision's growth: one decision adds as many nodes as its
                 // backlog needs (each filled before the next), rather than one per cooldown.
                 fun mayGrow(p: CapacityPool): Boolean {
