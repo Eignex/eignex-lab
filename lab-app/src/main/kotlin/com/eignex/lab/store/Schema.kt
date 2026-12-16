@@ -28,6 +28,8 @@ internal object Schema {
             s.execute("DROP INDEX problems_identity")
             s.execute("CREATE INDEX problems_identity ON problems (json_extract(problem, '$.collection'), COALESCE(json_extract(problem, '$.benchCase.attributes.problem'), json_extract(problem, '$.problem')))")
         } },
+        // 24: retain a prepared job in the active queue while it awaits an admission decision.
+        { db -> db.createStatement().use { it.execute("ALTER TABLE jobs ADD COLUMN prepared_admission_hold TEXT") } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */

@@ -80,19 +80,18 @@ internal fun Route.jobRoutes(services: ApiServices) {
             call.respond(if (!terminations) job else io { job.copy(commands = job.commands.map { it.copy(terminations = Termination.read(dir, it.index)) }) })
         }
     }
-    // A long poll: the answer comes when the job ends, or after timeoutSec with the job as it stands, so a
-    // client learns of the end without polling over the network.
+    // A long poll until the job ends, needs an admission decision, or reaches timeoutSec.
     get("/jobs/{id}/wait") {
         val id = call.longParam()
         val timeoutSec = (call.parameters["timeoutSec"]?.let { it.toLongOrNull() ?: throw ApiError.Invalid("timeoutSec must be a number") }
             ?: DEFAULT_WAIT_SEC).coerceIn(1, MAX_WAIT_SEC)
         val deadline = now() + timeoutSec * 1000
         while (true) {
-            val status = io { store.jobStatus(id) } ?: throw ApiError.NotFound("no such job $id")
-            if (status.isTerminal || now() >= deadline) {
+            val ready = io { store.jobWaitReady(id) } ?: throw ApiError.NotFound("no such job $id")
+            if (ready || now() >= deadline) {
                 val job = io { store.job(id) } ?: throw ApiError.NotFound("no such job $id")
-                // A manual retry may have reopened it between the scalar check and the full response read.
-                if (job.status.isTerminal || now() >= deadline) return@get call.respond(job)
+                // A retry or resume can land between the scalar check and the full read.
+                if (job.status.isTerminal || job.preparedAdmissionHold != null || now() >= deadline) return@get call.respond(job)
             }
             delay(WAIT_POLL_MS)
         }
@@ -122,8 +121,13 @@ internal fun Route.jobRoutes(services: ApiServices) {
         call.respondAction(io { jobs.setPriority(id, spec.priority) })
     }
     // A running job stops starting commands and goes back to the queue once the running ones end.
-    post("/jobs/{id}/pause") { call.respondAction(io { jobs.setPaused(call.longParam(), true) }) }
-    post("/jobs/{id}/resume") { call.respondAction(io { jobs.setPaused(call.longParam(), false) }) }
+    post("/jobs/{id}/pause") { call.respondAction(io { jobs.pause(call.longParam()) }) }
+    post("/jobs/{id}/resume") {
+        val confirm = call.parameters["confirm"]?.let {
+            it.toBooleanStrictOrNull() ?: throw ApiError.Invalid("confirm must be true or false")
+        } ?: false
+        call.respondAction(io { jobs.resume(call.longParam(), confirm) })
+    }
     // A download's hold on a job's files: the trim leaves the job alone until it is released or lapses ([Hold]).
     // `?ttlSec=` asks for less than the 2 h a hold lasts, never more; a long download renews it instead.
     post("/jobs/{id}/hold") {

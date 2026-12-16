@@ -78,8 +78,11 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
 
     /** Publish a verified preparation as one plan, including its setup marker, under the cancellation lock. */
     @Synchronized
-    fun prepareNomad(jobId: Long, arms: List<PlannedArm>, problems: List<Problem>, cases: List<Case>, commands: List<CaseCommand>): Boolean = transaction {
+    fun prepareNomad(jobId: Long, arms: List<PlannedArm>, problems: List<Problem>, cases: List<Case>,
+                     commands: List<CaseCommand>, expectedVcpus: Int? = null): Boolean = transaction {
         val job = job(jobId) ?: error("missing experiment")
+        if (expectedVcpus != null && (job.vcpus != expectedVcpus || job.paused || !job.status.isActive || job.cancelRequested))
+            return@transaction false
         require(job.backend == Backend.NOMAD && !job.cancelRequested && job.status.isActive)
         if (job.setupDone) return@transaction false
         require(!job.planned && cases.isNotEmpty() && cases.size == commands.size)
@@ -181,9 +184,16 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         rows("SELECT 1 FROM jobs WHERE id = ?", id) { true }.isNotEmpty()
     }
 
-    /** A waiter's state check reads no recipe or command rows. Missing jobs have no status. */
+    /** Read the status without decoding the recipe or commands. */
     fun jobStatus(id: Long): Status? = reading {
         rows("SELECT status FROM jobs WHERE id = ?", id) { Status.valueOf(it.getString(1)) }.firstOrNull()
+    }
+
+    /** A terminal job or a prepared job awaiting a decision releases waiters immediately. */
+    fun jobWaitReady(id: Long): Boolean? = reading {
+        rows("SELECT status, prepared_admission_hold IS NOT NULL FROM jobs WHERE id = ?", id) {
+            Status.valueOf(it.getString(1)).isTerminal || it.getBoolean(2)
+        }.singleOrNull()
     }
 
     /** Job [id] with its commands, both read from one snapshot. */
@@ -265,12 +275,11 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
     fun setPriority(jobId: Long, priority: Int): Boolean =
         update("UPDATE jobs SET priority = ? WHERE id = ?", priority, jobId) == 1
 
-    /** Pause or resume a job that has not finished. False when there is no such job or it already finished. */
+    /** Pause a job, or resume it without confirming an hours estimate. */
     @Synchronized
-    fun setPaused(jobId: Long, paused: Boolean): Boolean = update(
-        "UPDATE jobs SET paused = ? WHERE id = ? AND status IN (?, ?)",
-        if (paused) 1 else 0, jobId, Status.QUEUED.name, Status.RUNNING.name,
-    ) == 1
+    fun setPaused(jobId: Long, paused: Boolean): Boolean = if (paused) {
+        update("UPDATE jobs SET paused = 1 WHERE id = ? AND status IN ('QUEUED', 'RUNNING')", jobId) == 1
+    } else resume(jobId) == null
 
     fun queue(): List<Long> = reading {
         rows("SELECT id FROM jobs WHERE status = ? AND cancel_requested = 0 AND paused = 0 " + QUEUE_ORDER, Status.QUEUED.name) {
@@ -341,6 +350,7 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         local = rows.getInt("local") == 1,
         backend = Backend.of(rows.getString("backend")),
         origin = JobOrigin.stored(rows.getString("origin"), rows.getString("series") ?: rows.getString("name")),
+        preparedAdmissionHold = rows.getString("prepared_admission_hold")?.let { Json.decodeFromString<PreparedAdmissionHold>(it) },
     )
 
     val execution = ExecutionStore(this)

@@ -23,6 +23,29 @@ fun Store.setVcpus(jobId: Long, vcpus: Int): Boolean = executionTransaction { db
     true
 }
 
+/**
+ * Resume a paused job after any outstanding admission decision. Width and confirmation are checked under the same
+ * write lock as clearing the pause. The original preparation manifest keeps the submitted recipe.
+ * Returns a refusal message, or null on success.
+ */
+fun Store.resume(jobId: Long, confirmHours: Boolean = false): String? = executionTransaction { db ->
+    val job = job(jobId)?.takeIf { it.status.isActive && !it.cancelRequested } ?: return@executionTransaction "no unfinished job"
+    val hold = job.preparedAdmissionHold
+    if (confirmHours && hold != PreparedAdmissionHold.Hours)
+        return@executionTransaction "the job is not awaiting experiment-hours confirmation"
+    when (hold) {
+        PreparedAdmissionHold.Hours -> if (!confirmHours) return@executionTransaction checkNotNull(job.error)
+        is PreparedAdmissionHold.Width -> if (job.vcpus < hold.minVcpus) return@executionTransaction checkNotNull(job.error)
+        null -> Unit
+    }
+    db.sqlUpdate("""UPDATE jobs SET paused = 0, prepared_admission_hold = NULL,
+        error = CASE WHEN prepared_admission_hold IS NOT NULL THEN NULL ELSE error END,
+        experiment = CASE WHEN ? THEN json_set(experiment, '$.confirm', json('true')) ELSE experiment END WHERE id = ?""",
+        confirmHours, jobId)
+    if (hold != null) execution.note(jobId, null, if (confirmHours) "admission-hours-confirmed" else "admission-width-corrected:${job.vcpus}")
+    null
+}
+
 /** Cancel job [jobId]: one Nomad runs is cancelled with its execution; a legacy one queued is cancelled, a running one asked to stop. */
 fun Store.requestCancel(jobId: Long): CancelOutcome = executionTransaction { db ->
     val job = job(jobId) ?: return@executionTransaction CancelOutcome.MISSING
@@ -52,8 +75,8 @@ fun Store.requestCancel(jobId: Long): CancelOutcome = executionTransaction { db 
 fun Store.retry(jobId: Long): Boolean = executionTransaction { db ->
     val reopened = db.sqlUpdate(
         // A retry grants the whole-run limit afresh; run_ms itself keeps the job's full cost.
-        "UPDATE jobs SET status = ?, error = NULL, finished_at = NULL, cancel_requested = 0, paused = 0, running_since = NULL, deadline_from_ms = run_ms " +
-            "WHERE id = ? AND backend = 'nomad' AND status IN (?, ?)",
+        "UPDATE jobs SET status = ?, error = NULL, finished_at = NULL, cancel_requested = 0, paused = 0, running_since = NULL, deadline_from_ms = run_ms, " +
+            "prepared_admission_hold = NULL WHERE id = ? AND backend = 'nomad' AND status IN (?, ?)",
         Status.QUEUED.name, jobId, Status.FAILED.name, Status.CANCELLED.name,
     ) == 1
     if (reopened) {

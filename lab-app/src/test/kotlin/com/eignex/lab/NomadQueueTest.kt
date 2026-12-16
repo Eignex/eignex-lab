@@ -12,6 +12,7 @@ import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
 
 import io.ktor.client.request.*
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.encodeToString
@@ -1352,14 +1353,14 @@ class NomadQueueTest {
     }
     private fun prepare(id: Long, count: Int = 3, caseMemoryMiB: Long = 512, requiredTags: Set<String> = emptySet(),
                         session: ExecutionSession = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE },
-                        timeoutSeconds: Long = 1,
+                        timeoutSeconds: Long = 1, caseCpus: Int? = null,
                         selections: (WorkManifest, com.eignex.lab.bench.BenchPlan) -> List<BenchSelectionEntry> = { _, _ -> emptyList() }) {
         val (claim, recipe) = preparing(id, session)
         val bundle = recipe.bundles.first { it.os == if (store.execution.placement(session.id).native) "mac" else "linux" }.copy(build = null)
         val outputs = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256)
         store.execution.phase(claim.owner, "preparing")
         val plan = com.eignex.lab.bench.BenchPlan(List(count) { com.eignex.lab.bench.BenchCase("p$it",
-            resources = com.eignex.lab.bench.BenchResources(recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, timeoutSeconds, requiredTags)) })
+            resources = com.eignex.lab.bench.BenchResources(caseCpus ?: recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, timeoutSeconds, requiredTags)) })
         val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
         val result = PreparationResult(selected, listOf(bundle), artifacts = outputs, benchPlan = plan,
             benchDescriptor = com.eignex.lab.bench.BenchDescriptor("fixture", "generic queue fixture"),
@@ -1672,7 +1673,13 @@ class NomadQueueTest {
         val admission = queue(policy = policy, of = limits)
         admission.reconcile(); prepare(id, 4); backend.reconcile(); admission.reconcile()
         val job = store.job(id)!!
-        assertEquals(Status.FAILED, job.status)
+        if (limit == "request") {
+            assertTrue(job.status.isActive && job.paused)
+            assertEquals(PreparedAdmissionHold.Width(3), job.preparedAdmissionHold)
+        } else {
+            assertEquals(Status.FAILED, job.status)
+            assertNull(job.preparedAdmissionHold)
+        }
         val error = assertNotNull(job.error)
         val remedy = when (limit) {
             "cpu-limit" -> "configured CPU limits"
@@ -1701,10 +1708,124 @@ class NomadQueueTest {
         admission.reconcile(); prepare(id, count = 2, timeoutSeconds = Experiments.caseTimeoutSec(arms.first()))
         backend.reconcile(); admission.reconcile()
         val refused = assertNotNull(store.job(id))
-        assertEquals(Status.FAILED, refused.status)
-        assertEquals("Nomad preparation/admission: ${early.message}", refused.error)
+        assertTrue(refused.status.isActive && refused.paused)
+        assertEquals(PreparedAdmissionHold.Hours, refused.preparedAdmissionHold)
+        val message = assertNotNull(refused.error)
+        assertContains(message, assertNotNull(early.message).substringBefore(';'))
+        assertContains(message, "lab resume $id --confirm")
         assertNotNull(store.execution.acceptedPreparation(id))
         assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
+    }
+
+    @Test fun `a planner CPU increase can be corrected on the same auto placed job`() = testApplication {
+        val cloud = settings.targets.single { !it.native }
+        val policy = settings.copy(targets = settings.targets.map { target ->
+            if (target.native) target else target.copy(template = cloud.template.copy(budget = ResourceBudget(8000, 4096, 4)))
+        })
+        val queueFile = root.resolve("wide-cloud.json").also { Files.writeString(it, Json.encodeToString(policy)) }
+        val limits = config.copy(nomadQueueSettings = queueFile)
+        val spec = ExperimentSpec("planner-pair", host = HostPlacement.AUTO, vcpus = 3, simultaneousArms = true,
+            configs = listOf(mapOf("label" to "baseline"), mapOf("label" to "candidate")),
+            bench = BenchSpec("bench.json", runTimeoutSec = 60))
+        val id = job(spec)
+        val initial = queue(policy = policy, of = limits)
+        initial.reconcile()
+        val preparation = store.execution.sessions(id).single()
+        val pinned = store.execution.manifest(preparation.id)
+        prepare(id, count = 1, caseCpus = 2)
+        backend.reconcile()
+        initial.reconcile()
+        val held = assertNotNull(store.job(id))
+        val accepted = store.execution.accepted(id)
+        assertEquals(PreparedAdmissionHold.Width(5), held.preparedAdmissionHold)
+        assertContains(assertNotNull(held.error), "lab vcpus $id 5")
+        assertTrue(held.planned && held.paused)
+        assertEquals(listOf(preparation.id), store.execution.sessions(id).map { it.id })
+
+        application { api(limits.copy(auth = Auth.Disabled), Store(config.database), HostReport("fixture", 8, "java")) }
+        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume?confirm=true").status)
+        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume").status)
+        suspend fun resize(width: Int) = client.post("/jobs/$id/vcpus") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"vcpus":$width}""")
+        }.status
+        assertEquals(HttpStatusCode.OK, resize(4))
+        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume").status)
+        assertEquals(HttpStatusCode.OK, resize(5))
+        val restarted = queue(policy = policy, of = limits)
+        restarted.reconcile()
+        assertTrue(store.job(id)!!.paused)
+        assertEquals(listOf(preparation.id), store.execution.sessions(id).map { it.id })
+        assertEquals(HttpStatusCode.OK, client.post("/jobs/$id/resume").status)
+        restarted.reconcile()
+
+        val resumed = assertNotNull(store.job(id))
+        assertEquals(5, resumed.vcpus)
+        assertEquals(spec, resumed.experiment)
+        assertEquals(held.runMs, resumed.runMs)
+        assertEquals(held.deadlineFromMs, resumed.deadlineFromMs)
+        assertNull(resumed.preparedAdmissionHold)
+        assertNull(resumed.error)
+        assertEquals(pinned, store.execution.manifest(preparation.id))
+        assertEquals(accepted, store.execution.accepted(id))
+        assertEquals(1, publications)
+        val solve = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
+        assertEquals(ResourceBudget(5000, 1280, 2), solve.budget)
+        assertEquals(cloud.template.nodeClass, store.execution.placement(solve.id).nodeClass)
+        val token = solveToken(solve)
+        store.execution.bind(solve.id, token, "solve-allocation", "compatible-cloud", solve.release)
+        val claim = assertNotNull(store.execution.claim(solve.id, token, "solve-allocation"))
+        assertEquals(listOf(0, 1), claim.indices.sorted())
+        store.execution.phase(claim.owner, "uploading")
+        val results = claim.indices.map { ExecutionCaseResult(it, 0, now() - 1, now(), "{}") }
+        assertTrue(backend.commit(claim.owner, IterationResult(results)))
+        assertEquals(listOf(0, 1), store.execution.acceptedIndices(id).single { it.first != ExecutionStore.PREPARATION }.second.sorted())
+        assertTrue(store.job(id)!!.commands.all { it.host == RecordedHost.of("compatible-cloud") })
+    }
+
+    @Test fun `planner hours hold releases waiters and approval reuses the accepted preparation`() = testApplication {
+        val limits = config.copy(maxExperimentHours = 1)
+        val spec = ExperimentSpec("planner-hours", host = HostPlacement.AUTO, vcpus = 3,
+            bench = BenchSpec("bench.json", runTimeoutSec = 60))
+        val id = job(spec)
+        val initial = queue(of = limits)
+        initial.reconcile()
+        val preparation = store.execution.sessions(id).single()
+        val pinned = store.execution.manifest(preparation.id)
+        prepare(id, count = 3, timeoutSeconds = 3600)
+        backend.reconcile()
+        initial.reconcile()
+        val held = assertNotNull(store.job(id))
+        val accepted = store.execution.accepted(id)
+        assertTrue(held.paused)
+        assertFalse(held.setupDone)
+        assertEquals(PreparedAdmissionHold.Hours, held.preparedAdmissionHold)
+        assertContains(assertNotNull(held.error), "3 cases could take 1.5 h")
+
+        application { api(limits.copy(auth = Auth.Disabled), Store(config.database), HostReport("fixture", 8, "java")) }
+        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume").status)
+        assertEquals(HttpStatusCode.BadRequest, client.post("/jobs/$id/resume?confirm=yes").status)
+        val waiting = client.get("/jobs/$id/wait")
+        assertEquals(HttpStatusCode.OK, waiting.status)
+        assertEquals(held.error, Json.parseToJsonElement(waiting.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+        assertTrue(store.job(id)!!.paused)
+        assertEquals(HttpStatusCode.OK, client.post("/jobs/$id/resume?confirm=true").status)
+
+        queue(of = limits).reconcile()
+        val resumed = assertNotNull(store.job(id))
+        assertEquals(spec.copy(confirm = true), resumed.experiment)
+        assertEquals(held.runMs, resumed.runMs)
+        assertEquals(held.deadlineFromMs, resumed.deadlineFromMs)
+        assertTrue(resumed.setupDone)
+        assertFalse(resumed.paused)
+        assertNull(resumed.preparedAdmissionHold)
+        assertNull(resumed.error)
+        assertEquals(pinned, store.execution.manifest(preparation.id))
+        assertEquals(accepted, store.execution.accepted(id))
+        assertEquals(1, publications)
+        assertEquals(preparation.id, store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE }.id)
+        assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
+        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume?confirm=true").status)
     }
 
     @ParameterizedTest @ValueSource(strings = ["mac", "linux", "unconfigured"])

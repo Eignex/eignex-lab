@@ -177,6 +177,13 @@ and timeout through their arm settings. Bench planners still determine their cas
 runtime requirements, which the lab checks after preparation. These checks use the configured workers and
 keep the lab's automatic placement.
 
+If the accepted plan needs a wider session and a compatible worker can supply it, the job pauses before any
+solves start. Run `deploy/lab vcpus <id> <n>` with the width in the job message, then `deploy/lab resume <id>`.
+If the plan exceeds the experiment-hours limit, inspect the estimate with `deploy/lab show <id>` and use
+`deploy/lab resume <id> --confirm` to accept it (`POST /jobs/<id>/resume?confirm=true`). The job keeps its
+accepted preparation and the active time already charged to its whole-run limit. It can still be cancelled.
+`deploy/lab wait` reports a held admission and exits with status 1 so the caller can act on the message.
+
 ## Profiles
 
 Profiles require an explicit repository, build tasks and JVM classpath (or a committed script in JSON).

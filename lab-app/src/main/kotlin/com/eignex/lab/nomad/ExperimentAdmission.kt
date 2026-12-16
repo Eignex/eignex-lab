@@ -48,22 +48,36 @@ internal fun benchWork(resources: Sequence<BenchResources>): BenchWork {
     return BenchWork(seconds, coreSeconds)
 }
 
-internal fun requireBenchHours(config: Config, caseCount: Long, concurrency: Int, work: BenchWork, minimum: Boolean = false) {
+internal fun requireBenchHours(config: Config, caseCount: Long, concurrency: Int, work: BenchWork,
+                               minimum: Boolean = false, preparedVcpus: Int? = null) {
     val hours = maxOf(work.seconds / concurrency, work.coreSeconds / config.cores) / 3600
-    require(hours <= config.maxExperimentHours) {
-        val estimate = if (minimum) "the estimate for $caseCount cases is at least $hours h" else "$caseCount cases could take $hours h"
-        "$estimate; resubmit with confirm=true"
-    }
+    requireExperimentHours(config, caseCount, hours, minimum, preparedVcpus)
 }
+
+internal fun requireExperimentHours(config: Config, caseCount: Long, hours: Double,
+                                    minimum: Boolean = false, preparedVcpus: Int? = null) {
+    if (hours <= config.maxExperimentHours) return
+    val estimate = if (minimum) "the estimate for $caseCount cases is at least $hours h" else "$caseCount cases could take $hours h"
+    if (preparedVcpus != null) throw PreparedAdmissionRequired(PreparedAdmissionHold.Hours, preparedVcpus, estimate)
+    throw AdmissionRejected("$estimate; resubmit with confirm=true")
+}
+
+/** The evaluated width travels with a decision, including one returned by the asynchronous planning lane. */
+internal class PreparedAdmissionRequired(val hold: PreparedAdmissionHold, val evaluatedVcpus: Int, message: String) :
+    IllegalArgumentException(message)
 
 /** Check the configured shape at idle. Active reservations are considered later when placing a solve. */
 internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, targets: List<NomadQueueTarget>,
                                   vcpus: Int, resources: BenchResources?, caseCpus: Int, rowWidth: Int, cpuLimit: Int,
-                                  perHostParallel: Int?, buildTarget: WorkerBuildTarget? = null, prepared: Boolean = false) {
+                                  perHostParallel: Int?, buildTarget: WorkerBuildTarget? = null, prepared: Boolean = false,
+                                  resizeLimit: Int = 0) {
     val perHost = perHostParallel ?: Int.MAX_VALUE
     fun parallelLimit(target: NomadQueueTarget) = if (target.native) minOf(config.maxParallel, perHost) else perHost
     fun cpuCeiling(target: NomadQueueTarget) = if (target.native) minOf(config.cores * 1000, cpuLimit) else cpuLimit
-    if (targets.any { policy.solveBudget(it, vcpus, resources, caseCpus, parallelLimit(it), cpuCeiling(it), minCases = rowWidth) != null }) return
+    fun fits(width: Int) = targets.any {
+        policy.solveBudget(it, width, resources, caseCpus, parallelLimit(it), cpuCeiling(it), minCases = rowWidth) != null
+    }
+    if (fits(vcpus)) return
 
     val requiredTags = resources?.requiredTags.orEmpty()
     val capabilities = requiredTags + buildTarget?.tags.orEmpty()
@@ -88,5 +102,8 @@ internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, ta
         vcpus < neededVcpus -> "the row requires $neededVcpus vCPUs; raise vcpus to at least $neededVcpus."
         else -> "no configured worker can fit the whole row with $source. $compatibleWorker"
     }
-    throw AdmissionRejected("simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason")
+    val message = "simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason"
+    if (neededVcpus > vcpus && neededVcpus <= resizeLimit && fits(neededVcpus.toInt()))
+        throw PreparedAdmissionRequired(PreparedAdmissionHold.Width(neededVcpus.toInt()), vcpus, message)
+    throw AdmissionRejected(message)
 }

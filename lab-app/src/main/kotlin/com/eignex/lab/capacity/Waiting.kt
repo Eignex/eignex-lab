@@ -78,6 +78,7 @@ object Waiting {
 
     fun waiting(job: Job, view: QueueView): String = when {
         job.cancelRequested -> "cancel requested: it ends without running"
+        job.preparedAdmissionHold != null -> job.error ?: "waiting for a prepared admission decision"
         job.paused -> "paused: no worker takes it until resumed (lab resume ${job.id})"
         view.diskHeld != null -> "queue held: ${view.diskHeld}"
         view.journalHeld != null && job.experiment.isAnalysis != true -> "solve held: ${view.journalHeld}"
