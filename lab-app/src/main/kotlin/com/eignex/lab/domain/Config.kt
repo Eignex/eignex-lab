@@ -47,8 +47,8 @@ data class Config(
     /** Cores the running cases may hold together, a case holding its arm's `processors`: a Mac's performance cores, so
      *  that no case is pushed to an efficiency core ([Defaults.cores]). */
     val cores: Int = Defaults.cores(),
-    /** Cores native preparations may hold together, apart from [cores]: as many as a Mac's efficiency cores, where their
-     *  builds go while cases fill the performance cores ([Background.build]). 0 makes preparations share [cores]. */
+    /** Cores native preparations may hold together, apart from [cores]: as many as a Mac's efficiency cores, though
+     *  their builds may also use performance cores ([Background.build]). 0 makes preparations share [cores]. */
     val buildCores: Int = 0,
     /** The eignex-lab checkout the services were installed from; the runner updates from it between jobs. */
     val sourceDir: Path? = null,

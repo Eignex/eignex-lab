@@ -12,9 +12,9 @@ object Background {
     val prefix: List<String> = if (mac) listOf(TASKPOLICY, "-b") else listOf("nice", "-n", "19")
     private const val TASKPOLICY = "/usr/sbin/taskpolicy"
 
-    /** A worker's build command: on macOS at utility quality of service, which its children inherit. It uses performance
-     *  cores the cases leave idle and yields them to the cases otherwise; [prefix] would keep it off them altogether, and
-     *  `nice` takes an equal share of them. A cloud worker's container has its own CPU quota, so its builds run as they are. */
+    /** A worker's build command: on macOS at utility quality of service, which its children inherit. It ranks below the
+     *  cases but still takes performance cores beside them: cases then spent about 80% of their CPU time on performance
+     *  cores, against 98% without a build. [prefix] keeps a build off those cores, at about a fifth of its speed. A cloud worker's container has its own CPU quota, so its builds run as they are. */
     fun build(command: List<String>, onMac: Boolean = mac): List<String> =
         if (onMac) listOf(TASKPOLICY, "-c", "utility") + command else command
 

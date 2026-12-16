@@ -298,7 +298,8 @@ Native sessions drain for a pause or an update; priority orders admission withou
 On a Mac with two kinds of core, native solves together hold at most the performance cores (`LAB_CORES`), and native
 preparations have a budget of their own, as many as the efficiency cores (`LAB_BUILD_CORES`; 0 makes them share `LAB_CORES`). macOS offers no way
 to pin a process to a performance core, so the lab keeps at most that many busy and starts every native build under
-`taskpolicy -c utility`: a build uses performance cores that cases leave idle and yields them otherwise. Memory remains one budget for both. A
+`taskpolicy -c utility`: a build ranks below the cases, but
+still takes some performance core time from them. `taskpolicy -b` would prevent that, at about a fifth of the build's speed. Memory remains one budget for both. A
 release older than this split cannot read the placements it records: drain native sessions before rolling back past it.
 A higher-priority job holds lower-priority native work off only while it needs the machine: it waits to prepare
 natively, or its rows wait and its native solve sessions hold fewer than its vCPUs. Running at its full width (a
