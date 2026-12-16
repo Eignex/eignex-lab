@@ -40,6 +40,23 @@ class QueueEfficiencyTest {
         } finally { threads.shutdownNow() }
     }
 
+    @Test fun `builds on cores of their own are admitted beside solves but within their own limit and the shared memory`() {
+        val store = Store(testDir("native-builds").resolve("lab.db"))
+        val spec = ExperimentSpec("native", profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
+        val budget = ResourceBudget(4000, 1024)
+        fun payload(cores: Int) = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 10), budget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(cores * 1000, 2048), nativeBuildsApart = true).render().toString()
+        fun create(name: String, executionClass: ExecutionClass, cores: Int) = store.execution.createSession(name,
+            store.create(name, "main", emptyList(), experiment = spec), executionClass, "release", budget, ExecutionStore.token(), payload(cores))
+        create("solve", ExecutionClass.SOLVE, 4)
+        assertFailsWith<IllegalStateException> { create("second-solve", ExecutionClass.SOLVE, 4) }
+        create("build", ExecutionClass.PREPARE, 6)
+        assertEquals(4000L to 2048L, store.execution.nativeReservation(NativeCpu.SOLVES))
+        assertEquals(4000L to 2048L, store.execution.nativeReservation(NativeCpu.BUILDS))
+        assertEquals(8000L to 2048L, store.execution.nativeReservation())
+        assertFailsWith<IllegalStateException>("memory is shared") { create("second-build", ExecutionClass.PREPARE, 8) }
+    }
+
     @Test fun `native memory budget is enforced even when CPU is available`() {
         val store = Store(testDir("native-memory").resolve("lab.db"))
         val spec = ExperimentSpec("native", profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))

@@ -71,16 +71,19 @@ class ExperimentService internal constructor(
             .withWork(Work.Bench(bench.copy(frozenCases = frozen, replayJobs = emptyMap()))))
     }
 
+    private fun width(spec: ExperimentSpec): Int =
+        Placement.widthLimit(spec, config.workers, staysLocal = Placement.localOnly(spec, JobOrigin.Submitted(spec.name)))
+
     private suspend fun queue(recipe: ExperimentSpec): Submission {
         // Jobs eligible for the local machine are capped to it; cloud-only tag requests use compatible cloud capacity.
         val submitted = recipe.copy(capped = emptyList())
         val given = if (NodeTags.matches(submitted.nodeTags, config.localNodeTags))
-            Experiments.capToLocal(submitted, config.cores) else submitted
+            Experiments.capToLocal(submitted, config.cores, width(submitted)) else submitted
         val spec = given.copy(host = placement.resolve(given, JobOrigin.Submitted(given.name), checked = false))
         requireDescription(spec)
         placement.requireFits(spec)
         val coreLimit = placement.coreLimit(spec)
-        Experiments.validate(spec, if (spec.host == Experiments.AWS_HOST) coreLimit else config.cores, coreLimit)
+        Experiments.validate(spec, if (spec.host == Experiments.AWS_HOST) coreLimit else width(spec), coreLimit)
         spec.work.analysis?.let { return analysis(spec, it) }
         val arms = Experiments.arms(spec)
         for (ref in arms.map { it.ref }.distinct()) requireRef(ref, Repositories.source(spec.repository), trust(spec.repository))

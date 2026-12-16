@@ -41,10 +41,11 @@ data class NomadQueueSettings(
     val localFirstMs: Long = 600_000,
     /** Cores lower-ranked work leaves unreserved on the native worker while a schedule's run ranked above it holds a
      *  session there and lets it backfill ([com.eignex.lab.capacity.NativePriority]): the run's timed cases keep spare
-     *  CPU and memory bandwidth. 0 lets backfill fill the machine. */
-    val nativeHeadroomCores: Int = 2,
-    /** [nativeHeadroomCores] beside a confirmation, which decides whether a regression is real, so it keeps more. */
-    val confirmationHeadroomCores: Int = 4,
+     *  CPU and memory bandwidth. 0 lets backfill fill the cores solves may hold ([Config.cores]), which on a Mac
+     *  already leave the efficiency cores free. */
+    val nativeHeadroomCores: Int = 0,
+    /** [nativeHeadroomCores] beside a confirmation, which decides whether a regression is real, so it may keep more. */
+    val confirmationHeadroomCores: Int = 0,
     /** Explicitly approved infrastructure releases this worker can replace, preserving consumer inputs. */
     val workerReplaces: Set<String> = emptySet(),
     /** Enable only after every pinned target supports worker protocol 7. Frozen older recipes keep their format. */

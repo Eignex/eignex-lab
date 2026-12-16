@@ -295,12 +295,16 @@ cleaned recorded processes. Closing an experiment's last reservation cleans up o
 A missing or damaged supervisor holds native execution rather than granting unchecked ownership.
 
 Native sessions drain for a pause or an update; priority orders admission without making an otherwise idle host exclusive.
+On a Mac with two kinds of core, native solves together hold at most the performance cores (`LAB_CORES`), and native
+preparations hold the efficiency cores instead (`LAB_BUILD_CORES`; 0 makes them share `LAB_CORES`). macOS offers no way
+to pin a process to a performance core, so the lab keeps at most that many busy and starts every native build under
+`taskpolicy -b`, which confines it and its children to the efficiency cores. Memory remains one budget for both. A
+release older than this split cannot read the placements it records: drain native sessions before rolling back past it.
 A higher-priority job holds lower-priority native work off only while it needs the machine: it waits to prepare
 natively, or its rows wait and its native solve sessions hold fewer than its vCPUs. Running at its full width (a
 one-vCPU sweep or confirmation, say), it lets lower-priority work backfill the rest. While that job is a scheduled run
-with a native session, backfill keeps the native reservation `nativeHeadroomCores` (queue settings, default 2) below
-`LAB_CORES`; beside a confirmation, `confirmationHeadroomCores` (default 4), so with `LAB_CORES` 8 a one-vCPU
-confirmation leaves backfill three cores. The largest headroom of the runs above a job applies. A backfilled job's
+with a native session, backfill keeps the native reservation `nativeHeadroomCores` (queue settings, default 0) below
+`LAB_CORES`; beside a confirmation, `confirmationHeadroomCores` (default 0). The largest headroom of the runs above a job applies. A backfilled job's
 preparation and solve sessions shrink to the room left, and a session admitted before the run started yields between
 rows until the total fits. Set either key only once a release that reads it is live: an older API, runner or
 coordinator refuses unknown queue settings keys. The runner takes the lock

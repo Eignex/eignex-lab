@@ -119,11 +119,12 @@ object Experiments {
 
     /**
      * [spec] cut down to fit the local machine, which every job the lab accepts must: each `processors` over [cores]
-     * becomes [cores], and `vcpus` over [cores] becomes [cores]. The cloud is only overflow for the
-     * local machine's queue, so no job needs a node. A grid axis whose values the cap makes equal keeps one of them.
+     * becomes [cores], and `vcpus` over [width] becomes [width], which is wider than [cores] for a job a cloud node may
+     * run ([Placement.widthLimit]): the local machine narrows its sessions. The cloud is only overflow for the
+     * local machine's queue, so no case needs a node. A grid axis whose values the cap makes equal keeps one of them.
      * What was cut is added to [ExperimentSpec.capped], which the submit response, the job log and the job page show.
      */
-    fun capToLocal(spec: ExperimentSpec, cores: Int): ExperimentSpec {
+    fun capToLocal(spec: ExperimentSpec, cores: Int, width: Int = cores): ExperimentSpec {
         val notes = mutableListOf<String>()
         fun capCores(value: String): String {
             val asked = value.toIntOrNull()?.takeIf { it > cores } ?: return value
@@ -133,9 +134,10 @@ object Experiments {
         fun cap(values: Map<String, String>): Map<String, String> =
             values["processors"]?.let { values + ("processors" to capCores(it)) } ?: values
         val grid = spec.grid.mapValues { (key, values) -> if (key == "processors") values.map(::capCores).distinct() else values }
-        val vcpus = spec.vcpus?.takeIf { it > cores }?.let {
-            notes += "vcpus=$it was asked, capped at the local machine's $cores cores"
-            cores
+        val vcpus = spec.vcpus?.takeIf { it > width }?.let {
+            notes += if (width == cores) "vcpus=$it was asked, capped at the local machine's $cores cores"
+                else "vcpus=$it was asked, capped at the $width the largest worker offers"
+            width
         } ?: spec.vcpus
         val capped = spec.copy(base = cap(spec.base), configs = spec.configs.map(::cap), grid = grid, vcpus = vcpus)
         return if (notes.isEmpty()) spec else capped.copy(capped = spec.capped + notes.distinct())

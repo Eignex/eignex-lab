@@ -62,7 +62,7 @@ class ScheduleService internal constructor(
             "the schedule's tags match no allowed worker; omit tags for auto placement or select configured capabilities"
         }
         val coreLimit = placement.coreLimit(experiment)
-        Experiments.validate(experiment, if (local) config.cores else coreLimit, coreLimit)
+        Experiments.validate(experiment, if (local) Placement.widthLimit(experiment, config.workers, pinned, cloudSchedule = true) else coreLimit, coreLimit)
         require(Experiments.arms(experiment).none { "ref" in it.values }) {
             "a scheduled experiment runs every arm at the schedule's ref; drop ref from its configs"
         }

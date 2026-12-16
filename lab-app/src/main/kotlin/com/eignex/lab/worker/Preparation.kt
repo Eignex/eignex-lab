@@ -106,7 +106,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         val log = directory.resolve("setup.log"); val errors = directory.resolve("setup.err")
         fun run(tree: Path, command: String, output: Path = log, environment: Map<String, String> = env) {
             checkActive()
-            val exit = trace.step("selection") { supervisor.run(listOf("bash", "-c", command), tree, environment, output, errors, timeout,
+            val exit = trace.step("selection") { supervisor.run(Background.build(listOf("bash", "-c", command)), tree, environment, output, errors, timeout,
                 graceMs = Experiments.STOP_GRACE_SEC * 1000, runRemainingMs = remainingRunMs(), remainingLeaseMs = ::remaining) }
             checkPreparationExit(exit) { "preparation command failed (exit $exit): " + Files.readString(errors).takeLast(8192) }
         }

@@ -30,6 +30,8 @@ data class NomadBatchJob(
     val statusHostVolume: String? = null,
     val excludedNodes: Set<String> = emptySet(),
     val nativeCapacity: ResourceBudget? = null,
+    /** Whether native preparations hold cores of their own ([Config.buildCores]), apart from those solves hold. */
+    val nativeBuildsApart: Boolean = false,
     val cacheHostVolume: String? = null,
     val perHostParallel: Int? = null,
 ) {

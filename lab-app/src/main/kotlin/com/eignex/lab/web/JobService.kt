@@ -79,11 +79,12 @@ class JobService internal constructor(private val config: Config, private val st
         else Action.Refused("only a queued job that has not been planned or admitted can change tags")
     }
 
-    /** Set job [id]'s vCPUs within the limit a submission has: the local machine's cores, or a cloud node's for one
-     *  that is cloud-only. */
+    /** Set job [id]'s vCPUs within the limit a submission has: the local machine's cores when only it may run the
+     *  job, else the widest worker's that may. */
     fun setVcpus(id: Long, vcpus: Int): Action {
         val job = store.job(id) ?: return Action.Missing("no such job")
-        val limit = if (job.experiment.host == Experiments.AWS_HOST) placement.coreLimit(job.experiment) else config.cores
+        val limit = if (job.experiment.host == Experiments.AWS_HOST) placement.coreLimit(job.experiment)
+            else Placement.widthLimit(job.experiment, config.workers, staysLocal = job.experiment.host == Experiments.LAB_HOST)
         require(vcpus in 1..limit) { "vcpus must be between 1 and $limit" }
         return if (store.setVcpus(id, vcpus)) Action.Done("vcpus $vcpus") else Action.Missing("no such job")
     }

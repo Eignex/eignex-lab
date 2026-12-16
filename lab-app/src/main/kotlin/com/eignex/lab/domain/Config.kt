@@ -44,9 +44,12 @@ data class Config(
      *  which ones do changes from run to run, so running more than there are performance cores trades timing noise
      *  for throughput. */
     val defaultParallel: Int = Defaults.DEFAULT_PARALLEL.coerceAtMost(maxParallel),
-    /** Cores the running cases may hold together, a case holding its arm's `processors`; two are left for the JVMs
-     *  around the solves and the machine itself. */
+    /** Cores the running cases may hold together, a case holding its arm's `processors`: a Mac's performance cores, so
+     *  that no case is pushed to an efficiency core ([Defaults.cores]). */
     val cores: Int = Defaults.cores(),
+    /** Cores native preparations may hold together, apart from [cores]: a Mac's efficiency cores, where their builds run
+     *  ([Background.build]). 0 makes preparations share [cores]. */
+    val buildCores: Int = 0,
     /** The eignex-lab checkout the services were installed from; the runner updates from it between jobs. */
     val sourceDir: Path? = null,
     /** Seconds between update checks; `0` turns self-update off. */
@@ -178,6 +181,7 @@ data class Config(
                 maxParallel = maxParallel,
                 defaultParallel = read.int("LAB_DEFAULT_PARALLEL", Defaults.DEFAULT_PARALLEL.coerceAtMost(maxParallel), 1..maxParallel.coerceAtLeast(1)),
                 cores = read.int("LAB_CORES", Defaults.cores(), 1..4096),
+                buildCores = read.int("LAB_BUILD_CORES", Defaults.buildCores(), 0..4096),
                 sourceDir = read.optionalPath("LAB_SOURCE"),
                 updateCheckSec = read.long("LAB_UPDATE_CHECK_SEC", Defaults.UPDATE_CHECK_SEC, 0L..86_400),
                 minFreeBytes = minFreeGb * BYTES_PER_GB,
@@ -340,8 +344,24 @@ object Defaults {
     const val DOCKER_KEEP = "eignex-lab-xcsp3-cpsat:source-preserving-v2,eignex-lab-scip:latest,eignex-lab-clasp:latest"
     val TRUSTED_USERS = setOf("rasros")
 
-    /** The machine's processors less two, for the JVMs around the solves and the machine itself; at least one. */
-    fun cores(): Int = (Runtime.getRuntime().availableProcessors() - 2).coerceAtLeast(1)
+    /** A Mac's performance cores. Elsewhere, where every core is alike, the machine's processors less two, for the JVMs
+     *  around the solves and the machine itself; at least one. */
+    fun cores(): Int = performanceCores ?: (Runtime.getRuntime().availableProcessors() - 2).coerceAtLeast(1)
+
+    /** A Mac's efficiency cores; 0 elsewhere. */
+    fun buildCores(): Int = performanceCores?.let { Runtime.getRuntime().availableProcessors() - it } ?: 0
+
+    private val performanceCores: Int? by lazy {
+        if (!System.getProperty("os.name").orEmpty().startsWith("Mac")) null
+        else performanceCores(runCatching {
+            ProcessBuilder("/usr/sbin/sysctl", "-n", "hw.perflevel0.logicalcpu").redirectErrorStream(true).start()
+                .inputStream.bufferedReader().use { it.readText() }
+        }.getOrNull(), Runtime.getRuntime().availableProcessors())
+    }
+
+    /** The fastest cores of a machine with [processors] in all, from sysctl's [answer]; null when it has one kind only. */
+    internal fun performanceCores(answer: String?, processors: Int): Int? =
+        answer?.trim()?.toIntOrNull()?.takeIf { it in 1 until processors }
 }
 
 /** Settings that stopped a service from starting, each naming its variable. */

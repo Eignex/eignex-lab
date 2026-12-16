@@ -116,6 +116,18 @@ class PlacementTest {
         assertEquals(Experiments.fingerprint(capped), Experiments.fingerprint(capped.copy(capped = emptyList())))
     }
 
+    @Test
+    fun `a job a cloud node may run keeps vcpus wider than the local machine, and one that stays local does not`() {
+        val config = config().copy(cores = 4)
+        val paired = spec.copy(vcpus = 5, simultaneousArms = true)
+        val width = Placement.widthLimit(paired, config.workers, staysLocal = false)
+
+        assertTrue(width >= 5, "the cloud target is wider than four")
+        assertEquals(paired, Experiments.capToLocal(paired, config.cores, width))
+        assertEquals(4, Placement.widthLimit(paired, config.workers, staysLocal = true))
+        assertEquals(4, Experiments.capToLocal(paired, config.cores, 4).vcpus)
+    }
+
     private fun committed(file: String) = ExperimentSpec(file.removeSuffix(".json"), host = Experiments.AUTO_HOST, bench = BenchSpec("bench.json"))
 
     @Test

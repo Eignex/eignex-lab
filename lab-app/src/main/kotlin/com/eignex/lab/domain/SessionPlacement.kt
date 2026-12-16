@@ -28,10 +28,27 @@ enum class CpuEnforcement(val stored: String) {
     }
 }
 
+/**
+ * Whose CPU a native reservation counts: every session's, or, where preparations hold cores of their own
+ * ([Config.buildCores]), only the solves' or only the preparations'. Memory is one budget for all of them.
+ */
+enum class NativeCpu {
+    ALL, SOLVES, BUILDS;
+
+    companion object {
+        /** The sessions one of class [executionClass] shares its cores with. */
+        fun of(executionClass: ExecutionClass, buildsApart: Boolean): NativeCpu = when {
+            !buildsApart -> ALL
+            executionClass == ExecutionClass.SOLVE -> SOLVES
+            else -> BUILDS
+        }
+    }
+}
+
 /** Which workers a session runs on, each with what only it has. */
 sealed interface WorkerPool {
     /** The local machine's native worker, held to its budget by the lab's reservation, at most these limits. */
-    data class Native(val cpuLimit: Long?, val memoryLimit: Long?) : WorkerPool {
+    data class Native(val cpuLimit: Long?, val memoryLimit: Long?, val buildsApart: Boolean = false) : WorkerPool {
         /** The reservation's (mCPU, MiB) limits, when it was submitted with both. */
         val limits: Pair<Long, Long>? get() = cpuLimit?.let { cpu -> memoryLimit?.let { cpu to it } }
     }
@@ -60,6 +77,8 @@ data class SessionPlacement(
     /** The native reservation's CPU (mCPU) and memory (MiB) limits it was submitted with, when given. */
     private val nativeCpuLimit: Long? = null,
     private val nativeMemoryLimit: Long? = null,
+    /** Whether that CPU limit is of its own class's cores: preparations' or solves' ([NativeCpu]). */
+    private val nativeBuildsApart: Boolean = false,
 ) {
     init {
         require(preparationSlots == null || preparationSlots in 1..64)
@@ -70,7 +89,7 @@ data class SessionPlacement(
 
     /** The workers it runs on, with what only they have; unknown for a session placed before enforcement was kept. */
     val pool: WorkerPool? get() = when (enforcement) {
-        CpuEnforcement.ADVISORY_NATIVE -> WorkerPool.Native(nativeCpuLimit, nativeMemoryLimit)
+        CpuEnforcement.ADVISORY_NATIVE -> WorkerPool.Native(nativeCpuLimit, nativeMemoryLimit, nativeBuildsApart)
         CpuEnforcement.HARD_QUOTA -> WorkerPool.Cloud(perHostParallel, excludedNodes)
         null -> null
     }
@@ -113,6 +132,7 @@ data class SessionPlacement(
                 perHostParallel = if (native) null else meta?.get("lab_per_host_parallel")?.jsonPrimitive?.intOrNull,
                 nativeCpuLimit = if (native) meta?.get("lab_native_cpu_limit")?.jsonPrimitive?.longOrNull else null,
                 nativeMemoryLimit = if (native) meta?.get("lab_native_memory_limit")?.jsonPrimitive?.longOrNull else null,
+                nativeBuildsApart = native && meta?.get("lab_native_builds_apart")?.jsonPrimitive?.content == "true",
             )
         }
 

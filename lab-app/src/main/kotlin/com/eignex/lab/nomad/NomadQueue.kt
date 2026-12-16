@@ -98,6 +98,8 @@ class NomadQueue(
                 // with more than its own vCPUs on a node that would otherwise wait for it ([idlePreparationBudget]).
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
                 fun preparationBudget(target: NomadQueueTarget): ResourceBudget {
+                    if (target.native && config.buildCores > 0)
+                        return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000)
                     if (target.native) {
                         // A native preparation waits for its whole budget, except beside a measured run ranked above it:
                         // then it takes the room the headroom leaves (at least the least preparation), rather than wait
@@ -114,7 +116,7 @@ class NomadQueue(
                 fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean): Boolean {
                     val budget = preparationBudget(target)
                     return cloudMayRun(target, job, budget, localCandidate) && backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) &&
-                        (!target.native || nativeCeiling(job.id, target)?.let { ceiling -> store.execution.nativeReservation().let { held ->
+                        (!target.native || preparationCeiling(job.id, target)?.let { ceiling -> store.execution.nativeReservation(nativeCpu(ExecutionClass.PREPARE)).let { held ->
                             held.first + budget.cpuMillis <= ceiling && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         } } == true)
                 }
@@ -179,8 +181,8 @@ class NomadQueue(
                         ?: WorkManifest(session, settings.release, spec, arms, emptyList(), bundles, budget,
                             solveJavaOptions = settings.solveOptions(config.solveJavaOpts), preparationTimeoutSec = settings.preparationTimeoutSec,
                             benchReplay = replay, reusableBuilds = reusable, selectionSources = committed)
-                    backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target),
-                        environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
+                    backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target, ExecutionClass.PREPARE),
+                        nativeBuildsApart = target.native && config.buildCores > 0, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
                         settings.workerApi, expectedPreparationRetry = retry?.event)
                     publishedSources.forget(job.id)
                     waitingForBuild.remove(job.id)
@@ -255,7 +257,7 @@ class NomadQueue(
                 val native = targets.asSequence().filter { it.native }.mapNotNull { target -> nativeCeiling(job.id, target)?.let { target to it } }.firstOrNull()
                 if (native != null) {
                     val (nativeTarget, ceiling) = native
-                    var (reservedCpu, reservedMemory) = store.execution.nativeReservation()
+                    var (reservedCpu, reservedMemory) = store.execution.nativeReservation(nativeCpu(ExecutionClass.SOLVE))
                     val liveSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                     val (nativeSolves, cloudSolves) = liveSolves.partition { store.execution.placement(it.id).native }
                     var jobCpu = liveSolves.sumOf { it.budget.cpuMillis }
@@ -294,7 +296,7 @@ class NomadQueue(
                 for (index in active.size until limit) {
                     if (!backend.mayStartSolve()) break
                     val remainingCpu = cpuLimit - sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }.sumOf { it.budget.cpuMillis }
-                    val reserved = store.execution.nativeReservation()
+                    val reserved = store.execution.nativeReservation(nativeCpu(ExecutionClass.SOLVE))
                     val nativeSessions = solving(CpuEnforcement.ADVISORY_NATIVE)
                     val jobNativeCpu = nativeSessions.sumOf { it.budget.cpuMillis.toLong() }
                     val jobNativeParallel = nativeSessions.sumOf { it.budget.parallel }
@@ -322,7 +324,8 @@ class NomadQueue(
                         .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
                             hosted.sumOf { it.budget.parallel.toLong() } + budget.parallel > this.settings.perHostParallel
                         }.keys
-                    backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target), excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
+                    backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target, ExecutionClass.SOLVE),
+                        nativeBuildsApart = target.native && config.buildCores > 0, excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
                         settings.workerApi, expectedVcpus = current.vcpus)
                     sessions = store.execution.sessions(job.id)
                 }
@@ -453,8 +456,18 @@ class NomadQueue(
         return nodes.map { (free, freeMemory) -> (free - cpu).coerceAtLeast(0) to (freeMemory - memory).coerceAtLeast(0) }
     }
 
-    private fun nativeCapacity(target: NomadQueueTarget): ResourceBudget? =
-        if (target.native) ResourceBudget(config.cores * 1000, target.template.budget.memoryMiB) else null
+    private fun nativeCpu(executionClass: ExecutionClass): NativeCpu = NativeCpu.of(executionClass, config.buildCores > 0)
+
+    private fun nativeCapacity(target: NomadQueueTarget, executionClass: ExecutionClass): ResourceBudget? {
+        if (!target.native) return null
+        val cores = if (nativeCpu(executionClass) == NativeCpu.BUILDS) config.buildCores else config.cores
+        return ResourceBudget(cores * 1000, target.template.budget.memoryMiB)
+    }
+
+    /** [nativeCeiling] for job [id]'s preparation: on cores of its own it leaves solves no headroom, though it still
+     *  waits while higher-ranked work needs the machine. */
+    private fun preparationCeiling(id: Long, target: NomadQueueTarget): Long? =
+        nativeCeiling(id, target)?.let { if (config.buildCores > 0) config.buildCores * 1000L else it }
 
     /**
      * The most native CPU, in thousandths of a core, the native worker may hold in all once job [id] takes a share of

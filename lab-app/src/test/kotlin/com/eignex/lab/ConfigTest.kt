@@ -31,8 +31,22 @@ class ConfigTest {
         assertEquals("127.0.0.1", config.host, "the API stays behind the proxy unless LAB_HOST opens it")
         assertEquals("0.0.0.0", Config.fromEnv(mapOf("LAB_DATA" to data.toString(), "LAB_HOST" to "0.0.0.0")).host)
         // The defaults a test's Config gets are the same ones; only what belongs to a process, its probes, differs.
-        assertEquals(Config(dataDir = data).copy(auth = config.auth, requireDocker = true, cores = config.cores,
+        assertEquals(Config(dataDir = data).copy(auth = config.auth, requireDocker = true, cores = config.cores, buildCores = config.buildCores,
             volumeAccess = config.volumeAccess), config)
+    }
+
+    @Test
+    fun `a machine with two kinds of core gives solves the fast ones, and one kind means no split`() {
+        assertEquals(4, Defaults.performanceCores("4\n", 10))
+        for (answer in listOf(null, "", "sysctl: unknown oid", "0", "10")) assertEquals(null, Defaults.performanceCores(answer, 10), "$answer")
+        val split = Config.fromEnv(mapOf("LAB_DATA" to testDir("split").toString(), "LAB_CORES" to "4", "LAB_BUILD_CORES" to "6"))
+        assertEquals(4 to 6, split.cores to split.buildCores)
+    }
+
+    @Test
+    fun `a build runs in the background on macOS only`() {
+        assertEquals(listOf("/usr/sbin/taskpolicy", "-b", "bash", "./gradlew"), com.eignex.lab.util.Background.build(listOf("bash", "./gradlew"), onMac = true))
+        assertEquals(listOf("bash", "./gradlew"), com.eignex.lab.util.Background.build(listOf("bash", "./gradlew"), onMac = false))
     }
 
     @Test

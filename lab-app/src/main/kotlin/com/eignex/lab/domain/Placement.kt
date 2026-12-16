@@ -106,6 +106,15 @@ object Placement {
     fun coreLimit(spec: ExperimentSpec, workers: Workers): Int =
         if (NodeTags.matches(spec.nodeTags, workers.local.tags)) workers.local.cores else cloudCoreLimit(spec, workers)
 
+    /**
+     * The most `vcpus` a job of [spec] may have: the local machine's cores when only it may run the job, else the widest
+     * worker's that may. A paired row too wide for the local machine's performance cores then still runs, on a cloud node.
+     */
+    fun widthLimit(spec: ExperimentSpec, workers: Workers, staysLocal: Boolean, cloudSchedule: Boolean = false): Int {
+        if (!NodeTags.matches(spec.nodeTags, workers.local.tags)) return cloudCoreLimit(spec, workers, cloudSchedule)
+        return if (staysLocal) workers.local.cores else maxOf(workers.local.cores, cloudCoreLimit(spec, workers, cloudSchedule))
+    }
+
     /** A job that may run on a cloud node needs the lab's cloud settings, runs repository-owned work, and fits a node. */
     fun requireFits(spec: ExperimentSpec, workers: Workers) {
         require(spec.host in setOf(Experiments.LAB_HOST, Experiments.AWS_HOST, Experiments.AUTO_HOST)) {
