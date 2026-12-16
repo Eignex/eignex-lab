@@ -44,8 +44,8 @@ class ConfigTest {
     }
 
     @Test
-    fun `a build runs in the background on macOS only`() {
-        assertEquals(listOf("/usr/sbin/taskpolicy", "-b", "bash", "./gradlew"), com.eignex.lab.util.Background.build(listOf("bash", "./gradlew"), onMac = true))
+    fun `a build yields its cores to cases on macOS only`() {
+        assertEquals(listOf("/usr/sbin/taskpolicy", "-c", "utility", "bash", "./gradlew"), com.eignex.lab.util.Background.build(listOf("bash", "./gradlew"), onMac = true))
         assertEquals(listOf("bash", "./gradlew"), com.eignex.lab.util.Background.build(listOf("bash", "./gradlew"), onMac = false))
     }
 
