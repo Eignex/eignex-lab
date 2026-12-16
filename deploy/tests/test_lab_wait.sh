@@ -48,6 +48,13 @@ test_transport_failures_server_errors_and_running_answers_are_retried() {
   equal 4 "$(calls)" "requests"
 }
 
+test_a_prepared_job_waiting_for_a_decision_reports_the_action() {
+  setup
+  wait_for '0 200 {"status":"RUNNING","preparedAdmissionHold":{"type":"hours"},"error":"run lab resume 7 --confirm"}'
+  ended_refused "$?"
+  check "gives the action" grep -q "lab resume 7 --confirm" "$root/err"
+}
+
 test_an_unknown_job_fails_at_once() {
   setup
   wait_for '0 404 {"error":"no such job 7"}' '0 200 {"status":"DONE"}'

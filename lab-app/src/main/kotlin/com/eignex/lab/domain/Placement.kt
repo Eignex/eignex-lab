@@ -115,6 +115,11 @@ object Placement {
         return if (staysLocal) workers.local.cores else maxOf(workers.local.cores, cloudCoreLimit(spec, workers, cloudSchedule))
     }
 
+    /** The vCPU ceiling used by a job's resize control. */
+    fun resizeLimit(spec: ExperimentSpec, workers: Workers): Int =
+        if (spec.host == Experiments.AWS_HOST) coreLimit(spec, workers)
+        else widthLimit(spec, workers, staysLocal = spec.host == Experiments.LAB_HOST)
+
     /** A job that may run on a cloud node needs the lab's cloud settings, runs repository-owned work, and fits a node. */
     fun requireFits(spec: ExperimentSpec, workers: Workers) {
         require(spec.host in setOf(Experiments.LAB_HOST, Experiments.AWS_HOST, Experiments.AUTO_HOST)) {

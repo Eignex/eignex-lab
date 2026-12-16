@@ -83,8 +83,7 @@ class JobService internal constructor(private val config: Config, private val st
      *  job, else the widest worker's that may. */
     fun setVcpus(id: Long, vcpus: Int): Action {
         val job = store.job(id) ?: return Action.Missing("no such job")
-        val limit = if (job.experiment.host == Experiments.AWS_HOST) placement.coreLimit(job.experiment)
-            else Placement.widthLimit(job.experiment, config.workers, staysLocal = job.experiment.host == Experiments.LAB_HOST)
+        val limit = Placement.resizeLimit(job.experiment, config.workers)
         require(vcpus in 1..limit) { "vcpus must be between 1 and $limit" }
         return if (store.setVcpus(id, vcpus)) Action.Done("vcpus $vcpus") else Action.Missing("no such job")
     }
@@ -97,9 +96,12 @@ class JobService internal constructor(private val config: Config, private val st
         return if (store.setDescription(id, description.trim())) Action.Done("described") else Action.Missing("no such experiment")
     }
 
-    /** A running job stops starting commands and goes back to the queue once the running ones end; [paused] false resumes it. */
-    fun setPaused(id: Long, paused: Boolean): Action =
-        if (store.setPaused(id, paused)) Action.Done(if (paused) "paused" else "resumed") else Action.Refused("no unfinished job")
+    /** A paused job finishes running commands before it stops claiming new work. */
+    fun pause(id: Long): Action =
+        if (store.setPaused(id, true)) Action.Done("paused") else Action.Refused("no unfinished job")
+
+    fun resume(id: Long, confirmHours: Boolean): Action =
+        store.resume(id, confirmHours)?.let { Action.Refused(it) } ?: Action.Done("resumed")
 
     /** The worktrees job [id] built, its own and those of its other commits; the mirror forgets them at its next prune. */
     private fun worktrees(id: Long): List<File> =

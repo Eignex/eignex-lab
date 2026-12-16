@@ -208,6 +208,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             require(db.sqlRows("SELECT payload FROM execution_outbox WHERE id = ?", "$id:submit") { it.getString(1) }.single() == payload)
             return@executionTransaction old
         }
+        check(job.preparedAdmissionHold == null) { "job is awaiting a prepared admission decision" }
         check(expectedVcpus == null || job.vcpus == expectedVcpus) { "job width changed during admission" }
         check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
         if (executionClass == ExecutionClass.PREPARE && job.experiment.host == HostPlacement.AUTO) {
@@ -375,7 +376,7 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     private fun Tx.failRunDeadline(job: Long, at: Long) {
         stopWork(job, "run-timeout", at)
-        sqlUpdate("UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?, run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0 WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
+        sqlUpdate("UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?, run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0, prepared_admission_hold = NULL WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
             RunDeadlineExceeded.ERROR, at, at, job)
         event(job, null, "profile-run-timeout", at)
     }
@@ -753,12 +754,24 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun pauseClock(job: Long) = store.executionTransaction { db ->
         db.sqlUpdate("UPDATE jobs SET run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL WHERE id = ? AND backend = 'nomad' AND status = 'RUNNING' AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND desired != 'stop')", now(), job, job)
     }
+    /** Hold only before the first solve, while the evaluated width and the user's pause still match. */
+    internal fun holdPreparedAdmission(job: Long, hold: PreparedAdmissionHold, message: String, expectedVcpus: Int) =
+        store.executionTransaction { db ->
+            val held = db.sqlUpdate("""UPDATE jobs SET paused = 1, error = ?, prepared_admission_hold = ?
+                WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING')
+                AND paused = 0 AND cancel_requested = 0 AND parallel = ?
+                AND EXISTS (SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed')
+                AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND execution_class = 'solve')""",
+                message, Json.encodeToString(hold), job, expectedVcpus, job, PREPARATION, job)
+            if (held == 1) db.event(job, null, "admission-held:$message", now())
+        }
+
     fun failIfActive(job: Long, error: String, expectedVcpus: Int? = null) =
         store.executionTransaction { db -> db.failActive(job, error, now(), expectedVcpus) }
 
     private fun Tx.failActive(job: Long, error: String, at: Long, expectedVcpus: Int? = null) {
         val changed = sqlUpdate("""UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?,
-            run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0
+            run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0, prepared_admission_hold = NULL
             WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0
             AND (? IS NULL OR parallel = ?)""", error, at, at, job, expectedVcpus, expectedVcpus)
         if (changed == 0) return
@@ -841,7 +854,8 @@ class ExecutionStore internal constructor(private val store: Store) {
     internal fun cancelIn(db: Tx, jobId: Long, at: Long) {
         db.stopWork(jobId, "cancelled", at)
         db.sqlUpdate("UPDATE jobs SET status = 'CANCELLED', cancel_requested = 1, finished_at = ?, run_ms = run_ms + COALESCE(? - running_since, 0), " +
-            "running_since = NULL, local = 0, paused = 0 WHERE id = ?", at, at, jobId)
+            "running_since = NULL, local = 0, paused = 0, error = CASE WHEN prepared_admission_hold IS NULL THEN error ELSE NULL END, " +
+            "prepared_admission_hold = NULL WHERE id = ?", at, at, jobId)
         db.event(jobId, null, "cancelled", at)
     }
 

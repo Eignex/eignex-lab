@@ -51,6 +51,17 @@ data class CaseCommand(val cmd: String, val timeoutSec: Long, val cores: Int = 1
 data class CommandCounts(val total: Int, val done: Int, val failed: Int, val running: Int, val timed: Int = 0, val timedMs: Long = 0)
 
 @Serializable
+sealed interface PreparedAdmissionHold {
+    @Serializable
+    @SerialName("hours")
+    data object Hours : PreparedAdmissionHold
+
+    @Serializable
+    @SerialName("width")
+    data class Width(val minVcpus: Int) : PreparedAdmissionHold
+}
+
+@Serializable
 data class Job(
     val id: Long,
     val name: String,
@@ -86,6 +97,8 @@ data class Job(
     val backend: Backend = Backend.NOMAD,
     /** Why the job exists ([JobOrigin]); a job built without one, in a test, reads it from its [name]. */
     val origin: JobOrigin = JobOrigin.of(name),
+    /** A committed preparation awaiting an explicit admission decision. The job remains paused and active. */
+    val preparedAdmissionHold: PreparedAdmissionHold? = null,
 ) {
     init { require(counts == null || commands.isEmpty()) { "a job carries its commands or their counts, not both" } }
 
