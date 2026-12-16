@@ -164,7 +164,7 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
             observeBuild(log, errors, child)
             var termination: ProcessTermination? = null
             val exit = try {
-                supervisor.run(argv, directory, runEnvironment, log, errors, build.timeoutSec,
+                supervisor.run(Background.build(argv), directory, runEnvironment, log, errors, build.timeoutSec,
                     graceMs = Experiments.STOP_GRACE_SEC * 1000, runRemainingMs = remainingRunMs(),
                     observeTermination = { termination = it }, remainingLeaseMs = ::remaining)
             } finally {

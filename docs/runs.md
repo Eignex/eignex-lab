@@ -72,8 +72,9 @@ machine a job's sessions together hold at most its `vcpus`.
 The job's preparation gets the same vCPUs, at least the queue's `preparationBudget`, with memory scaled in proportion,
 both within what the chosen worker offers, so a larger `vcpus` also builds faster. A cloud preparation also takes
 what a running node leaves idle, up to that node's share per compiler slot, so a small job's build need not crawl on
-two vCPUs of an otherwise idle node; solves placed there, and work still waiting for a node, keep theirs. Jobs the local machine may run
-have `vcpus` capped at its cores. Without `vcpus` the lab's default (`LAB_DEFAULT_PARALLEL`, 4) applies; recording
+two vCPUs of an otherwise idle node; solves placed there, and work still waiting for a node, keep theirs. Jobs only the
+local machine may run have `vcpus` capped at its `LAB_CORES`, a Mac's performance cores; other jobs keep up to the
+widest worker's, and their local sessions are narrowed. Without `vcpus` the lab's default (`LAB_DEFAULT_PARALLEL`, 4) applies; recording
 modes default to 1.
 `lab vcpus <id> <n>` changes it for a running job. Pending solve requests are issued again at the new width.
 Bound workers keep their grants, and accepted rows and preparation remain available.
@@ -81,7 +82,8 @@ Bound workers keep their grants, and accepted rows and preparation remain availa
 A session narrowed by remaining capacity can hold fewer slots than a row has arms; the row then still runs whole
 in one attempt, but its later arms start as earlier ones finish, so arms see different contention by launch
 position. For paired timing comparisons, set `"simultaneousArms": true` together with a `vcpus` that leaves one
-slot per arm: `arms × case CPUs + 1`, so `"vcpus": 5` for four CPU1 arms. Automatic placement then admits a solve
+slot per arm: `arms × case CPUs + 1`, so `"vcpus": 5` for four CPU1 arms (more than the
+Mac's four performance cores, so a cloud node runs such a job). Automatic placement then admits a solve
 session only when its granted CPU and memory hold a whole row, and otherwise waits for such a grant instead of
 starting narrower. A worker never starts a row its free slots cannot hold, so every arm of a row starts at once.
 A job whose `vcpus` or the lab's limits can never grant that many slots is refused with the `vcpus` it needs;
@@ -155,8 +157,9 @@ rows cloud workers are running, does not hold the local machine idle: lower-prio
 job waits for a worker again. Nor does higher-priority work already running locally at its full width (its local
 sessions hold its `vcpus`, such as a one-vCPU sweep or confirmation): lower-priority work backfills the rest of the
 machine, and yields between rows again when that job needs more room. While a scheduled run ranked above it runs
-locally, backfill leaves `nativeHeadroomCores` cores (default 2) free; beside a confirmation, which decides whether a
-regression is real, it leaves `confirmationHeadroomCores` (default 4).
+locally, backfill leaves `nativeHeadroomCores` cores free; beside a confirmation, which decides whether a regression is
+real, it leaves `confirmationHeadroomCores`. Both default to 0: local solves together never hold more than the Mac's
+performance cores, and local builds run on its efficiency cores.
 Local-only placement, including a required `local` tag or excluded `cloud` tag, is reserved for sweeps and references.
 
 ## Repository benchmarks

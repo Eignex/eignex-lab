@@ -9,13 +9,19 @@ object Background {
     private val mac = System.getProperty("os.name").orEmpty().startsWith("Mac")
 
     /** The prefix that runs a command in the background. */
-    val prefix: List<String> = if (mac) listOf("taskpolicy", "-b") else listOf("nice", "-n", "19")
+    val prefix: List<String> = if (mac) listOf(TASKPOLICY, "-b") else listOf("nice", "-n", "19")
+    private const val TASKPOLICY = "/usr/sbin/taskpolicy"
+
+    /** A worker's build command: on macOS in the background, off the cores the cases beside it run on. A cloud worker's
+     *  container has its own CPU quota, so its builds run as they are. */
+    fun build(command: List<String>, onMac: Boolean = mac): List<String> =
+        if (onMac) listOf(TASKPOLICY, "-b") + command else command
 
     /** Put this process in the background, as the API does: a page reading every case of a run competes with the
      *  solves otherwise. */
     fun self() {
         val pid = ProcessHandle.current().pid().toString()
-        val cmd = if (mac) listOf("taskpolicy", "-b", "-p", pid) else listOf("renice", "-n", "19", "-p", pid)
+        val cmd = if (mac) listOf(TASKPOLICY, "-b", "-p", pid) else listOf("renice", "-n", "19", "-p", pid)
         runCatching { ProcessBuilder(cmd).redirectErrorStream(true).start().waitFor() }
             .onFailure { println("could not move to the background: ${it.message}") }
     }

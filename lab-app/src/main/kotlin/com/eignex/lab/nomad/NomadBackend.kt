@@ -25,6 +25,8 @@ class NomadBackend(
     private val checkCase: (Long, Int) -> String? = { _, _ -> "not-required" },
     private val nativeMayClaim: (Long) -> Boolean = { true },
     private val nativeCapacity: ResourceBudget? = null,
+    /** Cores native preparations hold apart from [nativeCapacity]'s, which are then the solves' alone; 0 when they share. */
+    private val nativeBuildCores: Int = 0,
     private val admit: (WorkManifest, NomadBatchJob) -> Unit = { _, _ -> },
     private val placementPolicy: (JsonObject) -> JsonObject = { it },
     private val workerRuntime: (JsonObject, WorkManifest) -> Pair<JsonObject, WorkManifest> = { job, manifest -> job to manifest },
@@ -347,9 +349,12 @@ class NomadBackend(
     @Synchronized
     fun reconcile() = reconciler.reconcile()
 
+    private fun nativeCpu(executionClass: ExecutionClass): NativeCpu = NativeCpu.of(executionClass, nativeBuildCores > 0)
+
     /** The native reservation's limits a session on [pool] holds to: its own, else the native worker's capacity. */
-    private fun nativeLimits(pool: WorkerPool.Native): Pair<Long, Long>? {
-        val cpu = listOfNotNull(pool.cpuLimit, nativeCapacity?.cpuMillis?.toLong()).minOrNull() ?: return null
+    private fun nativeLimits(pool: WorkerPool.Native, executionClass: ExecutionClass): Pair<Long, Long>? {
+        val capacity = if (nativeCpu(executionClass) == NativeCpu.BUILDS) nativeBuildCores * 1000L else nativeCapacity?.cpuMillis?.toLong()
+        val cpu = listOfNotNull(pool.cpuLimit, capacity).minOrNull() ?: return null
         val memory = listOfNotNull(pool.memoryLimit, nativeCapacity?.memoryMiB?.toLong()).minOrNull() ?: return null
         return cpu to memory
     }
@@ -370,7 +375,7 @@ class NomadBackend(
     private fun nativeMayClaimRow(jobId: Long): Boolean {
         val headroom = nativeHeadroom(jobId) ?: return false
         val capacity = nativeCapacity?.cpuMillis?.toLong() ?: return true
-        return headroom == 0L || store.execution.nativeReservation().first + headroom <= capacity
+        return headroom == 0L || store.execution.nativeReservation(nativeCpu(ExecutionClass.SOLVE)).first + headroom <= capacity
     }
 
     /** Keep the persisted runtime when no approved launchers are available for readmission across targets. */
@@ -388,12 +393,14 @@ class NomadBackend(
         if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
         val previousPool = store.execution.placement(previous.id).pool
         if (previousPool is WorkerPool.Native) {
-            val headroom = nativeHeadroom(previous.jobId) ?: return
-            val limit = nativeLimits(previousPool)
+            val cpu = nativeCpu(previous.executionClass)
+            // Headroom keeps solves' cores free; a preparation on cores of its own takes none of them.
+            val headroom = (nativeHeadroom(previous.jobId) ?: return).takeUnless { cpu == NativeCpu.BUILDS } ?: 0L
+            val limit = nativeLimits(previousPool, previous.executionClass)
             if (limit == null) {
                 if (store.execution.nativeOwnedByAnother(previous.jobId)) return
             } else {
-                val held = store.execution.nativeReservation()
+                val held = store.execution.nativeReservation(cpu)
                 if (held.first + previous.budget.cpuMillis + headroom > limit.first || held.second + previous.budget.memoryMiB > limit.second) return
             }
         }
@@ -416,10 +423,12 @@ class NomadBackend(
         val originalMeta = (original.getValue("Meta").jsonObject - "lab_spec_hash").toMutableMap()
         val pool = target.pool
         if (pool is WorkerPool.Native) {
-            nativeLimits(pool)?.let { (cpu, memory) ->
+            nativeLimits(pool, previous.executionClass)?.let { (cpu, memory) ->
                 // New intent carries the same limits into the atomic reservation check; history remains immutable.
                 originalMeta["lab_native_cpu_limit"] = JsonPrimitive(cpu.toString())
                 originalMeta["lab_native_memory_limit"] = JsonPrimitive(memory.toString())
+                if (nativeBuildCores > 0) originalMeta["lab_native_builds_apart"] = JsonPrimitive("true")
+                else originalMeta.remove("lab_native_builds_apart")
             }
         }
         val jobId = "lab-${previous.jobId}-${previous.executionClass}-$id-1"

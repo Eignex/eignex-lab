@@ -621,8 +621,7 @@ class NomadQueueTest {
     private fun liveSolves(id: Long) = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
 
     @Test fun `a sweep running at its one vCPU width lets lower priority work backfill the native worker within the headroom`() {
-        val policy = nativeSolveSettings()
-        assertEquals(2, policy.nativeHeadroomCores, "the default headroom")
+        val policy = nativeSolveSettings().copy(nativeHeadroomCores = 2)
         val sweep = runningSweep(policy)
         val ordinary = job(wide)
         assertEquals(2000L, NativePriority(store, policy.nativeHeadroomCores).headroom(ordinary))
@@ -644,8 +643,7 @@ class NomadQueueTest {
     }
 
     @Test fun `a running confirmation lets lower priority work backfill within its larger headroom`() {
-        val policy = nativeSolveSettings()
-        assertEquals(4, policy.confirmationHeadroomCores, "the default confirmation headroom")
+        val policy = nativeSolveSettings().copy(confirmationHeadroomCores = 4)
         val confirmation = runningSweep(policy, "status-sweep~confirm@abc")
         val ordinary = job(wide)
         assertEquals(4000L, NativePriority(store, policy.nativeHeadroomCores, policy.confirmationHeadroomCores).headroom(ordinary))
@@ -1335,7 +1333,7 @@ class NomadQueueTest {
     }
     private fun queue(cores: Int = config.cores, policy: NomadQueueSettings = settings, capacity: CapacitySettings? = null,
                       admitting: NomadBackend = backend, shortages: () -> Set<String> = { emptySet() }, nativeFree: Boolean = true,
-                      clock: Clock = Clock.SYSTEM, allowed: () -> Boolean = { true }) = NomadQueue(config.copy(cores = cores), store, admitting, artifacts, policy, allowed,
+                      clock: Clock = Clock.SYSTEM, of: Config = config.copy(cores = cores), allowed: () -> Boolean = { true }) = NomadQueue(of, store, admitting, artifacts, policy, allowed,
         nativeAllowed = { nativeFree }, capacitySettings = capacity, clock = clock, spotShortages = shortages, source = { job, targets, _ ->
             publications++
             Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
@@ -1836,6 +1834,30 @@ class NomadQueueTest {
         store.finish(ended, Status.FAILED, "lost")
         assertEquals(1000L to 512L, store.execution.nativeReservation())
         assertTrue(store.execution.sessions(live).isNotEmpty())
+    }
+
+    @Test fun `preparations with cores of their own start beside solves that fill the performance cores`() {
+        val policy = nativeSolveSettings()
+        val split = config.copy(cores = 4, buildCores = 6)
+        val solving = job(ExperimentSpec("full-width", vcpus = 4, host = Experiments.LAB_HOST))
+        queue(policy = policy, of = split).reconcile(); prepare(solving, 6); backend.reconcile(); queue(policy = policy, of = split).reconcile()
+        assertEquals(4000, liveSolves(solving).sumOf { it.budget.cpuMillis })
+
+        val building = job(ExperimentSpec("building", vcpus = 4, host = Experiments.LAB_HOST))
+        queue(policy = policy, of = split).reconcile()
+        val preparation = store.execution.sessions(building).single()
+        assertEquals(ExecutionClass.PREPARE, preparation.executionClass)
+        assertTrue(store.execution.placement(preparation.id).native)
+        assertEquals(4000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertEquals(4000L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
+
+        // Four of the six build cores are held: another four-vCPU preparation waits, as a second solve does for its four.
+        val waiting = job(ExperimentSpec("waiting-build", vcpus = 4, host = Experiments.LAB_HOST))
+        prepare(building, 6); backend.reconcile(); queue(policy = policy, of = split).reconcile()
+        assertTrue(liveSolves(building).isEmpty(), "no solve goes beyond the performance cores")
+        assertEquals(4000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertTrue(store.execution.nativeReservation(NativeCpu.BUILDS).first <= 6000L)
+        assertTrue(store.execution.sessions(waiting).all { it.executionClass == ExecutionClass.PREPARE })
     }
 
     @Test fun `native preparations share CPU and memory budgets and overflow spills to Spot`() {

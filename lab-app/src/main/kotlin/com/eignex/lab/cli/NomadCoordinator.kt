@@ -186,6 +186,7 @@ internal class NomadCoordinator(
             writeLog = { job, work -> logWrites.submit(job, work) }, checkCase = caseChecks::check,
             placementPolicy = NomadPlacementPolicy(queueSettings)::apply, workerRuntime = NomadWorkerRuntime(queueSettings)::replace,
             nativeMayClaim = { _ -> !Files.exists(config.nativeYield) }, nativeCapacity = nativeCapacity,
+            nativeBuildCores = config.buildCores,
             admit = { manifest, template -> Placement.admit(cluster, manifest, template, config.cores, config.maxParallel) },
             nativeNodeTags = config.localNodeTags, nativeHeadroomCores = queueSettings.nativeHeadroomCores,
             confirmationHeadroomCores = queueSettings.confirmationHeadroomCores)

@@ -220,7 +220,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             val limit = pool.limits
             if (limit == null) check(!nativeOwnedByAnother(db, jobId)) { "native execution is reserved by another experiment" }
             else {
-                val held = nativeReservation(db)
+                val held = nativeReservation(db, NativeCpu.of(executionClass, pool.buildsApart))
                 check(held.first + budget.cpuMillis <= limit.first && held.second + budget.memoryMiB <= limit.second) { "native CPU or memory budget exhausted" }
             }
         }
@@ -795,14 +795,16 @@ class ExecutionStore internal constructor(private val store: Store) {
         }.singleOrNull() ?: throw ExecutionFenced("preparation selection was not approved")
     }
 
-    fun nativeReservation(): Pair<Long, Long> = store.executionTransaction(::nativeReservation)
+    /** The native worker's held CPU (mCPU), of the sessions [cpu] counts, and memory (MiB), of every session. */
+    fun nativeReservation(cpu: NativeCpu = NativeCpu.ALL): Pair<Long, Long> = store.executionTransaction { db -> nativeReservation(db, cpu) }
 
     // Only active jobs' sessions hold the Mac: an ended job's session left unstopped (its stop not yet observed) must not
     // keep every other job off it.
-    private fun nativeReservation(db: Tx): Pair<Long, Long> =
-        db.sqlRows("""SELECT COALESCE(SUM(json_extract(s.budget, '$.cpuMillis')),0), COALESCE(SUM(json_extract(s.budget, '$.memoryMiB')),0)
+    private fun nativeReservation(db: Tx, cpu: NativeCpu): Pair<Long, Long> =
+        db.sqlRows("""SELECT COALESCE(SUM(CASE WHEN ? = 'ALL' OR ? = (CASE s.execution_class WHEN 'solve' THEN 'SOLVES' ELSE 'BUILDS' END)
+                THEN json_extract(s.budget, '$.cpuMillis') ELSE 0 END),0), COALESCE(SUM(json_extract(s.budget, '$.memoryMiB')),0)
             FROM execution_sessions s JOIN jobs j ON j.id = s.job_id
-            WHERE s.desired != 'stop' AND s.cpu_enforcement = ? AND j.status IN ('QUEUED', 'RUNNING')""".trimIndent(), CpuEnforcement.ADVISORY_NATIVE.stored) {
+            WHERE s.desired != 'stop' AND s.cpu_enforcement = ? AND j.status IN ('QUEUED', 'RUNNING')""".trimIndent(), cpu.name, cpu.name, CpuEnforcement.ADVISORY_NATIVE.stored) {
             it.getLong(1) to it.getLong(2)
         }.single()
     fun nativeOwnedByAnother(job: Long): Boolean = store.executionRead { db -> nativeOwnedByAnother(db, job) }
