@@ -208,7 +208,9 @@ class NomadQueue(
                 evaluatedVcpus = current.vcpus
                 if (!current.setupDone || current.cancelRequested || current.paused || current.status.isTerminal) continue
                 if (store.unclaimed(job.id) == 0) continue
-                if (!backend.mayStartSolve()) continue
+                val firstSolve = sessions.none { it.executionClass == ExecutionClass.SOLVE }
+                val mayStartSolve = backend.mayStartSolve()
+                if (!firstSolve && !mayStartSolve) continue
                 // Built only when a session is created; indexed so an 800-case job is linear, not quadratic, per pass.
                 val cases by lazy {
                     val arms = recipe.arms.withIndex().associate { (index, arm) -> arm.arm.label to index }
@@ -235,8 +237,7 @@ class NomadQueue(
                 val perHostParallel = this.settings.perHostParallel
                 if (rowWidth > 1) {
                     val resources = preparedBench?.let(BenchCases::resources)
-                    val resizeLimit = if (sessions.none { it.executionClass == ExecutionClass.SOLVE })
-                        Placement.resizeLimit(spec, config.workers) else 0
+                    val resizeLimit = if (firstSolve) Placement.resizeLimit(spec, config.workers) else 0
                     requirePairedRowFits(config, settings, targets, current.vcpus, resources,
                         resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true,
                         resizeLimit = resizeLimit)
@@ -245,6 +246,18 @@ class NomadQueue(
                     targets = targets.filter { solveBudget(it, current) != null }
                     require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
                 }
+                // Recheck the accepted plan at the current width until a first solve is admitted. Width can change
+                // between plan publication and admission, including while the result journal holds new solves.
+                if (firstSolve && !current.experiment.confirm) {
+                    val concurrency = Experiments.caseConcurrency(current.vcpus, recipe.arms.maxOf { it.arm.cores })
+                    val hours = if (preparation.benchPlan != null) {
+                        val work = BenchWork(current.commands.sumOf { it.timeoutSec.toDouble() },
+                            current.commands.sumOf { it.timeoutSec.toDouble() * it.cores })
+                        work.hours(concurrency, config.cores)
+                    } else Experiments.estimateHours(cases.map { recipe.arms[it.arm].arm }, concurrency, config.cores)
+                    requireExperimentHours(config, current.total.toLong(), hours, prepared = true)
+                }
+                if (!mayStartSolve) continue
                 // Existing sessions may have shrunk to fit prior capacity. Admit by actual remaining resources below,
                 // not an assumed ideal session width; every useful session still needs a whole pending paired row.
                 val limit = minOf(this.settings.maxSessionsPerJob, pending)
@@ -344,7 +357,7 @@ class NomadQueue(
                         is PreparedAdmissionHold.Width -> "run lab vcpus ${job.id} ${hold.minVcpus}, then $resume"
                     }
                     store.execution.holdPreparedAdmission(job.id, failure.hold,
-                        "Nomad admission: ${failure.message}; $instruction", expectedVcpus = failure.evaluatedVcpus)
+                        "Nomad admission: ${failure.message}; $instruction", expectedVcpus = evaluatedVcpus)
                 } else if (failure is IllegalArgumentException && failure.rejectsAdmission) {
                     store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message?.take(1024)}",
                         expectedVcpus = evaluatedVcpus)
@@ -514,19 +527,6 @@ class NomadQueue(
         val cases = Experiments.cases(problems.size, recipe.arms.size, spec.seeds, spec.repeats, spec.repeatOrder).map { case ->
             case.copy(seed = problems[case.problem].benchCase?.attributes?.get("seed")?.toLongOrNull() ?: case.seed)
         }
-        val arms = recipe.arms.map { it.arm }
-        val concurrency = Experiments.caseConcurrency(job.vcpus, arms.maxOf { it.cores })
-        if (!job.experiment.confirm) {
-            val benchPlan = preparation.benchPlan
-            if (benchPlan != null) {
-                val plans = arms.map { preparation.armPlans[it.label] ?: benchPlan }
-                val work = benchWork(cases.asSequence().map { plans[it.arm].cases[it.problem].resources })
-                requireBenchHours(config, cases.size.toLong(), concurrency, work, preparedVcpus = job.vcpus)
-            } else {
-                val hours = Experiments.estimateHours(cases, arms, concurrency, config.cores)
-                requireExperimentHours(config, cases.size.toLong(), hours, preparedVcpus = job.vcpus)
-            }
-        }
         preparation.corpus?.let { bundle ->
             val root = VerifiedCache(config.dataDir.resolve("nomad/check-inputs")).stage(bundle) { artifacts.open(job.id, bundle.sha256) }
             val link = config.jobDir(job.id).resolve("nomad/prepared-corpus")
@@ -566,7 +566,7 @@ class NomadQueue(
                 }
             CaseCommand(command, execution?.resources?.timeoutSeconds ?: Experiments.profileTimeoutSec(arm), execution?.resources?.cpus ?: arm.cores)
         }
-        if (!store.prepareNomad(job.id, recipe.arms, problems, cases, commands, expectedVcpus = job.vcpus)) return
+        store.prepareNomad(job.id, recipe.arms, problems, cases, commands)
         if (job.origin is JobOrigin.Scheduled) {
             val features = problems.mapNotNull(ProblemFeatures::from).distinctBy { it.collection to it.problem }
             val known = store.references.features(features.map { ProblemKey(it.collection, it.problem) }).keys

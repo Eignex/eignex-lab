@@ -336,9 +336,12 @@ object Experiments {
 
     /** Hours [cases] take, each using its full budget, run [parallel] at once within [cores]: the cost of a run where
      *  nothing solves early. The tighter of the two limits sets it. [parallel] counts cases ([caseConcurrency]). */
-    fun estimateHours(cases: List<Case>, arms: List<Arm>, parallel: Int, cores: Int = Int.MAX_VALUE): Double {
-        val byCount = cases.sumOf { arms[it.arm].timeoutMs } / parallel.toDouble()
-        val byCores = cases.sumOf { arms[it.arm].timeoutMs * arms[it.arm].cores } / cores.toDouble()
+    fun estimateHours(cases: List<Case>, arms: List<Arm>, parallel: Int, cores: Int = Int.MAX_VALUE): Double =
+        estimateHours(cases.map { arms[it.arm] }, parallel, cores)
+
+    internal fun estimateHours(armsPerCase: List<Arm>, parallel: Int, cores: Int): Double {
+        val byCount = armsPerCase.sumOf { it.timeoutMs } / parallel.toDouble()
+        val byCores = armsPerCase.sumOf { it.timeoutMs * it.cores } / cores.toDouble()
         return maxOf(byCount, byCores) / MS_PER_HOUR
     }
 

@@ -1798,7 +1798,7 @@ class NomadQueueTest {
         val held = assertNotNull(store.job(id))
         val accepted = store.execution.accepted(id)
         assertTrue(held.paused)
-        assertFalse(held.setupDone)
+        assertTrue(held.setupDone)
         assertEquals(PreparedAdmissionHold.Hours, held.preparedAdmissionHold)
         assertContains(assertNotNull(held.error), "3 cases could take 1.5 h")
 
@@ -1808,6 +1808,9 @@ class NomadQueueTest {
         val waiting = client.get("/jobs/$id/wait")
         assertEquals(HttpStatusCode.OK, waiting.status)
         assertEquals(held.error, Json.parseToJsonElement(waiting.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+        val placement = client.get("/placement/$id")
+        assertEquals(HttpStatusCode.OK, placement.status)
+        assertEquals(held.error, Json.parseToJsonElement(placement.bodyAsText()).jsonObject["waiting"]?.jsonPrimitive?.content)
         assertTrue(store.job(id)!!.paused)
         assertEquals(HttpStatusCode.OK, client.post("/jobs/$id/resume?confirm=true").status)
 
@@ -1826,6 +1829,32 @@ class NomadQueueTest {
         assertEquals(preparation.id, store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE }.id)
         assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
         assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume?confirm=true").status)
+    }
+
+    @Test fun `a corrected width is checked against the hours limit before the first solve`() {
+        val spec = ExperimentSpec("reduced-before-solving", host = HostPlacement.AUTO, vcpus = 4, simultaneousArms = true,
+            configs = listOf(mapOf("label" to "baseline"), mapOf("label" to "candidate")))
+        val id = job(spec)
+        val admission = queue(of = config.copy(maxExperimentHours = 1))
+        solveAdmissionAllowed = false
+        admission.reconcile(); prepare(id, count = 3, timeoutSeconds = 1500); backend.reconcile()
+        admission.reconcile()
+        assertTrue(store.job(id)!!.setupDone)
+        assertFalse(store.job(id)!!.paused)
+        assertTrue(store.setVcpus(id, 2))
+        admission.reconcile()
+        assertEquals(PreparedAdmissionHold.Width(3), store.job(id)!!.preparedAdmissionHold)
+        assertTrue(store.setVcpus(id, 3))
+        assertNull(store.resume(id))
+
+        solveAdmissionAllowed = true
+        admission.reconcile()
+        assertEquals(PreparedAdmissionHold.Hours, store.job(id)!!.preparedAdmissionHold)
+        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
+        assertNull(store.resume(id, confirmHours = true))
+        admission.reconcile()
+        assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
+        assertEquals(1, publications)
     }
 
     @ParameterizedTest @ValueSource(strings = ["mac", "linux", "unconfigured"])

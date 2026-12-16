@@ -403,8 +403,8 @@ resume)
   [[ $# == 1 || ( $# == 2 && "${2:-}" == --confirm ) ]] || { echo 'usage: lab resume <id> [--confirm]' >&2; exit 2; }
   confirmation=
   [[ $# == 1 ]] || confirmation='?confirm=true'
-  curl -sS --fail-with-body -X POST "$url/jobs/$1/resume$confirmation"
-  result=$?
+  result=0
+  curl -sS --fail-with-body -X POST "$url/jobs/$1/resume$confirmation" || result=$?
   echo
   exit "$result" ;;
 tail)

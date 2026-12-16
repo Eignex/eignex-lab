@@ -126,14 +126,15 @@ object Waiting {
         val host = job.experiment.host
         val estimate = if (job.status.isActive) Estimates.estimate(job, history, status.local.cores, status.local.maxParallel) else null
         val activity = nodes?.let { jobActivity(job, it) }
+        val awaitingAdmission = job.preparedAdmissionHold != null
         val requested = Experiments.caseConcurrency(job.vcpus, Experiments.caseCpus(job.experiment))
         return JobPlacement(job.id, job.name, job.status, Placement.where(host), host.word, job.priority,
             job.paused, job.cancelRequested, position.takeIf { job.status == Status.QUEUED },
             view.localQueue.indexOf(job.id).takeIf { it >= 0 }?.plus(1),
             estimate?.let { PlacementEstimate(it.cases, it.coreHours, it.localHours, it.note) },
-            if (job.status == Status.QUEUED || activity == "WAITING") waiting(job, view) else null,
+            if (awaitingAdmission || job.status == Status.QUEUED || activity == "WAITING") waiting(job, view) else null,
             if (job.status == Status.RUNNING) when {
-                activity == "WAITING" -> null
+                awaitingAdmission || activity == "WAITING" -> null
                 activity == "CHECKING" -> "ingesting results and checking outputs"
                 activity == "PREPARING" -> "preparing inputs"
                 job.experiment.isAnalysis == true -> "analysing retained results"
