@@ -29,20 +29,22 @@ fun Store.setVcpus(jobId: Long, vcpus: Int): Boolean = executionTransaction { db
  * Returns a refusal message, or null on success.
  */
 fun Store.resume(jobId: Long, confirmHours: Boolean = false): String? = executionTransaction { db ->
-    val job = job(jobId)?.takeIf { it.status.isActive && !it.cancelRequested } ?: return@executionTransaction "no unfinished job"
-    val hold = job.preparedAdmissionHold
+    val (vcpus, message, hold) = db.sqlRows("""SELECT parallel, error, prepared_admission_hold FROM jobs
+        WHERE id = ? AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0""", jobId) { row ->
+        Triple(row.getInt(1), row.getString(2), row.getString(3)?.let { Json.decodeFromString<PreparedAdmissionHold>(it) })
+    }.singleOrNull() ?: return@executionTransaction "no unfinished job"
     if (confirmHours && hold != PreparedAdmissionHold.Hours)
         return@executionTransaction "the job is not awaiting experiment-hours confirmation"
     when (hold) {
-        PreparedAdmissionHold.Hours -> if (!confirmHours) return@executionTransaction checkNotNull(job.error)
-        is PreparedAdmissionHold.Width -> if (job.vcpus < hold.minVcpus) return@executionTransaction checkNotNull(job.error)
+        PreparedAdmissionHold.Hours -> if (!confirmHours) return@executionTransaction checkNotNull(message)
+        is PreparedAdmissionHold.Width -> if (vcpus < hold.minVcpus) return@executionTransaction checkNotNull(message)
         null -> Unit
     }
     db.sqlUpdate("""UPDATE jobs SET paused = 0, prepared_admission_hold = NULL,
         error = CASE WHEN prepared_admission_hold IS NOT NULL THEN NULL ELSE error END,
         experiment = CASE WHEN ? THEN json_set(experiment, '$.confirm', json('true')) ELSE experiment END WHERE id = ?""",
         confirmHours, jobId)
-    if (hold != null) execution.note(jobId, null, if (confirmHours) "admission-hours-confirmed" else "admission-width-corrected:${job.vcpus}")
+    if (hold != null) execution.note(jobId, null, if (confirmHours) "admission-hours-confirmed" else "admission-width-corrected:$vcpus")
     null
 }
 
