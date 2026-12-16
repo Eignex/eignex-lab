@@ -104,7 +104,8 @@ class CaseChecks(
     /** Check case [index] of [jobId], a case of [problem], from its whole stored record, and keep the verdict. */
     fun check(jobId: Long, index: Int, problem: Problem): LabCheck? {
         if (!checker.covers(problem.format)) {
-            if (!Format.LP.name.equals(problem.format, ignoreCase = true) &&
+            if (!Format.MPS.name.equals(problem.format, ignoreCase = true) &&
+                !Format.LP.name.equals(problem.format, ignoreCase = true) &&
                 !Format.AMPL_NL.name.equals(problem.format, ignoreCase = true)) return null
             return LabCheck(policy = ReferenceCase.REPORTED_RESULT_POLICY, state = LabCheck.UNSUPPORTED,
                 reason = "no independent source checker is registered for format ${problem.format}", checker = "none")

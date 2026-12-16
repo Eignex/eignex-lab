@@ -19,7 +19,7 @@ import java.nio.file.Files
 import kotlinx.serialization.json.*
 import kotlin.test.*
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.ValueSource
+import org.junit.jupiter.params.provider.CsvSource
 
 class CaseChecksTest {
     @Test fun `a leased shared-input view stands in for the job's corpus link, whatever became of it`() {
@@ -35,12 +35,12 @@ class CaseChecksTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["MINIZINC", "MPS", "WBO"])
-    fun `formats without a checker retain their native record through ordinary checks and rechecks`(format: String) {
+    @CsvSource("MINIZINC, true", "MPS, true", "MPS, false", "WBO, true")
+    fun `formats without a checker retain their native record through ordinary checks and rechecks`(format: String, requested: Boolean) {
         val root = testDir("native-checks")
         try {
             val store = Store(root.resolve("lab.db"))
-            val spec = ExperimentSpec("native", bench = BenchSpec("bench.json", sourceValidation = true))
+            val spec = ExperimentSpec("native", bench = BenchSpec("bench.json", sourceValidation = requested))
             val problem = Problem("fixture", "native", format = format)
             val id = store.create("native", "main", emptyList(), experiment = spec)
             store.plan(id, listOf(PlannedArm(Arm("native", emptyMap()), "revision")), listOf(problem),
@@ -50,15 +50,32 @@ class CaseChecksTest {
             store.commandFinished(id, 0, 0)
             val checks = CaseChecks(store, { Checkers.of(Config(dataDir = root).paths) }) { _, _ -> }
 
-            assertEquals("unchecked: no applicable source checker", coordinatorCheck(store, checks, id, 0))
-            assertNull(checks.check(id, 0, problem))
+            val result = coordinatorCheck(store, checks, id, 0)
+            val projected = store.plans.cases(id).single().record!!.jsonObject
+            if (format == "MPS" && requested) {
+                val receipt = LabCheck.parse(projected.getValue("labCheck").toString())
+                assertNotNull(receipt)
+                assertEquals(receipt, LabCheck.parse(result))
+                assertEquals(LabCheck.UNSUPPORTED, receipt.state)
+                assertEquals("none", receipt.checker)
+                assertEquals("no independent source checker is registered for format MPS", receipt.reason)
+            } else {
+                assertEquals(if (requested) "unchecked: no applicable source checker" else "not-required", result)
+                assertFalse("labCheck" in projected)
+            }
             val recheck = checks.recheck(id) { false }
             assertEquals(1, recheck.cases)
             assertEquals(0, recheck.checked)
             assertEquals(mapOf(LabCheck.UNSUPPORTED to 1), recheck.states)
             assertContains(recheck.outcomes.single().reason, format)
+            assertFalse(recheck.outcomes.single().receiptWritten)
             assertEquals(record, store.plans.caseRecordText(id, 0))
-            assertTrue(requireNotNull(Outcome.of(store.plans.cases(id).single().record)).proven)
+            val afterRecheck = store.plans.cases(id).single().record
+            assertEquals(projected, afterRecheck)
+            val outcome = assertNotNull(Outcome.of(afterRecheck))
+            assertEquals(true, outcome.feasible)
+            assertEquals(7.0, outcome.objective)
+            assertTrue(outcome.proven)
         } finally { root.toFile().deleteRecursively() }
     }
 
