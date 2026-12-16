@@ -159,7 +159,7 @@ sessions hold its `vcpus`, such as a one-vCPU sweep or confirmation): lower-prio
 machine, and yields between rows again when that job needs more room. While a scheduled run ranked above it runs
 locally, backfill leaves `nativeHeadroomCores` cores free; beside a confirmation, which decides whether a regression is
 real, it leaves `confirmationHeadroomCores`. Both default to 0: local solves together never hold more than the Mac's
-performance cores, and local builds yield those cores to them.
+performance cores, and local builds run at a lower priority beside them.
 Local-only placement, including a required `local` tag or excluded `cloud` tag, is reserved for sweeps and references.
 
 ## Repository benchmarks
