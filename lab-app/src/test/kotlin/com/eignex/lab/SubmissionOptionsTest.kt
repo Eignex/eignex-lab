@@ -175,6 +175,71 @@ class SubmissionOptionsTest {
     }
 
     @Test
+    fun `frozen rows check provable width and defer planner resources while retaining automatic placement`() = testApplication {
+        val root = testDir("frozen placement")
+        val queue = writeExampleQueue(root.resolve("queue.json"))
+        val config = Config(dataDir = root, auth = Auth.Disabled, nomadQueueSettings = queue, cores = 2, defaultParallel = 3)
+        val store = Store(config.database)
+        application { api(config, store, HostReport("test", 4, "java")) }
+
+        suspend fun submit(vcpus: Int?, frozen: Boolean = true, simultaneous: Boolean = true) = client.post("/experiments") {
+            val cases = if (frozen) """[{"id":"one","resources":{"cpus":8,"memoryMiB":65536,"timeoutSeconds":360000,
+                "requiredTags":["simd:sve"]}}]""" else "[]"
+            contentType(ContentType.Application.Json)
+            setBody("""{"name":"frozen","description":"check resource admission","simultaneousArms":$simultaneous,
+                "vcpus":$vcpus,"base":{"ref":"0123456789abcdef"},"grid":{"param.mode":["before","after"]},
+                "bench":{"manifest":"bench.json","frozenCases":$cases}}""")
+        }
+        val narrow = submit(2)
+        assertEquals(HttpStatusCode.BadRequest, narrow.status)
+        assertContains(narrow.bodyAsText(), "raise vcpus to at least 3")
+        assertTrue(store.active().isEmpty())
+
+        val exact = submit(null)
+        assertEquals(HttpStatusCode.Created, exact.status, exact.bodyAsText())
+        val job = store.active().single()
+        assertEquals(HostPlacement.AUTO, job.experiment.host)
+        assertEquals(3, job.vcpus)
+        assertTrue(store.execution.sessions(job.id).isEmpty())
+
+        for (deferred in listOf(submit(2, frozen = false), submit(2, simultaneous = false)))
+            assertEquals(HttpStatusCode.Created, deferred.status, deferred.bodyAsText())
+    }
+
+    @Test
+    fun `frozen reference hours count every arm and repeat and only require confirmation above the limit`() = testApplication {
+        val root = testDir("frozen hours")
+        val queue = writeExampleQueue(root.resolve("queue.json"))
+        val config = Config(dataDir = root, auth = Auth.Disabled, nomadQueueSettings = queue, cores = 4, maxExperimentHours = 1)
+        val store = Store(config.database)
+        application { api(config, store, HostReport("test", 4, "java")) }
+
+        suspend fun submit(timeoutMs: Int, confirm: Boolean = false, frozen: Boolean = true, mixed: Boolean = false) =
+            client.post("/experiments") {
+                val cases = if (frozen) """[{"id":"one","attributes":{"seed":"5"}},{"id":"two","attributes":{"seed":"9"}}]""" else "[]"
+                val after = if (mixed) """{"label":"after"}""" else
+                    """{"label":"after","backend":"reference","solver":"kissat","timeout":"$timeoutMs"}"""
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"hours","description":"check hours admission","repeats":2,"repeatOrder":"pass",
+                    "vcpus":3,"confirm":$confirm,"base":{"ref":"0123456789abcdef"},
+                    "configs":[{"label":"before","backend":"reference","solver":"kissat","timeout":"$timeoutMs"},$after],
+                    "bench":{"manifest":"bench.json","frozenCases":$cases}}""")
+            }
+        // The reference wrapper uses twice the solver time budget and adds 120 seconds.
+        val above = submit(390_500)
+        assertEquals(HttpStatusCode.BadRequest, above.status)
+        assertContains(above.bodyAsText(), "8 cases could take ${(8.0 * 901 / 2) / 3600} h")
+        assertContains(above.bodyAsText(), "resubmit with confirm=true")
+        val mixed = submit(840_000, mixed = true)
+        assertEquals(HttpStatusCode.BadRequest, mixed.status)
+        assertContains(mixed.bodyAsText(), "the estimate for 8 cases is at least")
+        assertTrue(store.active().isEmpty())
+
+        for (accepted in listOf(submit(390_000), submit(390_500, confirm = true), submit(390_500, frozen = false)))
+            assertEquals(HttpStatusCode.Created, accepted.status, accepted.bodyAsText())
+    }
+
+    @Test
     fun `client accepts only consolidated options and passes main arguments literally`() {
         val root = testDir("submission client")
         try {

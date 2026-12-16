@@ -79,15 +79,18 @@ class ExperimentService internal constructor(
         val submitted = recipe.copy(capped = emptyList())
         val given = if (NodeTags.matches(submitted.nodeTags, config.localNodeTags))
             Experiments.capToLocal(submitted, config.cores, width(submitted)) else submitted
-        val spec = given.copy(host = placement.resolve(given, JobOrigin.Submitted(given.name), checked = false))
+        val origin = JobOrigin.Submitted(given.name)
+        val spec = given.copy(host = placement.resolve(given, origin), checked = false)
         requireDescription(spec)
         placement.requireFits(spec)
         val coreLimit = placement.coreLimit(spec)
         Experiments.validate(spec, if (spec.host == Experiments.AWS_HOST) coreLimit else width(spec), coreLimit)
         spec.work.analysis?.let { return analysis(spec, it) }
         val arms = Experiments.arms(spec)
+        val vcpus = spec.vcpus ?: config.defaultParallel
+        requireFrozenAdmission(config, spec, origin, vcpus, arms)
         for (ref in arms.map { it.ref }.distinct()) requireRef(ref, Repositories.source(spec.repository), trust(spec.repository))
-        val id = store.create(spec.name, arms.first().ref, emptyList(), spec.vcpus ?: config.defaultParallel, spec.priority, spec)
+        val id = store.create(spec.name, arms.first().ref, emptyList(), vcpus, spec.priority, spec)
         val notes = (if (spec.isProfile) {
             listOf("time limit: ${Experiments.profileLimitText(spec)}, at most ${Experiments.duration(Experiments.PROFILE_MAX_TIMEOUT_MS)}") +
                 Experiments.profileCaps(spec).map { "capped: $it" }

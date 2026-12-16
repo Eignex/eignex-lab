@@ -1352,13 +1352,14 @@ class NomadQueueTest {
     }
     private fun prepare(id: Long, count: Int = 3, caseMemoryMiB: Long = 512, requiredTags: Set<String> = emptySet(),
                         session: ExecutionSession = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE },
+                        timeoutSeconds: Long = 1,
                         selections: (WorkManifest, com.eignex.lab.bench.BenchPlan) -> List<BenchSelectionEntry> = { _, _ -> emptyList() }) {
         val (claim, recipe) = preparing(id, session)
         val bundle = recipe.bundles.first { it.os == if (store.execution.placement(session.id).native) "mac" else "linux" }.copy(build = null)
         val outputs = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256)
         store.execution.phase(claim.owner, "preparing")
         val plan = com.eignex.lab.bench.BenchPlan(List(count) { com.eignex.lab.bench.BenchCase("p$it",
-            resources = com.eignex.lab.bench.BenchResources(recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, 1, requiredTags)) })
+            resources = com.eignex.lab.bench.BenchResources(recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, timeoutSeconds, requiredTags)) })
         val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
         val result = PreparationResult(selected, listOf(bundle), artifacts = outputs, benchPlan = plan,
             benchDescriptor = com.eignex.lab.bench.BenchDescriptor("fixture", "generic queue fixture"),
@@ -1658,9 +1659,17 @@ class NomadQueueTest {
             "parallel-limit" -> settings.copy(perHostParallel = 1)
             else -> settings
         }
-        val id = job(ExperimentSpec("too-narrow", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("1", "2")),
-            vcpus = if (limit == "request") 2 else 3, simultaneousArms = true, host = Experiments.LAB_HOST))
-        val admission = queue(policy = policy)
+        val vcpus = if (limit == "request") 2 else 3
+        val frozen = List(4) { com.eignex.lab.bench.BenchCase("p$it") }
+        val spec = ExperimentSpec("too-narrow", bench = BenchSpec("bench.json", frozenCases = frozen),
+            grid = mapOf("param.mode" to listOf("1", "2")), vcpus = vcpus, simultaneousArms = true, host = Experiments.LAB_HOST)
+        val queueFile = root.resolve("row-limits.json").also { Files.writeString(it, Json.encodeToString(policy)) }
+        val limits = config.copy(nomadQueueSettings = queueFile)
+        val early = assertFailsWith<IllegalArgumentException> {
+            requireFrozenAdmission(limits, spec, JobOrigin.of(spec.name), vcpus, Experiments.arms(spec))
+        }
+        val id = job(spec)
+        val admission = queue(policy = policy, of = limits)
         admission.reconcile(); prepare(id, 4); backend.reconcile(); admission.reconcile()
         val job = store.job(id)!!
         assertEquals(Status.FAILED, job.status)
@@ -1671,8 +1680,31 @@ class NomadQueueTest {
             else -> "raise vcpus to at least 3"
         }
         assertContains(error, remedy)
+        assertContains(assertNotNull(early.message), remedy)
         if (limit != "request") assertFalse(error.contains("raise vcpus"))
         assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
+    }
+
+    @Test fun `frozen reference hours agree before and after preparation`() {
+        val frozen = List(2) { com.eignex.lab.bench.BenchCase("p$it") }
+        val spec = ExperimentSpec("reference-hours", host = HostPlacement.LOCAL, vcpus = 3,
+            bench = BenchSpec("bench.json", frozenCases = frozen),
+            base = mapOf("backend" to "reference", "solver" to "kissat", "timeout" to "840500"),
+            configs = listOf(mapOf("label" to "baseline"), mapOf("label" to "candidate")))
+        val limits = config.copy(maxExperimentHours = 1)
+        val arms = Experiments.arms(spec)
+        val early = assertFailsWith<IllegalArgumentException> {
+            requireFrozenAdmission(limits, spec, JobOrigin.of(spec.name), 3, arms)
+        }
+        val id = job(spec)
+        val admission = queue(of = limits)
+        admission.reconcile(); prepare(id, count = 2, timeoutSeconds = Experiments.caseTimeoutSec(arms.first()))
+        backend.reconcile(); admission.reconcile()
+        val refused = assertNotNull(store.job(id))
+        assertEquals(Status.FAILED, refused.status)
+        assertEquals("Nomad preparation/admission: ${early.message}", refused.error)
+        assertNotNull(store.execution.acceptedPreparation(id))
+        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
     }
 
     @ParameterizedTest @ValueSource(strings = ["mac", "linux", "unconfigured"])
