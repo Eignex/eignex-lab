@@ -80,7 +80,7 @@ class ExperimentService internal constructor(
         val given = if (NodeTags.matches(submitted.nodeTags, config.localNodeTags))
             Experiments.capToLocal(submitted, config.cores, width(submitted)) else submitted
         val origin = JobOrigin.Submitted(given.name)
-        val spec = given.copy(host = placement.resolve(given, origin), checked = false)
+        val spec = given.copy(host = placement.resolve(given, origin, checked = false))
         requireDescription(spec)
         placement.requireFits(spec)
         val coreLimit = placement.coreLimit(spec)
