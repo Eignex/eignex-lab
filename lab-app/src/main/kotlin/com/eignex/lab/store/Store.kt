@@ -78,11 +78,8 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
 
     /** Publish a verified preparation as one plan, including its setup marker, under the cancellation lock. */
     @Synchronized
-    fun prepareNomad(jobId: Long, arms: List<PlannedArm>, problems: List<Problem>, cases: List<Case>,
-                     commands: List<CaseCommand>, expectedVcpus: Int? = null): Boolean = transaction {
+    fun prepareNomad(jobId: Long, arms: List<PlannedArm>, problems: List<Problem>, cases: List<Case>, commands: List<CaseCommand>): Boolean = transaction {
         val job = job(jobId) ?: error("missing experiment")
-        if (expectedVcpus != null && (job.vcpus != expectedVcpus || job.paused || !job.status.isActive || job.cancelRequested))
-            return@transaction false
         require(job.backend == Backend.NOMAD && !job.cancelRequested && job.status.isActive)
         if (job.setupDone) return@transaction false
         require(!job.planned && cases.isNotEmpty() && cases.size == commands.size)

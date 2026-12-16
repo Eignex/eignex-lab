@@ -24,8 +24,9 @@ internal fun requireFrozenAdmission(config: Config, spec: ExperimentSpec, origin
     if (!spec.confirm) {
         val rows = workloads.toLong() * spec.repeats
         val work = benchWork(minimumResources.asSequence())
-        requireBenchHours(config, rows * arms.size, Experiments.caseConcurrency(vcpus, arms.maxOf { it.cores }),
-            BenchWork(work.seconds * rows, work.coreSeconds * rows), minimum = !referenceOnly)
+        val concurrency = Experiments.caseConcurrency(vcpus, arms.maxOf { it.cores })
+        val hours = BenchWork(work.seconds * rows, work.coreSeconds * rows).hours(concurrency, config.cores)
+        requireExperimentHours(config, rows * arms.size, hours, minimum = !referenceOnly)
     }
     if (spec.simultaneousArms && arms.size > 1) {
         val resources = minimumResources.maxBy { it.cpus }
@@ -36,7 +37,9 @@ internal fun requireFrozenAdmission(config: Config, spec: ExperimentSpec, origin
     }
 }
 
-internal data class BenchWork(val seconds: Double, val coreSeconds: Double)
+internal data class BenchWork(val seconds: Double, val coreSeconds: Double) {
+    fun hours(concurrency: Int, cores: Int): Double = maxOf(seconds / concurrency, coreSeconds / cores) / 3600
+}
 
 internal fun benchWork(resources: Sequence<BenchResources>): BenchWork {
     var seconds = 0.0
@@ -48,23 +51,15 @@ internal fun benchWork(resources: Sequence<BenchResources>): BenchWork {
     return BenchWork(seconds, coreSeconds)
 }
 
-internal fun requireBenchHours(config: Config, caseCount: Long, concurrency: Int, work: BenchWork,
-                               minimum: Boolean = false, preparedVcpus: Int? = null) {
-    val hours = maxOf(work.seconds / concurrency, work.coreSeconds / config.cores) / 3600
-    requireExperimentHours(config, caseCount, hours, minimum, preparedVcpus)
-}
-
 internal fun requireExperimentHours(config: Config, caseCount: Long, hours: Double,
-                                    minimum: Boolean = false, preparedVcpus: Int? = null) {
+                                    minimum: Boolean = false, prepared: Boolean = false) {
     if (hours <= config.maxExperimentHours) return
     val estimate = if (minimum) "the estimate for $caseCount cases is at least $hours h" else "$caseCount cases could take $hours h"
-    if (preparedVcpus != null) throw PreparedAdmissionRequired(PreparedAdmissionHold.Hours, preparedVcpus, estimate)
+    if (prepared) throw PreparedAdmissionRequired(PreparedAdmissionHold.Hours, estimate)
     throw AdmissionRejected("$estimate; resubmit with confirm=true")
 }
 
-/** The evaluated width travels with a decision, including one returned by the asynchronous planning lane. */
-internal class PreparedAdmissionRequired(val hold: PreparedAdmissionHold, val evaluatedVcpus: Int, message: String) :
-    IllegalArgumentException(message)
+internal class PreparedAdmissionRequired(val hold: PreparedAdmissionHold, message: String) : IllegalArgumentException(message)
 
 /** Check the configured shape at idle. Active reservations are considered later when placing a solve. */
 internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, targets: List<NomadQueueTarget>,
@@ -104,6 +99,6 @@ internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, ta
     }
     val message = "simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason"
     if (neededVcpus > vcpus && neededVcpus <= resizeLimit && fits(neededVcpus.toInt()))
-        throw PreparedAdmissionRequired(PreparedAdmissionHold.Width(neededVcpus.toInt()), vcpus, message)
+        throw PreparedAdmissionRequired(PreparedAdmissionHold.Width(neededVcpus.toInt()), message)
     throw AdmissionRejected(message)
 }
