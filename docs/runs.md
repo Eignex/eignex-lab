@@ -170,6 +170,13 @@ and the planner, and its plan owns the commands, runtime checks, metrics and art
 capture command or backend probe. See the [bench SDK contract](../lab-bench/README.md) and the selected repository's
 bench documentation for manifests and request parameters.
 
+A request with `bench.frozenCases` fixes the workload count. The lab rejects an impossible simultaneous row
+before queueing preparation if even the smallest valid case resources could not fit. It also checks whether
+the known workload count and case time limits already require `"confirm": true`. Reference arms supply CPU
+and timeout through their arm settings. Bench planners still determine their cases' actual resources and
+runtime requirements, which the lab checks after preparation. These checks use the configured workers and
+keep the lab's automatic placement.
+
 ## Profiles
 
 Profiles require an explicit repository, build tasks and JVM classpath (or a committed script in JSON).

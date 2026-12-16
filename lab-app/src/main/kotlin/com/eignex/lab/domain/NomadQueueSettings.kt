@@ -121,17 +121,23 @@ data class NomadQueueSettings(
     fun solveBudget(target: NomadQueueTarget, job: Job, plan: com.eignex.lab.bench.BenchPlan? = null, maxCases: Int = Int.MAX_VALUE,
                     cpuCeiling: Int = Int.MAX_VALUE, memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1): ResourceBudget? {
         val resources = plan?.let(BenchCases::resources)
-        val largest = resources?.cpus ?: Experiments.arms(checkNotNull(job.experiment)).maxOf { it.cores }
+        val caseCpus = resources?.cpus ?: Experiments.caseCpus(job.experiment)
+        return solveBudget(target, job.vcpus, resources, caseCpus, maxCases, cpuCeiling, memoryCeiling, minCases)
+    }
+
+    internal fun solveBudget(target: NomadQueueTarget, jobVcpus: Int, resources: com.eignex.lab.bench.BenchResources?,
+                             caseCpus: Int, maxCases: Int, cpuCeiling: Int,
+                             memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1): ResourceBudget? {
         val memory = resources?.memoryMiB?.let(Math::toIntExact) ?: caseMemoryMiB
         if (resources != null && !NodeTags.matches(NodeSelector(require = resources.requiredTags), target.capabilities)) return null
         val maximum = target.template.budget
-        val vcpus = maxOf(job.vcpus, largest).coerceAtMost(minOf(maximum.cpuMillis, cpuCeiling) / 1000)
-        if (vcpus < largest) return null
-        val concurrency = Experiments.caseConcurrency(vcpus, largest)
+        val vcpus = maxOf(jobVcpus, caseCpus).coerceAtMost(minOf(maximum.cpuMillis, cpuCeiling) / 1000)
+        if (vcpus < caseCpus) return null
+        val concurrency = Experiments.caseConcurrency(vcpus, caseCpus)
         val cases = minOf(concurrency, maxCases, (minOf(maximum.memoryMiB, memoryCeiling) - sessionMemoryMiB) / memory)
         if (cases < maxOf(1, minCases)) return null
         // Memory may hold fewer cases than the vCPUs would run: then reserve only their CPUs and the worker's one.
-        val cpus = if (cases == concurrency) vcpus else minOf(vcpus, Math.addExact(Math.multiplyExact(cases, largest), 1))
+        val cpus = if (cases == concurrency) vcpus else minOf(vcpus, Math.addExact(Math.multiplyExact(cases, caseCpus), 1))
         return ResourceBudget(Math.multiplyExact(cpus, 1000), sessionMemoryMiB + cases * memory, cases)
     }
 

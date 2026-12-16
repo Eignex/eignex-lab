@@ -87,7 +87,7 @@ class NomadQueue(
                 val settings = preparationQueue ?: runtime.queue(queueRecipe)
                 val preparedBench = acceptedPreparation?.let { preparation ->
                     val plans = preparation.armPlans.values.ifEmpty { listOfNotNull(preparation.benchPlan) }
-                    plans.takeIf { it.isNotEmpty() }?.let { com.eignex.lab.bench.BenchPlan(it.flatMap { plan -> plan.cases }.mapIndexed { index, case -> case.copy(id = index.toString()) }) }
+                    plans.takeIf { it.isNotEmpty() }?.let { BenchPlan(it.flatMap { plan -> plan.cases }.mapIndexed { index, case -> case.copy(id = index.toString()) }) }
                 }
                 // The native worker shares the local machine: its sessions run at most the cases its memory allows
                 // ([Config.maxParallel]), and neither they nor its preparation hold more than its cores.
@@ -122,8 +122,7 @@ class NomadQueue(
                 }
                 // Retain the configured targets until a prepared simultaneous row can diagnose a static mismatch.
                 val preparedSimultaneous = acceptedPreparation != null && spec.simultaneousArms
-                var targets = settings.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules))
-                    .filter { if (it.native) spec.host != Experiments.AWS_HOST else spec.host != Experiments.LAB_HOST }
+                var targets = settings.solveTargets(spec, job.origin, Placement.cloudSchedule(job.origin, schedules))
                     .filter { recordsAdapterResources(it, spec) }
                 if (!preparedSimultaneous) {
                     targets = targets.filter { solveBudget(it, job) != null }
@@ -234,7 +233,11 @@ class NomadQueue(
                 val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.casePlan(job.id)
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
                 val perHostParallel = this.settings.perHostParallel
-                if (rowWidth > 1) requirePairedRowFits(targets, current, settings, preparedBench, buildTarget, rowWidth, cpuLimit)
+                if (rowWidth > 1) {
+                    val resources = preparedBench?.let(BenchCases::resources)
+                    requirePairedRowFits(config, settings, targets, current.vcpus, resources,
+                        resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true)
+                }
                 if (preparedSimultaneous) {
                     targets = targets.filter { solveBudget(it, current) != null }
                     require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
@@ -337,40 +340,6 @@ class NomadQueue(
                 } else System.err.println("nomad queue job ${job.id}: ${describeFailure(failure)}; will retry")
             }
         }
-    }
-
-    /** Check the configured shape at idle. Active reservations are considered later when placing a solve. */
-    private fun requirePairedRowFits(targets: List<NomadQueueTarget>, job: Job, policy: NomadQueueSettings, plan: BenchPlan?,
-                                     buildTarget: WorkerBuildTarget?, rowWidth: Int, cpuLimit: Int) {
-        val perHost = settings.perHostParallel ?: Int.MAX_VALUE
-        fun parallelLimit(target: NomadQueueTarget) = if (target.native) minOf(config.maxParallel, perHost) else perHost
-        fun cpuCeiling(target: NomadQueueTarget) = if (target.native) minOf(config.cores * 1000, cpuLimit) else cpuLimit
-        if (targets.any { policy.solveBudget(it, job, plan, parallelLimit(it), cpuCeiling(it), minCases = rowWidth) != null }) return
-
-        val resources = plan?.let(BenchCases::resources)
-        val requiredTags = resources?.requiredTags.orEmpty()
-        val capabilities = requiredTags + buildTarget?.tags.orEmpty()
-        val placement = if (capabilities.isEmpty()) "the accepted preparation" else
-            "the accepted preparation's required capabilities (${capabilities.sorted().joinToString()})"
-        val compatible = targets.filter { NodeTags.matches(NodeSelector(require = requiredTags), it.capabilities) }
-        val neededMemory = rowWidth * (resources?.memoryMiB ?: policy.caseMemoryMiB.toLong()) + policy.sessionMemoryMiB
-        val memoryFits = compatible.filter { it.template.budget.memoryMiB >= neededMemory }
-        val parallelFits = memoryFits.filter { parallelLimit(it) >= rowWidth }
-        val neededVcpus = rowWidth.toLong() * (resources?.cpus ?: Experiments.caseCpus(checkNotNull(job.experiment))) + 1
-        val compatibleWorker = "Use a compatible worker that fits the whole row, or submit a fresh recipe whose output and runtime match such a worker."
-        val reason = when {
-            compatible.isEmpty() -> "no configured worker matches $placement. $compatibleWorker"
-            memoryFits.isEmpty() -> "the row requires $neededMemory MiB including session overhead, but workers matching $placement " +
-                "offer at most ${compatible.maxOf { it.template.budget.memoryMiB }} MiB. $compatibleWorker"
-            parallelFits.isEmpty() -> "workers matching $placement with enough memory have a per-host case limit of " +
-                "${memoryFits.maxOf(::parallelLimit)}. Use a worker and per-host limit that allow all $rowWidth arms."
-            parallelFits.maxOf { minOf(it.template.budget.cpuMillis, cpuCeiling(it)) / 1000 } < neededVcpus ->
-                "the row requires $neededVcpus vCPUs, but the configured CPU limits cannot supply them on a worker matching $placement. " +
-                    "Use a compatible worker and a lab CPU limit that allow $neededVcpus vCPUs."
-            job.vcpus < neededVcpus -> "the row requires $neededVcpus vCPUs; raise vcpus to at least $neededVcpus."
-            else -> "no configured worker can fit the whole row with the accepted preparation. $compatibleWorker"
-        }
-        throw AdmissionRejected("simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason")
     }
 
     /**
@@ -534,12 +503,19 @@ class NomadQueue(
         val cases = Experiments.cases(problems.size, recipe.arms.size, spec.seeds, spec.repeats, spec.repeatOrder).map { case ->
             case.copy(seed = problems[case.problem].benchCase?.attributes?.get("seed")?.toLongOrNull() ?: case.seed)
         }
-        val concurrency = Experiments.caseConcurrency(job.vcpus, recipe.arms.maxOf { it.arm.cores })
-        val hours = preparation.benchPlan?.let { plan ->
-            maxOf(cases.sumOf { case -> (preparation.armPlans[recipe.arms[case.arm].arm.label]?.cases?.get(case.problem) ?: plan.cases[case.problem]).resources.timeoutSeconds.toDouble() } / concurrency,
-                cases.sumOf { case -> val resources = (preparation.armPlans[recipe.arms[case.arm].arm.label]?.cases?.get(case.problem) ?: plan.cases[case.problem]).resources; resources.timeoutSeconds.toDouble() * resources.cpus } / config.cores) / 3600
-        } ?: Experiments.estimateHours(cases, recipe.arms.map { it.arm }, concurrency, config.cores)
-        require(spec.confirm || hours <= config.maxExperimentHours) { "${cases.size} cases could take $hours h; resubmit with confirm=true" }
+        val arms = recipe.arms.map { it.arm }
+        val concurrency = Experiments.caseConcurrency(job.vcpus, arms.maxOf { it.cores })
+        val benchPlan = preparation.benchPlan
+        if (benchPlan != null) {
+            if (!spec.confirm) {
+                val plans = arms.map { preparation.armPlans[it.label] ?: benchPlan }
+                val work = benchWork(cases.asSequence().map { plans[it.arm].cases[it.problem].resources })
+                requireBenchHours(config, cases.size.toLong(), concurrency, work)
+            }
+        } else {
+            val hours = Experiments.estimateHours(cases, arms, concurrency, config.cores)
+            require(spec.confirm || hours <= config.maxExperimentHours) { "${cases.size} cases could take $hours h; resubmit with confirm=true" }
+        }
         preparation.corpus?.let { bundle ->
             val root = VerifiedCache(config.dataDir.resolve("nomad/check-inputs")).stage(bundle) { artifacts.open(job.id, bundle.sha256) }
             val link = config.jobDir(job.id).resolve("nomad/prepared-corpus")
