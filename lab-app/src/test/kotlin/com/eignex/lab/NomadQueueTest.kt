@@ -1359,8 +1359,11 @@ class NomadQueueTest {
         val bundle = recipe.bundles.first { it.os == if (store.execution.placement(session.id).native) "mac" else "linux" }.copy(build = null)
         val outputs = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256)
         store.execution.phase(claim.owner, "preparing")
-        val plan = com.eignex.lab.bench.BenchPlan(List(count) { com.eignex.lab.bench.BenchCase("p$it",
-            resources = com.eignex.lab.bench.BenchResources(caseCpus ?: recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, timeoutSeconds, requiredTags)) })
+        val resources = com.eignex.lab.bench.BenchResources(caseCpus ?: recipe.arms.maxOf { it.arm.cores }, caseMemoryMiB, timeoutSeconds, requiredTags)
+        val frozen = recipe.experiment.work.bench?.frozenCases.orEmpty()
+        val plan = com.eignex.lab.bench.BenchPlan(List(count) {
+            (frozen.getOrNull(it) ?: com.eignex.lab.bench.BenchCase("p$it")).copy(resources = resources)
+        })
         val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
         val result = PreparationResult(selected, listOf(bundle), artifacts = outputs, benchPlan = plan,
             benchDescriptor = com.eignex.lab.bench.BenchDescriptor("fixture", "generic queue fixture"),
@@ -1693,7 +1696,8 @@ class NomadQueueTest {
     }
 
     @Test fun `frozen reference hours agree before and after preparation`() {
-        val frozen = List(2) { com.eignex.lab.bench.BenchCase("p$it") }
+        val model = com.eignex.lab.bench.BenchInput("fixture", com.eignex.lab.bench.BenchInputRoot.SOURCE, "model")
+        val frozen = List(2) { com.eignex.lab.bench.BenchCase("p$it", inputs = listOf(model), attributes = mapOf("format" to "cnf")) }
         val spec = ExperimentSpec("reference-hours", host = HostPlacement.LOCAL, vcpus = 3,
             bench = BenchSpec("bench.json", frozenCases = frozen),
             base = mapOf("backend" to "reference", "solver" to "kissat", "timeout" to "840500"),
