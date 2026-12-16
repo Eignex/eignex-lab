@@ -423,7 +423,7 @@ class PagesTest {
     }
 
     @Test
-    fun `vcpus are capped at the local cores without rewriting opaque repository CPU settings`() {
+    fun `vcpus are capped at the widest worker that may run the job without rewriting opaque repository CPU settings`() {
         val config = lab(cores = 8).copy(maxParallel = 6)
         val store = Store(config.database)
         testApplication {
@@ -432,16 +432,16 @@ class PagesTest {
             val created = client.post("/experiments") {
                 header(HttpHeaders.ContentType, "application/json")
                 setBody("""{"name": "e", "description": "d", "bench":{"manifest":"bench.json"},
-                    "base": {"ref": "0123456789abcdef", "param.cpus": "12"}, "vcpus": 12}""")
+                    "base": {"ref": "0123456789abcdef", "param.cpus": "12"}, "vcpus": 40}""")
             }
             val body = Json.parseToJsonElement(created.bodyAsText()).jsonObject
             val job = store.job(body["id"]!!.jsonPrimitive.content.toLong())!!
             val notes = body["notes"]!!.jsonArray.map { it.jsonPrimitive.content }
 
             assertEquals(HttpStatusCode.Created, created.status)
-            assertEquals(listOf(Experiments.AUTO_HOST, "12", "8"), listOf(job.experiment!!.host, job.experiment!!.base["param.cpus"], "${job.vcpus}"))
-            assertEquals(listOf("capped: vcpus=12 was asked, capped at the local machine's 8 cores"), notes)
-            assertContains(jobPage(config.status, job, failedOnly = false), "vcpus=12 was asked")
+            assertEquals(listOf(Experiments.AUTO_HOST, "12", "16"), listOf(job.experiment!!.host, job.experiment!!.base["param.cpus"], "${job.vcpus}"))
+            assertEquals(listOf("capped: vcpus=40 was asked, capped at the 16 the largest worker offers"), notes)
+            assertContains(jobPage(config.status, job, failedOnly = false), "vcpus=40 was asked")
         }
     }
 
