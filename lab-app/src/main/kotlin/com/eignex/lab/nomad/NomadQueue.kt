@@ -178,7 +178,7 @@ class NomadQueue(
                     val budget = preparationBudget(target)
                     val manifest = frozen?.copy(session = session, release = settings.release, budget = budget, reusableBuilds = reusable)
                         ?: WorkManifest(session, settings.release, spec, arms, emptyList(), bundles, budget,
-                            solveJavaOptions = settings.solveOptions(config.solveJavaOpts), preparationTimeoutSec = settings.preparationTimeoutSec,
+                            preparationTimeoutSec = settings.preparationTimeoutSec,
                             benchReplay = replay, reusableBuilds = reusable, selectionSources = committed)
                     backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target, ExecutionClass.PREPARE),
                         nativeBuildsApart = target.native && config.buildCores > 0, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
@@ -338,7 +338,7 @@ class NomadQueue(
                         }
                     } ?: break
                     val manifest = WorkManifest(UUID.randomUUID().toString(), settings.release, spec, recipe.arms, cases, bundles, budget,
-                        solveJavaOptions = recipe.solveJavaOptions, inputCorpus = preparation.corpus, sharedInputs = preparation.sharedInputs)
+                        inputCorpus = preparation.corpus, sharedInputs = preparation.sharedInputs)
                     val excluded = if (target.native || this.settings.perHostParallel == null) emptySet() else cloudSessions().filter { it.node != null }
                         .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
                             hosted.sumOf { it.budget.parallel.toLong() } + budget.parallel > this.settings.perHostParallel

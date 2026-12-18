@@ -1318,7 +1318,7 @@ class NomadQueueTest {
         // Most fixtures spill to the cloud at once; the wait for the local machine has its own tests.
         localFirstMs = 0)
     private val file = root.resolve("queue.json").also { Files.writeString(it, Json.encodeToString(settings)) }
-    private val config = Config(dataDir = root, jobsDir = root.resolve("jobs"), minFreeBytes = 0, solveJavaOpts = "-Xmx256m", cores = 8,
+    private val config = Config(dataDir = root, jobsDir = root.resolve("jobs"), minFreeBytes = 0, cores = 8,
         cpuCapabilities = CpuCapabilities("arm64", setOf("neon"), "fixture", true), nomadQueueSettings = file)
     private var publications = 0
     private fun input(job: Long, os: String, arch: String): WorkerBundle {
@@ -1483,7 +1483,6 @@ class NomadQueueTest {
         assertEquals(1, solves.count { store.execution.submission(it.id).contains("advisory-native") })
         assertEquals(1, solves.count { store.execution.submission(it.id).contains("hard-quota") })
         assertTrue(solves.all { it.budget == ResourceBudget(4000, 256 + 3 * 512, 3) })
-        assertTrue(solves.all { store.execution.manifest(it.id).solveJavaOptions == "-Xmx256m" })
         queue().reconcile(); assertEquals(2, store.execution.sessions(id).count { it.executionClass == ExecutionClass.SOLVE })
         assertEquals(1, publications)
     }
@@ -2121,8 +2120,10 @@ class NomadQueueTest {
         assertEquals(listOf(CapacityMarket.SPOT), settings.matching(spec, spec.name).map { it.market })
         assertEquals(Experiments.AWS_HOST, Placement.host(spec, spec.name, config.workers))
         assertTrue(settings.matching(spec.copy(nodeTags = NodeSelector(require = setOf("on-demand"))), spec.name).isEmpty())
-        assertFailsWith<IllegalArgumentException> { settings.solveOptions("-Xmx8g") }
-        assertEquals("-Xmx256m", settings.solveOptions("-Xmx256m"))
+        val stored = Json.encodeToString(WorkManifest.serializer(),
+            WorkManifest("s", "r", spec, listOf(PlannedArm(Arm("base", emptyMap()), "a".repeat(40))), emptyList(),
+                listOf(input(1, "linux", "amd64")), ResourceBudget(1000, 1024), solveJavaOptions = "-Xmx256m", preparationTimeoutSec = 60))
+        assertEquals("-Xmx256m", Json.decodeFromString<WorkManifest>(stored).solveJavaOptions)
     }
 
     @Test fun `a lost worker is replenished while other sessions keep solving without publishing source again`() {
