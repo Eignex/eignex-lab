@@ -74,7 +74,7 @@ class ConnectedNomadTest {
         val settings = NomadQueueSettings("connected-probe", "http://127.0.0.1:$port",
             listOf(NomadQueueTarget(template, setOf(if (workerArch() == "arm64") "arch:arm64" else "arch:x86_64"))),
             preparationBudget = ResourceBudget(1000, 1024), preparationTimeoutSec = 60, caseMemoryMiB = 512, sessionMemoryMiB = 256, maxSessionsPerJob = 2)
-        val config = Config(dataDir = root, jobsDir = root.resolve("jobs"), minFreeBytes = 0, solveJavaOpts = "-Xmx256m")
+        val config = Config(dataDir = root, jobsDir = root.resolve("jobs"), minFreeBytes = 0)
         NomadBuildVolumes(client, settings).reconcile()
         assertTrue(client.hostVolumes().any { it["Name"]?.jsonPrimitive?.content == "lab-cache" })
         var publications = 0

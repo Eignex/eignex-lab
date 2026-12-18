@@ -92,6 +92,7 @@ data class WorkCase(val index: Int, val arm: Int, val problem: Problem, val seed
 data class WorkManifest(
     val session: String, val release: String, val experiment: ExperimentSpec, val arms: List<PlannedArm>,
     val cases: List<WorkCase>, val bundles: List<WorkerBundle>, val budget: ResourceBudget,
+    /** Retained for strict decoding of stored manifests and older workers; bench and profile commands set their own JVM options. */
     val solveJavaOptions: String = "",
     /**
      * Accepted builds a preparation may reuse ([ReusableBuild]), at most one per commit. Null when the coordinator offers

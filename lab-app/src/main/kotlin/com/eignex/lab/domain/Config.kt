@@ -34,8 +34,6 @@ data class Config(
     /** The address the API listens on: loopback, behind the proxy, unless `LAB_HOST` opens it (`0.0.0.0` for every
      *  interface), which sends the password over plain HTTP to whoever can reach the port. */
     val host: String = Defaults.HOST,
-    /** JVM flags for lab-owned reference solver processes. */
-    val solveJavaOpts: String = Defaults.SOLVE_JAVA_OPTS,
     /** The most cases one native worker session runs at once, whatever vCPUs its job has: each holds its own solve
      *  heap, so memory bounds this, where [cores] bounds the threads and a job's `vcpus`. */
     val maxParallel: Int = Defaults.MAX_PARALLEL,
@@ -177,7 +175,6 @@ data class Config(
                 corpusDir = read.path("LAB_CORPUS", Path("${System.getProperty("user.home")}/.cache/eignex-lab/corpus")),
                 port = read.int("LAB_PORT", Defaults.PORT, 1..65535),
                 host = read.string("LAB_HOST", Defaults.HOST),
-                solveJavaOpts = read.string("LAB_SOLVE_JAVA_OPTS", Defaults.SOLVE_JAVA_OPTS),
                 maxParallel = maxParallel,
                 defaultParallel = read.int("LAB_DEFAULT_PARALLEL", Defaults.DEFAULT_PARALLEL.coerceAtMost(maxParallel), 1..maxParallel.coerceAtLeast(1)),
                 cores = read.int("LAB_CORES", Defaults.cores(), 1..4096),
@@ -321,7 +318,6 @@ data class DiskPolicy(
 object Defaults {
     const val PORT = 8420
     const val HOST = "127.0.0.1"
-    const val SOLVE_JAVA_OPTS = "-Xmx3g -XX:+UseSerialGC"
     const val MAX_PARALLEL = 6
     const val DEFAULT_PARALLEL = 4
     const val UPDATE_CHECK_SEC = 300L

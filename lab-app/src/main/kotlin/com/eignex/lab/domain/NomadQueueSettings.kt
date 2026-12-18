@@ -102,14 +102,6 @@ data class NomadQueueSettings(
     /** [matching] for a job known only by its [name] ([JobOrigin.of]). */
     fun matching(spec: ExperimentSpec, name: String, cloudSchedule: Boolean = false): List<NomadQueueTarget> =
         matching(spec, JobOrigin.of(name), cloudSchedule)
-    fun solveOptions(options: String): String {
-        val heap = Regex("(?:^|\\s)-Xmx([1-9][0-9]*)([kKmMgG]?)(?=\\s|$)").findAll(options).lastOrNull()
-        if (heap == null) return "$options -Xmx${caseMemoryMiB - 256}m".trim()
-        val units = when (heap.groupValues[2].lowercase()) { "g" -> 1024L * 1024 * 1024; "m" -> 1024L * 1024; "k" -> 1024L; else -> 1L }
-        val bytes = Math.multiplyExact(heap.groupValues[1].toLong(), units)
-        require(bytes <= (caseMemoryMiB - 256).toLong() * 1024 * 1024) { "configured solve heap exceeds the per-case memory budget" }
-        return options
-    }
     /**
      * What a solve session of [job] reserves on [target]: the job's vCPUs ([ExperimentSpec.vcpus], at least its largest
      * case's CPUs), within the target's CPU ceiling, running [Experiments.caseConcurrency] cases, each with its memory,
