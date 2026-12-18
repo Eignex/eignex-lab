@@ -2,6 +2,7 @@ package com.eignex.lab.store
 
 import com.eignex.lab.util.hex
 import java.io.OutputStream
+import java.nio.file.attribute.FileTime
 import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.zip.Deflater
@@ -26,12 +27,15 @@ internal class DeterministicZip(output: OutputStream) : AutoCloseable {
         }
     }
 
-    /** Put file [name], whose bytes [write] passes to the sink it is given; the SHA-256 of those bytes, in hex. */
-    fun file(name: String, write: (sink: (ByteArray, Int, Int) -> Unit) -> Unit): String {
+    /** Put file [name], whose bytes [write] passes to the sink it is given; the SHA-256 of those bytes, in hex.
+     *  When [modifiedAt] is given, the entry retains its UTC modification time; otherwise its time is 0. */
+    fun file(name: String, modifiedAt: FileTime? = null, write: (sink: (ByteArray, Int, Int) -> Unit) -> Unit): String {
         // JAR/ZIP and Git pack contents are already compressed. Deflating those bytes again consumes CPU; retain
         // DEFLATED framing so the checksum and size stream in one pass.
         zip.setLevel(if (compressedArchivePath(name)) Deflater.NO_COMPRESSION else Deflater.BEST_SPEED)
-        zip.putNextEntry(ZipEntry(name).apply { time = 0 })
+        zip.putNextEntry(ZipEntry(name).apply {
+            if (modifiedAt != null) lastModifiedTime = modifiedAt else time = 0
+        })
         val digest = MessageDigest.getInstance("SHA-256")
         write { buffer, offset, length -> zip.write(buffer, offset, length); digest.update(buffer, offset, length) }
         zip.closeEntry()

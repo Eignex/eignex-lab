@@ -18,7 +18,7 @@ internal fun archiveInventory(tree: Path, output: Path, identity: WorkerBundle, 
             require(before.isRegularFile) { "archive contains unsupported links" }
             var bytes = 0L
             checkActive()
-            val sha = zip.file(name) { sink ->
+            val sha = zip.file(name, before.lastModifiedTime()) { sink ->
                 Files.newInputStream(path).use { input ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) { checkActive(); val count = input.read(buffer); if (count < 0) break; bytes += count; streamedBytes += count; require(bytes <= before.size() && streamedBytes <= 32L * 1024 * 1024 * 1024); sink(buffer, 0, count) }

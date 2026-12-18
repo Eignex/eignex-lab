@@ -11,6 +11,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -209,7 +210,8 @@ internal class TreeVerification(private val readAheadFiles: Int = 512, private v
     }
 
     /** Seal a newly private tree and its metadata receipt with one checksum pass, rather than hashing twice. */
-    fun capture(tree: Path, receipt: Path, checkActive: () -> Unit = {}, directories: MutableList<String>? = null, include: (Path) -> Boolean = { true }): List<InputFile> {
+    fun capture(tree: Path, receipt: Path, checkActive: () -> Unit = {}, directories: MutableList<String>? = null,
+                include: (Path) -> Boolean = { true }, modifiedSeconds: MutableMap<String, Long>? = null): List<InputFile> {
         checkActive(); require(Files.isDirectory(tree, NOFOLLOW_LINKS))
         val files = mutableListOf<Written>(); var bytes = 0L
         val previous = if (reliable(tree)) previous(tree, receipt) else null
@@ -223,6 +225,7 @@ internal class TreeVerification(private val readAheadFiles: Int = 512, private v
             val reusable = before.reusable && cached?.stamp == before
             val sha = if (reusable) requireNotNull(cached).file.sha256 else checksum(file, checkActive, before.bytes)
             if (!reusable) require(stamp(file) == before) { "workspace changed during sealing" }
+            modifiedSeconds?.put(name, Instant.parse(before.modified).epochSecond)
             files += Written(InputFile(name, sha, before.bytes, before.executable), before)
         }
         checkActive(); writeReceipt(receipt, Receipt(1, rootKey, files.sortedBy { it.file.path }))
