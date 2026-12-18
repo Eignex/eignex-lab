@@ -39,9 +39,13 @@ internal class WorkerArchiveCache(private val root: Path, private val maxBytes: 
         val inventoryStarted = System.nanoTime()
         val inventoryVerifier = TreeVerification()
         val directories = mutableListOf<String>()
-        val files = trace.step("archive") { inventoryVerifier.capture(tree, receipt, checkActive, directories) }
+        val modifiedSeconds = mutableMapOf<String, Long>()
+        val files = trace.step("archive") { inventoryVerifier.capture(tree, receipt, checkActive, directories, modifiedSeconds = modifiedSeconds) }
         val inventoryMs = (System.nanoTime() - inventoryStarted) / 1_000_000
-        val key = ExecutionStore.digest("archive-v2\n" + Json.encodeToString(files.sortedBy { it.path }) + "\n" + Json.encodeToString(directories.sorted()))
+        val sortedFiles = files.sortedBy { it.path }
+        val key = ExecutionStore.digest("archive-v3\n" + Json.encodeToString(sortedFiles) + "\n" +
+            sortedFiles.joinToString("\n") { "${it.path}\u0000${modifiedSeconds[it.path]}" } + "\n" +
+            Json.encodeToString(directories.sorted()))
         val destination = root.resolve(key)
         val pin = guarded(checkActive) {
             val pins = Files.createDirectories(root.resolve("pins")); val path = pins.resolve("$key.${UUID.randomUUID()}")

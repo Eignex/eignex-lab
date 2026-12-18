@@ -125,6 +125,8 @@ class VerifiedCache(private val root: Path, private val maxBytes: Long = 32L * 1
                         require(fileDigest.digest().hex() == file.sha256) { "file checksum mismatch" }
                         if (keep) {
                             if (file.executable) require(target.toFile().setExecutable(true, true))
+                            val modifiedAt = entry.lastModifiedTime
+                            if (modifiedAt != null && modifiedAt.toMillis() != 0L) Files.setLastModifiedTime(target, modifiedAt)
                             val checkingAt = System.nanoTime()
                             try { written += verifier.written(target, file) }
                             finally { verifier.stats.verificationNanos += System.nanoTime() - checkingAt }

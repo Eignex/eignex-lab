@@ -184,4 +184,37 @@ class WorkerTreesTest {
             }
         } finally { deleteTree(root) }
     }
+
+    @Test fun `prepared archives preserve file modification times through staging and archive caching`() {
+        val root = testDir("prepared-archive-mtime")
+        try {
+            val source = Files.createDirectory(root.resolve("source"))
+            val jar = source.resolve("lib/app.jar")
+            Files.createDirectories(jar.parent)
+            Files.writeString(jar, "jar-bytes")
+            val fixed = java.nio.file.attribute.FileTime.from(java.time.Instant.parse("2000-01-01T00:00:00Z"))
+            Files.setLastModifiedTime(jar, fixed)
+            val identity = WorkerBundle("a".repeat(64), listOf(InputFile("placeholder", "b".repeat(64), 0)),
+                "Eignex/example", "a".repeat(40), "linux", "amd64", "fixture")
+            val archives = WorkerArchiveCache(root.resolve("archives"))
+            val cache = VerifiedCache(root.resolve("verified"))
+
+            val firstSha = archives.use(source, identity, {}) { zip, bundle ->
+                val staged = cache.stage(bundle) { Files.newInputStream(zip) }
+                assertEquals(fixed, Files.getLastModifiedTime(staged.resolve("lib/app.jar")))
+                // Warm staging retains the verified tree and its restored modification time.
+                assertEquals(staged, cache.stage(bundle) { error("warm input downloaded again") })
+                bundle.sha256
+            }
+
+            val updated = java.nio.file.attribute.FileTime.from(java.time.Instant.parse("2001-02-03T04:05:06Z"))
+            Files.setLastModifiedTime(jar, updated)
+            val secondSha = archives.use(source, identity, {}) { zip, bundle ->
+                val staged = cache.stage(bundle) { Files.newInputStream(zip) }
+                assertEquals(updated, Files.getLastModifiedTime(staged.resolve("lib/app.jar")))
+                bundle.sha256
+            }
+            assertNotEquals(firstSha, secondSha)
+        } finally { deleteTree(root) }
+    }
 }
