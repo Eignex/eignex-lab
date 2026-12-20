@@ -155,6 +155,28 @@ class GcpCapacityTest {
         assertEquals("https://cloudresourcemanager.googleapis.com/v1/projects/p:setIamPolicy", http.requests[1].second.toString())
     }
 
+    @Test fun `IAM renewal retries etag conflicts with a fresh policy read`() {
+        var reads = 0
+        var writes = 0
+        val http = RecordingHttp { _, uri, _ ->
+            if (uri.path.endsWith(":getIamPolicy")) {
+                reads++
+                ok("""{"version":3,"etag":"e$reads","bindings":[{"role":"custom/resize","members":["serviceAccount:scaler"],"condition":{"title":"lease","expression":"x"}}]}""")
+            } else {
+                writes++
+                if (writes == 1) ok("""{"error":{"status":"ABORTED"}}""", 409) else ok("{}")
+            }
+        }
+        val pauses = mutableListOf<Long>()
+        GcpRestCloud(config + mapOf("SCALER_ROLE" to "custom/resize", "SCALER_MEMBER" to "serviceAccount:scaler", "LEASE_TITLE" to "lease"),
+            { "token" }, http, pause = { pauses += it }).renewIam(2800)
+        assertEquals(2, reads)
+        assertEquals(2, writes)
+        assertEquals(listOf(50L), pauses)
+        val secondWrite = Json.parseToJsonElement(http.requests[3].third).jsonObject.getValue("policy").jsonObject
+        assertEquals("e2", secondWrite.getValue("etag").jsonPrimitive.content)
+    }
+
     @Test fun `the signing key is the secret's latest version`() {
         val http = RecordingHttp { _, _, _ -> ok("""{"payload":{"data":"${java.util.Base64.getEncoder().encodeToString(key.toByteArray())}"}}""") }
         assertEquals(key, GcpRestCloud(config + ("SIGNING_SECRET" to "projects/p/secrets/s"), { "token" }, http).signingKey())

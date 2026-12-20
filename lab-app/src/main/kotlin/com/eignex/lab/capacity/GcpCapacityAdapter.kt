@@ -139,26 +139,29 @@ object GcpCapacityAdapter {
     }
 
     /**
-     * Ask the coordinator for each pool's grant and post it to its renewal function, concurrently and independently:
-     * one pool's failure never holds another's renewal. Idle pools at size zero with a verified zero-demand grant skip
-     * the cloud call.
+     * Ask the coordinator for each pool's grant and post it to its renewal function: distinct projects run concurrently
+     * while pools sharing a GCP project renew sequentially so their project IAM policy etags do not contend; one pool's
+     * failure never holds another's renewal. Idle pools at size zero with a verified zero-demand grant skip the cloud call.
      */
     fun renew(config: JsonObject, invoke: (JsonObject, JsonElement) -> Unit,
               grant: (String, String) -> JsonElement = { pool, key -> CapacityAdapter.grant(config.text("coordinator"), pool, key) },
               groups: Map<String, GroupState> = emptyMap()) {
         val pools = definitions(config)
         val key = Files.readString(Path.of(config.text("capacityTokenFile"))).trim()
-        val failed = CapacityAdapter.parallel(pools) { pool ->
-            val name = pool.text("POOL")
-            try {
-                val authorization = grant(name, key)
-                if (!needsRenewal(groups[name], authorization, key, name)) return@parallel null
-                invoke(pool, authorization)
-                null
-            } catch (error: Exception) {
-                name to CapacityAdapter.code(error)
+        val byProject = pools.groupBy { it.text("PROJECT") }.values.toList()
+        val failed = CapacityAdapter.parallel(byProject) { projectPools ->
+            projectPools.mapNotNull { pool ->
+                val name = pool.text("POOL")
+                try {
+                    val authorization = grant(name, key)
+                    if (!needsRenewal(groups[name], authorization, key, name)) return@mapNotNull null
+                    invoke(pool, authorization)
+                    null
+                } catch (error: Exception) {
+                    name to CapacityAdapter.code(error)
+                }
             }
-        }.filterNotNull()
+        }.flatten()
         if (failed.isNotEmpty()) {
             throw RenewalError("capacity renewal held for " + failed.joinToString(", ") { (pool, reason) -> "$pool=$reason" })
         }
