@@ -150,16 +150,17 @@ resource "google_compute_firewall" "egress" {
   }
 }
 
+# Only the read-only adapter and Cloud Functions build identities are shared across pools.
+# Each pool keeps its own scaler service account so an active pool's lease never authorizes resizing an expired pool.
 resource "google_service_account" "shared" {
-  for_each   = toset(["adapter", "scaler", "build"])
+  for_each   = toset(["adapter", "build"])
   project    = var.project_id
   account_id = "lab-${local.fleet_suffix}-${each.key}"
   depends_on = [google_project_service.required]
 }
 
 resource "google_service_account_iam_member" "control" {
-  for_each           = toset(["adapter", "scaler"])
-  service_account_id = google_service_account.shared[each.key].name
+  service_account_id = google_service_account.shared["adapter"].name
   role               = "roles/iam.serviceAccountTokenCreator"
   member             = var.control_member
 }
@@ -173,10 +174,9 @@ resource "google_project_iam_custom_role" "read" {
 }
 
 resource "google_project_iam_member" "read" {
-  for_each = toset(["adapter", "scaler"])
-  project  = var.project_id
-  role     = google_project_iam_custom_role.read.name
-  member   = "serviceAccount:${google_service_account.shared[each.key].email}"
+  project = var.project_id
+  role    = google_project_iam_custom_role.read.name
+  member  = "serviceAccount:${google_service_account.shared["adapter"].email}"
 }
 
 resource "google_storage_bucket" "source" {
@@ -253,9 +253,11 @@ module "pool" {
   worker_image                   = each.value.worker_image
   functions_package              = var.functions_package
   manage_project_services        = false
+  use_shared_adapter             = true
   shared_adapter_service_account = google_service_account.shared["adapter"].email
-  shared_scaler_service_account  = google_service_account.shared["scaler"].email
+  use_shared_build               = true
   shared_build_service_account   = google_service_account.shared["build"].id
+  use_shared_functions_storage   = true
   shared_source_bucket           = google_storage_bucket.source.name
   shared_source_object           = google_storage_bucket_object.source.name
   shared_functions_repository    = google_artifact_registry_repository.functions.id
@@ -263,18 +265,18 @@ module "pool" {
 }
 
 output "adapter_service_account" { value = google_service_account.shared["adapter"].email }
-output "scaler_service_account" { value = google_service_account.shared["scaler"].email }
 output "subnetwork" { value = local.subnetwork_link }
 output "pools" {
   value = { for id, pool in module.pool : id => {
-    project      = var.project_id
-    zone         = pool.zone
-    group_name   = pool.group_name
-    ownership    = pool.ownership
-    lease_bucket = pool.lease_bucket
-    renew_url    = pool.renew_url
-    expiry_url   = pool.expiry_url
-    max_nodes    = var.pools[id].max_nodes
+    project                = var.project_id
+    zone                   = pool.zone
+    group_name             = pool.group_name
+    ownership              = pool.ownership
+    lease_bucket           = pool.lease_bucket
+    renew_url              = pool.renew_url
+    expiry_url             = pool.expiry_url
+    scaler_service_account = pool.scaler_service_account
+    max_nodes              = var.pools[id].max_nodes
   } }
 }
 output "adapter_config_pools" {

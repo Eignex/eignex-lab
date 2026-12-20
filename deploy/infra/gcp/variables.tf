@@ -88,33 +88,43 @@ variable "manage_project_services" {
   default     = true
   description = "Enable required GCP APIs inside this module; gcp-fleet disables this and enables them once for the project."
 }
+variable "use_shared_adapter" {
+  type        = bool
+  default     = false
+  description = "Reuse shared_adapter_service_account instead of creating a per-pool adapter service account."
+}
 variable "shared_adapter_service_account" {
   type        = string
   default     = null
-  description = "Optional fleet-level adapter service account email to reuse instead of creating one per pool."
+  description = "Fleet-level adapter service account email used when use_shared_adapter is true."
 }
-variable "shared_scaler_service_account" {
-  type        = string
-  default     = null
-  description = "Optional fleet-level scaler service account email to reuse instead of creating one per pool."
+variable "use_shared_build" {
+  type        = bool
+  default     = false
+  description = "Reuse shared_build_service_account instead of creating a per-pool build service account."
 }
 variable "shared_build_service_account" {
   type        = string
   default     = null
-  description = "Optional fleet-level Cloud Functions build service account resource ID (projects/.../serviceAccounts/...)."
+  description = "Fleet-level Cloud Functions build service account resource ID used when use_shared_build is true."
+}
+variable "use_shared_functions_storage" {
+  type        = bool
+  default     = false
+  description = "Reuse fleet-level function source bucket, object and Artifact Registry repository instead of creating them per pool."
 }
 variable "shared_source_bucket" {
   type        = string
   default     = null
-  description = "Optional fleet-level GCS bucket holding the function source archive."
+  description = "Fleet-level GCS bucket holding the function source archive when use_shared_functions_storage is true."
 }
 variable "shared_source_object" {
   type        = string
   default     = null
-  description = "Optional fleet-level GCS object name of the function source archive."
+  description = "Fleet-level GCS object name of the function source archive when use_shared_functions_storage is true."
 }
 variable "shared_functions_repository" {
   type        = string
   default     = null
-  description = "Optional fleet-level Artifact Registry repository ID for Cloud Functions images."
+  description = "Fleet-level Artifact Registry repository ID for Cloud Functions images when use_shared_functions_storage is true."
 }

@@ -2,7 +2,7 @@
 
 OpenTofu modules and host scripts for disposable Linux Spot workers that join the Mac's Nomad server:
 `aws/` (one pool, plus the regional input store scripts), `aws-fleet/` (one pool per instruction-set profile),
-`gcp/` (one GCP pool), `gcp-fleet/` (multi-pool GCP fleet with shared adapter/scaler identities and optional VPC/Cloud NAT),
+`gcp/` (one GCP pool), `gcp-fleet/` (multi-pool GCP fleet with shared read-only adapter/build identities, independent per-pool scaler identities, and optional VPC/Cloud NAT),
 `common/` (image bake, bootstrap and interruption scripts shared by both),
 `tests/` (bash tests against stubs) and `validate.sh` (offline format/schema check). The renewal and expiry
 functions they deploy are built from the `lab-capacity` module.
@@ -244,7 +244,8 @@ evidence.
 `gcp/` implements the same inventory, fresh signed grant, 30-minute renewable lease, five-minute cloud expiry,
 private host bootstrap and interruption obligations using a zonal managed instance group (`market` defaults to `spot`;
 `on-demand` is also supported for Spot fallback pools). `gcp-fleet/` manages several GCP pools together with one shared
-adapter service account, one shared scaler service account, one shared function build bucket/repository, and an optional
+read-only adapter service account, independent per-pool scaler service accounts (so an active pool's lease never
+authorizes resizing an expired pool), one shared function build bucket/repository, and an optional
 private VPC with Private Google Access and Cloud NAT (`create_network = true`). The worker image, manifest, resource
 budgets, artifact protocol and shared execution code do not change. Copy `gcp/terraform.tfvars.example` (one pool) or
 `gcp-fleet/terraform.tfvars.example` and `gcp-fleet/adapter-fleet.example.json` (fleet), supply the actual module outputs,
@@ -287,9 +288,10 @@ pool so the collector ranks providers by cost. The adapter reads gcloud's applic
 `authorized_user`, or an `impersonated_service_account` over one; federated `external_account` files are not supported)
 and impersonates the adapter's `serviceAccount`, which you copy from the output, for access and invoker identity tokens.
 With a `contract`, also set each pool's `MAX_NODES`. For Autoscaler, generate an impersonated
-ADC configuration for the scaler service account (for example `gcloud auth application-default login
---impersonate-service-account=SCALER_EMAIL`) and reference that trusted private credential configuration in its
-`credentials` option; do not download a service-account key. Keep adapter and scaler identities distinct. The
+ADC configuration for each pool's scaler service account (from `pools[ID].scaler_service_account`, for example
+`gcloud auth application-default login --impersonate-service-account=SCALER_EMAIL`) and reference that trusted private
+credential configuration in that pool target's `credentials` option; do not download a service-account key. Keep adapter
+and per-pool scaler identities distinct. The
 module grants the configured `control_member` token creation only on those two accounts. Native Mac services
 need no GCP credentials. Build the same base Linux image with `common/bake.sh` and publish a named immutable GCE
 image before applying the module. Function image builds use a separate build account/repository, unrelated to
