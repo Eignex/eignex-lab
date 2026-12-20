@@ -7,6 +7,11 @@ variable "dedicated_project" {
   }
 }
 variable "region" { type = string }
+variable "scheduler_region" {
+  type        = string
+  default     = null
+  description = "Optional Cloud Scheduler region when var.region does not host Cloud Scheduler (for example europe-west1 for europe-north1)."
+}
 variable "deployment_id" { type = string }
 variable "fleet_name" {
   type        = string
@@ -222,12 +227,19 @@ resource "google_project_iam_member" "build_logs" {
   member  = "serviceAccount:${google_service_account.shared["build"].email}"
 }
 
+resource "google_project_iam_member" "build_source_read" {
+  project = var.project_id
+  role    = "roles/storage.objectViewer"
+  member  = "serviceAccount:${google_service_account.shared["build"].email}"
+}
+
 module "pool" {
   source                         = "../gcp"
   for_each                       = var.pools
   project_id                     = var.project_id
   dedicated_project              = var.dedicated_project
   region                         = var.region
+  scheduler_region               = var.scheduler_region
   zone                           = each.value.zone
   deployment_id                  = var.deployment_id
   pool_id                        = each.key
@@ -261,7 +273,7 @@ module "pool" {
   shared_source_bucket           = google_storage_bucket.source.name
   shared_source_object           = google_storage_bucket_object.source.name
   shared_functions_repository    = google_artifact_registry_repository.functions.id
-  depends_on                     = [google_project_service.required, google_storage_bucket_iam_member.build_read, google_artifact_registry_repository_iam_member.build_write, google_project_iam_member.build_logs]
+  depends_on                     = [google_project_service.required, google_storage_bucket_iam_member.build_read, google_artifact_registry_repository_iam_member.build_write, google_project_iam_member.build_logs, google_project_iam_member.build_source_read]
 }
 
 output "adapter_service_account" { value = google_service_account.shared["adapter"].email }
