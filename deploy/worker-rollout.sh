@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Roll the Nomad workers onto the controller's release. When releases/current (built by update.sh or install.sh, its
 # commit in COMMIT) is ahead of the worker release pinned in the queue settings, and that commit's worker images are
-# published (the worker-image workflow tags them <commit>-amd64 and <commit>-arm64 on public ECR), it pins the images
+# published (the worker-image workflow tags them <commit>-amd64 and <commit>-arm64 in Artifact Registry), it pins the images
 # by digest, points the native launcher at the new release's own directory, keeps the old release in workerReplaces
 # so its sessions finish, and restarts the coordinator, which reads the settings at start. The old files and a receipt
 # go to $LAB_DATA/operations/worker-<sha8>-<stamp>; copying the .before files back and restarting the coordinator
@@ -14,15 +14,15 @@
 # Written for macOS's bash 3.2; needs curl and jq.
 set -uo pipefail
 
-REGISTRY=public.ecr.aws
-IMAGE=i7d5w3s6/eignex-lab-worker
+REGISTRY=europe-north1-docker.pkg.dev
+IMAGE=eignex-lab-gcp/workers/eignex-lab-worker
 # The manifest types the earlier rollouts pinned; asking for the same ones keeps the digests comparable.
 MANIFEST_TYPES='application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json'
 
-# image_digest <tag>: the digest of public ECR tag <tag> on stdout; nothing, status 0, when it is not published.
+# image_digest <tag>: the digest of tag <tag> on stdout; nothing, status 0, when it is not published.
 image_digest() {
   local token headers status
-  token="$(curl -fsS --max-time 30 "https://$REGISTRY/token/?scope=repository:$IMAGE:pull" | jq -er .token)" ||
+  token="$(curl -fsS --max-time 30 "https://$REGISTRY/v2/token?service=$REGISTRY&scope=repository:$IMAGE:pull" | jq -er .token)" ||
     { echo "no registry token" >&2; return 1; }
   headers="$(curl -sS --max-time 30 -I -H "Authorization: Bearer $token" -H "Accept: $MANIFEST_TYPES" \
     "https://$REGISTRY/v2/$IMAGE/manifests/$1" | tr -d '\r')" || { echo "registry unreachable" >&2; return 1; }

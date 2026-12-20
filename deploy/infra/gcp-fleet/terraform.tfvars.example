@@ -19,7 +19,7 @@ pools = {
     node_class       = "gcp-general-spot"
     architecture     = "x86_64"
     minimum_features = ["avx2"]
-    worker_image     = "public.ecr.aws/i7d5w3s6/eignex-lab-worker@sha256:REPLACE_WITH_64_HEX_DIGEST"
+    worker_image     = "europe-north1-docker.pkg.dev/eignex-lab-gcp/workers/eignex-lab-worker@sha256:REPLACE_WITH_64_HEX_DIGEST"
   }
   "gcp-general-small-spot" = {
     zone                 = "europe-north1-b"
@@ -32,6 +32,6 @@ pools = {
     node_class           = "gcp-general-small-spot"
     architecture         = "x86_64"
     minimum_features     = ["avx2"]
-    worker_image         = "public.ecr.aws/i7d5w3s6/eignex-lab-worker@sha256:REPLACE_WITH_64_HEX_DIGEST"
+    worker_image         = "europe-north1-docker.pkg.dev/eignex-lab-gcp/workers/eignex-lab-worker@sha256:REPLACE_WITH_64_HEX_DIGEST"
   }
 }

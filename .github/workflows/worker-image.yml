@@ -2,8 +2,9 @@ name: worker-image
 
 # Publishes the Nomad worker image of one successful `build` run: the run's tested Linux distribution, with the
 # Dockerfile, entrypoint and process supervisor of the same commit, built natively per architecture and pushed to
-# public ECR as <commit>-amd64 and <commit>-arm64. A tag that already exists is never overwritten. Pushing assumes the
-# AWS role in the AWS_WORKER_IMAGE_ROLE repository variable through GitHub OIDC (deploy/infra/aws/github-worker-images.sh).
+# GCP Artifact Registry as <commit>-amd64 and <commit>-arm64. A tag that already exists is never overwritten. Pushing
+# authenticates through GitHub OIDC Workload Identity Federation using the GCP_WORKER_IMAGE_WIF_PROVIDER and
+# GCP_WORKER_IMAGE_SA repository variables (deploy/infra/gcp/github-worker-images.sh).
 # It runs by itself after every successful build of a push to main, so each merge has its images; a tag that already
 # exists is then left as it is. Publishing switches no worker: an operator moves queue targets to the new images by
 # digest in $LAB_DATA/nomad/queue.json (see .rules, Deployment).
@@ -30,7 +31,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REPOSITORY: public.ecr.aws/i7d5w3s6/eignex-lab-worker
+  REGISTRY: europe-north1-docker.pkg.dev
+  REPOSITORY: europe-north1-docker.pkg.dev/eignex-lab-gcp/workers/eignex-lab-worker
   RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
   # A merge's images may already exist (a rerun); only a hand-dispatched run insists on a new tag.
   AUTOMATIC: ${{ github.event_name == 'workflow_run' }}
@@ -121,19 +123,20 @@ jobs:
             test -x /opt/lab/worker-entrypoint.sh && test -x /opt/lab/bin/eignex-lab && test -x /usr/bin/perl &&
             test "$LAB_WORKER_RELEASE" = "'"$SHA"'" && java -version && minizinc --version'
           timeout 30s docker run --rm --network none "$image" --smoke-test
-      - uses: aws-actions/configure-aws-credentials@v5
+      - id: gcp-auth
+        uses: google-github-actions/auth@v2
         if: steps.tag.outputs.exists != 'true'
         with:
-          role-to-assume: ${{ vars.AWS_WORKER_IMAGE_ROLE }}
-          aws-region: us-east-1
-      - uses: aws-actions/amazon-ecr-login@v2
-        if: steps.tag.outputs.exists != 'true'
-        with:
-          registry-type: public
+          workload_identity_provider: ${{ vars.GCP_WORKER_IMAGE_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WORKER_IMAGE_SA }}
+          token_format: access_token
       - name: Push
         if: steps.tag.outputs.exists != 'true'
+        env:
+          GAR_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
         run: |
           set -euo pipefail
+          printf '%s' "$GAR_TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
           docker push "$REPOSITORY:$SHA-$ARCH"
           pinned=$(docker image inspect --format '{{index .RepoDigests 0}}' "$REPOSITORY:$SHA-$ARCH")
           echo "$ARCH: \`$pinned\` (tag \`$SHA-$ARCH\`)" >> "$GITHUB_STEP_SUMMARY"

@@ -39,7 +39,7 @@ EOF
 #!/bin/bash
 url="\${*: -1}"
 case "\$url" in
-*/token/*) echo '{"token":"t"}' ;;
+*/token*) echo '{"token":"t"}' ;;
 */manifests/*)
   tag="\${url##*/}"
   if [[ "$published" == *" \$tag "* ]]; then
@@ -58,8 +58,8 @@ test_rolls_images_by_arch_launcher_and_replaces() {
   equal true "$(jq -r .rolled <<< "$out")" "reported a rollout"
   q="$data/nomad/queue.json"
   equal "$NEW" "$(jq -r .release "$q")" "release"
-  equal "public.ecr.aws/i7d5w3s6/eignex-lab-worker@$AMD" "$(jq -r '.targets[0].template.image' "$q")" "x86_64 image"
-  equal "public.ecr.aws/i7d5w3s6/eignex-lab-worker@$ARM" "$(jq -r '.targets[1].template.image' "$q")" "arm64 image"
+  equal "europe-north1-docker.pkg.dev/eignex-lab-gcp/workers/eignex-lab-worker@$AMD" "$(jq -r '.targets[0].template.image' "$q")" "x86_64 image"
+  equal "europe-north1-docker.pkg.dev/eignex-lab-gcp/workers/eignex-lab-worker@$ARM" "$(jq -r '.targets[1].template.image' "$q")" "arm64 image"
   launcher="$data/releases/$NEW-build/bin/eignex-lab"
   equal "$launcher" "$(jq -r '.targets[2].template.command[0]' "$q")" "native command"
   equal "$launcher" "$(jq -r '.targets[2].template.environment.LAB_WORKER_LAUNCHER' "$q")" "native launcher env"
