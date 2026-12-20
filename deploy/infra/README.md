@@ -21,9 +21,10 @@ through the Mac, a NAT gateway, another region or an interface endpoint. S3 stor
 direct S3-to-EC2 transfer within the same region has no data-transfer charge.
 
 `eignex-lab input-signer --config FILE` is an optional loopback-only native signing service. Its JSON configuration
-names `bucket`, `region`, `profile` and optional `port` (8093). The profile's access key is read from
-`~/.aws/credentials` or `~/.aws/config` (or its `credential_process`); a `role_arn` with a `source_profile` is
-assumed through STS, and SSO or `aws login` profiles are resolved by `aws configure export-credentials`. The signer
+selects `provider` (`s3`, default, or `gcs`), `bucket` and optional `port` (8093): for S3 it names `region` and
+`profile` (resolved from `~/.aws/credentials`, `~/.aws/config`, `credential_process`, STS `role_arn`, or `aws login`);
+for GCS it names `serviceAccount` and signs V4 XML API URLs (`GOOG4-RSA-SHA256`) through IAM Credentials `signBlob`
+using Application Default Credentials with no private key file. The signer
 returns five-minute URLs, never corpus bytes, and only signs input reads or conditional writes under a SHA-256 content
 key or a corpus-pack key. It never distributes provider credentials. Configure native workers/coordinator with
 `LAB_SHARED_INPUT_SIGNER=http://127.0.0.1:8093/`. `nomad/native-services.sh` accepts an optional `inputSigner` containing

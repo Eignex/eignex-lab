@@ -15,6 +15,7 @@ import java.net.URLEncoder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
+import java.util.Base64
 
 /** The OAuth scope every capacity call uses. */
 const val CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform"
@@ -104,6 +105,12 @@ abstract class GoogleTokens(protected val http: ProviderHttp = ProviderHttp.shar
         /** A fresh OpenID Connect token for [audience] that names the account's email, as Cloud Run invokers need. */
         fun idToken(audience: String): String =
             json(post("$base:generateIdToken", buildJsonObject { put("audience", audience); put("includeEmail", true) })).text("token")!!
+
+        /** RSA-SHA256 signature of [payload] by [account] via IAM Credentials `signBlob` (no private key files). */
+        fun signBlob(payload: ByteArray): ByteArray {
+            val body = buildJsonObject { put("payload", Base64.getEncoder().encodeToString(payload)) }
+            return Base64.getDecoder().decode(json(post("$base:signBlob", body)).text("signedBlob")!!)
+        }
 
         private fun post(url: String, body: JsonObject) = http.exchange("POST", URI(url), body.toString().toByteArray()) {
             mapOf("Authorization" to "Bearer ${source()}", "Content-Type" to "application/json")
