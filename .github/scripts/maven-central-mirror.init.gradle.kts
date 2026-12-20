@@ -45,14 +45,25 @@ fun RepositoryHandler.insertCentralMirrorBeforeMavenCentral() {
 }
 
 gradle.beforeSettings {
-    pluginManagement.repositories.prependCentralMirror()
+    val repos = pluginManagement.repositories
+    repos.prependCentralMirror()
+    // Adding a repository in beforeSettings suppresses Gradle's implicit Plugin Portal default;
+    // keep it as a fallback only when settings declares no plugin repositories of its own.
+    val fallbackPortal = repos.gradlePluginPortal()
+    repos.whenObjectAdded {
+        if (this !== fallbackPortal) {
+            repos.remove(fallbackPortal)
+        }
+    }
 }
 
 gradle.settingsEvaluated {
     dependencyResolutionManagement.repositories.insertCentralMirrorBeforeMavenCentral()
 }
 
-gradle.allprojects {
-    buildscript.repositories.prependCentralMirror()
-    repositories.prependCentralMirror()
+gradle.projectsEvaluated {
+    allprojects {
+        buildscript.repositories.insertCentralMirrorBeforeMavenCentral()
+        repositories.insertCentralMirrorBeforeMavenCentral()
+    }
 }
