@@ -39,7 +39,8 @@ interface GcpCloud {
 
 /** [GcpCloud] over the REST APIs, authorized by [token] (an OAuth access token). */
 class GcpRestCloud(override val config: Map<String, String>, private val token: () -> String,
-                   private val http: ProviderHttp = ProviderHttp.shared) : GcpCloud {
+                   private val http: ProviderHttp = ProviderHttp.shared,
+                   private val pause: (Long) -> Unit = Thread::sleep) : GcpCloud {
     val group = "https://compute.googleapis.com/compute/v1/projects/${config.getValue("PROJECT")}/zones/${config.getValue("ZONE")}/instanceGroupManagers/${config.getValue("GROUP")}"
     private val iam = "https://cloudresourcemanager.googleapis.com/v1/projects/${config.getValue("PROJECT")}"
     private val leaseName = "leases/${config.getValue("POOL")}.json"
@@ -103,9 +104,19 @@ class GcpRestCloud(override val config: Map<String, String>, private val token: 
     }
 
     override fun renewIam(until: Long) {
-        val policy = request("POST", "$iam:getIamPolicy", body = """{"options":{"requestedPolicyVersion":3}}""")
-        val renewed = GcpCapacity.renewBinding(policy, config.getValue("SCALER_ROLE"), config.getValue("SCALER_MEMBER"), config.getValue("LEASE_TITLE"), until)
-        request("POST", "$iam:setIamPolicy", body = buildJsonObject { put("policy", renewed) }.toString())
+        var attempt = 0
+        while (true) {
+            val policy = request("POST", "$iam:getIamPolicy", body = """{"options":{"requestedPolicyVersion":3}}""")
+            val renewed = GcpCapacity.renewBinding(policy, config.getValue("SCALER_ROLE"), config.getValue("SCALER_MEMBER"), config.getValue("LEASE_TITLE"), until)
+            val response = exchange("POST", "$iam:setIamPolicy", emptyMap(), buildJsonObject { put("policy", renewed) }.toString(), "application/json")
+            if (response.status in 200..299) return
+            if (response.status in setOf(409, 412) && attempt < IAM_CONFLICT_RETRIES) {
+                attempt++
+                pause(attempt * 50L)
+                continue
+            }
+            throw ProviderError(error(response.text), response.status)
+        }
     }
 
     override fun close() {
@@ -119,6 +130,7 @@ class GcpRestCloud(override val config: Map<String, String>, private val token: 
     }
 
     companion object {
+        private const val IAM_CONFLICT_RETRIES = 4
         fun query(value: String): String = URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
     }
 }

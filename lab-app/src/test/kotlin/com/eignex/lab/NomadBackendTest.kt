@@ -926,10 +926,21 @@ class NomadBackendTest {
             }
             for (refused in listOf(InputSignature("PUT", "input-blobs/$sha", sha, 10), InputSignature("PUT", "build-blobs/$sha", sha, 10),
                 InputSignature("PUT", ResultBlobs.key(sha), sha), InputSignature("PUT", ResultBlobs.key(sha), sha, ResultBlobs.MAX_BYTES + 1),
-                InputSignature("PUT", ResultBlobs.key(sha), "b".repeat(64), 10), InputSignature("GET", ResultBlobs.key(sha), sha, 10))) {
+                InputSignature("PUT", ResultBlobs.key(sha), "b".repeat(64), 10), InputSignature("GET", ResultBlobs.key(sha), sha, 10),
+                InputSignature("GET", ResultBlobs.key(sha)), InputSignature("HEAD", ResultBlobs.key(sha)),
+                InputSignature("GET", "corpus/../secret"), InputSignature("HEAD", "input-blobs/$sha", sha),
+                InputSignature("GET", "input-blobs/$sha", bytes = 10))) {
                 assertEquals(HttpStatusCode.BadRequest, sign(refused).status, refused.toString())
             }
             assertTrue(signed.isEmpty())
+            for (allowedRead in listOf(InputSignature("HEAD", "input-blobs/$sha"), InputSignature("GET", "input-blobs/$sha"),
+                InputSignature("HEAD", "build-blobs/$sha"), InputSignature("GET", "build-blobs/$sha"),
+                InputSignature("GET", "corpus/set/model.mzn"), InputSignature("GET", "corpus-packs/set.tar"))) {
+                val read = sign(allowedRead)
+                assertEquals(HttpStatusCode.OK, read.status, allowedRead.toString())
+                assertEquals("https://bucket.example/${allowedRead.key}", Json.decodeFromString<SignedInput>(read.bodyAsText()).url)
+            }
+            signed.clear()
             val ok = sign(InputSignature("PUT", ResultBlobs.key(sha), sha, 10))
             assertEquals(HttpStatusCode.OK, ok.status)
             assertEquals("https://bucket.example/result-blobs/$sha", Json.decodeFromString<SignedInput>(ok.bodyAsText()).url)

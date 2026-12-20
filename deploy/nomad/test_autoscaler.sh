@@ -62,4 +62,21 @@ test_queries_the_desired_metric_of_the_shared_wire_format() {
     "$(jq -r '.scaling.general.policy.check["fresh-demand"].query' "$root/out/policies/general.json")" "metric"
 }
 
+test_renders_mixed_aws_and_gcp_targets_together() {
+  setup
+  jq -n --arg key "$root/key" '{capacityTokenFile: $key, nomadTokenFile: $key, coordinator: "http://127.0.0.1:8091",
+    nomad: {address: "https://nomad:4646"}, targets: [
+      {pool: "aws-spot", driver: "aws-asg", options: {aws_asg_name: "asg-1"}},
+      {pool: "gcp-spot", driver: "gce-mig", config: {credentials: "/private/gcp-scaler-adc.json"},
+       options: {project: "lab-gcp", zone: "europe-north1-a", mig_name: "mig-1"}}
+    ]}' > "$root/settings.json"
+  printf '{"pools": [{"id": "aws-spot", "nodeClass": "aws-spot", "maxNodes": 4}, {"id": "gcp-spot", "nodeClass": "gcp-spot", "maxNodes": 6}]}' \
+    > "$root/capacity.json"
+  check "renders mixed providers" bash "$script" "$root/settings.json" "$root/capacity.json" "$root/out"
+  equal aws-asg "$(jq -r '.target["pool-aws-spot"].driver' "$root/out/agent.json")" "aws target driver"
+  equal gce-mig "$(jq -r '.target["pool-gcp-spot"].driver' "$root/out/agent.json")" "gcp target driver"
+  equal /private/gcp-scaler-adc.json "$(jq -r '.target["pool-gcp-spot"].config.credentials' "$root/out/agent.json")" "gcp target credentials"
+  equal 6 "$(jq '.scaling["gcp-spot"].max' "$root/out/policies/gcp-spot.json")" "gcp pool max"
+}
+
 run_tests "$@"

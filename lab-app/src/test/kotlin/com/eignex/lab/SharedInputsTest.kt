@@ -467,4 +467,37 @@ class SharedInputsTest {
         assertFalse(Files.exists(root.resolve(missing.path)))
         assertEquals(emptyList(), transport.gets)
     }
+
+    @Test fun `signed reads request session signatures for HEAD and GET only when enabled`() {
+        val sha = "a".repeat(64)
+        val seen = mutableListOf<InputSignature>()
+        val probe = IllegalStateException("stop before network")
+        val signedTransport = HttpInputTransport(URI("https://bucket.example"), publishSignature = {
+            seen += it
+            throw probe
+        }, signedReads = true)
+        assertSame(probe, assertFailsWith<IllegalStateException> { signedTransport.stored("input-blobs/$sha", sha) })
+        assertSame(probe, assertFailsWith<IllegalStateException> { signedTransport.get("corpus/a.mzn", testFile("signed-get", ".tmp")) })
+        assertEquals(listOf(InputSignature("HEAD", "input-blobs/$sha"), InputSignature("GET", "corpus/a.mzn")), seen)
+
+        seen.clear()
+        val envSigned = SharedInputs.environment(
+            mapOf("LAB_SHARED_INPUT_ROOT" to testDir("env-signed-reads").toString(),
+                "LAB_SHARED_INPUT_URL" to "https://bucket.example",
+                "LAB_SHARED_INPUT_SIGNED_READS" to "true"),
+            publishSignature = { seen += it; throw probe },
+        )!!
+        assertSame(probe, assertFailsWith<IllegalStateException> {
+            envSigned.publish(listOf("m.mzn"), declared = mapOf("m.mzn" to sha))
+        })
+        assertEquals(listOf(InputSignature("HEAD", "input-blobs/$sha")), seen)
+
+        seen.clear()
+        val buildSigned = BuildArchives.worker(
+            mapOf("LAB_SHARED_INPUT_URL" to "https://bucket.example", "LAB_SHARED_INPUT_SIGNED_READS" to "true"),
+            publishSignature = { seen += it; throw probe },
+        )!!
+        assertSame(probe, assertFailsWith<IllegalStateException> { buildSigned.size(sha) })
+        assertEquals(listOf(InputSignature("HEAD", "build-blobs/$sha")), seen)
+    }
 }

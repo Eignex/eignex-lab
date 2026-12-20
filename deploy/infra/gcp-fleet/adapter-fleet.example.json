@@ -1,0 +1,27 @@
+{
+  "PROJECT": "dedicated-lab-project",
+  "serviceAccount": "COPY_FLEET_ADAPTER_SERVICE_ACCOUNT",
+  "inventoryFile": "/Users/lab/eignex-lab-data/nomad/gcp-inventory.json",
+  "capacityTokenFile": "/Users/lab/eignex-lab-data/nomad/capacity.token",
+  "coordinator": "http://127.0.0.1:8091",
+  "pools": [
+    {
+      "POOL": "gcp-general-spot",
+      "ZONE": "europe-north1-a",
+      "GROUP": "COPY_POOL_GROUP_NAME",
+      "OWNERSHIP": "COPY_POOL_OWNERSHIP",
+      "BUCKET": "COPY_POOL_LEASE_BUCKET",
+      "MAX_NODES": 8,
+      "renewUrl": "COPY_POOL_RENEW_URL"
+    },
+    {
+      "POOL": "gcp-general-small-spot",
+      "ZONE": "europe-north1-b",
+      "GROUP": "COPY_POOL_GROUP_NAME",
+      "OWNERSHIP": "COPY_POOL_OWNERSHIP",
+      "BUCKET": "COPY_POOL_LEASE_BUCKET",
+      "MAX_NODES": 16,
+      "renewUrl": "COPY_POOL_RENEW_URL"
+    }
+  ]
+}

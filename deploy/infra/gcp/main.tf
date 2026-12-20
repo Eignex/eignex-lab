@@ -4,27 +4,53 @@ locals {
   ownership     = "eignex-lab:${var.deployment_id}:${var.pool_id}"
   lease_title   = "lab-capacity-${local.role_suffix}"
   source_bucket = "lab-${substr(var.project_id, 0, 20)}-${local.role_suffix}"
+  local_roles = toset(concat(
+    ["worker", "scaler", "renew", "expiry", "schedule"],
+    var.use_shared_adapter ? [] : ["adapter"],
+    var.use_shared_build ? [] : ["build"],
+  ))
+  adapter_email = var.use_shared_adapter ? var.shared_adapter_service_account : google_service_account.roles["adapter"].email
+  scaler_email  = google_service_account.roles["scaler"].email
+  build_id      = var.use_shared_build ? var.shared_build_service_account : google_service_account.roles["build"].id
+  read_roles = toset(concat(
+    ["scaler", "renew", "expiry"],
+    var.use_shared_adapter ? [] : ["adapter"],
+  ))
+  # Built by ./gradlew :lab-capacity:capacityFunctions: one self-contained jar, byte-for-byte reproducible for one commit.
+  functions_package  = coalesce(var.functions_package, "${path.module}/../../../build/capacity-functions/gcp-capacity-functions.zip")
+  source_bucket_name = var.use_shared_functions_storage ? var.shared_source_bucket : google_storage_bucket.source[0].name
+  source_object_name = var.use_shared_functions_storage ? var.shared_source_object : google_storage_bucket_object.source[0].name
+  functions_repo_id  = var.use_shared_functions_storage ? var.shared_functions_repository : google_artifact_registry_repository.functions[0].id
   node_config = {
-    provider     = "gcp", pool = var.pool_id, nodeClass = var.node_class, datacenter = var.datacenter, servers = var.nomad_servers,
-    workerImage  = var.worker_image, vcpus = var.vcpus, memoryMiB = var.memory_mib,
-    architecture = var.architecture, minimumFeatures = var.minimum_features, cpuFamily = var.cpu_family
+    provider        = "gcp"
+    pool            = var.pool_id
+    nodeClass       = var.node_class
+    datacenter      = var.datacenter
+    servers         = var.nomad_servers
+    workerImage     = var.worker_image
+    vcpus           = var.vcpus
+    memoryMiB       = coalesce(var.bootstrap_memory_mib, var.memory_mib)
+    architecture    = var.architecture
+    minimumFeatures = var.minimum_features
+    cpuFamily       = var.cpu_family
+    lifetimeSeconds = 21600
   }
   function_env = {
     PROJECT       = var.project_id, ZONE = var.zone, GROUP = google_compute_instance_group_manager.workers.name,
     POOL          = var.pool_id, OWNERSHIP = local.ownership, BUCKET = google_storage_bucket.leases.name,
     MAX_NODES     = tostring(var.max_nodes), SIGNING_SECRET = var.signing_secret,
     SCALER_ROLE   = google_project_iam_custom_role.resize.name,
-    SCALER_MEMBER = "serviceAccount:${google_service_account.roles["scaler"].email}", LEASE_TITLE = local.lease_title
+    SCALER_MEMBER = "serviceAccount:${local.scaler_email}", LEASE_TITLE = local.lease_title
   }
 }
 resource "google_project_service" "required" {
-  for_each           = toset(["compute.googleapis.com", "iam.googleapis.com", "secretmanager.googleapis.com", "cloudfunctions.googleapis.com", "run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com", "cloudscheduler.googleapis.com", "iamcredentials.googleapis.com", "storage.googleapis.com", "cloudresourcemanager.googleapis.com"])
+  for_each           = var.manage_project_services ? toset(["compute.googleapis.com", "iam.googleapis.com", "secretmanager.googleapis.com", "cloudfunctions.googleapis.com", "run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com", "cloudscheduler.googleapis.com", "iamcredentials.googleapis.com", "storage.googleapis.com", "cloudresourcemanager.googleapis.com"]) : toset([])
   project            = var.project_id
   service            = each.key
   disable_on_destroy = false
 }
 resource "google_service_account" "roles" {
-  for_each   = toset(["worker", "scaler", "adapter", "renew", "expiry", "schedule", "build"])
+  for_each   = local.local_roles
   project    = var.project_id
   account_id = "lab-${local.role_suffix}-${each.key}"
 }
@@ -41,7 +67,7 @@ resource "google_secret_manager_secret_iam_member" "signer" {
   member    = "serviceAccount:${google_service_account.roles["renew"].email}"
 }
 resource "google_service_account_iam_member" "control" {
-  for_each           = toset(["adapter", "scaler"])
+  for_each           = toset(concat(["scaler"], var.use_shared_adapter ? [] : ["adapter"]))
   service_account_id = google_service_account.roles[each.key].name
   role               = "roles/iam.serviceAccountTokenCreator"
   member             = var.control_member
@@ -65,10 +91,10 @@ resource "google_compute_instance_template" "worker" {
     scopes = ["https://www.googleapis.com/auth/cloud-platform"]
   }
   scheduling {
-    provisioning_model          = "SPOT"
+    provisioning_model          = var.market == "spot" ? "SPOT" : "STANDARD"
     automatic_restart           = false
-    on_host_maintenance         = "TERMINATE"
-    instance_termination_action = "DELETE"
+    on_host_maintenance         = var.market == "spot" ? "TERMINATE" : "MIGRATE"
+    instance_termination_action = var.market == "spot" ? "DELETE" : null
   }
   shielded_instance_config {
     enable_vtpm                 = true
@@ -103,6 +129,10 @@ resource "google_compute_instance_group_manager" "workers" {
       error_message = "A finite homogeneous pool and dedicated project vCPU quota are required."
     }
     precondition {
+      condition     = coalesce(var.bootstrap_memory_mib, var.memory_mib) > 1024 && coalesce(var.bootstrap_memory_mib, var.memory_mib) <= var.memory_mib
+      error_message = "The OS-visible bootstrap memory baseline must fit the nominal instance RAM."
+    }
+    precondition {
       condition     = var.bootstrap_secret != var.signing_secret
       error_message = "Workers must not receive the capacity signing key."
     }
@@ -127,7 +157,7 @@ resource "google_project_iam_custom_role" "lease_admin" {
   permissions = ["resourcemanager.projects.getIamPolicy", "resourcemanager.projects.setIamPolicy"]
 }
 resource "google_project_iam_member" "read" {
-  for_each = toset(["scaler", "adapter", "renew", "expiry"])
+  for_each = local.read_roles
   project  = var.project_id
   role     = google_project_iam_custom_role.read.name
   member   = "serviceAccount:${google_service_account.roles[each.key].email}"
@@ -135,7 +165,7 @@ resource "google_project_iam_member" "read" {
 resource "google_project_iam_member" "scaler_lease" {
   project = var.project_id
   role    = google_project_iam_custom_role.resize.name
-  member  = "serviceAccount:${google_service_account.roles["scaler"].email}"
+  member  = "serviceAccount:${local.scaler_email}"
   condition {
     title      = local.lease_title
     expression = "request.time < timestamp('1970-01-01T00:00:00Z')"
@@ -171,27 +201,27 @@ resource "google_storage_bucket_iam_member" "lease_read" {
   member = "serviceAccount:${google_service_account.roles["expiry"].email}"
 }
 resource "google_storage_bucket" "source" {
+  count                       = var.use_shared_functions_storage ? 0 : 1
   project                     = var.project_id
   name                        = "${local.source_bucket}-source"
   location                    = var.region
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
 }
-locals {
-  # Built by ./gradlew :lab-capacity:capacityFunctions: one self-contained jar, byte-for-byte reproducible for one commit.
-  functions_package = coalesce(var.functions_package, "${path.module}/../../../build/capacity-functions/gcp-capacity-functions.zip")
-}
 resource "google_storage_bucket_object" "source" {
+  count  = var.use_shared_functions_storage ? 0 : 1
   name   = "functions-${filesha256(local.functions_package)}.zip"
-  bucket = google_storage_bucket.source.name
+  bucket = google_storage_bucket.source[0].name
   source = local.functions_package
 }
 resource "google_storage_bucket_iam_member" "build_read" {
-  bucket = google_storage_bucket.source.name
+  count  = !var.use_shared_build && !var.use_shared_functions_storage ? 1 : 0
+  bucket = google_storage_bucket.source[0].name
   role   = "roles/storage.objectViewer"
   member = "serviceAccount:${google_service_account.roles["build"].email}"
 }
 resource "google_artifact_registry_repository" "functions" {
+  count         = var.use_shared_functions_storage ? 0 : 1
   project       = var.project_id
   location      = var.region
   repository_id = "${local.name}-functions"
@@ -199,14 +229,15 @@ resource "google_artifact_registry_repository" "functions" {
   depends_on    = [google_project_service.required]
 }
 resource "google_artifact_registry_repository_iam_member" "build_write" {
+  count      = !var.use_shared_build && !var.use_shared_functions_storage ? 1 : 0
   project    = var.project_id
   location   = var.region
-  repository = google_artifact_registry_repository.functions.name
+  repository = google_artifact_registry_repository.functions[0].name
   role       = "roles/artifactregistry.writer"
   member     = "serviceAccount:${google_service_account.roles["build"].email}"
 }
 resource "google_project_iam_member" "logs" {
-  for_each = toset(["renew", "expiry", "build"])
+  for_each = toset(concat(["renew", "expiry"], var.use_shared_build ? [] : ["build"]))
   project  = var.project_id
   role     = "roles/logging.logWriter"
   member   = "serviceAccount:${google_service_account.roles[each.key].email}"
@@ -219,12 +250,12 @@ resource "google_cloudfunctions2_function" "capacity" {
   build_config {
     runtime           = "java21"
     entry_point       = each.key == "renew" ? "com.eignex.lab.cloud.gcp.GcpRenewFunction" : "com.eignex.lab.cloud.gcp.GcpExpireFunction"
-    service_account   = google_service_account.roles["build"].id
-    docker_repository = google_artifact_registry_repository.functions.id
+    service_account   = local.build_id
+    docker_repository = local.functions_repo_id
     source {
       storage_source {
-        bucket = google_storage_bucket.source.name
-        object = google_storage_bucket_object.source.name
+        bucket = local.source_bucket_name
+        object = local.source_object_name
       }
     }
   }
@@ -241,12 +272,12 @@ resource "google_cloudfunctions2_function" "capacity" {
   depends_on = [google_project_service.required, google_storage_bucket_iam_member.build_read, google_artifact_registry_repository_iam_member.build_write, google_project_iam_member.logs, google_project_iam_member.scaler_lease]
 }
 resource "google_cloud_run_service_iam_member" "invoke" {
-  for_each = { renew = "adapter", expiry = "schedule" }
+  for_each = toset(["renew", "expiry"])
   project  = var.project_id
   location = var.region
   service  = google_cloudfunctions2_function.capacity[each.key].name
   role     = "roles/run.invoker"
-  member   = "serviceAccount:${google_service_account.roles[each.value].email}"
+  member   = "serviceAccount:${each.key == "renew" ? local.adapter_email : google_service_account.roles["schedule"].email}"
 }
 resource "google_cloud_scheduler_job" "expiry" {
   project          = var.project_id

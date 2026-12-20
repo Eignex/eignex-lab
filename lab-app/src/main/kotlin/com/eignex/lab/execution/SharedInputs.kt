@@ -343,7 +343,8 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
                         requests: InputRequestRetry = InputRequestRetry()): SharedInputs? {
             val root = environment["LAB_SHARED_INPUT_ROOT"] ?: return null
             val base = requireNotNull(environment["LAB_SHARED_INPUT_URL"])
-            return SharedInputs(Path.of(root), HttpInputTransport(URI(base), environment["LAB_SHARED_INPUT_SIGNER"]?.let(URI::create), publishSignature),
+            val signedReads = environment["LAB_SHARED_INPUT_SIGNED_READS"]?.equals("true", ignoreCase = true) == true
+            return SharedInputs(Path.of(root), HttpInputTransport(URI(base), environment["LAB_SHARED_INPUT_SIGNER"]?.let(URI::create), publishSignature, signedReads),
                 maxBytes = environment["LAB_SHARED_INPUT_MAX_BYTES"]?.toLong() ?: 8L * 1024 * 1024 * 1024, identity = base,
                 requests = requests)
         }
@@ -374,7 +375,8 @@ internal fun signInput(signer: URI, signature: InputSignature): SignedInput {
 }
 
 internal class HttpInputTransport(private val base: URI, private val signer: URI? = null,
-                                 private val publishSignature: ((InputSignature) -> SignedInput)? = null) : InputTransport {
+                                 private val publishSignature: ((InputSignature) -> SignedInput)? = null,
+                                 private val signedReads: Boolean = false) : InputTransport {
     private val client: HttpClient get() = inputSigningClient
     init {
         require(base.scheme == "https" && base.userInfo == null && base.rawQuery == null)
@@ -388,8 +390,8 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
     }
     private fun request(method: String, key: String, sha: String? = null): HttpRequest.Builder {
         safeRelative(key)
-        val signature = InputSignature(method, key, sha)
-        val signed = if (method == "PUT" && publishSignature != null) publishSignature.invoke(signature) else if (signer != null) {
+        val signature = InputSignature(method, key, if (method == "PUT") sha else null)
+        val signed = if ((method == "PUT" || signedReads) && publishSignature != null) publishSignature.invoke(signature) else if (signer != null) {
             signInput(signer, signature)
         } else SignedInput(base.toString().trimEnd('/') + "/" + key.split('/').joinToString("/") { java.net.URLEncoder.encode(it, Charsets.UTF_8).replace("+", "%20") })
         val uri = URI(signed.url); require(uri.scheme == "https" && uri.userInfo == null)
@@ -450,11 +452,12 @@ internal interface BuildArchives {
     companion object {
         const val PREFIX = "build-blobs"
 
-        /** A cloud worker's view: unsigned regional reads, writes signed through its session. Null on the local machine. */
+        /** A cloud worker's view: unsigned regional reads (or signed via [publishSignature] when `LAB_SHARED_INPUT_SIGNED_READS=true`), writes signed through its session. Null on the local machine. */
         fun worker(environment: Map<String, String> = System.getenv(), publishSignature: ((InputSignature) -> SignedInput)? = null): BuildArchives? {
             if (environment["LAB_SHARED_INPUT_SIGNER"] != null) return null
             val base = environment["LAB_SHARED_INPUT_URL"] ?: return null
-            return RegionalBuildArchives(HttpInputTransport(URI(base), publishSignature = publishSignature))
+            val signedReads = environment["LAB_SHARED_INPUT_SIGNED_READS"]?.equals("true", ignoreCase = true) == true
+            return RegionalBuildArchives(HttpInputTransport(URI(base), publishSignature = publishSignature, signedReads = signedReads))
         }
 
         /** The coordinator's view: reads signed by its loopback signer. Null when no regional store is configured. */

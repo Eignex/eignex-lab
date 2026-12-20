@@ -247,19 +247,17 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                     }
                     reporter.scheduleWithFixedDelay(::reportPreparation, 0, 1, TimeUnit.SECONDS)
                     try {
-                        fun signature(input: InputSignature): SignedInput = retry(transferRemainingMs = preparationRemaining) {
-                            val payload = Json.encodeToString(InputSignature.serializer(), input)
-                            Json.decodeFromString<SignedInput>(String(coordinator.json("input-signature", payload, claim.owner, preparationRemaining).body()))
-                        }
-                        val preparation = InputSigningRelay(::signature).use { relay ->
+                        val signature = sessionInputSignature(claim.owner, preparationRemaining)
+                        val preparationBuilds = BuildArchives.worker(publishSignature = signature)
+                        val preparation = InputSigningRelay(signature).use { relay ->
                             PreparationExecutor(ProcessSupervisor(supervisorSocket), VerifiedCache(root.resolve("cache")),
-                                builds, { download(it, trace, preparationRemaining) }, if (CliMeasurements.localMacOs) "mac" else "linux", workerArch(),
-                                SharedInputs.environment(publishSignature = ::signature), relay.address, inputCache, workspaceStorage.workspaces, trace, archives = WorkerArchiveCache(cacheRoot.resolve("archives")),
+                                builds, { download(it, trace, preparationRemaining, signature) }, if (CliMeasurements.localMacOs) "mac" else "linux", workerArch(),
+                                SharedInputs.environment(publishSignature = signature), relay.address, inputCache, workspaceStorage.workspaces, trace, archives = WorkerArchiveCache(cacheRoot.resolve("archives")),
                                 nativeTrees = NativePreparedTrees.environment(), nativeJob = System.getenv("LAB_WORKER_EXPERIMENT")?.toLong(),
-                                acceptedBuilds = regionalBuilds?.let { regional -> object : AcceptedBuildStore {
+                                acceptedBuilds = preparationBuilds?.let { regional -> object : AcceptedBuildStore {
                                     // One request: an unreachable store makes the hint a miss, not a wait.
                                     override fun holds(bundle: WorkerBundle) = regional.size(bundle.sha256) != null
-                                    override fun open(bundle: WorkerBundle) = regionalDownload(bundle, trace)
+                                    override fun open(bundle: WorkerBundle) = regionalDownload(bundle, trace, signature)
                                 } })
                                 .run(manifest, directory, ::runRemainingMs, ::remaining, selectProblems = { selected ->
                                     retry(transferRemainingMs = preparationRemaining) {
@@ -272,7 +270,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                                         Json.decodeFromString<List<BenchSelectionEntry>>(String(coordinator.json("bench-selections", body, transferRemainingMs = preparationRemaining).body()))
                                     }
                                 }, preparationDeadline = preparationDeadline) { file ->
-                                    val regional = if (file.fileName.toString().endsWith(".zip")) BuildArchives.worker(publishSignature = ::signature) else null
+                                    val regional = if (file.fileName.toString().endsWith(".zip")) preparationBuilds else null
                                     // A store that refuses the archive (not yet granted, say) leaves it to the coordinator.
                                     regional?.let { runCatching { publishBuild(it, file, trace) }
                                         .onFailure { failure -> println("regional build archive refused, using the coordinator: ${failure.message}") }.getOrNull() }
@@ -293,6 +291,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                 } else {
                     val trace = PreparationTrace()
                     solveStaging.set(trace)
+                    val signature = sessionInputSignature(claim.owner, ::remaining)
                     executor.run(manifest.copy(budget = manifest.budget.copy(parallel = claim.parallel)), claim.indices, directory,
                         allocation, claim.owner.generation,
                         prepared = {
@@ -302,7 +301,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                         },
                         starting = { case -> retry { coordinator.json("progress", Json.encodeToString(WorkerProgress(claim.owner, case.index))) } },
                         remainingRunMs = ::runRemainingMs, trace = trace,
-                        attemptInput = { bundle, staging -> download(bundle, staging, ::remaining) }, remainingLeaseMs = ::remaining)
+                        attemptInput = { bundle, staging -> download(bundle, staging, ::remaining, signature) },
+                        remainingLeaseMs = ::remaining, inputSignature = signature)
                 }
                 val outputStarted = System.nanoTime()
                 phase("uploading")
@@ -486,17 +486,27 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         return AutoCloseable { service.shutdownNow() }
     }
 
+    private fun sessionInputSignature(owner: AttemptOwner, transferRemainingMs: (() -> Long)? = null): (InputSignature) -> SignedInput = { input ->
+        retry(transferRemainingMs = transferRemainingMs) {
+            val payload = Json.encodeToString(InputSignature.serializer(), input)
+            Json.decodeFromString<SignedInput>(String(coordinator.json("input-signature", payload, owner, transferRemainingMs).body()))
+        }
+    }
+
     /** Range retries retain only one response chunk. Extraction verifies the entire object and every file as it writes. */
     internal fun download(bundle: WorkerBundle): java.io.InputStream = download(bundle, null)
-    private fun download(bundle: WorkerBundle, trace: PreparationTrace?, transferRemainingMs: (() -> Long)? = null): java.io.InputStream =
-        regionalDownload(bundle, trace) ?: coordinatorDownload(bundle, trace, transferRemainingMs)
+    private fun download(bundle: WorkerBundle, trace: PreparationTrace?, transferRemainingMs: (() -> Long)? = null,
+                         inputSignature: ((InputSignature) -> SignedInput)? = null): java.io.InputStream =
+        regionalDownload(bundle, trace, inputSignature) ?: coordinatorDownload(bundle, trace, transferRemainingMs)
 
     private val regionalBuilds: BuildArchives? by lazy { BuildArchives.worker() }
 
     /** A build archive from the regional store when this cloud worker can reach it; null leaves it to the coordinator. */
-    private fun regionalDownload(bundle: WorkerBundle, trace: PreparationTrace?): java.io.InputStream? {
+    private fun regionalDownload(bundle: WorkerBundle, trace: PreparationTrace?,
+                                 inputSignature: ((InputSignature) -> SignedInput)? = null): java.io.InputStream? {
         // Coordinator-published sources carry their build recipe; only built archives go to the regional store.
-        val regional = regionalBuilds?.takeIf { bundle.build == null && bundle.tree == null } ?: return null
+        val builds = if (inputSignature != null) BuildArchives.worker(publishSignature = inputSignature) else regionalBuilds
+        val regional = builds?.takeIf { bundle.build == null && bundle.tree == null } ?: return null
         Files.createDirectories(root)
         val file = Files.createTempFile(root, ".build-", ".zip")
         val fetched = runCatching {

@@ -24,8 +24,21 @@ variable "image" {
   }
 }
 variable "machine_type" { type = string }
+variable "market" {
+  type    = string
+  default = "spot"
+  validation {
+    condition     = contains(["spot", "on-demand"], var.market)
+    error_message = "Use spot or on-demand purchasing."
+  }
+}
 variable "vcpus" { type = number }
 variable "memory_mib" { type = number }
+variable "bootstrap_memory_mib" {
+  type        = number
+  default     = null
+  description = "Optional OS-visible memory baseline for bootstrap validation when a small host reserves significant kernel RAM."
+}
 variable "max_vcpus" { type = number }
 variable "max_nodes" {
   type = number
@@ -69,4 +82,49 @@ variable "functions_package" {
   type        = string
   default     = null
   description = "The renewal/expiry function source ./gradlew :lab-capacity:capacityFunctions builds; by default build/capacity-functions/gcp-capacity-functions.zip of this checkout."
+}
+variable "manage_project_services" {
+  type        = bool
+  default     = true
+  description = "Enable required GCP APIs inside this module; gcp-fleet disables this and enables them once for the project."
+}
+variable "use_shared_adapter" {
+  type        = bool
+  default     = false
+  description = "Reuse shared_adapter_service_account instead of creating a per-pool adapter service account."
+}
+variable "shared_adapter_service_account" {
+  type        = string
+  default     = null
+  description = "Fleet-level adapter service account email used when use_shared_adapter is true."
+}
+variable "use_shared_build" {
+  type        = bool
+  default     = false
+  description = "Reuse shared_build_service_account instead of creating a per-pool build service account."
+}
+variable "shared_build_service_account" {
+  type        = string
+  default     = null
+  description = "Fleet-level Cloud Functions build service account resource ID used when use_shared_build is true."
+}
+variable "use_shared_functions_storage" {
+  type        = bool
+  default     = false
+  description = "Reuse fleet-level function source bucket, object and Artifact Registry repository instead of creating them per pool."
+}
+variable "shared_source_bucket" {
+  type        = string
+  default     = null
+  description = "Fleet-level GCS bucket holding the function source archive when use_shared_functions_storage is true."
+}
+variable "shared_source_object" {
+  type        = string
+  default     = null
+  description = "Fleet-level GCS object name of the function source archive when use_shared_functions_storage is true."
+}
+variable "shared_functions_repository" {
+  type        = string
+  default     = null
+  description = "Fleet-level Artifact Registry repository ID for Cloud Functions images when use_shared_functions_storage is true."
 }

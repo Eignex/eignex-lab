@@ -488,4 +488,31 @@ test_a_missing_setting_fails_once_with_its_own_reason() {
   equal "native-services: Nomad configuration $root/client.json lacks data_dir" "$(cat "$root/rendered")" "the one error"
 }
 
+test_multiple_capacity_adapters_run_independently_for_aws_and_gcp() {
+  setup
+  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", provider: "aws", config: "/aws.json"}
+    | .capacityAdapters = [{name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/gcp.json"}]'
+  check "renders both adapters" render
+  local aws_plist="$root/out/com.eignex.lab.capacity-adapter.plist"
+  local gcp_plist="$root/out/com.eignex.lab.capacity-adapter-gcp.plist"
+  check "aws adapter plist exists" test -f "$aws_plist"
+  check "gcp adapter plist exists" test -f "$gcp_plist"
+  equal "/bin/sh|-c|exec \"\$0\" \"\$@\"|/lab/releases/one/bin/eignex-lab|capacity-adapter|gcp|/gcp.json" \
+    "$(plist_strings "$gcp_plist" ProgramArguments | paste -sd'|' -)" "gcp adapter command"
+  equal "EIGNEX_LAB_OPTS HOME JAVA_HOME PATH" "$(plist_strings "$gcp_plist" EnvironmentVariables | sed -n 'p;n' | xargs)" \
+    "gcp adapter inherits no lab configuration"
+  stub_darwin
+  check "first installation registers both" install_services
+  : > "$root/sudo.log"
+  edit "$root/settings.json" '.capacityAdapters[0].config = "/gcp-updated.json"'
+  check "changed gcp adapter restarts without touching aws adapter or agents" install_services
+  check "restarts gcp adapter" grep -q "bootout system/com.eignex.lab.capacity-adapter-gcp" "$root/sudo.log"
+  check "leaves aws adapter running" test -z "$(grep 'bootout system/com.eignex.lab.capacity-adapter$' "$root/sudo.log")"
+  edit "$root/settings.json" '.capacityAdapters = [
+    {name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/a.json"},
+    {name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/b.json"}]'
+  render && { echo "  failed: accepted duplicate capacityAdapters names" >&2; exit 1; }
+  check "explains duplicate names" grep -q "distinct lowercase names" "$root/rendered"
+}
+
 run_tests "$@"

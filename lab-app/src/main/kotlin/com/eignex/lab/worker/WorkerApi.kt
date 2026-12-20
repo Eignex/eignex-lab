@@ -229,6 +229,18 @@ fun Application.workerApi(
                     val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
                     require(owner.session == session.id && owner.allocation == session.allocation); store.execution.authorize(owner)
                     val signature = Json.decodeFromString<InputSignature>(call.bodyText(8192))
+                    if (signature.method == "HEAD" || signature.method == "GET") {
+                        // Cloud workers outside the store's private network request short-lived read URLs through their leased attempt;
+                        // result-blobs stay coordinator-only.
+                        require(signature.sha256 == null && signature.bytes == null)
+                        require(signature.key.split('/').none { it in setOf("", ".", "..") } && '\\' !in signature.key && '\u0000' !in signature.key)
+                        require(signature.key.matches(Regex("(?:input-blobs|build-blobs)/[a-f0-9]{64}")) ||
+                            signature.key.matches(Regex("corpus-packs/[A-Za-z0-9][A-Za-z0-9._-]*\\.tar")) ||
+                            signature.key.startsWith("corpus/"))
+                        val signer = inputSigner ?: throw IllegalStateException("no shared input signer is configured")
+                        call.respond(signInput(signer, signature))
+                        return@withContext
+                    }
                     require(signature.method == "PUT" && signature.sha256?.matches(SHA256) == true)
                     if (session.executionClass == ExecutionClass.SOLVE) {
                         // A solve may only store its own outputs: by content hash, within one PUT, while its attempt is leased.

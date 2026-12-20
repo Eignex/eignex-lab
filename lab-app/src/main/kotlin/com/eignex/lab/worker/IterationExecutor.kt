@@ -31,6 +31,7 @@ internal class IterationExecutor(
             prepared: () -> Unit = {}, starting: (WorkCase) -> Unit = {}, remainingRunMs: () -> Long? = { null },
             trace: PreparationTrace = PreparationTrace(),
             attemptInput: (WorkerBundle, PreparationTrace) -> java.io.InputStream = bundleInput,
+            inputSignature: ((InputSignature) -> SignedInput)? = null,
             remainingLeaseMs: () -> Long): IterationResult {
         val runLimit = remainingRunMs() ?: Experiments.runTimeoutSec(manifest.experiment)?.times(1000)
         val runDeadline = runLimit?.let { System.nanoTime() + it.coerceAtLeast(0) * 1_000_000 }
@@ -54,7 +55,7 @@ internal class IterationExecutor(
         val stagingStart = System.nanoTime()
         val inputs = trace.step("inputs") {
             if (manifest.sharedInputs.isNotEmpty()) {
-                requireNotNull(SharedInputs.environment()) { "shared input transport is not configured" }
+                requireNotNull(SharedInputs.environment(publishSignature = inputSignature)) { "shared input transport is not configured" }
                     .acquire(manifest.sharedInputs, ::checkRun, required = iterationInputPaths(selected))
             } else null
         }
