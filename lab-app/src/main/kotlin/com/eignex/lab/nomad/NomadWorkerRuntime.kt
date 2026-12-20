@@ -24,19 +24,21 @@ internal class NomadWorkerRuntime(private val settings: NomadQueueSettings) {
         else -> null
     }
 
-    private fun currentLaunchers(frozen: NomadQueueSettings): NomadQueueSettings =
-        frozen.copy(release = settings.release, targets = frozen.targets.map { old ->
-            val next = settings.targets.single { it.template.nodeClass == old.template.nodeClass }
+    private fun currentLaunchers(frozen: NomadQueueSettings): NomadQueueSettings {
+        val targets = frozen.targets.mapNotNull { old ->
+            val next = settings.targets.singleOrNull { it.template.nodeClass == old.template.nodeClass } ?: return@mapNotNull null
             require(old.os == next.os && old.arch == next.arch)
             old.copy(template = old.template.copy(command = next.template.command, image = next.template.image,
                 environment = old.template.environment + next.template.environment.filterKeys { it in setOf("LAB_WORKER_LAUNCHER", "LAB_WORKER_API", "LAB_NATIVE_PREPARED_ROOT", "LAB_JOBS_ARCHIVE") }))
-        })
+        }
+        return if (targets.isEmpty()) frozen else frozen.copy(release = settings.release, targets = targets)
+    }
 
     fun replace(job: JsonObject, manifest: WorkManifest): Pair<JsonObject, WorkManifest> {
         if (manifest.release !in settings.workerReplaces) return job to manifest
         val nodeClass = job.getValue("Constraints").jsonArray.map { it.jsonObject }
             .single { it["LTarget"]?.jsonPrimitive?.content == "${'$'}{node.class}" }.getValue("RTarget").jsonPrimitive.content
-        val target = settings.targets.single { it.template.nodeClass == nodeClass }
+        val target = settings.targets.singleOrNull { it.template.nodeClass == nodeClass } ?: return job to manifest
         val groups = job.getValue("TaskGroups").jsonArray.map { group ->
             JsonObject(group.jsonObject + ("Tasks" to JsonArray(group.jsonObject.getValue("Tasks").jsonArray.map { task ->
                 val t = task.jsonObject

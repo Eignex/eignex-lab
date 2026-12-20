@@ -107,42 +107,6 @@ class CapacityPolicyTest {
         assertNull(CapacityPolicy.evaluate(configuration, placed, emptyList(), previous = covered.history, at = 33000).history[p.id]?.pressureSince)
     }
 
-    @Test fun `a node starts only once waiting work reaches the pool's launch minimum`() {
-        val p = pool.copy(minLaunchVcpus = 8)
-        val config = settings.copy(pools = listOf(p))
-        val one = CapacityPolicy.evaluate(config, emptyList(), listOf(demand("one")), at = 1000)
-        assertEquals(0, one.desired[p.id]); assertTrue(one.placements.isEmpty())
-        assertEquals("waiting vCPUs below the pool's launch minimum", one.waiting.single().reason)
-        val two = CapacityPolicy.evaluate(config, emptyList(), listOf(demand("one"), demand("two")), previous = one.history, at = 2000)
-        assertEquals(1, two.desired[p.id]); assertEquals(1, two.placements.map { it.node }.distinct().size)
-        assertTrue(two.waiting.isEmpty())
-    }
-
-    @Test fun `work below the launch minimum is placed once it has waited the pool's limit`() {
-        val p = pool.copy(minLaunchVcpus = 8, minLaunchAfterMs = 60_000)
-        val config = settings.copy(pools = listOf(p))
-        val first = CapacityPolicy.evaluate(config, emptyList(), listOf(demand("one")), at = 1000)
-        assertEquals(0, CapacityPolicy.evaluate(config, emptyList(), listOf(demand("one")), previous = first.history, at = 60_999).desired[p.id])
-        assertEquals(1, CapacityPolicy.evaluate(config, emptyList(), listOf(demand("one")), previous = first.history, at = 61_000).desired[p.id])
-    }
-
-    @Test fun `a node started for the launch minimum takes the backlog before another starts`() {
-        val p = pool.copy(minLaunchVcpus = 8)
-        val config = settings.copy(pools = listOf(p))
-        // 20 vCPUs of work: one node takes 16, the 4 left are below the minimum and wait.
-        val plan = CapacityPolicy.evaluate(config, emptyList(), (1..5).map { demand("w$it") }, at = 1000)
-        assertEquals(1, plan.desired[p.id]); assertEquals(4, plan.placements.size)
-        assertEquals("waiting vCPUs below the pool's launch minimum", plan.waiting.single().reason)
-    }
-
-    @Test fun `work below a large pool's launch minimum starts a small node instead`() {
-        val small = pool.copy(id = "small", nodeClass = "small", vcpus = 2, memoryMiB = 8192)
-        val config = settings.copy(pools = listOf(pool.copy(minLaunchVcpus = 8), small))
-        val plan = CapacityPolicy.evaluate(config, emptyList(), listOf(demand("small", 2000, 4096)), at = 1000)
-        assertEquals(small.id, plan.placements.single().pool)
-        assertEquals(0, plan.desired[pool.id]); assertEquals(1, plan.desired[small.id])
-    }
-
     @Test fun `a new node starts in the pool where the work costs least, not the cheapest node or the first name`() {
         val sve = pool.copy(id = "a-sve", nodeClass = "sve", vcpus = 8, memoryMiB = 32768, reserveMemoryMiB = 3584, hourlyUsd = 0.098)
         val neon = sve.copy(id = "z-neon", nodeClass = "neon", hourlyUsd = 0.072)
@@ -165,10 +129,6 @@ class CapacityPolicyTest {
         val failure = assertFailsWith<IllegalArgumentException> { settings.copy(pools = listOf(pool.copy(hourlyUsd = 0.1), other)) }
         assertContains(failure.message.orEmpty(), "other has no price")
         settings.copy(pools = listOf(pool.copy(hourlyUsd = 0.1), other.copy(market = CapacityMarket.ON_DEMAND)))
-    }
-
-    @Test fun `a launch minimum larger than the pool's node is refused`() {
-        assertFailsWith<IllegalArgumentException> { pool.copy(minLaunchVcpus = 17) }
     }
 
     @Test fun `one decision adds every node its backlog needs and the cooldown runs from the previous decision`() {
@@ -237,8 +197,8 @@ class CapacityPolicyTest {
             assertEquals("remove retired capacity setting localCores from $top",
                 assertFailsWith<IllegalArgumentException> { CapacitySettings.read(top) }.message)
             val both = root.resolve("both.json").also { java.nio.file.Files.writeString(it,
-                """{"maxVcpus": 64, "localPressureHours": 0.25, "pools": [$poolJson, "reserveCpuMillis": 2000}]}""") }
-            assertEquals("remove retired capacity settings localPressureHours, reserveCpuMillis from $both",
+                """{"maxVcpus": 64, "localPressureHours": 0.25, "pools": [$poolJson, "reserveCpuMillis": 2000, "minLaunchVcpus": 4, "minLaunchAfterMs": 60000}]}""") }
+            assertEquals("remove retired capacity settings localPressureHours, minLaunchAfterMs, minLaunchVcpus, reserveCpuMillis from $both",
                 assertFailsWith<IllegalArgumentException> { CapacitySettings.read(both) }.message)
         } finally { deleteTree(root) }
     }
