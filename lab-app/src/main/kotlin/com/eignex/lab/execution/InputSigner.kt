@@ -78,7 +78,11 @@ internal object InputSigner {
                 val checksum = Base64.getEncoder().encodeToString(java.util.HexFormat.of().parseHex(sha))
                 linkedMapOf("If-None-Match" to "*", "x-amz-meta-sha256" to sha, "x-amz-checksum-sha256" to checksum)
             }
-            "gcs" -> linkedMapOf("x-goog-if-generation-match" to "0", "x-goog-meta-sha256" to sha)
+            "gcs" -> linkedMapOf(
+                "x-goog-if-generation-match" to "0",
+                "x-goog-meta-sha256" to sha,
+                "x-goog-content-sha256" to sha,
+            )
             else -> throw IllegalArgumentException("unsupported input store provider: $provider")
         }
         return Operation(method, key, headers)
@@ -191,8 +195,9 @@ internal class S3Presigner(private val bucket: String, private val region: Strin
         signing.sessionToken?.let { query["X-Amz-Security-Token"] = it }
         val canonicalQuery = query.entries.joinToString("&") { (name, value) -> SigV4.encode(name) + "=" + SigV4.encode(value) }
         val path = "/" + SigV4.encode(key, slash = true)
+        val payloadHash = signed["x-goog-content-sha256"] ?: "UNSIGNED-PAYLOAD"
         val canonicalRequest = listOf(method, path, canonicalQuery, signed.entries.joinToString("") { (name, value) -> "$name:$value\n" },
-            signedHeaders, "UNSIGNED-PAYLOAD").joinToString("\n")
+            signedHeaders, payloadHash).joinToString("\n")
         val signature = SigV4.signature(signing.secretAccessKey, timestamp, region, "s3", canonicalRequest)
         return "https://$host$path?$canonicalQuery&X-Amz-Signature=$signature"
     }
@@ -228,8 +233,9 @@ internal class GcsPresigner(private val bucket: String, private val serviceAccou
         )
         val canonicalQuery = query.entries.joinToString("&") { (name, value) -> SigV4.encode(name) + "=" + SigV4.encode(value) }
         val path = "/" + SigV4.encode(bucket) + "/" + SigV4.encode(key, slash = true)
+        val payloadHash = signed["x-goog-content-sha256"] ?: "UNSIGNED-PAYLOAD"
         val canonicalRequest = listOf(method, path, canonicalQuery, signed.entries.joinToString("") { (name, value) -> "$name:$value\n" },
-            signedHeaders, "UNSIGNED-PAYLOAD").joinToString("\n")
+            signedHeaders, payloadHash).joinToString("\n")
         val stringToSign = listOf(ALGORITHM, timestamp, scope, sha256Hex(canonicalRequest.toByteArray())).joinToString("\n")
         val signature = signBlob(stringToSign.toByteArray()).hex()
         return "https://$host$path?$canonicalQuery&X-Goog-Signature=$signature"
