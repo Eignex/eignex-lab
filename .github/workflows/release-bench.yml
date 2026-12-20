@@ -24,6 +24,8 @@ jobs:
       - name: Set up build
         uses: ./.github/actions/setup-build
         with:
+          cache-read-only: 'true'
+          strict-cache-match: 'false'
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       - name: Read SDK version
         id: version

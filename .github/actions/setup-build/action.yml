@@ -6,6 +6,14 @@ inputs:
     description: Key used by setup-gradle to persist encrypted configuration-cache entries
     required: false
     default: ''
+  cache-read-only:
+    description: Restore caches without saving them
+    required: false
+    default: 'true'
+  strict-cache-match:
+    description: Restore Gradle User Home state only from the same job
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -18,8 +26,14 @@ runs:
     - name: Set up Gradle
       uses: gradle/actions/setup-gradle@v6
       with:
-        cache-read-only: false
+        cache-read-only: ${{ inputs.cache-read-only }}
+        gradle-home-cache-strict-match: ${{ inputs.strict-cache-match }}
         cache-encryption-key: ${{ inputs.cache-encryption-key }}
+    - name: Configure Maven Central mirror
+      shell: bash
+      run: |
+        mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+        cp .github/scripts/maven-central-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
     # Later privileged sandbox fixtures contain directories the runner cannot traverse.
     - name: Fingerprint build configuration
       id: configuration
@@ -29,8 +43,15 @@ runs:
         CONFIGURATION_HASH: ${{ hashFiles('**/*.gradle.kts', '**/gradle.properties', '**/gradle-wrapper.properties', '**/*.versions.toml') }}
       run: printf 'hash=%s\n' "$CONFIGURATION_HASH" >> "$GITHUB_OUTPUT"
     - name: Cache encrypted configuration state
-      if: inputs.cache-encryption-key != ''
+      if: inputs.cache-encryption-key != '' && inputs.cache-read-only != 'true'
       uses: actions/cache@v6
+      with:
+        path: .gradle/configuration-cache
+        # These entries can retain paths to dependency jars absent from another commit's Gradle home cache.
+        key: ${{ runner.os }}-${{ runner.arch }}-configuration-${{ github.job }}-${{ steps.configuration.outputs.hash }}-${{ github.sha }}
+    - name: Restore encrypted configuration state
+      if: inputs.cache-encryption-key != '' && inputs.cache-read-only == 'true'
+      uses: actions/cache/restore@v6
       with:
         path: .gradle/configuration-cache
         # These entries can retain paths to dependency jars absent from another commit's Gradle home cache.
