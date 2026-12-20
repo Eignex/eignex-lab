@@ -42,6 +42,7 @@ jobs:
       - name: Set up build
         uses: ./.github/actions/setup-build
         with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       # The lab's external checkers, so their tests run against the real tools (LAB_REQUIRE_CHECKERS fails them
       # rather than skipping when a tool cannot be had), and zsh, which holds Gradle's cache lock in host maintenance.
@@ -96,6 +97,8 @@ jobs:
           persist-credentials: false
       - name: Set up build
         uses: ./.github/actions/setup-build
+        with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       - name: Check out the Klause baseline from the failed lab preparation
         uses: actions/checkout@v7
         with:
@@ -127,6 +130,7 @@ jobs:
       - name: Set up build
         uses: ./.github/actions/setup-build
         with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       - name: Build controller and connected test classes
         run: ./gradlew :lab-app:installDist :lab-app:testClasses
@@ -164,6 +168,7 @@ jobs:
       - name: Set up build
         uses: ./.github/actions/setup-build
         with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       - name: Validate service installation
         run: bash deploy/tests/test_install.sh && bash deploy/tests/test_install_proxy.sh && bash deploy/tests/test_lab_corpus_index.sh && bash deploy/tests/test_lab_fetch.sh && bash deploy/tests/test_lab_vcpus.sh && bash deploy/tests/test_lab_wait.sh
