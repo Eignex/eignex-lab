@@ -82,10 +82,13 @@ resource "google_compute_instance_template" "worker" {
     source_image = var.image
     boot         = true
     auto_delete  = true
-    disk_size_gb = 100
-    disk_type    = "pd-balanced"
+    disk_size_gb = var.boot_disk_size_gb
+    disk_type    = var.boot_disk_type
   }
-  network_interface { subnetwork = var.subnetwork }
+  network_interface {
+    subnetwork = var.subnetwork
+    nic_type   = var.nic_type
+  }
   service_account {
     email  = google_service_account.roles["worker"].email
     scopes = ["https://www.googleapis.com/auth/cloud-platform"]
