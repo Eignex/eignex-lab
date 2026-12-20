@@ -13,6 +13,10 @@ POOL=${POOL:-github-actions}
 PROVIDER=${PROVIDER:-eignex-lab-main}
 SA_NAME=${SA_NAME:-lab-worker-image-publisher}
 SA_EMAIL="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
+# GitHub's subject claim prefix for this repository: "repo:<owner>/<repo>" by default, or the immutable
+# "repo:<owner>@<id>/<repo>@<id>" form when the repository uses immutable subjects.
+SUB_PREFIX=${SUB_PREFIX:-$(gh api "repos/${REPO_SLUG}/actions/oidc/customization/sub" -q '.sub_claim_prefix // empty' 2>/dev/null || true)}
+SUB_PREFIX=${SUB_PREFIX:-repo:${REPO_SLUG}}
 
 project_number=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
 
@@ -44,7 +48,7 @@ gcloud iam workload-identity-pools providers describe "$PROVIDER" --project="$PR
 
 gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project="$PROJECT" \
   --role=roles/iam.workloadIdentityUser \
-  --member="principal://iam.googleapis.com/projects/${project_number}/locations/global/workloadIdentityPools/${POOL}/subject/repo:${REPO_SLUG}:ref:refs/heads/main" \
+  --member="principal://iam.googleapis.com/projects/${project_number}/locations/global/workloadIdentityPools/${POOL}/subject/${SUB_PREFIX}:ref:refs/heads/main" \
   --quiet > /dev/null
 
 echo "GCP_WORKER_IMAGE_WIF_PROVIDER=projects/${project_number}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}"
