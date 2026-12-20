@@ -1,0 +1,37 @@
+project_id        = "dedicated-lab-project"
+dedicated_project = true
+region            = "europe-north1"
+deployment_id     = "lab"
+control_member    = "user:REPLACE_WITH_OPERATOR_IDENTITY"
+bootstrap_secret  = "projects/dedicated-lab-project/secrets/lab-worker-bootstrap"
+signing_secret    = "projects/dedicated-lab-project/secrets/lab-capacity-signing"
+nomad_servers     = ["lab.eignex.com:4647"]
+max_vcpus         = 128
+
+pools = {
+  "gcp-general-spot" = {
+    zone             = "europe-north1-a"
+    image            = "projects/dedicated-lab-project/global/images/REPLACE_WITH_BAKED_AMD64_IMAGE"
+    machine_type     = "c3-standard-8"
+    vcpus            = 8
+    memory_mib       = 32768
+    max_nodes        = 8
+    node_class       = "gcp-general-spot"
+    architecture     = "x86_64"
+    minimum_features = ["avx2"]
+    worker_image     = "public.ecr.aws/i7d5w3s6/eignex-lab-worker@sha256:REPLACE_WITH_64_HEX_DIGEST"
+  }
+  "gcp-general-small-spot" = {
+    zone                 = "europe-north1-b"
+    image                = "projects/dedicated-lab-project/global/images/REPLACE_WITH_BAKED_AMD64_IMAGE"
+    machine_type         = "c3-standard-4"
+    vcpus                = 4
+    memory_mib           = 16384
+    bootstrap_memory_mib = 15360
+    max_nodes            = 16
+    node_class           = "gcp-general-small-spot"
+    architecture         = "x86_64"
+    minimum_features     = ["avx2"]
+    worker_image         = "public.ecr.aws/i7d5w3s6/eignex-lab-worker@sha256:REPLACE_WITH_64_HEX_DIGEST"
+  }
+}

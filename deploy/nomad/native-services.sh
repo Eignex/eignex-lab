@@ -7,8 +7,9 @@
 #                                                           changed agent or supervisor plists need --restart-agents
 # native-services.sh --init-runtime DIR [--server-ip IP]    install the pinned Nomad binary and private TLS files
 #
-# Besides the Nomad agents, the supervisor and the coordinator, the settings may name an inputSigner, a
-# capacityAdapter and an autoscaler: {binary, config, restartFile, awaitHosts, environment}. The autoscaler runs under
+# Besides the Nomad agents, the supervisor and the coordinator, the settings may name an inputSigner, one or more
+# capacity adapters (capacityAdapter or capacityAdapters: [{name, launcher, provider, config}]) and an autoscaler:
+# {binary, config, restartFile, awaitHosts, environment}. The autoscaler runs under
 # scaler-service.sh, which waits for awaitHosts (the provider endpoints it calls) to resolve and restarts it when
 # restartFile appears; name the same file as capacity.scalerRestartFile in the coordinator's settings.
 #
@@ -90,9 +91,9 @@ render() {
   output="$1"
   local launcher worker binary supervisor socket local_lock home java environment agent_environment
   local server_path client_path coordinator_config reason file user role signer_config
-  local adapter_launcher adapter_provider adapter_config
+  local adapter_launcher adapter_provider adapter_config adapter_name adapter_count adapter_index
   local scaler_binary scaler_config scaler_restart scaler_environment scaler_service name
-  local -a roles scaler_hosts
+  local -a roles scaler_hosts adapter_roles adapter_launchers adapter_providers adapter_configs
   setting_path data dataDir
   # shellcheck disable=SC2154 # absolute sets it
   local state="$data/nomad"
@@ -142,6 +143,10 @@ render() {
     json_path signer_config "inputSigner lacks config" .inputSigner.config
     roles+=(input-signer)
   fi
+  adapter_roles=()
+  adapter_launchers=()
+  adapter_providers=()
+  adapter_configs=()
   if jq -e "$truthy"'.capacityAdapter | truthy' <<< "$settings" > /dev/null; then
     # Cloud capacity renewal must not change with ordinary updates: it runs from an immutable release, and changes
     # only when its launcher or configuration does.
@@ -153,6 +158,34 @@ render() {
     [[ "$adapter_provider" == aws || "$adapter_provider" == gcp ]] || fail "capacityAdapter provider must be aws or gcp"
     json_path adapter_config "capacityAdapter lacks config" .capacityAdapter.config
     roles+=(capacity-adapter)
+    adapter_roles+=(capacity-adapter)
+    adapter_launchers+=("$adapter_launcher")
+    adapter_providers+=("$adapter_provider")
+    adapter_configs+=("$adapter_config")
+  fi
+  if jq -e "$truthy"'.capacityAdapters | truthy' <<< "$settings" > /dev/null; then
+    jq -e '.capacityAdapters | type == "array" and length > 0' <<< "$settings" > /dev/null ||
+      fail "capacityAdapters must be a non-empty array"
+    jq -e '.capacityAdapters | all(.[]; type == "object" and (has("python") or has("script") | not))' <<< "$settings" > /dev/null ||
+      fail "capacityAdapters entries run the lab launcher (eignex-lab capacity-adapter): remove python and script settings"
+    jq -e '.capacityAdapters | all(.[]; (.name | type == "string" and test("^[a-z][a-z0-9-]*$")))
+      and ([.[].name] | unique | length) == length' <<< "$settings" > /dev/null ||
+      fail "capacityAdapters entries require distinct lowercase names"
+    adapter_count="$(jq -r '.capacityAdapters | length' <<< "$settings")"
+    for (( adapter_index = 0; adapter_index < adapter_count; adapter_index++ )); do
+      adapter_name="$(jq -er --argjson i "$adapter_index" '.capacityAdapters[$i].name' <<< "$settings")" || fail "capacityAdapters entry lacks name"
+      json_path adapter_launcher "capacityAdapters[$adapter_name] lacks launcher" ".capacityAdapters[$adapter_index].launcher"
+      [[ "$adapter_launcher/" != */current/* ]] || fail "capacity adapter launcher must pin an immutable release"
+      adapter_provider="$(jq -er --argjson i "$adapter_index" '.capacityAdapters[$i].provider' <<< "$settings")" ||
+        fail "capacityAdapters[$adapter_name] lacks provider"
+      [[ "$adapter_provider" == aws || "$adapter_provider" == gcp ]] || fail "capacityAdapter provider must be aws or gcp"
+      json_path adapter_config "capacityAdapters[$adapter_name] lacks config" ".capacityAdapters[$adapter_index].config"
+      roles+=("capacity-adapter-$adapter_name")
+      adapter_roles+=("capacity-adapter-$adapter_name")
+      adapter_launchers+=("$adapter_launcher")
+      adapter_providers+=("$adapter_provider")
+      adapter_configs+=("$adapter_config")
+    done
   fi
   if jq -e "$truthy"'.autoscaler | truthy' <<< "$settings" > /dev/null; then
     json_path scaler_binary "autoscaler lacks binary" .autoscaler.binary
@@ -187,14 +220,20 @@ render() {
     process-supervisor) set -- "$@" "$supervisor" process-supervisor --socket "$socket" --local-lock "$local_lock" ;;
     nomad-coordinator) set -- "$@" "$launcher" nomad-coordinator "$coordinator_config" ;;
     input-signer) set -- "$@" "$launcher" input-signer --config "$signer_config" ;;
-    capacity-adapter) set -- "$@" "$adapter_launcher" capacity-adapter "$adapter_provider" "$adapter_config" ;;
+    capacity-adapter | capacity-adapter-*)
+      for (( adapter_index = 0; adapter_index < ${#adapter_roles[@]}; adapter_index++ )); do
+        if [[ "${adapter_roles[$adapter_index]}" == "$role" ]]; then
+          set -- "$@" "${adapter_launchers[$adapter_index]}" capacity-adapter "${adapter_providers[$adapter_index]}" "${adapter_configs[$adapter_index]}"
+          break
+        fi
+      done ;;
     autoscaler) set -- /bin/sh -c "$scaler_service" "$scaler_binary" "$scaler_config" "$scaler_restart" "${scaler_hosts[@]}" ;;
     esac
     case "$role" in
     nomad-coordinator) printf '%s\n' "$environment" ;;
     # A small heap: the supervisor only relays processes, and every MiB it holds is one the measured work lacks.
     process-supervisor) printf '%s\nEIGNEX_LAB_OPTS=%s\n' "$agent_environment" "$supervisor_jvm" ;;
-    capacity-adapter) printf '%s\nEIGNEX_LAB_OPTS=%s\n' "$agent_environment" "$adapter_jvm" ;;
+    capacity-adapter | capacity-adapter-*) printf '%s\nEIGNEX_LAB_OPTS=%s\n' "$agent_environment" "$adapter_jvm" ;;
     # Its provider credentials come from its own environment (a profile name), never from the lab's.
     autoscaler) printf '%s\n%s\n' "$agent_environment" "$scaler_environment" ;;
     *) printf '%s\n' "$agent_environment" ;;
@@ -210,8 +249,8 @@ check_install_services() {
   for label in "${labels[@]}"; do
     launchctl print "system/$label" >/dev/null 2>&1 && running+=" $label "
     agent=""
-    [[ "$label" == *nomad-coordinator || "$label" == *input-signer || "$label" == *capacity-adapter ||
-      "$label" == *autoscaler || -n "$restart_agents" ]] || agent=1
+    [[ "$label" == *nomad-coordinator || "$label" == *input-signer || "$label" == *.capacity-adapter ||
+      "$label" == *.capacity-adapter-* || "$label" == *autoscaler || -n "$restart_agents" ]] || agent=1
     if [[ -n "$agent" && "$running" == *" $label "* ]] &&
       ! cmp -s "/Library/LaunchDaemons/$label.plist" "$output/$label.plist"; then
       fail "agent/supervisor changes require explicit --restart-agents maintenance"
@@ -227,7 +266,7 @@ install_services() {
   for label in "${labels[@]}"; do
     # The signer, the capacity adapter and the autoscaler hold no state: a changed one restarts here, an unchanged one
     # keeps running.
-    if [[ ( "$label" == *input-signer || "$label" == *capacity-adapter || "$label" == *autoscaler ) &&
+    if [[ ( "$label" == *input-signer || "$label" == *.capacity-adapter || "$label" == *.capacity-adapter-* || "$label" == *autoscaler ) &&
       -z "$restart_agents" && "$running" == *" $label "* ]]; then
       ! cmp -s "/Library/LaunchDaemons/$label.plist" "$output/$label.plist" || continue
     else

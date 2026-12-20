@@ -2,7 +2,8 @@
 
 OpenTofu modules and host scripts for disposable Linux Spot workers that join the Mac's Nomad server:
 `aws/` (one pool, plus the regional input store scripts), `aws-fleet/` (one pool per instruction-set profile),
-`gcp/` (reference provider), `common/` (image bake, bootstrap and interruption scripts shared by both),
+`gcp/` (one GCP pool), `gcp-fleet/` (multi-pool GCP fleet with shared adapter/scaler identities and optional VPC/Cloud NAT),
+`common/` (image bake, bootstrap and interruption scripts shared by both),
 `tests/` (bash tests against stubs) and `validate.sh` (offline format/schema check). The renewal and expiry
 functions they deploy are built from the `lab-capacity` module.
 
@@ -47,7 +48,10 @@ prefix after 30 days; expired outputs stay listed and read as unavailable. A sig
 the prefix refuses the key, and workers then keep sending those outputs to the coordinator.
 
 AWS networking and signing are deployment adapters. Portable workers use an HTTPS store and paths/checksums;
-another provider can supply the same HTTP operations and its own regional routing/signing adapter.
+cloud workers outside the store's VPC (such as GCP workers sharing the AWS S3 input store) set
+`LAB_SHARED_INPUT_SIGNED_READS=true` in their queue target environment so `HEAD`/`GET` reads of `corpus/`,
+`corpus-packs/`, `input-blobs/` and `build-blobs/` request short-lived signed URLs through their leased worker session
+(`result-blobs/` remains coordinator-only). Another provider can also supply its own regional routing/signing adapter.
 
 Apply a module only after reviewing a real plan with the intended account, private routing, instance quota, images
 and secrets. There are no provider credentials in an experiment, portable worker, manifest, or shared
@@ -235,15 +239,22 @@ old grant; both must fail. Restart control services and verify only fresh reconc
 account/pool IDs, timestamps, grants with signatures redacted, cloud audit events and allocation provenance as gate
 evidence.
 
-## GCP Spot reference
+## GCP Spot and multi-provider fleets
 
 `gcp/` implements the same inventory, fresh signed grant, 30-minute renewable lease, five-minute cloud expiry,
-private host bootstrap and interruption obligations using a zonal Spot managed instance group. The worker image,
-manifest, resource budgets, artifact protocol and shared execution code do not change. Copy the GCP variables and
-adapter examples and the GCP autoscaler example; supply the actual module outputs. The group starts at zero with
-opportunistic updates and no surge. A Spot worker is deleted on preemption, its boot disk auto-deletes, and there
-is no on-demand fallback. Private VMs have no external address: provide Cloud NAT/private API access and the private
-route to the Mac before launching them. Set firewall rules for the same restricted Nomad/artifact paths as AWS.
+private host bootstrap and interruption obligations using a zonal managed instance group (`market` defaults to `spot`;
+`on-demand` is also supported for Spot fallback pools). `gcp-fleet/` manages several GCP pools together with one shared
+adapter service account, one shared scaler service account, one shared function build bucket/repository, and an optional
+private VPC with Private Google Access and Cloud NAT (`create_network = true`). The worker image, manifest, resource
+budgets, artifact protocol and shared execution code do not change. Copy `gcp/terraform.tfvars.example` (one pool) or
+`gcp-fleet/terraform.tfvars.example` and `gcp-fleet/adapter-fleet.example.json` (fleet), supply the actual module outputs,
+and add `gce-mig` targets to the Autoscaler configuration (a single Autoscaler accepts both `aws-asg` and `gce-mig`
+targets; include `compute.googleapis.com` in `autoscaler.awaitHosts`). Spot groups start at zero with opportunistic
+updates and no surge, delete preempted VMs and their boot disks, and report `ZONE_RESOURCE_POOL_EXHAUSTED*` failures as
+`UnfulfillableCapacity` so `SpotFallback` shifts work to other GCP zones, AWS Spot pools or a configured on-demand
+fallback. Private VMs have no external address: either let `gcp-fleet/` create the VPC and Cloud NAT or supply an
+existing private subnetwork with outbound routing to `lab.eignex.com:4647`, `https://lab.eignex.com/worker/v1`, the
+worker registry and Secret Manager.
 
 Use a **dedicated GCP project**, with finite Spot/preemptible CPU and regional machine-family quotas matching the
 intended aggregate `maxVcpus`. The module validates each pool's `maxNodes * vcpus` against its budget; MIG itself has
@@ -267,10 +278,15 @@ no private service-account keys. Only host bootstrap reads the bootstrap secret;
 capacity signing secret. Cloud Run functions require dedicated authenticated invokers, with no `allUsers` grant.
 
 Use ADC and service-account impersonation for Mac control: run the adapter as `eignex-lab capacity-adapter gcp
-CONFIG` from `gcp/adapter.example.json`. It reads gcloud's application default credentials (an `authorized_user`, or
-an `impersonated_service_account` over one; federated `external_account` files are not supported) and impersonates
-the adapter's `serviceAccount`, which you copy from the output, for access and invoker identity tokens. With a
-`contract`, also set the pool's `MAX_NODES`. For Autoscaler, generate an impersonated
+CONFIG` from `gcp/adapter.example.json` or `gcp-fleet/adapter-fleet.example.json` (idle zero-sized pools with verified
+zero-demand grants skip renewal invocations, matching AWS). To run AWS and GCP adapters side by side on the Mac, add a
+`capacityAdapters` entry (`[{"name": "gcp", "launcher": "...", "provider": "gcp", "config": "..."}]`) in
+`native-services.json`, add the GCP inventory path to the coordinator's `capacity.inventoryFiles`, set
+`LAB_SHARED_INPUT_SIGNED_READS=true` on GCP queue targets that read the AWS input store, and set `hourlyUsd` on each
+pool so the collector ranks providers by cost. The adapter reads gcloud's application default credentials (an
+`authorized_user`, or an `impersonated_service_account` over one; federated `external_account` files are not supported)
+and impersonates the adapter's `serviceAccount`, which you copy from the output, for access and invoker identity tokens.
+With a `contract`, also set each pool's `MAX_NODES`. For Autoscaler, generate an impersonated
 ADC configuration for the scaler service account (for example `gcloud auth application-default login
 --impersonate-service-account=SCALER_EMAIL`) and reference that trusted private credential configuration in its
 `credentials` option; do not download a service-account key. Keep adapter and scaler identities distinct. The

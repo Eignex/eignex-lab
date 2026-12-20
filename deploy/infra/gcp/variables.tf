@@ -24,8 +24,21 @@ variable "image" {
   }
 }
 variable "machine_type" { type = string }
+variable "market" {
+  type    = string
+  default = "spot"
+  validation {
+    condition     = contains(["spot", "on-demand"], var.market)
+    error_message = "Use spot or on-demand purchasing."
+  }
+}
 variable "vcpus" { type = number }
 variable "memory_mib" { type = number }
+variable "bootstrap_memory_mib" {
+  type        = number
+  default     = null
+  description = "Optional OS-visible memory baseline for bootstrap validation when a small host reserves significant kernel RAM."
+}
 variable "max_vcpus" { type = number }
 variable "max_nodes" {
   type = number
@@ -69,4 +82,39 @@ variable "functions_package" {
   type        = string
   default     = null
   description = "The renewal/expiry function source ./gradlew :lab-capacity:capacityFunctions builds; by default build/capacity-functions/gcp-capacity-functions.zip of this checkout."
+}
+variable "manage_project_services" {
+  type        = bool
+  default     = true
+  description = "Enable required GCP APIs inside this module; gcp-fleet disables this and enables them once for the project."
+}
+variable "shared_adapter_service_account" {
+  type        = string
+  default     = null
+  description = "Optional fleet-level adapter service account email to reuse instead of creating one per pool."
+}
+variable "shared_scaler_service_account" {
+  type        = string
+  default     = null
+  description = "Optional fleet-level scaler service account email to reuse instead of creating one per pool."
+}
+variable "shared_build_service_account" {
+  type        = string
+  default     = null
+  description = "Optional fleet-level Cloud Functions build service account resource ID (projects/.../serviceAccounts/...)."
+}
+variable "shared_source_bucket" {
+  type        = string
+  default     = null
+  description = "Optional fleet-level GCS bucket holding the function source archive."
+}
+variable "shared_source_object" {
+  type        = string
+  default     = null
+  description = "Optional fleet-level GCS object name of the function source archive."
+}
+variable "shared_functions_repository" {
+  type        = string
+  default     = null
+  description = "Optional fleet-level Artifact Registry repository ID for Cloud Functions images."
 }
