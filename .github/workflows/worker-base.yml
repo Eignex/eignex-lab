@@ -1,10 +1,11 @@
 name: worker-base
 
-# Publishes deploy/nomad/worker-base.Dockerfile, the worker image's toolchain base, to public ECR as one
+# Publishes deploy/nomad/worker-base.Dockerfile, the worker image's toolchain base, to GCP Artifact Registry as one
 # multi-architecture image tagged base-<first 16 hex of the file's SHA-256>, with base-<hash>-amd64 and base-<hash>-arm64
 # behind it. worker.Dockerfile starts FROM that image by digest, so worker releases reuse its layers. It runs when the
-# file changes on main; a tag that already exists is never overwritten. Pushing assumes the AWS role in the
-# AWS_WORKER_IMAGE_ROLE repository variable through GitHub OIDC (deploy/infra/aws/github-worker-images.sh).
+# file changes on main; a tag that already exists is never overwritten. Pushing authenticates through GitHub OIDC
+# Workload Identity Federation using the GCP_WORKER_IMAGE_WIF_PROVIDER and GCP_WORKER_IMAGE_SA repository variables
+# (deploy/infra/gcp/github-worker-images.sh).
 
 on:
   push:
@@ -21,7 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REPOSITORY: public.ecr.aws/i7d5w3s6/eignex-lab-worker
+  REGISTRY: europe-north1-docker.pkg.dev
+  REPOSITORY: europe-north1-docker.pkg.dev/eignex-lab-gcp/workers/eignex-lab-worker
 
 jobs:
   tag:
@@ -78,16 +80,18 @@ jobs:
           docker run --rm --network none "$REPOSITORY:$TAG-$ARCH" sh -c '
             java -version && minizinc --version && test -x /usr/bin/perl && ldconfig -p | grep -q "libopenblas.so " &&
             { [ "$(dpkg --print-architecture)" != amd64 ] || ldconfig -p | grep -q libmkl_rt.so; }'
-      - uses: aws-actions/configure-aws-credentials@v5
+      - id: gcp-auth
+        uses: google-github-actions/auth@v2
         with:
-          role-to-assume: ${{ vars.AWS_WORKER_IMAGE_ROLE }}
-          aws-region: us-east-1
-      - uses: aws-actions/amazon-ecr-login@v2
-        with:
-          registry-type: public
+          workload_identity_provider: ${{ vars.GCP_WORKER_IMAGE_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WORKER_IMAGE_SA }}
+          token_format: access_token
       - name: Push
+        env:
+          GAR_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
         run: |
           set -euo pipefail
+          printf '%s' "$GAR_TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
           if docker manifest inspect "$REPOSITORY:$TAG-$ARCH" > /dev/null 2>&1; then
             echo "$REPOSITORY:$TAG-$ARCH already exists"; exit 1
           fi
@@ -100,16 +104,18 @@ jobs:
     env:
       TAG: ${{ needs.tag.outputs.tag }}
     steps:
-      - uses: aws-actions/configure-aws-credentials@v5
+      - id: gcp-auth
+        uses: google-github-actions/auth@v2
         with:
-          role-to-assume: ${{ vars.AWS_WORKER_IMAGE_ROLE }}
-          aws-region: us-east-1
-      - uses: aws-actions/amazon-ecr-login@v2
-        with:
-          registry-type: public
+          workload_identity_provider: ${{ vars.GCP_WORKER_IMAGE_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WORKER_IMAGE_SA }}
+          token_format: access_token
       - name: Join the architectures under one tag
+        env:
+          GAR_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
         run: |
           set -euo pipefail
+          printf '%s' "$GAR_TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
           docker buildx imagetools create -t "$REPOSITORY:$TAG" "$REPOSITORY:$TAG-amd64" "$REPOSITORY:$TAG-arm64"
           digest=$(docker buildx imagetools inspect "$REPOSITORY:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no index digest"; exit 1; }
