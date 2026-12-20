@@ -1253,6 +1253,34 @@ class NomadBackendTest {
         assertEquals(frozen.bundles, store.execution.manifest(next.id).bundles)
     }
 
+    @Test fun `worker runtime refresh drops retired targets and skips retired submission node classes`() {
+        val keptTemplate = NomadBatchJob("native", NomadPlatform.MAC, "lab-native", NomadCpuCapacity(4000, 4),
+            ResourceBudget(2000, 4096), listOf("/new/bin/eignex-lab", "worker"),
+            environment = mapOf("LAB_WORKER_LAUNCHER" to "/new/bin/eignex-lab"))
+        val retiredTemplate = NomadBatchJob("old-cloud", NomadPlatform.LINUX, "retired-aws", NomadCpuCapacity(4000, 4),
+            ResourceBudget(2000, 4096), listOf("worker"), "registry/old@sha256:" + "a".repeat(64))
+        val frozen = NomadQueueSettings("old", "http://localhost:8091", listOf(
+            NomadQueueTarget(keptTemplate.copy(command = listOf("/old/bin/eignex-lab", "worker"),
+                environment = mapOf("LAB_WORKER_LAUNCHER" to "/old/bin/eignex-lab")), setOf("arch:arm64")),
+            NomadQueueTarget(retiredTemplate, setOf("arch:x86_64")),
+        ))
+        val current = NomadQueueSettings("new", "http://localhost:8091",
+            listOf(NomadQueueTarget(keptTemplate, setOf("arch:arm64"))), workerReplaces = setOf("old"))
+
+        val refreshed = NomadWorkerRuntime(current).queue(frozen)
+        assertEquals("new", refreshed.release)
+        assertEquals(listOf("lab-native"), refreshed.targets.map { it.template.nodeClass })
+        assertEquals("/new/bin/eignex-lab", refreshed.targets.single().template.environment["LAB_WORKER_LAUNCHER"])
+
+        val retiredOnly = frozen.copy(targets = listOf(NomadQueueTarget(retiredTemplate, setOf("arch:x86_64"))))
+        assertEquals(retiredOnly, NomadWorkerRuntime(current).queue(retiredOnly))
+
+        val id = setup()
+        val submission = Json.parseToJsonElement(store.execution.submission(session.id)).jsonObject
+        val untouched = NomadWorkerRuntime(current.copy(workerReplaces = setOf("release"))).replace(submission, manifest)
+        assertEquals(submission to manifest, untouched)
+    }
+
     private fun cpuNode(id: String, mhz: Int, nodeClass: String = "fixture", cores: Int = 4) = buildJsonObject {
         put("ID", id); put("NodeClass", nodeClass); put("Status", "ready"); put("SchedulingEligibility", "eligible")
         putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", mhz.toString()); put("cpu.numcores", cores.toString()) }

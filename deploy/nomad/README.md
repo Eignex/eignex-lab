@@ -349,13 +349,10 @@ filling each before the next, within the pool's `maxNodes` and the vCPU quota; t
 decision's growth. Within that cooldown, nodes a decision added that the provider's inventory does not list yet are held
 as booting, so the next five-second decision does not withdraw them before the autoscaler (every ten seconds) and the
 inventory (every ten seconds) have seen the new size; launches no remaining demand needs are still withdrawn.
-A small sustained backlog can grow capacity without a core-hour estimate, unless the pool sets `minLaunchVcpus`: then a
-new node starts only once the waiting work that fits the pool adds up to that many vCPUs (work a node this decision
-started already takes no longer counts), and a smaller pool with a lower minimum takes the smaller work instead. A
-backlog that stays below the minimum for the pool's `minLaunchAfterMs` (default 3600000) starts a node anyway, so work
-only the cloud can run is never stranded. `lab capacity` names the wait. CPU packing uses all logical vCPU quota;
-Nomad's MHz conversion already incorporates its host reserve. A settings file that still names the retired
-`localCores`, `localPressureHours` or a pool's `reserveCpuMillis` is refused with the key and file to fix.
+A small sustained backlog can grow capacity without a core-hour estimate; `localFirstMs` and `sustainedMs` keep momentary
+spikes from starting nodes. CPU packing uses all logical vCPU quota; Nomad's MHz conversion already incorporates its host
+reserve. A settings file that still names the retired `localCores`, `localPressureHours` or a pool's `reserveCpuMillis`,
+`minLaunchVcpus` or `minLaunchAfterMs` is refused with the key and file to fix.
 
 Set each pool's `hourlyUsd`, the price you expect one of its nodes to cost per hour, to send cloud work where it costs
 least. Admission and node growth then rank compatible pools by what one case costs: the node's price times the larger of
