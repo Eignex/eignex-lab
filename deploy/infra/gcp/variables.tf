@@ -1,5 +1,10 @@
 variable "project_id" { type = string }
 variable "region" { type = string }
+variable "scheduler_region" {
+  type        = string
+  default     = null
+  description = "Optional Cloud Scheduler region when var.region does not host Cloud Scheduler (for example europe-west1 for europe-north1)."
+}
 variable "zone" { type = string }
 variable "deployment_id" { type = string }
 variable "pool_id" {

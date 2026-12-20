@@ -91,10 +91,11 @@ resource "google_compute_instance_template" "worker" {
     scopes = ["https://www.googleapis.com/auth/cloud-platform"]
   }
   scheduling {
+    preemptible                 = var.market == "spot"
     provisioning_model          = var.market == "spot" ? "SPOT" : "STANDARD"
     automatic_restart           = false
     on_host_maintenance         = var.market == "spot" ? "TERMINATE" : "MIGRATE"
-    instance_termination_action = var.market == "spot" ? "DELETE" : null
+    instance_termination_action = var.market == "spot" ? "STOP" : null
   }
   shielded_instance_config {
     enable_vtpm                 = true
@@ -236,6 +237,12 @@ resource "google_artifact_registry_repository_iam_member" "build_write" {
   role       = "roles/artifactregistry.writer"
   member     = "serviceAccount:${google_service_account.roles["build"].email}"
 }
+resource "google_project_iam_member" "build_source_read" {
+  count   = var.use_shared_build ? 0 : 1
+  project = var.project_id
+  role    = "roles/storage.objectViewer"
+  member  = "serviceAccount:${google_service_account.roles["build"].email}"
+}
 resource "google_project_iam_member" "logs" {
   for_each = toset(concat(["renew", "expiry"], var.use_shared_build ? [] : ["build"]))
   project  = var.project_id
@@ -269,7 +276,7 @@ resource "google_cloudfunctions2_function" "capacity" {
     ingress_settings                 = "ALLOW_ALL" # Platform IAM requires a dedicated invoker identity; never grant allUsers.
     all_traffic_on_latest_revision   = true
   }
-  depends_on = [google_project_service.required, google_storage_bucket_iam_member.build_read, google_artifact_registry_repository_iam_member.build_write, google_project_iam_member.logs, google_project_iam_member.scaler_lease]
+  depends_on = [google_project_service.required, google_storage_bucket_iam_member.build_read, google_artifact_registry_repository_iam_member.build_write, google_project_iam_member.logs, google_project_iam_member.build_source_read, google_project_iam_member.scaler_lease]
 }
 resource "google_cloud_run_service_iam_member" "invoke" {
   for_each = toset(["renew", "expiry"])
@@ -281,7 +288,7 @@ resource "google_cloud_run_service_iam_member" "invoke" {
 }
 resource "google_cloud_scheduler_job" "expiry" {
   project          = var.project_id
-  region           = var.region
+  region           = coalesce(var.scheduler_region, var.region)
   name             = "${local.name}-expiry"
   schedule         = "*/5 * * * *"
   time_zone        = "Etc/UTC"
