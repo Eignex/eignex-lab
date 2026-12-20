@@ -29,6 +29,20 @@ variable "image" {
   }
 }
 variable "machine_type" { type = string }
+variable "boot_disk_type" {
+  type        = string
+  default     = "pd-balanced"
+  description = "Boot disk type for worker instances (for example pd-balanced for N2/T2D, hyperdisk-balanced for C4A/C4)."
+}
+variable "boot_disk_size_gb" {
+  type    = number
+  default = 100
+}
+variable "nic_type" {
+  type        = string
+  default     = null
+  description = "Optional GCE network interface type (for example GVNIC, required by C4A/C4/C3D/T2A machine families)."
+}
 variable "market" {
   type    = string
   default = "spot"

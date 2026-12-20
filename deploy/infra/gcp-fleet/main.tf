@@ -58,6 +58,9 @@ variable "pools" {
     zone                 = string
     image                = string
     machine_type         = string
+    boot_disk_type       = optional(string, "pd-balanced")
+    boot_disk_size_gb    = optional(number, 100)
+    nic_type             = optional(string)
     market               = optional(string, "spot")
     vcpus                = number
     memory_mib           = number
@@ -245,6 +248,9 @@ module "pool" {
   pool_id                        = each.key
   image                          = each.value.image
   machine_type                   = each.value.machine_type
+  boot_disk_type                 = each.value.boot_disk_type
+  boot_disk_size_gb              = each.value.boot_disk_size_gb
+  nic_type                       = each.value.nic_type
   market                         = each.value.market
   vcpus                          = each.value.vcpus
   memory_mib                     = each.value.memory_mib
