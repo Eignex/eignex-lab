@@ -388,43 +388,49 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
         if (response.statusCode() in setOf(408, 429, 500, 502, 503, 504)) throw IOException("shared input $stage HTTP ${response.statusCode()}")
         return response
     }
-    private fun request(method: String, key: String, sha: String? = null): HttpRequest.Builder {
+    private fun request(method: String, key: String, sha: String? = null): Pair<HttpRequest.Builder, Map<String, String>> {
         safeRelative(key)
         val signature = InputSignature(method, key, if (method == "PUT") sha else null)
         val signed = if ((method == "PUT" || signedReads) && publishSignature != null) publishSignature.invoke(signature) else if (signer != null) {
             signInput(signer, signature)
         } else SignedInput(base.toString().trimEnd('/') + "/" + key.split('/').joinToString("/") { java.net.URLEncoder.encode(it, Charsets.UTF_8).replace("+", "%20") })
         val uri = URI(signed.url); require(uri.scheme == "https" && uri.userInfo == null)
-        return HttpRequest.newBuilder(uri).timeout(if (method == "HEAD") Duration.ofSeconds(15) else Duration.ofMinutes(10))
-            .also { builder -> signed.headers.forEach { (key, value) -> builder.header(key, value) } }
+        val builder = HttpRequest.newBuilder(uri).timeout(if (method == "HEAD") Duration.ofSeconds(15) else Duration.ofMinutes(10))
+            .also { request -> signed.headers.forEach { (name, value) -> request.header(name, value) } }
+        return builder to signed.headers
     }
+    private fun metadataSha256(response: HttpResponse<*>): String =
+        response.headers().firstValue("x-amz-meta-sha256").or { response.headers().firstValue("x-goog-meta-sha256") }.orElse("")
     override fun matches(key: String, file: InputFile, md5: String): Boolean {
-        val response = send("metadata", request("HEAD", key).method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding())
+        val response = send("metadata", request("HEAD", key).first.method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding())
         if (response.statusCode() == 404) return false
         check(response.statusCode() == 200) { "shared input metadata unavailable (${response.statusCode()})" }
         val length = response.headers().firstValue("Content-Length").orElse("").toLongOrNull()
-        val checksum = response.headers().firstValue("x-amz-meta-sha256").orElse("")
+        val checksum = metadataSha256(response)
         val etag = response.headers().firstValue("ETag").orElse("").trim('"')
         return length == file.bytes && (checksum == file.sha256 || etag == md5)
     }
     override fun stored(key: String, sha: String): Long? {
-        val response = send("metadata", request("HEAD", key).method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding())
+        val response = send("metadata", request("HEAD", key).first.method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding())
         if (response.statusCode() == 404) return null
         check(response.statusCode() == 200) { "shared input metadata unavailable (${response.statusCode()})" }
-        if (response.headers().firstValue("x-amz-meta-sha256").orElse("") != sha) return null
+        if (metadataSha256(response) != sha) return null
         return response.headers().firstValue("Content-Length").orElse("").toLongOrNull()
     }
     override fun put(key: String, source: Path, sha: String) {
-        val digest = sha.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-        val request = request("PUT", key, sha).setHeader("If-None-Match", "*").setHeader("x-amz-meta-sha256", sha)
-            .setHeader("x-amz-checksum-sha256", Base64.getEncoder().encodeToString(digest)).PUT(HttpRequest.BodyPublishers.ofFile(source)).build()
-        val response = send("upload", request, HttpResponse.BodyHandlers.discarding())
+        val (builder, signedHeaders) = request("PUT", key, sha)
+        if (signedHeaders.isEmpty()) {
+            val digest = sha.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            builder.setHeader("If-None-Match", "*").setHeader("x-amz-meta-sha256", sha)
+                .setHeader("x-amz-checksum-sha256", Base64.getEncoder().encodeToString(digest))
+        }
+        val response = send("upload", builder.PUT(HttpRequest.BodyPublishers.ofFile(source)).build(), HttpResponse.BodyHandlers.discarding())
         check(response.statusCode() in setOf(200, 201, 204, 412)) { "shared input publication unavailable (${response.statusCode()})" }
     }
     override fun get(key: String, destination: Path, maxBytes: Long) {
         // Transient statuses surface as IOException for the caller's retry; each try writes [destination] afresh, so a
         // retry never leaves an earlier try's partial or error body ahead of or behind the bytes.
-        val response = send("download", request("GET", key).GET().build(), storedInputBody(destination, maxBytes))
+        val response = send("download", request("GET", key).first.GET().build(), storedInputBody(destination, maxBytes))
         check(response.statusCode() == 200) { "shared input download unavailable (${response.statusCode()})" }
     }
 }
