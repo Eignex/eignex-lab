@@ -73,25 +73,29 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
      */
     fun publish(paths: List<String>, checkActive: () -> Unit = {}, declared: Map<String, String> = emptyMap()): List<SharedInput> {
         val canonical = root.toRealPath()
-        val missing = mutableListOf<String>()
-        val wanted = declared.filterKeys { it in paths }.toSortedMap()
+        val selected = paths.toHashSet()
+        val wanted = declared.filterKeys { it in selected }.toSortedMap()
         for ((relative, sha) in wanted) { checkActive(); safeRelative(relative); require(sha.matches(SHA256)) }
         val available = stored(wanted.values.distinct(), checkActive).toMutableMap()
-        val stored = wanted.mapNotNull { (relative, sha) ->
+        // A later path may supply the local bytes for an earlier alias. Resolve hashes before reporting gaps.
+        for ((relative, sha) in wanted) {
             checkActive()
-            val key = "input-blobs/$sha"
+            if (available[sha] != null) continue
             val path = root.resolve(safeRelative(relative))
-            val size = available[sha] ?: if (Files.isRegularFile(path, NOFOLLOW_LINKS) && path.toRealPath().startsWith(canonical)) {
+            if (Files.isRegularFile(path, NOFOLLOW_LINKS) && path.toRealPath().startsWith(canonical)) {
                 val observed = hashFile(path)
                 // Both bindings, so a job's diagnostics show which bytes the node held against which the plan declared.
                 if (observed != sha) throw DeclaredInputMismatch(
                     "declared input checksum mismatch: $relative (declared $sha, local $observed, ${Files.size(path)} bytes)")
-                requests.run("upload", checkActive) { transport.put(key, path, sha) }
-                Files.size(path).also { available[sha] = it }
-            } else { missing += relative; null }
-            size?.let { SharedInput(InputFile(relative, sha, it), key, "identity", sha, it) }
+                requests.run("upload", checkActive) { transport.put("input-blobs/$sha", path, sha) }
+                available[sha] = Files.size(path)
+            }
         }
+        val missing = wanted.filterValues { available[it] == null }.keys.toList()
         if (missing.isNotEmpty()) throw MissingInputs(missing)
+        val stored = wanted.map { (relative, sha) ->
+            SharedInput(InputFile(relative, sha, checkNotNull(available[sha])), "input-blobs/$sha")
+        }
         // A declared file can also lie inside an undeclared include directory; its declared entry wins.
         val local = publishLocal(paths.filterNot { it in declared }, canonical, checkActive).filterNot { it.file.path in declared }
         return if (stored.isEmpty()) local else (stored + local).sortedBy { it.file.path }

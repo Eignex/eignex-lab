@@ -27,9 +27,13 @@ internal class Schedules(
         fun regular(s: Schedule) = s.checkedAt?.let { now() - it >= s.intervalSec * 1000 } ?: true
         // A requested launch is looked at on every poll until it queues, without moving the schedule's regular checks:
         // only a regular check stamps the time, so schedules staggered apart stay apart after a manual launch.
-        for (schedule in store.schedules.all().filter { it.launchRequested || regular(it) }) {
-            val checking = regular(schedule)
-            if (checking) store.schedules.checked(schedule.id, now())
+        for (due in store.schedules.all().filter { it.launchRequested || regular(it) }) {
+            val checking = regular(due)
+            val schedule = if (checking) {
+                val at = now()
+                if (!store.schedules.moveCheck(due, at)) continue
+                due.copy(checkedAt = at)
+            } else due
             val blocked = schedule.blockedReason()
             if (blocked != null) {
                 if (checking) println("schedule ${schedule.name}: blocked: $blocked; edit the saved experiment to resume")
@@ -58,7 +62,7 @@ internal class Schedules(
             if (fetched.isFailure) {
                 // Left due rather than checked, so the next poll tries again instead of a whole interval later.
                 println("schedule ${schedule.name}: fetch failed, retrying on the next poll: ${fetched.exceptionOrNull()?.message}")
-                if (checking) store.schedules.checkNow(schedule.id)
+                if (checking) store.schedules.moveCheck(schedule, null)
                 continue
             }
             // A ref origin no longer has is not retried: it waits for the next interval like an unmoved one.
@@ -76,8 +80,7 @@ internal class Schedules(
             // ([Placement.cloudOptIn]): its host says only whether it opted in, and the run is placed by the rules.
             val origin = JobOrigin.Scheduled(schedule.name)
             val spec = run.copy(host = Placement.host(run, origin, workers, listOf(schedule)))
-            val id = store.create(name, sha, emptyList(), spec.vcpus ?: workers.local.defaultParallel, spec.priority, spec, origin)
-            store.schedules.ran(schedule.id, sha, id)
+            val id = store.createScheduled(schedule, sha, spec, spec.vcpus ?: workers.local.defaultParallel) ?: continue
             println("schedule ${schedule.name}: queued job $id for ${sha.take(9)}")
         }
     }

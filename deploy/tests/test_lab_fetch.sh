@@ -50,6 +50,7 @@ elif [[ "$path" == */files ]]; then
   wait="$(sed -n 's/.*waitSec=\([0-9]*\).*/\1/p' <<< "$query")"
   echo "$wait $timeout" >> "$(dirname "$FAKE_CALLS")/inventory-options"
   case "$mode" in
+  empty-inventory) body="" ;;
   hashed | bad-hash)
     body="$(jq -cn --arg sha "$(sha complete)" '[{path: "preparation/archive.zip", bytes: 8, sha256: $sha},
       {path: "job.log", bytes: 4}]')" ;;
@@ -78,6 +79,7 @@ elif [[ "$path" == *job.log ]]; then
 elif [[ "$path" == *cases.jsonl ]]; then
   body=$'{}\n'
   [[ "$mode" == cases-error ]] && body='{' code=16
+  [[ "$mode" == no-cases ]] && body=""
 else
   echo "unexpected test URL" >&2
   exit 1
@@ -138,6 +140,35 @@ test_unavailable_inventory_has_a_bounded_retry_and_never_claims_empty_success() 
   fails $? "fetch"
   check "downloads nothing" test ! -e "$dest/preparation/archive.zip"
   check "explains" grep -q "complete file inventory unavailable" "$root/err"
+  released
+}
+
+test_an_empty_http_body_is_not_a_complete_inventory() {
+  setup
+  fetch empty-inventory
+  fails $? "fetch with an empty inventory response"
+  released
+}
+
+test_a_directory_in_place_of_a_file_is_reported_as_missing() {
+  setup
+  mkdir -p "$dest/job.log"
+  fetch success
+  fails $? "fetch with directory at job.log"
+  equal job.log "$(missing path)" "missing path"
+  equal "" "$(ls -A "$dest/job.log")" "no temporary files published in the directory"
+  equal complete "$(cat "$dest/preparation/archive.zip")" "other downloads"
+  released
+}
+
+test_an_empty_case_export_replaces_old_results() {
+  setup
+  fetch success
+  succeeds $? "initial fetch"
+  check "first export has cases" test -s "$dest/lab-cases.jsonl"
+  fetch no-cases
+  succeeds $? "fetch without cases"
+  check "empty export" test ! -s "$dest/lab-cases.jsonl"
   released
 }
 
@@ -252,6 +283,15 @@ test_literal_filename_survives_listing_and_component_url_encoding() {
   fetch literal-name
   succeeds $? "fetch"
   equal first "$(cat "$dest/names/a b"$'\t''%#'$'\n')" "the literal file"
+}
+
+test_cat_encodes_literal_path_components_before_adding_tail() {
+  setup
+  PATH="$root/bin:$PATH" LAB_PASSWORD=fixture LAB_URL=https://fixture.invalid FAKE_MODE=literal-name \
+    FAKE_CALLS="$root/calls" bash "$deploy/lab" cat 1 'names/a b%23#?file' 5 > "$root/out" 2> "$root/err"
+  succeeds $? "cat"
+  equal 'GET /jobs/1/files/names/a b%23#?file' "$(cat "$root/calls")" "literal path"
+  equal first "$(cat "$root/out")" "the literal file"
 }
 
 test_build_archives_stay_on_the_lab_unless_asked_for() {

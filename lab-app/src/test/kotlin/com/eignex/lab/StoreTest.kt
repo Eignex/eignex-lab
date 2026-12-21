@@ -260,6 +260,33 @@ class StoreTest {
     }
 
     @Test
+    fun `a stale fetch cannot consume an edited schedule or queue a duplicate launch`() {
+        val path = testDir("schedule-fetch").resolve("lab.db")
+        val runner = Store(path)
+        val api = Store(path)
+        val spec = ExperimentSpec("sweep", bench = BenchSpec("bench.json"))
+        val id = api.schedules.create(spec.name, "main", spec, 3600)
+        api.schedules.launchNow(id)
+        val before = runner.schedules.all().single()
+        val edited = spec.copy(vcpus = 8)
+        api.schedules.update(id, edited, null)
+        assertEquals(null, runner.createScheduled(before, "abc", spec.copy(name = "sweep@abc"), 1))
+        assertTrue(runner.jobs().isEmpty())
+        val pending = runner.schedules.all().single()
+        assertTrue(pending.launchRequested)
+        assertTrue(runner.schedules.moveCheck(pending, 1_000))
+        val checked = pending.copy(checkedAt = 1_000)
+        val run = edited.copy(name = "sweep@abc")
+        assertEquals(null, runner.createScheduled(pending, "abc", run, 8))
+        assertFalse(runner.schedules.moveCheck(pending, null))
+        val queued = checkNotNull(runner.createScheduled(checked, "abc", run, 8))
+        assertEquals(null, api.createScheduled(checked, "abc", run, 8))
+        assertEquals(queued, api.jobs().single().id)
+        assertEquals(pending.copy(checkedAt = 1_000, launchRequested = false, lastSha = "abc", lastJob = queued),
+            api.schedules.all().single())
+    }
+
+    @Test
     fun `a launch asked for lasts until its run is queued and keeps the schedule's check time`() {
         val store = Store(testDir("lab").resolve("lab.db"))
         val id = store.schedules.create("sweep", "main", ExperimentSpec("sweep", listOf(mapOf("suite" to "s")), description = "d"), 3600)

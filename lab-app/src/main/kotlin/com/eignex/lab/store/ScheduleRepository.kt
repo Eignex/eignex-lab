@@ -123,6 +123,11 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
         update("UPDATE schedules SET checked_at = ? WHERE id = ?", at, id)
     }
 
+    /** A runner starting or retrying a fetch must preserve a concurrent change to the next check. */
+    internal fun moveCheck(schedule: Schedule, at: Long?): Boolean = synchronized(lock) {
+        update("UPDATE schedules SET checked_at = ? WHERE id = ? AND checked_at IS ?", at, schedule.id, schedule.checkedAt) == 1
+    }
+
     fun ran(id: Long, sha: String, jobId: Long) =
 synchronized(lock) {
                 update("UPDATE schedules SET last_sha = ?, last_job = ?, launch = 0 WHERE id = ?", sha, jobId, id)

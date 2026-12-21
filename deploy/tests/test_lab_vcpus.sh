@@ -19,6 +19,9 @@ url="${*: -1}"
 echo "$url" >> "$ROOT/calls"
 case "$url" in
 */jobs\?*) cat "$ROOT/jobs" ;;
+*/jobs/99/*)
+  echo '{"error":"no such job"}'
+  if [[ " $* " == *' --fail-with-body '* ]]; then exit 22; fi ;;
 *) echo '{"ok":true}' ;;
 esac
 EOF
@@ -36,6 +39,16 @@ test_vcpus_posts_vcpus_to_the_job() {
   equal 0 "$?" "status"
   equal 'https://lab.invalid/jobs/7/vcpus' "$(cat "$root/calls")" "address"
   equal '{"vcpus":4}' "$(jq -c . "$root/body")" "body"
+}
+
+test_refused_changes_preserve_the_error_and_return_failure() {
+  setup
+  lab vcpus 99 4
+  equal 22 "$?" "status"
+  check "prints the refusal" grep -q 'no such job' "$root/out"
+  lab retry 99 7
+  equal 22 "$?" "batch status"
+  check "also handles the remaining jobs" grep -q '/jobs/7/retry' "$root/calls"
 }
 
 test_the_retired_parallel_command_is_unknown() {

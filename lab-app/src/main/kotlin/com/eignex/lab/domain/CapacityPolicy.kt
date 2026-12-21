@@ -141,7 +141,10 @@ object CapacityPolicy {
                  /** Each pool's size as the previous decision desired it. */
                  launched: Map<String, Int> = emptyMap(),
                  /** Pools no active job could use ([CapacityPool.idleUnqueuedMs]). */
-                 unqueued: Set<String> = emptySet()): CapacityDecision {
+                 unqueued: Set<String> = emptySet(),
+                 /** Quota held outside [nodes] by providers whose inventory is stale. */
+                 reservedVcpus: Long = 0): CapacityDecision {
+        require(reservedVcpus >= 0)
         require(nodes.map { it.id }.distinct().size == nodes.size && demands.map { it.id }.distinct().size == demands.size)
         val pools = settings.pools.associateBy { it.id }
         require(nodes.all { it.pool in pools } && manual.all { it.pool in pools && it.nodes <= pools.getValue(it.pool).maxNodes })
@@ -152,7 +155,7 @@ object CapacityPolicy {
         val counts = settings.pools.associate { it.id to nodes.count { node -> node.pool == it.id && node.countedInTarget } }.toMutableMap()
         val history = previous.toMutableMap()
         val placements = mutableListOf<CapacityPlacement>(); val waiting = mutableListOf<CapacityWait>()
-        var quota = settings.maxVcpus.toLong() - nodes.sumOf { pools.getValue(it.pool).vcpus.toLong() }
+        var quota = settings.maxVcpus.toLong() - reservedVcpus - nodes.sumOf { pools.getValue(it.pool).vcpus.toLong() }
         fun compatible(d: CapacityDemand, p: CapacityPool) = (d.pool == null || d.pool == p.id) && d.market == p.market && NodeTags.matches(d.selector, p.capabilities) && d.budget.cpuMillis <= p.cpuMillis && d.budget.memoryMiB <= p.availableMemoryMiB
         fun fits(d: CapacityDemand, b: Bin): Boolean {
             val p = pools.getValue(b.node.pool)

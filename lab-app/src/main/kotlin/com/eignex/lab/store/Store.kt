@@ -76,6 +76,17 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         id
     }
 
+    /** A fetch can outlive a schedule edit, deletion, or another launch. Queue only the run still due,
+     * recording its revision in the same transaction so a restart cannot queue the run twice. */
+    internal fun createScheduled(schedule: Schedule, sha: String, spec: ExperimentSpec, vcpus: Int): Long? = transaction {
+        val current = schedules.all().singleOrNull { it.id == schedule.id } ?: return@transaction null
+        if (current != schedule) return@transaction null
+        if (current.lastJob?.let(::job)?.status?.isActive == true) return@transaction null
+        val id = create(spec.name, sha, emptyList(), vcpus, spec.priority, spec, JobOrigin.Scheduled(current.name))
+        schedules.ran(current.id, sha, id)
+        id
+    }
+
     /** Publish a verified preparation as one plan, including its setup marker, under the cancellation lock. */
     @Synchronized
     fun prepareNomad(jobId: Long, arms: List<PlannedArm>, problems: List<Problem>, cases: List<Case>, commands: List<CaseCommand>): Boolean = transaction {

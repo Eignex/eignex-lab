@@ -110,9 +110,10 @@ object Stats {
             labels.mapNotNull { label ->
                 val runs = entries.filter { it.first.arm == label }.map { it.second }
                 if (runs.size < 2) return@mapNotNull null
-                val verdicts = runs.map { it.rank to it.objective }.distinct().size
+                val verdicts = runs.map { Triple(it.rank, it.feasible, it.objective) }.distinct().size
                 val solvedTimes = runs.filter { it.rank > 0 }.map { it.timeMs.toDouble() }
-                val spread = if (solvedTimes.size < 2) 0.0 else stdev(solvedTimes) / solvedTimes.average()
+                val spread = if (solvedTimes.size < 2 || solvedTimes.all { it == 0.0 }) 0.0
+                    else stdev(solvedTimes) / solvedTimes.average()
                 Noise(problem, label, runs.size, verdicts, spread).takeIf { verdicts > 1 || spread > NOISY_SPREAD }
             }
         }.sortedWith(compareByDescending<Noise> { it.verdicts }.thenByDescending { it.spread })
@@ -136,8 +137,8 @@ object Stats {
             i = j + 1
         }
         val positive = nonzero.indices.filter { nonzero[it] > 0 }.sumOf { ranks[it] }
-        val mean = n * (n + 1) / 4.0
-        val sd = sqrt(n * (n + 1) * (2 * n + 1) / 24.0 - tieTerm / 48)
+        val mean = n * (n + 1.0) / 4.0
+        val sd = sqrt(n * (n + 1.0) * (2.0 * n + 1) / 24.0 - tieTerm / 48)
         if (sd == 0.0) return 1.0
         val z = (abs(positive - mean) - 0.5).coerceAtLeast(0.0) / sd
         return (2 * (1 - normalCdf(z))).coerceIn(0.0, 1.0)
@@ -146,12 +147,20 @@ object Stats {
     /** The exact two-sided p of the sign test with [better] and [worse] outcomes. */
     fun signTest(better: Int, worse: Int): Double {
         val n = better + worse
-        if (n == 0) return 1.0
         val k = minOf(better, worse)
-        // In log space, so a few thousand problems do not overflow the binomial coefficients.
-        val logTail = (0..k).map { logChoose(n, it) - n * ln(2.0) }
-        val max = logTail.max()
-        return (2 * exp(max) * logTail.sumOf { exp(it - max) }).coerceAtMost(1.0)
+        val middle = n / 2
+        if (k == middle) return 1.0
+        // Scale the central binomial coefficient to one and walk down by ratios. By symmetry the
+        // lower half has half the central term for even n, and a whole central term for odd n.
+        var term = 1.0
+        var half = if (n % 2 == 0) 0.5 else 1.0
+        var tail = 0.0
+        for (i in middle downTo 1) {
+            term *= i.toDouble() / (n - i + 1)
+            half += term
+            if (i - 1 <= k) tail += term
+        }
+        return tail / half
     }
 
     /** Sum in draw order, without boxing each sampled value or allocating a list per statistic and draw. */
@@ -198,10 +207,6 @@ object Stats {
         val mean = values.average()
         return sqrt(values.sumOf { (it - mean) * (it - mean) } / (values.size - 1))
     }
-
-    private fun logChoose(n: Int, k: Int): Double = lnFactorial(n) - lnFactorial(k) - lnFactorial(n - k)
-
-    private fun lnFactorial(n: Int): Double = (2..n).sumOf { ln(it.toDouble()) }
 
     /** Φ(z), from the error function by Abramowitz and Stegun 7.1.26 (absolute error below 1.5e-7). */
     private fun normalCdf(z: Double): Double {

@@ -274,8 +274,12 @@ class CapacityCollector(
         val waitingJobs = settings.pools.associate { pool ->
             pool.id to demands.filter { it.pool == pool.id || pool.onDemandFallback != null && it.pool == pool.onDemandFallback }.map { it.job }.distinct().size
         }
+        // A lease can outlive a pool or a reduction in its limit. Keep the original request in the store.
+        val leases = store.capacityLeases.active(at).mapNotNull { lease ->
+            pools[lease.pool]?.let { lease.copy(nodes = minOf(lease.nodes, it.maxNodes)) }
+        }
         spotWaitingSince = SpotFallback.waitingSince(spotWaitingSince, short,
-            waitingJobs.filterValues { it > 0 }.keys + store.capacityLeases.active(at).map { it.pool }, at)
+            waitingJobs.filterValues { it > 0 }.keys + leases.map { it.pool }, at)
         val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince, reclaimed).filterValues { it !in stalePools }
         val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
             else CapacityObservation.unqueued(settings, store.active(withCommands = false), store.schedules.all())
@@ -286,16 +290,21 @@ class CapacityCollector(
                 settings.pools.single { fallbacks[it.id] == pool.id }.let { (it.warmNodes - ready(it.id)).coerceAtLeast(0) }))
             else -> pool
         } })
-        val manual = store.capacityLeases.active(at).flatMap { lease -> fallbacks[lease.pool]?.let {
+        val manual = leases.flatMap { lease -> fallbacks[lease.pool]?.let {
             val retained = minOf(lease.nodes, ready(lease.pool))
             listOf(lease.copy(nodes = retained), lease.copy(pool = it, nodes = lease.nodes - retained))
         } ?: listOf(lease) }
+        // A stale pool holds its last target. Reserve both that capacity and any excess instances still
+        // visible at the last observation, including terminating instances outside the target.
+        val staleInstances = stale.flatMap { it.instances }.groupBy { it.pool }
+        val counted = stalePools.associateWith { pool -> staleInstances[pool].orEmpty().count { it.countedInTarget } }
+        val held = counted.mapValues { (pool, size) -> state.desired[pool] ?: size }
+        val reservedVcpus = held.entries.sumOf { (pool, target) ->
+            val extra = (target - counted.getValue(pool)).coerceAtLeast(0)
+            (staleInstances[pool].orEmpty().size.toLong() + extra) * pools.getValue(pool).vcpus
+        }
         val evaluated = CapacityPolicy.evaluate(effective, observations, demands, manual, state.history, at,
-            growthBlocked = blocked, launched = state.desired, unqueued = unqueued)
-        // A stale pool keeps what it last had: neither grown on demand it cannot see nor shrunk to nothing.
-        val held = stale.flatMap { inventory -> inventory.pools.map { pool ->
-            pool to (state.desired[pool] ?: inventory.instances.count { it.pool == pool && it.countedInTarget })
-        } }.toMap()
+            growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued, reservedVcpus = reservedVcpus)
         val decision = evaluated.copy(desired = evaluated.desired + held)
         state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired)
         saveState()

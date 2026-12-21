@@ -55,6 +55,16 @@ test_a_prepared_job_waiting_for_a_decision_reports_the_action() {
   check "gives the action" grep -q "lab resume 7 --confirm" "$root/err"
 }
 
+test_missing_local_password_fails_without_retrying() {
+  setup
+  # Bound a regression that would otherwise retry forever.
+  printf '#!/bin/sh\nexit 99\n' > "$root/bin/sleep"
+  PATH="$root/bin:$PATH" LAB_PASSWORD="" LAB_PASSWORD_FILE="$root/missing" LAB_URL=https://lab.invalid \
+    bash "$deploy/lab" wait 7 > "$root/out" 2> "$root/err"
+  equal 2 "$?" "status"
+  check "explains" grep -q 'no lab password' "$root/err"
+}
+
 test_an_unknown_job_fails_at_once() {
   setup
   wait_for '0 404 {"error":"no such job 7"}' '0 200 {"status":"DONE"}'
