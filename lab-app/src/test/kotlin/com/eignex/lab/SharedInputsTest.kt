@@ -213,6 +213,18 @@ class SharedInputsTest {
         }
     }
 
+    @Test fun `a local file supplies earlier and later declared aliases in one publication`() {
+        val root = testDir("declared-aliases")
+        val transport = Transport()
+        Files.writeString(root.resolve("local"), "model")
+        val sha = ExecutionStore.digest("model")
+        val paths = listOf("first", "local", "second")
+        val published = SharedInputs(root, transport).publish(paths, declared = paths.associateWith { sha })
+        assertEquals(paths.map { SharedInput(InputFile(it, sha, 5), "input-blobs/$sha") }, published)
+        assertEquals(listOf("input-blobs/$sha"), transport.puts)
+        assertTrue(transport.gets.isEmpty())
+    }
+
     @Test fun `unstored declared inputs upload verified local bytes or name every missing path`() {
         val root = testDir("declared-local")
         val transport = Transport()

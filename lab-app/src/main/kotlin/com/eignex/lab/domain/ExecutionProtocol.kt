@@ -3,6 +3,7 @@ package com.eignex.lab.domain
 import com.eignex.lab.bench.BenchDescriptor
 import com.eignex.lab.bench.BenchPlan
 import com.eignex.lab.util.CommitSha
+import com.eignex.lab.util.NotRetryable
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -117,7 +118,7 @@ data class ExecutionIntent(val id: String, val jobId: Long, val session: String,
 @Serializable data class LiveLog(val session: String, val iteration: String, val generation: Int)
 @Serializable data class ExecutionEvent(val id: Long, val session: String?, val detail: String, val at: Long)
 
-class ExecutionFenced(message: String) : IllegalStateException(message)
+class ExecutionFenced(message: String) : IllegalStateException(message), NotRetryable
 /**
  * The coordinator cannot accept a result whose outputs are in the regional result store: the store is not configured, or
  * an output is missing there or differs from its declared size. Answered as HTTP 422; the worker then sends every output

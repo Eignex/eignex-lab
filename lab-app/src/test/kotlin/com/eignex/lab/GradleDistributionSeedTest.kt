@@ -1,5 +1,7 @@
 package com.eignex.lab
 
+import com.eignex.lab.domain.ExecutionFenced
+import com.eignex.lab.execution.SharedInputs
 import com.eignex.lab.util.*
 import com.eignex.lab.worker.*
 import java.net.URI
@@ -241,6 +243,24 @@ class GradleDistributionSeedTest {
             val elapsedMs = (System.nanoTime() - started) / 1_000_000L
             assertTrue(elapsedMs < 3_000L, "stalled transfer took ${elapsedMs}ms")
             assertTrue(interrupted.await(2, java.util.concurrent.TimeUnit.SECONDS), "stalled worker thread was not interrupted")
+        } finally { deleteTree(root) }
+    }
+
+    @Test fun `a fenced signing request stops distribution staging without falling back to GitHub`() {
+        val root = testDir("gradle-seed-store-fenced")
+        try {
+            wrapper(root)
+            val fenced = ExecutionFenced("worker allocation fenced")
+            val shared = requireNotNull(SharedInputs.environment(
+                mapOf("LAB_SHARED_INPUT_ROOT" to root.resolve("corpus").toString(),
+                    "LAB_SHARED_INPUT_URL" to "https://bucket.example",
+                    "LAB_SHARED_INPUT_SIGNED_READS" to "true"),
+                publishSignature = { throw fenced }))
+            val seed = GradleDistributionSeed(store = shared.asDistributionStore()) { _, _, _, _, _ ->
+                error("fenced worker attempted a fallback download")
+            }
+            assertSame(fenced, assertFailsWith<ExecutionFenced> { seed.stage(root, root.resolve("home")) { 10_000L } })
+            assertFalse(Files.exists(target(root)))
         } finally { deleteTree(root) }
     }
 
