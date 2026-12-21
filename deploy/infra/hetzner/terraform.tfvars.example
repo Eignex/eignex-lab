@@ -1,0 +1,39 @@
+# Copy outside Git before running `HCLOUD_TOKEN=... tofu apply` in deploy/infra/hetzner.
+# Set `HCLOUD_TOKEN` from your dedicated Hetzner project's Read & Write API token (never commit it).
+deployment_id   = "lab-prod"
+worker_endpoint = "https://lab.eignex.com/worker/v1"
+nomad_servers   = ["lab.eignex.com:4647"]
+datacenter      = "lab"
+max_vcpus       = 128
+
+# EU Cost-Optimized Shared pools (CX x86_64 in hel1/fsn1; add CAX ARM64 when in stock).
+# Replace `image` with the numeric Hetzner snapshot ID baked via deploy/infra/hetzner/bake-hetzner.sh,
+# and `worker_image` with the pinned immutable worker digest from queue.json.
+pools = {
+  "hetzner-cx43-hel1" = {
+    location             = "hel1"
+    server_type          = "cx43"
+    image                = "COPY_BAKED_X86_SNAPSHOT_ID"
+    vcpus                = 8
+    memory_mib           = 16384
+    bootstrap_memory_mib = 15360
+    max_nodes            = 4
+    node_class           = "hetzner-cx43-hel1"
+    architecture         = "x86_64"
+    minimum_features     = ["avx2"]
+    worker_image         = "europe-north1-docker.pkg.dev/PROJECT/REPO/lab-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
+  "hetzner-cx53-fsn1" = {
+    location             = "fsn1"
+    server_type          = "cx53"
+    image                = "COPY_BAKED_X86_SNAPSHOT_ID"
+    vcpus                = 16
+    memory_mib           = 32768
+    bootstrap_memory_mib = 30720
+    max_nodes            = 4
+    node_class           = "hetzner-cx53-fsn1"
+    architecture         = "x86_64"
+    minimum_features     = ["avx2"]
+    worker_image         = "europe-north1-docker.pkg.dev/PROJECT/REPO/lab-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

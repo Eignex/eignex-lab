@@ -1,0 +1,58 @@
+{
+  "tokenFile": "/Users/lab/eignex-lab-data/nomad/hetzner.token",
+  "deploymentId": "lab-prod",
+  "inventoryFile": "/Users/lab/eignex-lab-data/nomad/hetzner-inventory.json",
+  "capacityTokenFile": "/Users/lab/eignex-lab-data/nomad/capacity.token",
+  "coordinator": "http://127.0.0.1:8091",
+  "workerEndpoint": "https://lab.eignex.com/worker/v1",
+  "nomad": {
+    "address": "https://127.0.0.1:4646",
+    "tokenFile": "/Users/lab/eignex-lab-data/nomad/autoscaler.token",
+    "keyStore": "/Users/lab/eignex-lab-data/nomad/cli.p12",
+    "trustStore": "/Users/lab/eignex-lab-data/nomad/ca.p12",
+    "passwordFile": "/Users/lab/eignex-lab-data/nomad/p12.password",
+    "namespace": "default"
+  },
+  "nomadServers": ["lab.eignex.com:4647"],
+  "datacenter": "lab",
+  "pools": [
+    {
+      "pool": "hetzner-cx43-hel1",
+      "nodeClass": "hetzner-cx43-hel1",
+      "ownership": "COPY_POOL_OWNERSHIP",
+      "location": "hel1",
+      "serverType": "cx43",
+      "image": "COPY_BAKED_X86_SNAPSHOT_ID",
+      "vcpus": 8,
+      "memoryMiB": 16384,
+      "bootstrapMemoryMiB": 15360,
+      "maxNodes": 4,
+      "architecture": "x86_64",
+      "minimumFeatures": ["avx2"],
+      "reservedMHz": 2000,
+      "workerImage": "europe-north1-docker.pkg.dev/PROJECT/REPO/lab-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "firewallIds": [123456],
+      "enableIpv4": true,
+      "enableIpv6": true
+    },
+    {
+      "pool": "hetzner-cx53-fsn1",
+      "nodeClass": "hetzner-cx53-fsn1",
+      "ownership": "COPY_POOL_OWNERSHIP",
+      "location": "fsn1",
+      "serverType": "cx53",
+      "image": "COPY_BAKED_X86_SNAPSHOT_ID",
+      "vcpus": 16,
+      "memoryMiB": 32768,
+      "bootstrapMemoryMiB": 30720,
+      "maxNodes": 4,
+      "architecture": "x86_64",
+      "minimumFeatures": ["avx2"],
+      "reservedMHz": 2000,
+      "workerImage": "europe-north1-docker.pkg.dev/PROJECT/REPO/lab-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "firewallIds": [123456],
+      "enableIpv4": true,
+      "enableIpv6": true
+    }
+  ]
+}

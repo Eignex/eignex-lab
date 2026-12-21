@@ -22,7 +22,11 @@ import kotlinx.coroutines.withContext
  * own failures, as [ErrorBody] JSON, before the worker listener's error pages could see them: a bad query is 400, an
  * unknown pool 404, and a collector that cannot answer 503.
  */
-fun Application.capacityApi(collector: CapacityCollector, journal: (() -> ResultJournal.Status)? = null) {
+fun Application.capacityApi(
+    collector: CapacityCollector,
+    bootstrapTokens: HostBootstrapTokens? = null,
+    journal: (() -> ResultJournal.Status)? = null,
+) {
     routing {
         route("/capacity") {
             intercept(io.ktor.server.application.ApplicationCallPipeline.Call) {
@@ -58,6 +62,12 @@ fun Application.capacityApi(collector: CapacityCollector, journal: (() -> Result
             get("/api/v1/query") { call.query(call.request.queryParameters["query"]) }
             post("/api/v1/query") { call.query(call.receiveParameters()["query"]) }
             get("/grant/{pool}") { call.respond(collector.grant(requireNotNull(call.parameters["pool"]))) }
+            post("/bootstrap-tokens") {
+                val issuer = bootstrapTokens ?: throw IllegalStateException("host bootstrap secret not configured")
+                val request = Json.decodeFromString<HostBootstrapTokenRequest>(call.receiveText())
+                require(collector.settings.pools.any { it.id == request.pool }) { "unknown capacity pool ${request.pool}" }
+                call.respond(issuer.issue(request.pool, request.ttlSeconds))
+            }
             get("/snapshot") { call.respond(collector.snapshot()) }
             get("/journal") {
                 val status = journal?.invoke()

@@ -43,6 +43,7 @@ fun main(args: Array<String>) {
         "input-signer" -> exitProcess(InputSigner.main(args.drop(1)))
         "corpus-restore" -> exitProcess(CorpusRestore.main(args.drop(1), configOrExit()))
         "capacity-adapter" -> exitProcess(CapacityAdapter.main(args.drop(1)))
+        "hetzner-expire" -> exitProcess(HetznerExpireCli.main(args.drop(1)))
     }
     if (mode == "password") {
         // A new password and the hash to commit as lab-app/src/main/resources/lab-password; the password goes to the clients.
@@ -53,7 +54,7 @@ fun main(args: Array<String>) {
     }
     val checkConfig = mode in setOf("api", "runner") && args.drop(1) == listOf("--check-config")
     if (mode !in setOf("api", "runner", "check") || args.size > 1 && !checkConfig) {
-        System.err.println("usage: eignex-lab api|runner|check|password|campaign-evidence|docker-cleanup|reference|nomad-spec|worker-local|worker|nomad-coordinator|capacity-export|capacity-adapter|input-signer|corpus-restore|process-supervisor")
+        System.err.println("usage: eignex-lab api|runner|check|password|campaign-evidence|docker-cleanup|reference|nomad-spec|worker-local|worker|nomad-coordinator|capacity-export|capacity-adapter|hetzner-expire|input-signer|corpus-restore|process-supervisor")
         exitProcess(2)
     }
     // The CPU is probed once, here, and handed to everything that needs it.

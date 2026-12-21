@@ -15,7 +15,7 @@ install -m 755 "$nomad" /usr/local/bin/nomad
 rm -f "$nomad"
 install -d -m 755 /opt/eignex-lab
 install -m 755 "$root"/deploy/infra/common/{bootstrap,interruption}.sh \
-  "$root/deploy/infra/gcp/bootstrap-gcp.sh" /opt/eignex-lab/
+  "$root/deploy/infra/gcp/bootstrap-gcp.sh" "$root/deploy/infra/hetzner/bootstrap-hetzner.sh" /opt/eignex-lab/
 install -m 755 "$root/lab-app/src/main/resources/node-capabilities.sh" /opt/eignex-lab/
 install -m 644 "$root"/deploy/infra/common/*.service "$root"/deploy/infra/common/*.timer /etc/systemd/system/
 docker pull "$LAB_WORKER_IMAGE"
