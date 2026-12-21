@@ -1497,8 +1497,8 @@ class NomadBackendTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = [false, true])
-    fun `registration keeps repetition ordering in the coordinator and off the worker wire`(preparation: Boolean) = testApplication {
-        setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, host = HostPlacement.AUTO),
+    fun `registration keeps coordinator-only experiment fields off the worker wire`(preparation: Boolean) = testApplication {
+        setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, sessionVcpus = 5, host = HostPlacement.AUTO),
             preparation = preparation)
         application { workerApi(store, backend(), artifacts) { true } }
 
@@ -1512,10 +1512,15 @@ class NomadBackendTest {
 
         assertEquals(HttpStatusCode.OK, response.status)
         val body = response.bodyAsText()
-        assertFalse("repeatOrder" in Json.parseToJsonElement(body).jsonObject.getValue("experiment").jsonObject)
-        assertEquals(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM)),
+        val experiment = Json.parseToJsonElement(body).jsonObject.getValue("experiment").jsonObject
+        assertFalse("repeatOrder" in experiment)
+        assertFalse("sessionVcpus" in experiment)
+        assertFalse("parallel" in experiment)
+        assertEquals(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM, sessionVcpus = null)),
             Json.decodeFromString<WorkManifest>(body))
-        assertEquals(RepeatOrder.PASS, store.execution.manifest(session.id).experiment.repeatOrder)
+        val stored = store.execution.manifest(session.id).experiment
+        assertEquals(RepeatOrder.PASS, stored.repeatOrder)
+        assertEquals(5, stored.sessionVcpus)
     }
 
     private val root = testDir("nomad-backend")

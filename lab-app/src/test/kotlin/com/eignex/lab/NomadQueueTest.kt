@@ -2416,7 +2416,7 @@ class NomadQueueTest {
             putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "2000"); put("cpu.numcores", "2") }
             putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 6144) } }
         }
-        val wideId = job(ExperimentSpec("wide-prep", problems = listOf(mapOf("suite" to "s")), vcpus = 8, host = Experiments.AWS_HOST))
+        val wideId = job(ExperimentSpec("wide-prep", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 8, host = Experiments.AWS_HOST))
         queue(policy = policy, capacity = capacity).reconcile()
         val widePrep = store.execution.sessions(wideId).single()
         assertEquals("gcp-general-spot", store.execution.placement(widePrep.id).nodeClass)
@@ -2425,7 +2425,7 @@ class NomadQueueTest {
         // A 2-vCPU job running a Kotlin/Native link task also skips the 6 GiB small node and reserves at least 8,192 MiB.
         val linkSpec = ExperimentSpec("kn-link",
             profile = ProfileMain(script = "run.sh", buildTasks = listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")),
-            vcpus = 2, host = Experiments.AWS_HOST)
+            sessionVcpus = 2, host = Experiments.AWS_HOST)
         val linkId = job(linkSpec)
         val linkQueue = NomadQueue(config, store, backend, artifacts, policy, { true }, capacitySettings = capacity,
             source = { j, targets, _ ->
@@ -2475,7 +2475,7 @@ class NomadQueueTest {
             putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "2000"); put("cpu.numcores", "2") }
             putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 6144) } }
         }
-        val id = job(ExperimentSpec("cloud-retry-prep", problems = listOf(mapOf("suite" to "s")), vcpus = 2, host = Experiments.AWS_HOST))
+        val id = job(ExperimentSpec("cloud-retry-prep", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 2, host = Experiments.AWS_HOST))
         queue(policy = initialPolicy).reconcile()
         val first = store.execution.sessions(id).single()
         assertEquals("gcp-general-small-spot", store.execution.placement(first.id).nodeClass)
@@ -2487,7 +2487,7 @@ class NomadQueueTest {
 
         // Small node class is retired and job vcpus raised before manual retry; backend.reconcile must yield to NomadQueue.
         control.nodeInventory.remove("warm-small")
-        store.setVcpus(id, 8)
+        store.setSessionVcpus(id, 8)
         assertTrue(store.retry(id))
         backend.reconcile()
         assertEquals(listOf(first.id), store.execution.sessions(id).map { it.id })
@@ -2511,9 +2511,9 @@ class NomadQueueTest {
             CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
         ), 16)
-        val high = job(ExperimentSpec("high-p20", vcpus = 6, host = HostPlacement.AUTO))
+        val high = job(ExperimentSpec("high-p20", sessionVcpus = 6, host = HostPlacement.AUTO))
         store.setPriority(high, 20)
-        val low = job(ExperimentSpec("low-p0", vcpus = 2, host = HostPlacement.AUTO))
+        val low = job(ExperimentSpec("low-p0", sessionVcpus = 2, host = HostPlacement.AUTO))
         // Partially free warm node on amd-spot: fits low (2 vCPU), too small for high (6 vCPU).
         control.nodeInventory["warm-amd"] = buildJsonObject {
             put("ID", "warm-amd"); put("NodeClass", "amd-spot"); put("Status", "ready")
@@ -2549,8 +2549,8 @@ class NomadQueueTest {
         val cloudOnly = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 2, maxVcpusPerJob = 4, localFirstMs = 0)
         val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
             cloudPriority = CloudPriority(store, cloudOnly.targets, setOf("portable-spot"))::allows)
-        val low = job(ExperimentSpec("low", vcpus = 2, host = HostPlacement.AUTO))
-        val promoted = job(ExperimentSpec("promoted", vcpus = 2, host = HostPlacement.AUTO))
+        val low = job(ExperimentSpec("low", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val promoted = job(ExperimentSpec("promoted", sessionVcpus = 2, host = HostPlacement.AUTO))
         val admission = queue(policy = cloudOnly, capacity = pools(), admitting = cloudBackend, nativeFree = false)
         admission.reconcile()
         prepare(low, 4); prepare(promoted, 4)
@@ -2632,9 +2632,9 @@ class NomadQueueTest {
     }
 
     @Test fun `an unallocated cloud preparation hands off to the native worker without republishing source`() {
-        val high = job(ExperimentSpec("handoff-prep", vcpus = 2, host = HostPlacement.AUTO))
+        val high = job(ExperimentSpec("handoff-prep", sessionVcpus = 2, host = HostPlacement.AUTO))
         store.setPriority(high, 20)
-        val low = job(ExperimentSpec("low-native", vcpus = 2, host = Experiments.LAB_HOST))
+        val low = job(ExperimentSpec("low-native", sessionVcpus = 2, host = Experiments.LAB_HOST))
 
         // Mac is busy initially: high admits an unallocated cloud prepare.
         queue(capacity = pools(), nativeFree = false).reconcile()
@@ -2665,7 +2665,7 @@ class NomadQueueTest {
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
         ), 16)
         var now = 1_000_000L
-        val id = job(ExperimentSpec("warm-move", vcpus = 4, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("warm-move", sessionVcpus = 4, host = HostPlacement.AUTO))
         store.setPriority(id, 20)
         val admission = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now })
         admission.reconcile(); prepare(id, 4); backend.reconcile()
@@ -2694,7 +2694,7 @@ class NomadQueueTest {
     @Test fun `a priority-retired cloud preparation returns to queue admission and can take an available native worker`() {
         val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
             cloudPriority = CloudPriority(store, settings.targets, setOf("portable-spot"))::allows)
-        val low = job(ExperimentSpec("low-auto", vcpus = 2, host = HostPlacement.AUTO))
+        val low = job(ExperimentSpec("low-auto", sessionVcpus = 2, host = HostPlacement.AUTO))
         // Initially native is busy, so low opens an unallocated cloud preparation.
         queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
         val cloudPrep = store.execution.sessions(low).single()
@@ -2702,7 +2702,7 @@ class NomadQueueTest {
         assertEquals(1, publications)
 
         // A higher-priority cloud-only job arrives and takes cloud priority; reconciler retires low's cloud prepare.
-        val highCloud = job(ExperimentSpec("high-cloud-only", vcpus = 2, host = Experiments.AWS_HOST))
+        val highCloud = job(ExperimentSpec("high-cloud-only", sessionVcpus = 2, host = Experiments.AWS_HOST))
         store.setPriority(highCloud, 20)
         queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
         assertEquals(1, store.execution.sessions(highCloud).size)
