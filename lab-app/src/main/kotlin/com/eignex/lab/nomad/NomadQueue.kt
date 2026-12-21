@@ -29,6 +29,9 @@ internal const val SPOT_ALTERNATIVE = "placement-spot-alternative"
 /** Why a pending cloud session left a full pool for another compatible cloud pool that already has free room. */
 internal const val WARM_CLOUD_ALTERNATIVE = "placement-warm-capacity"
 
+/** Why a pending cloud session left a pool whose quota group is full for another compatible group with headroom. */
+internal const val QUOTA_ALTERNATIVE = "placement-quota-alternative"
+
 /** Cooldown between warm-cloud placement moves per job, preventing thrashing on cached node samples. */
 internal const val WARM_CLOUD_COOLDOWN_MS = 60_000L
 
@@ -48,6 +51,8 @@ class NomadQueue(
     private val clock: Clock = Clock.SYSTEM,
     /** The capacity pools whose provider cannot fill Spot requests just now ([CapacitySnapshot.spotShortages]). */
     private val spotShortages: () -> Set<String> = { emptySet() },
+    /** Latest capacity snapshot, used for Spot shortages and quota-group headroom. */
+    private val capacitySnapshot: () -> CapacitySnapshot? = { null },
 ) {
     private val publishedSources = QueueSourcePublications()
     private val acceptedBuilds = AcceptedBuilds(config.dataDir.resolve("nomad/accepted-builds"))
@@ -89,7 +94,7 @@ class NomadQueue(
                             it.allocation == null && !store.execution.placement(it.id).native
                     }
                     if (pendingCloudPrepare != null) {
-                        handoffPendingPreparation(job, spec, schedules, queueRecipe, runtime, pendingCloudPrepare, active)
+                        handoffPendingPreparation(job, spec, schedules, queueRecipe, runtime, pendingCloudPrepare, active, backlog, boundJobs)
                         sessions = store.execution.sessions(job.id)
                     }
                 }
@@ -312,6 +317,7 @@ class NomadQueue(
                     sessions = store.execution.sessions(job.id)
                 }
                 leaveShortage(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
+                leaveQuotaLimited(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
                 moveToWarmCloud(current, targets, sessions, settings) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
                 val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                 var keptCpu = 0
@@ -487,7 +493,8 @@ class NomadQueue(
      */
     private fun handoffPendingPreparation(job: Job, spec: ExperimentSpec, schedules: List<Schedule>,
                                           queueRecipe: NomadQueueSettings, runtime: NomadWorkerRuntime,
-                                          pending: ExecutionSession, active: List<Job>) {
+                                          pending: ExecutionSession, active: List<Job>,
+                                          backlog: List<Job>, boundJobs: Set<Long>) {
         val frozen = store.execution.manifest(pending.id)
         val prepQueue = runtime.preparationQueue(queueRecipe, frozen.release) ?: return
         val candidates = prepQueue.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules),
@@ -529,7 +536,29 @@ class NomadQueue(
                 (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
                     preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
         }
-        if (warm) store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())
+        if (warm) {
+            store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())
+            return
+        }
+        val limited = quotaLimitedClasses()
+        if (sourceClass in limited) {
+            val sourcePool = capacitySettings?.pools?.singleOrNull { it.nodeClass == sourceClass }
+            val staticallyUnlaunchable = sourcePool != null && capacitySettings.maxNodesFor(sourcePool) == 0
+            if (staticallyUnlaunchable || pending.id in quotaWaitingSessions()) {
+                val short = shortClasses()
+                val alternative = sized.any { target ->
+                    !target.native && target.template.nodeClass != sourceClass &&
+                        target.template.nodeClass !in short && target.template.nodeClass !in limited &&
+                        cloudMayRun(target, job, preparationBudgetFor(prepQueue, job, target, idle, prepMemoryFloor),
+                            prepQueue, backlog, boundJobs, localCandidate = false) &&
+                        (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
+                            preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
+                }
+                if (alternative) {
+                    store.execution.moveUnallocatedPreparation(job.id, pending.id, QUOTA_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())
+                }
+            }
+        }
     }
 
     /**
@@ -612,10 +641,61 @@ class NomadQueue(
         else NativePriority(store, this.settings.nativeHeadroomCores, this.settings.confirmationHeadroomCores)
             .headroom(id, target.capabilities)?.let { config.cores * 1000L - it }
 
-    /** The node classes of the pools in [spotShortages]. */
+    private fun freshSnapshot(): CapacitySnapshot? =
+        capacitySnapshot()?.takeIf { it.healthy && it.ageMs in 0..CapacityCollector.FRESH_MS }
+
+    /** The node classes of the pools in [spotShortages] or the fresh capacity snapshot's Spot shortages. */
     private fun shortClasses(): Set<String> {
-        val short = spotShortages().ifEmpty { return emptySet() }
+        val short = spotShortages() + freshSnapshot()?.spotShortages.orEmpty()
+        if (short.isEmpty()) return emptySet()
         return capacitySettings?.pools.orEmpty().filter { it.id in short }.mapTo(hashSetOf()) { it.nodeClass }
+    }
+
+    /** Node classes whose pool cannot launch another node within its quotaGroup (statically or in the fresh snapshot). */
+    private fun quotaLimitedClasses(): Set<String> {
+        val settings = capacitySettings ?: return emptySet()
+        val limited = freshSnapshot()?.quotaLimitedPools.orEmpty()
+        return settings.pools.filter { pool ->
+            pool.id in limited || settings.maxNodesFor(pool) == 0
+        }.mapTo(hashSetOf()) { it.nodeClass }
+    }
+
+    /** Session IDs explicitly waiting on capacity or vCPU quota in the fresh capacity decision. */
+    private fun quotaWaitingSessions(): Set<String> =
+        freshSnapshot()?.decision?.waiting.orEmpty()
+            .filter { it.reason == "capacity or vCPU limit" }
+            .mapTo(hashSetOf()) { it.request }
+
+    /**
+     * Solves of [job] waiting on a pool whose quota group cannot launch another node are given up when another
+     * compatible cloud target can grow, so admission places them on the alternative group ([ordered]). Only sessions
+     * reported as waiting on quota in the fresh decision or pinned to a statically unlaunchable pool are moved, so
+     * sessions already covered by a booting node are never churned.
+     */
+    private fun leaveQuotaLimited(job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
+                                  settings: NomadQueueSettings, active: List<Job>, boundJobs: Set<Long>,
+                                  budget: (NomadQueueTarget) -> ResourceBudget): List<ExecutionSession>? {
+        val limited = quotaLimitedClasses().ifEmpty { return null }
+        val short = shortClasses()
+        val poolsByClass = capacitySettings?.pools.orEmpty().associateBy { it.nodeClass }
+        val waitingOnQuota = quotaWaitingSessions()
+        if (targets.none { !it.native && it.template.nodeClass !in short && it.template.nodeClass !in limited &&
+                cloudMayRun(it, job, budget(it), settings, active, boundJobs) }) return null
+        val waitingSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null }
+        val moves = waitingSolves.mapNotNull { waiting ->
+            val placement = store.execution.placement(waiting.id)
+            if (placement.native || placement.nodeClass !in limited) return@mapNotNull null
+            val sourcePool = poolsByClass[placement.nodeClass]
+            val staticallyUnlaunchable = sourcePool != null && capacitySettings?.maxNodesFor(sourcePool) == 0
+            if (!staticallyUnlaunchable && waiting.id !in waitingOnQuota) return@mapNotNull null
+            val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass } ?: return@mapNotNull null
+            val sourceExcluded = (placement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
+            waiting.id.takeUnless {
+                backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), waiting.budget)
+            }
+        }
+        if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, QUOTA_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())) return null
+        return store.execution.sessions(job.id)
     }
 
     /**
@@ -677,18 +757,20 @@ class NomadQueue(
     }
 
     /**
-     * Reuse compatible running capacity, then pools whose Spot capacity the provider can fill, then the pool where the
-     * job's cases cost least ([CapacityPool.hourlyCostPerCase]), then prefer larger nodes so sessions share host and build
-     * overhead.
+     * Reuse compatible running capacity, then pools with quota headroom whose Spot capacity the provider can fill,
+     * then quota-limited pools, then Spot-short pools; within each tier pick the pool where the job's cases cost least
+     * ([CapacityPool.hourlyCostPerCase]), then prefer larger nodes so sessions share host and build overhead.
      */
     private fun ordered(targets: List<NomadQueueTarget>, budget: (NomadQueueTarget) -> ResourceBudget): List<NomadQueueTarget> {
         val short = shortClasses()
+        val quotaLimited = quotaLimitedClasses()
         val pools = capacitySettings?.pools.orEmpty().associateBy { it.nodeClass }
         return targets.sortedWith(compareBy<NomadQueueTarget> { when {
             it.native -> 0
             backend.hasCapacity(it.template, budget(it)) -> 1
-            it.template.nodeClass !in short -> 2
-            else -> 3
+            it.template.nodeClass !in short && it.template.nodeClass !in quotaLimited -> 2
+            it.template.nodeClass !in short -> 3
+            else -> 4
         } }.thenBy(nullsLast<Double>()) { pools[it.template.nodeClass]?.hourlyCostPerCase(budget(it)) }
             .thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })
     }

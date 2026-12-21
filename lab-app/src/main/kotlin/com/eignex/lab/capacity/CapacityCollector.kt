@@ -35,7 +35,9 @@ data class CapacityIntegration(val settingsFile: String, val inventoryFiles: Lis
 data class CapacitySnapshot(val generatedAt: Long, val ageMs: Long, val decision: CapacityDecision, val nodes: List<CapacityNode>, val failures: Map<String, String>, val pools: List<CapacityPool> = emptyList(), val healthy: Boolean = true,
     val spotFallbacks: Map<String, String> = emptyMap(),
     /** The pools whose provider reports unavailable Spot capacity just now, with or without an on-demand fallback. */
-    val spotShortages: Set<String> = emptySet())
+    val spotShortages: Set<String> = emptySet(),
+    /** Pools that cannot launch another node just now because their [CapacityPool.quotaGroup] lacks room for one. */
+    val quotaLimitedPools: Set<String> = emptySet())
 @Serializable
 data class CapacityGrant(val payload: String, val signature: String)
 @Serializable
@@ -325,7 +327,26 @@ class CapacityCollector(
         // A provider's own account of a pool, and a startup failure, say more than the stall they cause.
         val failures = stalled + inventories.flatMap { it.failures.entries }.associate { it.toPair() } +
             stalePools.associateWith { "inventory stale: holding ${held[it]} nodes" } + startupFailures
-        val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools, spotFallbacks = fallbacks, spotShortages = short)
+        val observedByPool = observations.groupingBy { it.pool }.eachCount()
+        val countedByPool = observations.filter { it.countedInTarget }.groupingBy { it.pool }.eachCount()
+        val freshVcpusByPool = settings.pools.filter { it.id !in stalePools }.associate { pool ->
+            val observedCount = observedByPool[pool.id] ?: 0
+            val extraDesired = (decision.desired.getValue(pool.id) - (countedByPool[pool.id] ?: 0)).coerceAtLeast(0)
+            pool.id to (observedCount.toLong() + extraDesired) * pool.vcpus
+        }
+        val globalRemaining = settings.maxVcpus.toLong() - reservedVcpus - freshVcpusByPool.values.sum()
+        val spentByGroup = settings.quotaGroups.keys.associateWith { group ->
+            settings.pools.filter { it.quotaGroup == group && it.id !in stalePools }
+                .sumOf { freshVcpusByPool.getValue(it.id) } + (reservedGroupVcpus[group] ?: 0L)
+        }
+        val quotaLimitedPools = settings.pools.filter { pool ->
+            val groupRemaining = pool.quotaGroup?.let { group ->
+                settings.quotaGroups.getValue(group).toLong() - spentByGroup.getValue(group)
+            } ?: Long.MAX_VALUE
+            minOf(globalRemaining, groupRemaining) < pool.vcpus
+        }.mapTo(hashSetOf()) { it.id }
+        val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools,
+            spotFallbacks = fallbacks, spotShortages = short, quotaLimitedPools = quotaLimitedPools)
         val report = stateFile.resolveSibling("capacity-report.json")
         report.writeAtomically(Json.encodeToString(snapshot), durable = false)
         latest.set(Sample(snapshot, started - inventoryAge * 1_000_000))

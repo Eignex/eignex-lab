@@ -760,7 +760,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             SELECT MAX(e.id) FROM execution_events e WHERE e.job_id = retry.job_id AND e.detail = 'session-created')
         JOIN execution_sessions s ON s.id = previous.session_id AND s.execution_class = 'prepare'
         WHERE retry.job_id = ?
-            AND (retry.detail IN ('manual-retry', 'lost:placement-native-capacity', 'lost:placement-warm-capacity')
+            AND (retry.detail IN ('manual-retry', 'lost:placement-native-capacity', 'lost:placement-warm-capacity', 'lost:placement-quota-alternative')
                 OR (retry.detail = 'lost:priority' AND s.cpu_enforcement = ?))
             AND retry.id > previous.id
             AND EXISTS (SELECT 1 FROM execution_queue_recipes q WHERE q.job_id = retry.job_id)

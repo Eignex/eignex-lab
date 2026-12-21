@@ -89,8 +89,7 @@ internal class NomadCoordinator(
     private val sources = SourcePublication(sourceWork, TrustedQueueSources(config, artifacts, store))
     private val queue = NomadQueue(config, store, backend, artifacts, queueSettings, disk::allowsWork,
         source = sources::poll, preparationPlan = { job, work -> planWork.poll(job, work) != null }, capacitySettings = cluster.capacity,
-        spotShortages = { runCatching { capacity?.snapshot() }.getOrNull()
-            ?.takeIf { it.healthy && it.ageMs in 0..CapacityCollector.FRESH_MS }?.spotShortages.orEmpty() })
+        capacitySnapshot = { runCatching { capacity?.snapshot() }.getOrNull() })
     private val buildVolumes = NomadBuildVolumes(nomad, queueSettings)
 
     // The maintenance loops.

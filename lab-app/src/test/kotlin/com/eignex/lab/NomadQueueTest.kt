@@ -872,6 +872,92 @@ class NomadQueueTest {
         assertEquals("preferred", placed("cheapest-short", setOf("other-spot")))
     }
 
+    @Test fun `queue target selection skips a quota-limited or unlaunchable cheaper quotaGroup`() {
+        val (policy, base) = twoSpotClasses()
+        val capacity = CapacitySettings(
+            pools = base.pools.map { pool ->
+                if (pool.id == "other-spot") pool.copy(hourlyUsd = 0.05, quotaGroup = "cheap")
+                else pool.copy(hourlyUsd = 0.10, quotaGroup = "fallback")
+            },
+            maxVcpus = 32,
+            quotaGroups = mapOf("cheap" to 8, "fallback" to 24),
+        )
+        val snap = CapacitySnapshot(
+            generatedAt = 1000L, ageMs = 0L,
+            decision = CapacityDecision(mapOf("other-spot" to 1, "preferred-spot" to 0), emptyList(), emptyList(), emptyMap()),
+            nodes = emptyList(), failures = emptyMap(), pools = capacity.pools, quotaLimitedPools = setOf("other-spot"),
+        )
+        // Cold admission skips the cheaper pool when its quotaGroup is full and picks the alternative group.
+        val coldJob = job(ExperimentSpec("spill-cold", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        queue(policy = policy, capacity = capacity, snapshot = { snap }).reconcile()
+        assertEquals("preferred", store.execution.placement(store.execution.sessions(coldJob).single().id).nodeClass)
+
+        // A statically unlaunchable quotaGroup (limit < pool.vcpus) is skipped even without a snapshot.
+        val unlaunchable = capacity.copy(quotaGroups = mapOf("cheap" to 4, "fallback" to 24))
+        val staticJob = job(ExperimentSpec("spill-static", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        queue(policy = policy, capacity = unlaunchable).reconcile()
+        assertEquals("preferred", store.execution.placement(store.execution.sessions(staticJob).single().id).nodeClass)
+    }
+
+    @Test fun `waiting preparations and solves spill over off a full quotaGroup without churning booting nodes`() {
+        val (policy, base) = twoSpotClasses()
+        val capacity = CapacitySettings(
+            pools = base.pools.map { pool ->
+                if (pool.id == "other-spot") pool.copy(hourlyUsd = 0.05, quotaGroup = "cheap")
+                else pool.copy(hourlyUsd = 0.10, quotaGroup = "fallback")
+            },
+            maxVcpus = 32,
+            quotaGroups = mapOf("cheap" to 8, "fallback" to 24),
+        )
+        var snap: CapacitySnapshot? = null
+        fun makeSnapshot(limited: Set<String>, waiting: List<CapacityWait> = emptyList()) = CapacitySnapshot(
+            generatedAt = 1000L, ageMs = 0L,
+            decision = CapacityDecision(mapOf("other-spot" to 1, "preferred-spot" to 0), emptyList(), waiting, emptyMap()),
+            nodes = emptyList(), failures = emptyMap(), pools = capacity.pools, quotaLimitedPools = limited,
+        )
+
+        // 1. A waiting preparation pinned to a now-full quotaGroup hands off and re-admits onto the alternative group.
+        val prepJob = job(ExperimentSpec("spill-prep", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        var now = store.job(prepJob)!!.createdAt
+        val q = queue(policy = policy, capacity = capacity, clock = { now }, snapshot = { snap })
+        q.reconcile()
+        val initialPrep = store.execution.sessions(prepJob).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        assertEquals("other", store.execution.placement(initialPrep.id).nodeClass)
+        // Not in decision.waiting (e.g. covered by a booting node): must NOT churn.
+        snap = makeSnapshot(setOf("other-spot"), waiting = emptyList())
+        q.reconcile()
+        assertEquals(initialPrep.id, store.execution.sessions(prepJob).single { it.desired == Desired.RUN }.id)
+        // Reported as waiting on quota: hands off via QUOTA_ALTERNATIVE and re-admits on "preferred".
+        snap = makeSnapshot(setOf("other-spot"), waiting = listOf(CapacityWait(initialPrep.id, "capacity or vCPU limit")))
+        q.reconcile(); backend.reconcile()
+        assertEquals(Desired.STOP, store.execution.session(initialPrep.id)!!.desired)
+        assertEquals(QUOTA_ALTERNATIVE, store.execution.reports(prepJob).single { it.session.id == initialPrep.id }.observation)
+        val movedPrep = store.execution.sessions(prepJob).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        assertEquals("preferred", store.execution.placement(movedPrep.id).nodeClass)
+
+        // 2. Waiting solves pinned to a full quotaGroup spill over only when reported as waiting on quota.
+        store.requestCancel(prepJob); backend.reconcile()
+        snap = null
+        val solveJob = job(ExperimentSpec("spill-solve", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        val sq = queue(policy = policy, capacity = capacity, clock = { now }, snapshot = { snap })
+        sq.reconcile(); prepare(solveJob, 3); backend.reconcile(); sq.reconcile()
+        fun liveSolves() = store.execution.sessions(solveJob).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        val waitingSolves = liveSolves()
+        assertTrue(waitingSolves.isNotEmpty() && waitingSolves.all { store.execution.placement(it.id).nodeClass == "other" })
+        // Not in decision.waiting: stays put.
+        snap = makeSnapshot(setOf("other-spot"), waiting = emptyList())
+        sq.reconcile()
+        assertEquals(waitingSolves, liveSolves())
+        // In decision.waiting with quota reason: moves via QUOTA_ALTERNATIVE to "preferred".
+        snap = makeSnapshot(setOf("other-spot"), waiting = waitingSolves.map { CapacityWait(it.id, "capacity or vCPU limit") })
+        sq.reconcile(); backend.reconcile()
+        assertTrue(waitingSolves.all { store.execution.session(it.id)!!.desired == Desired.STOP })
+        assertTrue(store.execution.reports(solveJob).filter { r -> waitingSolves.any { it.id == r.session.id } }.all { it.observation == QUOTA_ALTERNATIVE })
+        val movedSolves = liveSolves()
+        assertEquals(waitingSolves.size, movedSolves.size)
+        assertTrue(movedSolves.all { store.execution.placement(it.id).nodeClass == "preferred" })
+    }
+
     @Test fun `pending solves keep the Spot move cooldown across a restarted admission queue`() {
         val (policy, capacity) = twoSpotClasses()
         var short = emptySet<String>()
@@ -1338,8 +1424,10 @@ class NomadQueueTest {
     }
     private fun queue(cores: Int = config.cores, policy: NomadQueueSettings = settings, capacity: CapacitySettings? = null,
                       admitting: NomadBackend = backend, shortages: () -> Set<String> = { emptySet() }, nativeFree: Boolean = true,
-                      clock: Clock = Clock.SYSTEM, of: Config = config.copy(cores = cores), allowed: () -> Boolean = { true }) = NomadQueue(of, store, admitting, artifacts, policy, allowed,
-        nativeAllowed = { nativeFree }, capacitySettings = capacity, clock = clock, spotShortages = shortages, source = { job, targets, _ ->
+                      clock: Clock = Clock.SYSTEM, of: Config = config.copy(cores = cores),
+                      snapshot: () -> CapacitySnapshot? = { null }, allowed: () -> Boolean = { true }) = NomadQueue(of, store, admitting, artifacts, policy, allowed,
+        nativeAllowed = { nativeFree }, capacitySettings = capacity, clock = clock, spotShortages = shortages, capacitySnapshot = snapshot,
+        source = { job, targets, _ ->
             publications++
             Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
         })

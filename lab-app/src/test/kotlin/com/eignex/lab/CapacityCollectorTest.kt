@@ -533,5 +533,14 @@ class CapacityCollectorTest {
         c.collect()
         // gcp-a holds 8 vCPU of gcp's 16 vCPU limit, so gcp-b gets only 1 node (8 vCPU) while hetzner still gets all 4 (32 vCPU).
         assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 4), c.snapshot().decision.desired)
+        // All 48/48 global vCPUs are now committed, so every pool is quota-limited.
+        assertEquals(setOf(gcpA.id, gcpB.id, hetzner.id), c.snapshot().quotaLimitedPools)
+
+        // With hetzner requesting only 2 nodes (16/32 vCPUs), gcp is still full (16/16) while hetzner has headroom.
+        store.capacityLeases.active(at).filter { it.pool == hetzner.id }.forEach { store.capacityLeases.release(it.id) }
+        store.capacityLeases.request(hetzner.id, 2, 3_600_000, at)
+        c.collect()
+        assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 2), c.snapshot().decision.desired)
+        assertEquals(setOf(gcpA.id, gcpB.id), c.snapshot().quotaLimitedPools)
     }
 }
