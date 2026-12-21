@@ -124,12 +124,12 @@ class GradleDistributionSeedTest {
             wrapper(root)
             val published = mutableListOf<String>()
             val store = object : GradleDistributionStore {
-                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean {
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean {
                     assertEquals(sha, sha256)
                     Files.write(target, bytes)
                     return true
                 }
-                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) { published += sha256 }
+                override fun publish(sha256: String, source: Path, remainingMs: () -> Long) { published += sha256 }
             }
             val seed = GradleDistributionSeed(store = store) { _, _, _, _, _ -> error("GitHub should not be called on regional hit") }
             val receipt = seed.stage(root, root.resolve("home")) { 10_000L }
@@ -145,8 +145,8 @@ class GradleDistributionSeedTest {
             wrapper(root)
             val published = mutableMapOf<String, ByteArray>()
             val store = object : GradleDistributionStore {
-                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit) = false
-                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) {
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long) = false
+                override fun publish(sha256: String, source: Path, remainingMs: () -> Long) {
                     published[sha256] = Files.readAllBytes(source)
                 }
             }
@@ -163,19 +163,24 @@ class GradleDistributionSeedTest {
         } finally { deleteTree(root) }
     }
 
-    @Test fun `a corrupt or failing regional store falls back to GitHub without breaking the build`() {
+    @Test fun `a corrupt or failing regional store keeps the staging file present and empty for GitHub fallback`() {
         val root = testDir("gradle-seed-store-corrupt")
         try {
             wrapper(root)
             val store = object : GradleDistributionStore {
-                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean {
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean {
                     Files.writeString(target, "corrupt regional bytes")
                     return true
                 }
-                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) =
+                override fun publish(sha256: String, source: Path, remainingMs: () -> Long) =
                     throw java.io.IOException("regional upload unavailable")
             }
             val seed = GradleDistributionSeed(store = store) { uri, _, path, _, _ ->
+                if (!uri.path.contains("/tags/")) {
+                    // Production downloadGradleAsset() polls Files.size(target) before sendAsync writes anything.
+                    assertTrue(Files.exists(path), "staging file must exist before fallback download")
+                    assertEquals(0L, Files.size(path), "staging file must be truncated before fallback download")
+                }
                 Files.write(path, if (uri.path.contains("/tags/")) metadata.toByteArray() else bytes)
                 true
             }
@@ -213,14 +218,40 @@ class GradleDistributionSeedTest {
         } finally { deleteTree(root) }
     }
 
+    @Test fun `a stalled regional transfer stops promptly when the staging deadline expires`() {
+        val root = testDir("gradle-seed-store-stall")
+        try {
+            wrapper(root)
+            val interrupted = java.util.concurrent.CountDownLatch(1)
+            val transport = object : com.eignex.lab.execution.InputTransport {
+                override fun matches(key: String, file: com.eignex.lab.domain.InputFile, md5: String) = false
+                override fun stored(key: String, sha: String) = bytes.size.toLong()
+                override fun put(key: String, source: Path, sha: String) = Unit
+                override fun get(key: String, destination: Path, maxBytes: Long) {
+                    try { Thread.sleep(30_000L) } catch (_: InterruptedException) { interrupted.countDown() }
+                }
+            }
+            val shared = com.eignex.lab.execution.SharedInputs(root.resolve("corpus"), transport)
+            val deadline = System.nanoTime() + 250_000_000L
+            val started = System.nanoTime()
+            assertFailsWith<LeaseLost> {
+                GradleDistributionSeed(store = shared.asDistributionStore()) { _, _, _, _, _ -> error("unexpected GitHub fetch") }
+                    .stage(root, root.resolve("home")) { (deadline - System.nanoTime()) / 1_000_000L }
+            }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+            assertTrue(elapsedMs < 3_000L, "stalled transfer took ${elapsedMs}ms")
+            assertTrue(interrupted.await(2, java.util.concurrent.TimeUnit.SECONDS), "stalled worker thread was not interrupted")
+        } finally { deleteTree(root) }
+    }
+
     @Test fun `run deadline exhaustion from the regional store is not swallowed`() {
         val root = testDir("gradle-seed-store-deadline")
         try {
             wrapper(root)
             val store = object : GradleDistributionStore {
-                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean =
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean =
                     throw RunDeadlineExceeded()
-                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) = Unit
+                override fun publish(sha256: String, source: Path, remainingMs: () -> Long) = Unit
             }
             assertFailsWith<RunDeadlineExceeded> {
                 GradleDistributionSeed(store = store) { _, _, _, _, _ -> error("unexpected GitHub fetch") }

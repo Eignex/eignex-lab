@@ -21,10 +21,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 internal interface GradleDistributionStore {
-    /** Fetches checksum-addressed blob [sha256] into [target] (at most [maxBytes]). Returns true when fetched. */
-    fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean
-    /** Best-effort conditional upload of verified [source] under [sha256]. */
-    fun publish(sha256: String, source: Path, checkActive: () -> Unit)
+    /** Fetches checksum-addressed blob [sha256] into [target] (at most [maxBytes]), bounded by [remainingMs]. */
+    fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean
+    /** Best-effort conditional upload of verified [source] under [sha256], bounded by [remainingMs]. */
+    fun publish(sha256: String, source: Path, remainingMs: () -> Long)
 }
 
 internal class GradleDistributionSeed(
@@ -66,14 +66,17 @@ internal class GradleDistributionSeed(
         val metadata = Files.createTempFile(directory, ".release-", ".json")
         val pending = Files.createTempFile(directory, ".$name-", ".part")
         try {
-            if (store != null && fetchFromStore(store, sha, pending, ::active)) {
-                active()
-                val storedBytes = Files.size(pending)
-                if (storedBytes in 1..MAX_BYTES && hashFile(pending, ::active) == sha) {
-                    Files.move(pending, zip, ATOMIC_MOVE, REPLACE_EXISTING)
-                    return Receipt(storedBytes, sha, true)
+            if (store != null) {
+                if (fetchFromStore(store, sha, pending, remainingMs)) {
+                    active()
+                    val storedBytes = if (Files.isRegularFile(pending, NOFOLLOW_LINKS)) Files.size(pending) else 0L
+                    if (storedBytes in 1..MAX_BYTES && hashFile(pending, ::active) == sha) {
+                        Files.move(pending, zip, ATOMIC_MOVE, REPLACE_EXISTING)
+                        return Receipt(storedBytes, sha, true)
+                    }
                 }
-                Files.deleteIfExists(pending)
+                // Keep the staging file present and empty so downloadGradleAsset()'s size poll never sees stale or missing bytes.
+                Files.write(pending, ByteArray(0))
             }
             val release = URI("https://api.github.com/repos/gradle/gradle-distributions/releases/tags/v$version")
             if (!download(release, "application/vnd.github+json", metadata, 2L * 1024 * 1024, remainingMs)) return null
@@ -92,7 +95,7 @@ internal class GradleDistributionSeed(
             active()
             require(Files.size(pending) == bytes && hashFile(pending, ::active) == sha) { "Gradle distribution bytes failed verification" }
             Files.move(pending, zip, ATOMIC_MOVE, REPLACE_EXISTING)
-            if (store != null) { active(); publishToStore(store, sha, zip, ::active) }
+            if (store != null) { active(); publishToStore(store, sha, zip, remainingMs) }
             return Receipt(bytes, sha, true)
         } finally {
             Files.deleteIfExists(metadata)
@@ -100,17 +103,17 @@ internal class GradleDistributionSeed(
         }
     }
 
-    private fun fetchFromStore(store: GradleDistributionStore, sha: String, target: Path, checkActive: () -> Unit): Boolean =
+    private fun fetchFromStore(store: GradleDistributionStore, sha: String, target: Path, remainingMs: () -> Long): Boolean =
         try {
-            store.fetch(sha, target, MAX_BYTES, checkActive)
+            store.fetch(sha, target, MAX_BYTES, remainingMs)
         } catch (failure: Exception) {
             if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
             false
         }
 
-    private fun publishToStore(store: GradleDistributionStore, sha: String, source: Path, checkActive: () -> Unit) {
+    private fun publishToStore(store: GradleDistributionStore, sha: String, source: Path, remainingMs: () -> Long) {
         try {
-            store.publish(sha, source, checkActive)
+            store.publish(sha, source, remainingMs)
         } catch (failure: Exception) {
             if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
         }
@@ -131,7 +134,7 @@ private fun downloadGradleAsset(uri: URI, accept: String, target: Path, maximum:
         while (true) {
             val remaining = remainingMs()
             if (remaining <= 0L) throw LeaseLost("Gradle distribution staging deadline expired")
-            if (Files.size(target) > maximum) return false
+            if (Files.exists(target, NOFOLLOW_LINKS) && Files.size(target) > maximum) return false
             try {
                 val response = future.get(minOf(100L, remaining), TimeUnit.MILLISECONDS)
                 return response.statusCode() == 200 && Files.size(target) <= maximum
