@@ -12,7 +12,6 @@ import com.eignex.lab.cloud.hetzner.HetznerLabels
 import com.eignex.lab.cloud.hetzner.HetznerRestCloud
 import com.eignex.lab.cloud.hetzner.HetznerServer
 import com.eignex.lab.domain.CapacityWire
-import com.eignex.lab.nomad.NomadClient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -36,11 +35,15 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.KeyStore
 import java.security.SecureRandom
 import java.time.Duration
 import java.util.HexFormat
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
 
 /** Summary of one Nomad client node, used for safe empty-only scale-in. */
 data class NomadNodeSummary(
@@ -146,7 +149,7 @@ class NomadHttpNodeDrain(
             val tokenFile = Path.of(nomad.text("tokenFile"))
             val namespace = nomad.optional("namespace") ?: "default"
             val httpClient = if (address.scheme == "https") {
-                NomadClient.tlsClient(
+                tlsClient(
                     Path.of(nomad.text("keyStore")),
                     Path.of(nomad.text("trustStore")),
                     Path.of(nomad.text("passwordFile")),
@@ -155,6 +158,19 @@ class NomadHttpNodeDrain(
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()
             }
             return NomadHttpNodeDrain(address, tokenFile, httpClient, namespace)
+        }
+
+        private fun tlsClient(keys: Path, trust: Path, passwordFile: Path): HttpClient {
+            val password = Files.readString(passwordFile).trimEnd('\r', '\n').toCharArray()
+            try {
+                fun load(path: Path) = KeyStore.getInstance("PKCS12").apply { Files.newInputStream(path).use { load(it, password) } }
+                val key = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(load(keys), password) }
+                val ca = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(load(trust)) }
+                val tls = SSLContext.getInstance("TLS").apply { init(key.keyManagers, ca.trustManagers, null) }
+                return HttpClient.newBuilder().sslContext(tls).connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()
+            } finally {
+                password.fill('\u0000')
+            }
         }
 
         private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
