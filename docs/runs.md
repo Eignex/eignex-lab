@@ -598,6 +598,23 @@ input blob; ordinary preparation must materialize/publish a selected input that 
 there. The index request never falls back to a complete pack download or generates metadata.
 Capture and commit metadata before running a planner: `plan` and `describe` remain offline.
 
+### Publishing exposed corpus inputs
+
+For generated or already-exposed collections with no custody restriction, publish zstd-compressed
+inputs and an immutable collection index directly through the authenticated client:
+
+```sh
+deploy/lab publish my-cohort ./staged-zst-dir > publish-receipt.json
+deploy/lab corpus-index my-cohort > my-cohort-index.json
+```
+
+`deploy/lab publish <collection> <dir>` hashes every `.zst` file under `<dir>`, uploads each unique
+blob to `PUT /corpus/blobs/{sha256}`, and publishes the catalog to `PUT /corpus/indexes/{collection}`.
+The server rejects any blob whose bytes do not hash to its URL or do not decode as valid zstd,
+refuses to overwrite an existing collection index (`409 Conflict`), and reads back every stored blob
+and the published catalog before returning verified stored/decoded hashes and byte counts. Reserved
+sources continue to use the reviewed custody procedure.
+
 HTTP 404 with `{"error":"no published corpus index for <collection>"}` means the configured
 backend has no index. Invalid collection IDs return 400. Storage, signing, authorization,
 transport, malformed-index and unsupported-version failures return 503, rather than an empty

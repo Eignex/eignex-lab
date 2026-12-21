@@ -47,6 +47,7 @@
 #                                                            lab's verdict (record.labCheck) included
 #   lab csv <id> [arm] [seed]                               every case as CSV, or one arm's results as CSV
 #   lab corpus-index <collection>                         stored-byte catalog metadata as JSON; no corpus download
+#   lab publish <collection> <dir>                        publish zstd blobs and an immutable collection index; prints verified readback JSON
 #   lab references [--json] <text> [solver] [verdict]       find reference results; --json retains all metadata
 #                                                            verdict: optimum unproven satisfied infeasible unknown
 #   lab references retire <collection> <solver> [budget-sec]
@@ -119,6 +120,13 @@ require_password() {
 curl() {
   require_password
   command curl -K <(printf 'user = ":%s"\n' "$password") "$@"
+}
+hash_file() {
+  local sum
+  if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum < "$1") || return 1
+  elif command -v shasum >/dev/null 2>&1; then sum=$(shasum -a 256 < "$1") || return 1
+  else return 1; fi
+  printf '%s' "${sum%% *}"
 }
 files_json() {
   local response code transport list_timeout="${LAB_FILE_LIST_TIMEOUT:-600}" deadline remaining wait_sec transport_timeout
@@ -454,13 +462,6 @@ fetch)
   trap release EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  hash_file() {
-    local sum
-    if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum < "$1") || return 1
-    elif command -v shasum >/dev/null 2>&1; then sum=$(shasum -a 256 < "$1") || return 1
-    else return 1; fi
-    printf '%s' "${sum%% *}"
-  }
   note_missing() {
     missing+=$(jq -cn --arg path "$path" --argjson bytes "$bytes" --arg code "${code:-000}" \
       --argjson status "$curl_status" --argjson received "$received" --arg reason "$1" \
@@ -598,6 +599,85 @@ corpus-index)
   fi
   rm -f "$response"
   exit "$status" ;;
+publish)
+  [[ $# -eq 2 && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && ${#1} -le 200 && -d "$2" ]] ||
+    { echo 'usage: lab publish <collection> <dir>' >&2; exit 2; }
+  collection="$1"
+  source_dir="$(cd "$2" && pwd -P)" || { echo "lab publish: cannot open directory $2" >&2; exit 2; }
+  special_file=$(mktemp)
+  scan_file=$(mktemp)
+  response=$(mktemp)
+  entries_file=$(mktemp)
+  index_file=$(mktemp)
+  cleanup_publish() { rm -f "$special_file" "$scan_file" "$response" "$entries_file" "$index_file"; }
+  trap cleanup_publish EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! find "$source_dir" ! -type f ! -type d -print > "$special_file"; then
+    echo "lab publish: failed to scan $2" >&2
+    exit 1
+  fi
+  if [[ -s "$special_file" ]]; then
+    echo "lab publish: symlinks and special files are not allowed under $2" >&2
+    exit 2
+  fi
+  if ! find "$source_dir" -type f -print0 > "$scan_file"; then
+    echo "lab publish: failed to scan $2" >&2
+    exit 1
+  fi
+  files=()
+  while IFS= read -r -d '' found; do
+    rel="${found#"$source_dir/"}"
+    if [[ "$rel" == *$'\n'* || "$rel" == *$'\r'* ]]; then
+      echo "lab publish: control characters are not allowed in file names" >&2
+      exit 2
+    fi
+    if [[ "$rel" != *.zst ]]; then
+      echo "lab publish: all files must be zstd-compressed (.zst): $rel" >&2
+      exit 2
+    fi
+    files+=("$rel")
+  done < "$scan_file"
+  if (( ${#files[@]} == 0 )); then
+    echo "lab publish: no files found under $2" >&2
+    exit 2
+  fi
+  sorted_files=()
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    sorted_files+=("$rel")
+  done < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
+  uploaded_shas="|"
+  for rel in "${sorted_files[@]}"; do
+    full="$source_dir/$rel"
+    sha=$(hash_file "$full") || { echo "lab publish: cannot hash $rel" >&2; exit 1; }
+    bytes=$(wc -c < "$full" | tr -d '[:space:]')
+    if [[ "$uploaded_shas" != *"|$sha|"* ]]; then
+      transport=0
+      code=$(curl -sS --max-time 300 -X PUT -H 'Content-Type: application/octet-stream' \
+        --data-binary "@$full" -o "$response" -w '%{http_code}' "$url/corpus/blobs/$sha") || transport=$?
+      if [[ "$transport" -ne 0 || "$code" != 200 ]] ||
+          ! jq -e --arg sha "$sha" --argjson bytes "$bytes" '.sha256 == $sha and .bytes == $bytes' "$response" >/dev/null 2>&1; then
+        cat "$response" >&2
+        echo "lab publish: blob upload failed for $rel (HTTP $code, curl $transport)" >&2
+        exit 1
+      fi
+      uploaded_shas+="$sha|"
+    fi
+    jq -cn --arg path "$rel" --arg sha256 "$sha" --argjson bytes "$bytes" \
+      '{path: $path, sha256: $sha256, bytes: $bytes}' >> "$entries_file"
+  done
+  jq -s --arg collection "$collection" '{version: 1, collection: $collection, files: .}' "$entries_file" > "$index_file"
+  transport=0
+  code=$(curl -sS --max-time 300 -X PUT -H 'Content-Type: application/json' \
+    --data-binary "@$index_file" -o "$response" -w '%{http_code}' "$url/corpus/indexes/$collection") || transport=$?
+  if [[ "$transport" -eq 0 && "$code" == 200 ]]; then
+    jq . "$response"
+  else
+    cat "$response" >&2
+    echo "lab publish: index publication failed for $collection (HTTP $code, curl $transport)" >&2
+    exit 1
+  fi ;;
 health) curl -fsS "$url/health" | jq . ;;
 *) sed -n '2,/^set /{/^#/p;}' "$0"; exit 2 ;;
 esac
