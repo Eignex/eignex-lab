@@ -317,6 +317,47 @@ JSON
   equal '{"deployment":"lab-prod","checked":3,"expired":2,"deleted":[11,12]}' "$summary" "expired summary"
   check "keeps HCLOUD_TOKEN out of argv" test -z "$(grep HCLOUD-SECRET "$root/argv")"
   check "passes HCLOUD_TOKEN via curl config" grep -qx 'header = "Authorization: Bearer HCLOUD-SECRET"' "$root/config"
+
+  # Multi-page inventory completes all GETs before any DELETE, and refreshes clock after each page fetch.
+  setup
+  mkdir -p "$root/bin"
+  cat > "$root/bin/date" <<'DATE'
+#!/usr/bin/env bash
+c=$(cat "${ROOT_DIR}/date_calls" 2>/dev/null || echo 0)
+c=$((c + 1))
+echo "$c" > "${ROOT_DIR}/date_calls"
+# Simulate clock advancing 10s by the time page 1 finishes (lease renewed during the slow fetch).
+echo $((1797840000 + c * 10))
+DATE
+  sed -i "s|\${ROOT_DIR}|$root|g" "$root/bin/date"
+  chmod +x "$root/bin/date"
+  metadata_stub 'case "$url" in
+    *"page=1"*)
+      echo "GET-1" >> "$root/order"
+      # Lease is 1797840010 + 1800 = 1797841810, valid at post-fetch clock 1797840010 (would fail at pre-fetch 1797840000).
+      cat <<JSON
+{"servers": [
+  {"id": 20, "created": "2026-12-21T07:59:00Z", "labels": {"eignex-managed": "true", "eignex-deployment": "lab-prod", "eignex-pool": "hetzner-cx43", "eignex-lease-until": "1797841810"}},
+  {"id": 21, "created": "2026-12-21T07:00:00Z", "labels": {"eignex-managed": "true", "eignex-deployment": "lab-prod", "eignex-pool": "hetzner-cx43", "eignex-lease-until": "1797839000"}}
+], "meta": {"pagination": {"page": 1, "next_page": 2}}}
+JSON
+      ;;
+    *"page=2"*)
+      echo "GET-2" >> "$root/order"
+      cat <<JSON
+{"servers": [
+  {"id": 22, "created": "2026-12-21T07:00:00Z", "labels": {"eignex-managed": "true", "eignex-deployment": "lab-prod", "eignex-pool": "hetzner-cx43", "eignex-lease-until": "1797839000"}}
+], "meta": {"pagination": {"page": 2, "next_page": null}}}
+JSON
+      ;;
+    *"/servers/21") echo "DELETE-21" >> "$root/order"; printf "200" ;;
+    *"/servers/22") echo "DELETE-22" >> "$root/order"; printf "200" ;;
+    *) exit 22 ;;
+    esac'
+  summary="$(env PATH="$root/bin:$PATH" HCLOUD_TOKEN=HCLOUD-SECRET \
+    bash "$infra/hetzner/expire-hetzner.sh" --deployment lab-prod)"
+  equal '{"deployment":"lab-prod","checked":3,"expired":2,"deleted":[21,22]}' "$summary" "paginated expiry summary"
+  equal $'GET-1\nGET-2\nDELETE-21\nDELETE-22' "$(cat "$root/order")" "all pages fetched before any delete"
 }
 
 run_tests "$@"

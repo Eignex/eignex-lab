@@ -400,16 +400,20 @@ object HetznerCapacityAdapter {
             val server = liveServers.firstOrNull { it.id == serverId } ?: continue
             val createdAt = server.createdAt
             if (createdAt != null && kotlin.math.abs(createdAt - expectedLaunchMs) > 60_000L) continue
-            drainingIds += server.id
             cloud.deleteServer(server.id)
+            drainingIds += server.id
             liveServers.removeAll { it.id == server.id }
             deleted += server.id
         }
 
-        // 3. Scale out up to desired (capped at maxNodes by verify()).
+        // 3. Scale out up to desired, never exceeding pool.maxNodes across all existing provider servers.
         var capacityExhausted = false
         var failure: String? = null
-        val toLaunch = (desired - liveServers.size).coerceAtLeast(0)
+        var totalServers = allServers.size - deleted.size
+        val toLaunch = minOf(
+            (desired - liveServers.size).coerceAtLeast(0),
+            (pool.maxNodes - totalServers).coerceAtLeast(0),
+        )
         for (i in 0 until toLaunch) {
             try {
                 val token = issueBootstrapToken(pool.pool)
@@ -431,6 +435,7 @@ object HetznerCapacityAdapter {
                     )
                 )
                 liveServers += created
+                totalServers++
                 launched += created.id
             } catch (error: ProviderError) {
                 if (error.code in CAPACITY_EXHAUSTION_CODES) {
@@ -462,8 +467,14 @@ object HetznerCapacityAdapter {
                     continue
                 }
                 drainingIds += server.id
-                nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
-                cloud.deleteServer(server.id)
+                try {
+                    nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
+                    cloud.deleteServer(server.id)
+                } catch (error: Exception) {
+                    // Roll back the draining marker so the next reconciliation retries deleting this ineligible node.
+                    drainingIds.remove(server.id)
+                    throw error
+                }
                 try { nomad.purge(node.id) } catch (_: Exception) {}
                 deleted += server.id
                 removed++

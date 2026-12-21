@@ -42,7 +42,6 @@ else
 fi
 [[ -n "$token" ]] || fail "provide --token-file or HCLOUD_TOKEN"
 
-[[ -n "$now_epoch" ]] || now_epoch="$(date +%s)"
 max_age_seconds=$((max_age_hours * 3600))
 # Match CapacityGrants.LEASE_SECONDS (1800) + CapacityWire.CLOCK_SKEW_MS / 1000 (5).
 max_lease_ahead=1805
@@ -58,26 +57,23 @@ hcloud_call() {
     curl -fsS -m 15 -X "$method" -K - "$url"
 }
 
+# Collect all pages before issuing any DELETE so numbered pagination cannot shift and skip servers.
+# Refresh the clock after each page fetch so a lease renewed during a slow API call is not mistaken for future skew.
 checked=0
-deleted_ids=()
+pending_ids=()
 page=1
 while true; do
   response="$(hcloud_call GET "${api_base%/}/servers?label_selector=${encoded_selector}&per_page=50&page=${page}")"
+  page_now="${now_epoch:-$(date +%s)}"
   page_count="$(jq '.servers | length' <<< "$response")"
   checked=$((checked + page_count))
   while IFS= read -r id; do
     [[ -n "$id" ]] || continue
-    status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
-      curl -sS -m 15 -o /dev/null -w '%{http_code}' -X DELETE -K - "${api_base%/}/servers/${id}")"
-    if [[ "$status" == 2* || "$status" == "404" ]]; then
-      deleted_ids+=("$id")
-    else
-      fail "failed to delete Hetzner server $id (HTTP $status)"
-    fi
+    pending_ids+=("$id")
   done < <(jq -r \
     --arg deployment "$deployment" \
     --arg pool "$pool" \
-    --argjson now "$now_epoch" \
+    --argjson now "$page_now" \
     --argjson max_age "$max_age_seconds" \
     --argjson max_ahead "$max_lease_ahead" '
     .servers[]
@@ -94,6 +90,20 @@ while true; do
   [[ -n "$next_page" && "$next_page" -gt "$page" ]] || break
   page="$next_page"
 done
+
+deleted_ids=()
+if ((${#pending_ids[@]} > 0)); then
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+      curl -sS -m 15 -o /dev/null -w '%{http_code}' -X DELETE -K - "${api_base%/}/servers/${id}")"
+    if [[ "$status" == 2* || "$status" == "404" ]]; then
+      deleted_ids+=("$id")
+    else
+      fail "failed to delete Hetzner server $id (HTTP $status)"
+    fi
+  done < <(printf '%s\n' "${pending_ids[@]}" | awk '!seen[$0]++')
+fi
 
 if ((${#deleted_ids[@]} == 0)); then
   deleted_json='[]'

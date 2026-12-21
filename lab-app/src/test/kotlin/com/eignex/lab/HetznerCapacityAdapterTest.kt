@@ -83,6 +83,7 @@ class HetznerCapacityAdapterTest {
         val deleted = mutableListOf<Long>()
         val labelUpdates = mutableListOf<Pair<Long, Map<String, String>>>()
         var createError: ProviderError? = null
+        var deleteError: ProviderError? = null
         private var nextId = 500L
 
         override fun listServers(labelSelector: String) = servers.toList()
@@ -94,6 +95,7 @@ class HetznerCapacityAdapterTest {
             return server
         }
         override fun deleteServer(id: Long) {
+            deleteError?.let { throw it }
             deleted += id
             servers.removeAll { it.id == id }
         }
@@ -217,6 +219,63 @@ class HetznerCapacityAdapterTest {
         assertEquals(listOf("n-12"), nomad.drained)
         assertEquals(listOf("n-12"), nomad.purged)
         assertTrue(("n-11" to false) in nomad.eligibilityChanges && ("n-11" to true) in nomad.eligibilityChanges)
+    }
+
+    @Test fun `failed deletion rolls back draining marker so next reconciliation retries without exceeding maxNodes`() {
+        val pool = poolDef(maxNodes = 1)
+        val now = 1_766_300_000_000L
+        val server = HetznerServer(
+            id = 30L, name = "lab-30", status = "running", serverType = "cx43", location = "hel1",
+            createdAt = now - 300_000L,
+            labels = HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, now / 1000L + 1500),
+        )
+        val cloud = FakeHetznerCloud(listOf(server)).apply { deleteError = ProviderError("service_error", 500) }
+        val nomad = FakeNomadDrain(mutableListOf(NomadNodeSummary("n-30", "hetzner/30", "ready", eligible = true, draining = false)))
+        val drainingIds = mutableSetOf<Long>()
+
+        assertFailsWith<ProviderError> {
+            HetznerCapacityAdapter.reconcilePool(
+                pool = pool,
+                grant = signedGrant(desired = 0, maxNodes = 1, issuedAt = now),
+                key = key,
+                cloud = cloud,
+                nomad = nomad,
+                issueBootstrapToken = { error("no launches expected") },
+                drainingIds = drainingIds,
+                nowMs = { now },
+            )
+        }
+        assertTrue(30L !in drainingIds, "failed deletion must roll back drainingIds so next tick retries")
+
+        // Even if a server is genuinely draining, scale-out must never exceed pool.maxNodes across all provider servers.
+        drainingIds += 30L
+        val blocked = HetznerCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 1, maxNodes = 1, issuedAt = now),
+            key = key,
+            cloud = cloud,
+            nomad = nomad,
+            issueBootstrapToken = { error("must not launch above maxNodes") },
+            drainingIds = drainingIds,
+            nowMs = { now },
+        )
+        assertTrue(blocked.launched.isEmpty())
+
+        // Clearing the transient error and rolling back draining allows scale-in retry to delete server 30 cleanly.
+        drainingIds.remove(30L)
+        cloud.deleteError = null
+        val retried = HetznerCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 0, maxNodes = 1, issuedAt = now),
+            key = key,
+            cloud = cloud,
+            nomad = nomad,
+            issueBootstrapToken = { error("no launches expected") },
+            drainingIds = drainingIds,
+            nowMs = { now },
+        )
+        assertEquals(listOf(30L), retried.deleted)
+        assertTrue(cloud.servers.isEmpty())
     }
 
     @Test fun `lease renewal refreshes near-expiry labels and startup retirement deletes stuck server`() {
