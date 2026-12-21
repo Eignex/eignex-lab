@@ -29,8 +29,10 @@ class ScoreboardTest {
         record = Json.parseToJsonElement(record),
     )
 
-    private fun solved(objective: Double, timeMs: Long, proven: Boolean = false) =
-        """{"kind":"optimize","maximize":false,"feasible":true,"objective":$objective,"proven":$proven,"timeToBestMs":$timeMs,"budgetMs":60000}"""
+    private fun solved(objective: Double, timeMs: Long, proven: Boolean = false, solveTimeSec: Double? = null): String {
+        val stats = solveTimeSec?.let { ""","stats":{"solveTime":"$it"}""" }.orEmpty()
+        return """{"kind":"optimize","maximize":false,"feasible":true,"objective":$objective,"proven":$proven,"timeToBestMs":$timeMs,"budgetMs":60000$stats}"""
+    }
 
     private fun ref(solver: String, objective: Double?, elapsedMs: Long, budgetMs: Long = 60_000, proven: Boolean = false) =
         Reference(solver, maximize = false, objective = objective, feasible = objective?.let { true }, proven = proven,
@@ -159,12 +161,15 @@ class ScoreboardTest {
 
     private val shortArm = Arm("candidate", mapOf("timeout" to "10000"))
     private val mixedCases = listOf(
-        case("p1", solved(10.0, 1_000)), case("p2", solved(20.0, 2_000)), case("p3", solved(30.0, 4_000, proven = true)),
-        case("p4", solved(40.0, 1_000)), case("p5", solved(50.0, 1_000)),
+        case("p1", solved(10.0, 1_000)),
+        case("p2", solved(20.0, 2_000, proven = true, solveTimeSec = 2.0)),
+        case("p3", solved(30.0, 4_000, proven = true, solveTimeSec = 4.0)),
+        case("p4", solved(40.0, 1_000)),
+        case("p5", solved(50.0, 1_000)),
     ).map { it.copy(record = Json.parseToJsonElement(it.record.toString().replace("60000", "10000"))) }
     private val mixedReferences = mapOf(
         ProblemKey("c", "p1") to listOf(ref("cp-sat", 10.0, 30_000, proven = true)),
-        ProblemKey("c", "p2") to listOf(ref("cp-sat", 20.0, 6_000, budgetMs = 10_000)),
+        ProblemKey("c", "p2") to listOf(ref("cp-sat", 20.0, 6_000, budgetMs = 10_000, proven = true)),
         ProblemKey("c", "p3") to listOf(ref("cp-sat", 30.0, 1_000, budgetMs = 10_000, proven = true)),
         ProblemKey("c", "p4") to listOf(ref("cp-sat", 40.0, 9_000)),
         ProblemKey("c", "p5") to listOf(ref("cp-sat", 45.0, 50_000)),
@@ -185,6 +190,91 @@ class ScoreboardTest {
         assertTrue(complete.total.cells.getValue("cp-sat").budgetsDiffer)
         assertEquals("budgets differ: 10 s vs 60 s", problems.first { it.problem.problem == "p1" }.untimed)
         assertEquals(listOf(true, null), problems.first { it.problem.problem == "p2" }.let { listOf(it.timed, it.untimed) })
+    }
+
+    @Test
+    fun `proven optimization compares proof times rather than incumbent time, and unproven ties stay quality-only`() {
+        val cases = listOf(
+            // Found optimum at 1 s, proved at 50 s — identical to reference's 50 s proof time.
+            case("same-proof", solved(10.0, 1_000, proven = true, solveTimeSec = 50.0)),
+            // Proved faster (10 s vs 30 s) even though timeToBestMs was 1 s.
+            case("faster-proof", solved(10.0, 1_000, proven = true, solveTimeSec = 10.0)),
+            // Proven without solveTime or elapsedMs: cannot compare proof time against incumbent time.
+            case("no-proof-time", solved(10.0, 1_000, proven = true)),
+            // Unproven optimization tie: reference elapsedMs is time-to-first-feasible, not time-to-best.
+            case("unproven-tie", solved(20.0, 1_000, proven = false)),
+            // Satisfaction tie: solve time matches on both sides.
+            case("sat-tie", """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":1000,"budgetMs":60000}"""),
+        )
+        val references = mapOf(
+            ProblemKey("c", "same-proof") to listOf(ref("cp-sat", 10.0, 50_000, proven = true)),
+            ProblemKey("c", "faster-proof") to listOf(ref("cp-sat", 10.0, 30_000, proven = true)),
+            ProblemKey("c", "no-proof-time") to listOf(ref("cp-sat", 10.0, 50_000, proven = true)),
+            ProblemKey("c", "unproven-tie") to listOf(ref("cp-sat", 20.0, 50_000, proven = false)),
+            ProblemKey("c", "sat-tie") to listOf(Reference("cp-sat", false, null, true, true, 3_000, 60_000)),
+        )
+
+        val problems = Scoreboard.problems(cases, arm, references, emptyMap(), Dimension.FORMAT, null, "cp-sat")
+            .associateBy { it.problem.problem }
+
+        assertEquals(0.5 to true, problems.getValue("same-proof").let { it.candidate to it.timed })
+        assertEquals(50_000L, problems.getValue("same-proof").candidateVerdict?.timeMs)
+        assertEquals(0.75 to true, problems.getValue("faster-proof").let { it.candidate to it.timed })
+        assertEquals(0.5 to "proof time unavailable", problems.getValue("no-proof-time").let { it.candidate to it.untimed })
+        assertEquals(0.5 to "reference lacks time to best", problems.getValue("unproven-tie").let { it.candidate to it.untimed })
+        assertEquals(0.75 to true, problems.getValue("sat-tie").let { it.candidate to it.timed })
+    }
+
+    @Test
+    fun `instrumented cases are scored on quality alone and excluded from the default run picker`() {
+        val instrumentedCase = case("sat-inst", """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":1000,"budgetMs":60000}""")
+            .copy(instrumented = true)
+        val references = mapOf(
+            ProblemKey("c", "sat-inst") to listOf(Reference("cp-sat", false, null, true, true, 3_000, 60_000)),
+        )
+
+        val problem = Scoreboard.problems(listOf(instrumentedCase), arm, references, emptyMap(), Dimension.FORMAT, null, "cp-sat").single()
+
+        assertEquals(0.5, problem.candidate)
+        assertEquals(false, problem.timed)
+        assertEquals("instrumented run", problem.untimed)
+
+        val store = Store(testDir("ref-instrumented").resolve("lab.db"))
+        val spec = ExperimentSpec("compile-capture", listOf(mapOf("suite" to "s")), measurement = Measurement.COMPILATION_LOG)
+        val jobId = store.create("compile-capture", "main", emptyList(), experiment = spec)
+        store.plan(jobId, listOf(PlannedArm(arm, "abc")), listOf(Problem("s", "p", collection = "c")),
+            Experiments.cases(1, 1, emptyList()), listOf("true" to 10L))
+        store.finish(jobId, Status.DONE)
+
+        val (scheduled, recent) = candidateRuns(store)
+        assertTrue(scheduled.isEmpty() && recent.isEmpty(), "instrumented job should not appear in default picker")
+    }
+
+    @Test
+    fun `cached scoreboard is evicted when a failed job is retried and becomes active again`() {
+        val store = Store(testDir("ref-cache-retry").resolve("lab.db"))
+        val p1 = Problem("s", "p1", collection = "c", format = "MINIZINC")
+        store.references.put(listOf(p1.referenceKey to Reference("cp-sat", false, null, true, true, 500, 10_000)), "test")
+        val jobId = store.create("retry-me", "main", emptyList(), experiment = ExperimentSpec("retry-me", listOf(mapOf("suite" to "s"))))
+        store.plan(jobId, listOf(PlannedArm(shortArm, "abc")), listOf(p1), Experiments.cases(1, 1, emptyList()), listOf("true" to 10L))
+        // Initially failed with an unsolved case.
+        store.caseRecord(jobId, 0, """{"kind":"satisfy","maximize":false,"feasible":null,"proven":false,"budgetMs":10000}""")
+        store.commandFinished(jobId, 0, 1)
+        store.finish(jobId, Status.FAILED, "worker crashed")
+
+        ReferenceCache(store).use { cache ->
+            val params = io.ktor.http.parametersOf("job", jobId.toString())
+            val beforeRetry = cache.scoreboard(params)
+            assertEquals(0.0, beforeRetry.board?.total?.cells?.get("cp-sat")?.candidate)
+
+            // Retry the job; it becomes QUEUED/active and then records a solved case.
+            assertTrue(store.retry(jobId))
+            store.caseRecord(jobId, 0, """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":100,"budgetMs":10000}""")
+
+            val duringRetry = cache.scoreboard(params)
+            assertEquals(Status.QUEUED, duringRetry.job?.status)
+            assertTrue((duringRetry.board?.total?.cells?.get("cp-sat")?.candidate ?: 0.0) > 0.5)
+        }
     }
 
     @Test

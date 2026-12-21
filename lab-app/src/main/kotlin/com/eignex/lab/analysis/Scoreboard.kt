@@ -164,10 +164,12 @@ object Scoreboard {
     private fun derivedClass(pipeline: String?, logic: String?, loadFailed: Boolean): String? =
         LOGIC_CLASSES[logic?.uppercase()] ?: LOAD_FAILED.takeIf { loadFailed }
 
+    private data class ScoredRun(val outcome: Outcome, val instrumented: Boolean)
+
     /** Each problem of [cases] (keyed by [Problem.referenceKey]) with its representative [Problem] and runs' outcomes. */
-    private fun outcomes(cases: List<CaseResult>): List<Pair<Problem, List<Outcome>>> =
+    private fun outcomes(cases: List<CaseResult>): List<Pair<Problem, List<ScoredRun>>> =
         OptimumClaims.local(cases)
-            .mapNotNull { case -> Outcome.of(case.record)?.let { case.problem to it } }
+            .mapNotNull { case -> Outcome.of(case.record)?.let { case.problem to ScoredRun(it, case.instrumented) } }
             .groupBy { it.first.referenceKey }
             .values
             .map { group -> group.first().first to group.map { it.second } }
@@ -295,20 +297,23 @@ object Scoreboard {
     }
 
     /** The arm's [runs] of [problem] against [reference]: each side's points averaged over the runs. */
-    private fun score(problem: Problem, solver: String, runs: List<Outcome>, reference: Reference, arm: Arm, scoring: Scoring): ScoreProblem {
-        val budgets = runs.map { it.budgetMs }.distinct()
+    private fun score(problem: Problem, solver: String, runs: List<ScoredRun>, reference: Reference, arm: Arm, scoring: Scoring): ScoreProblem {
+        val outcomes = runs.map { it.outcome }
+        val budgets = outcomes.map { it.budgetMs }.distinct()
         val budget = budgets.singleOrNull() ?: 0L
         val armCores = arm.values["param.cpus"]?.toIntOrNull()?.coerceAtLeast(1) ?: arm.cores
-        val cores = runs.map { it.processors ?: armCores }.distinct().singleOrNull() ?: 0
-        val untimed = when {
+        val cores = outcomes.map { it.processors ?: armCores }.distinct().singleOrNull() ?: 0
+        val instrumented = runs.any { it.instrumented }
+        val runUntimed = when {
             budget != reference.budgetMs -> "budgets differ: ${seconds(budget)} vs ${seconds(reference.budgetMs)}"
             scoring == Scoring.INCOMPLETE -> "local-search scoring"
+            instrumented -> "instrumented run"
             cores != 1 -> "run on $cores cores"
             else -> null
         }
-        val timed = untimed == null
-        val theirs = runs.map { mine ->
-            Outcome(
+        var tieUntimed: String? = null
+        val scoredPairs = outcomes.map { mine ->
+            val ref = Outcome(
                 optimize = mine.optimize,
                 maximize = reference.maximize,
                 feasible = reference.feasible,
@@ -318,19 +323,27 @@ object Scoreboard {
                 budgetMs = reference.budgetMs,
                 error = false,
             )
+            val candidateTime = if (runUntimed == null) comparableTimeMs(mine, reference) else null
+            val pairTimed = runUntimed == null && candidateTime != null
+            if (runUntimed == null && candidateTime == null && tiesOnQuality(mine, ref, scoring) && tieUntimed == null) {
+                tieUntimed = if (mine.optimize && !mine.proven) "reference lacks time to best" else "proof time unavailable"
+            }
+            val mineComparable = if (candidateTime != null) mine.copy(timeToBestMs = candidateTime) else mine
+            points(mineComparable, ref, pairTimed, scoring) to points(ref, mineComparable, pairTimed, scoring)
         }
-        val pairs = runs.zip(theirs)
+        val untimed = runUntimed ?: tieUntimed
+        val timed = untimed == null
         return ScoreProblem(
             problem = problem,
             solver = solver,
-            candidate = pairs.map { (mine, ref) -> points(mine, ref, timed, scoring) }.average(),
-            reference = pairs.map { (mine, ref) -> points(ref, mine, timed, scoring) }.average(),
+            candidate = scoredPairs.map { it.first }.average(),
+            reference = scoredPairs.map { it.second }.average(),
             timed = timed,
             budgetMs = budget,
             referenceBudgetMs = reference.budgetMs,
             untimed = untimed,
             referenceSolver = reference.solver,
-            candidateVerdict = summarizeCandidate(runs, reference.maximize),
+            candidateVerdict = summarizeCandidate(outcomes, reference.maximize),
             referenceVerdict = VerdictSummary(
                 feasible = reference.feasible,
                 objective = reference.objective,
@@ -342,13 +355,38 @@ object Scoreboard {
         )
     }
 
+    /**
+     * Candidate's time on the same timing event [Reference.elapsedMs] records, or null when no comparable time exists.
+     * [References.of] stores solve/proof time for proven verdicts and time-to-first-feasible for unproven ones, so:
+     * - satisfaction and infeasibility stop at the decision (solve time matches on both sides),
+     * - proven optimization compares proof/solve time (`solveTimeMs ?: elapsedMs`), never incumbent `timeToBestMs`,
+     * - unproven optimization cannot be timed against a reference row that lacks time-to-best.
+     */
+    private fun comparableTimeMs(mine: Outcome, reference: Reference): Long? = when {
+        !mine.optimize || mine.feasible == false -> mine.solveTimeMs ?: mine.elapsedMs ?: mine.timeToBestMs
+        mine.proven && reference.proven -> mine.solveTimeMs ?: mine.elapsedMs
+        else -> null
+    }
+
+    private fun tiesOnQuality(a: Outcome, b: Outcome, scoring: Scoring): Boolean {
+        if (a.rank == 0 || b.rank == 0) return false
+        if (scoring == Scoring.COMPLETE && a.rank != b.rank) return false
+        val (oa, ob) = a.objective to b.objective
+        return !(a.optimize && oa != null && ob != null && !References.same(oa, ob))
+    }
+
     private fun summarizeCandidate(runs: List<Outcome>, maximize: Boolean): VerdictSummary {
         val best = runs.reduce { a, b -> if (betterOutcome(b, a, maximize)) b else a }
+        val displayTimeMs = when {
+            best.rank == 0 -> null
+            best.optimize && best.proven -> best.solveTimeMs ?: best.elapsedMs ?: best.timeToBestMs
+            else -> best.timeMs
+        }
         return VerdictSummary(
             feasible = best.feasible,
             objective = best.objective,
             proven = best.proven,
-            timeMs = best.timeMs.takeIf { best.rank > 0 },
+            timeMs = displayTimeMs,
             error = best.error,
             unsupported = best.unsupported,
             loadError = best.loadError,

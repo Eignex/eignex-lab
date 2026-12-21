@@ -71,13 +71,27 @@ internal class ReferenceCache(private val store: Store) : AutoCloseable {
     /**
      * [scoreboardView] of [params], kept per the parameters a scoreboard reads ([SCOREBOARD_PARAMS]) and served stale
      * while it is recomputed: the reference search's own parameters on the same page do not make another board.
+     * Evicts and recomputes live if the requested or cached job has become active (e.g. retried) or was deleted.
      */
     fun scoreboard(params: Parameters): ScoreboardView {
         val key = params.entries().filter { it.key in SCOREBOARD_PARAMS }.sortedBy { it.key }
             .joinToString("&") { (k, v) -> "$k=${v.joinToString(",")}" }
         val version = boardVersion()
+        val requestedJob = params["job"]?.toLongOrNull()
+        if (requestedJob != null && store.jobStatus(requestedJob)?.isActive == true) {
+            boards.remove(key)
+            return board(key, params, version)
+        }
         val kept = boards[key]
         if (kept != null) {
+            val keptJob = kept.value.job
+            if (keptJob != null) {
+                val status = store.jobStatus(keptJob.id)
+                if (status == null || status.isActive || status != keptJob.status) {
+                    boards.remove(key)
+                    return board(key, params, version)
+                }
+            }
             if (kept.version != version) later("board $key") { board(key, params, boardVersion()) }
             return kept.value
         }
@@ -95,7 +109,8 @@ internal class ReferenceCache(private val store: Store) : AutoCloseable {
 
     private fun board(key: String, params: Parameters, version: String): ScoreboardView =
         scoreboardView(store, params, ::inputs).also { view ->
-            if (view.job?.status?.isActive != true) boards[key] = Kept(version, view)
+            if (view.job?.status?.isActive == true) boards.remove(key)
+            else boards[key] = Kept(version, view)
         }
 
     /** The default page's reads, computed before anyone asks so the first load after a restart is quick too. */
@@ -157,9 +172,9 @@ internal fun scoreInputs(store: Store, job: Long, label: String?): ScoreInputs {
     return ScoreInputs(cases, References.matching(store.references.current(keys), cases), features)
 }
 
-/** Whether [spec] is a solver experiment (not analysis, profile, script, or reference-only). */
+/** Whether [spec] is an uninstrumented solver experiment (not analysis, profile, script, instrumented, or reference-only). */
 private fun isCandidateSpec(spec: ExperimentSpec): Boolean =
-    !spec.isAnalysis && !spec.isProfile && !spec.isScript &&
+    !spec.isAnalysis && !spec.isProfile && !spec.isScript && !spec.instrumented &&
         Experiments.arms(spec).any { it.values["backend"] != REFERENCE_BACKEND }
 
 /**
@@ -169,6 +184,7 @@ private fun isCandidateSpec(spec: ExperimentSpec): Boolean =
 internal fun candidateRuns(store: Store): Pair<List<Job>, List<Job>> {
     val schedules = store.schedules.all().filter { schedule ->
         !schedule.experiment.isAnalysis && !schedule.experiment.isProfile && !schedule.experiment.isScript &&
+            !schedule.experiment.instrumented &&
             Experiments.arms(schedule.experiment).none { it.values["backend"] == REFERENCE_BACKEND }
     }
     val scheduledIds = schedules.mapNotNull { store.lastDoneOfSeries(it.name) }
