@@ -34,7 +34,8 @@ internal fun Route.referenceRoutes(services: ApiServices) {
         val (found, total) = io { if (filter.isEmpty) emptyList<Pair<ProblemKey, Reference>>() to 0 else store.references.search(filter, SEARCH_LIMIT) }
         if (call.wantsHtml()) {
             val page = io {
-                referencesPage(services.references.coverage(), filter, found, total, services.references.conflicts())
+                val board = services.references.scoreboard(call.parameters)
+                referencesPage(services.references.coverage(), filter, found, total, services.references.conflicts(), board)
             }
             call.respondHtml(page)
         } else {

@@ -37,6 +37,18 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         }
     }
 
+    /** Which of [ids] planned solver workloads (legacy recipes or `solver-v1` benches), checked in one lookup. */
+    fun solverJobIds(ids: Collection<Long>): Set<Long> = reading {
+        val distinct = ids.distinct()
+        if (distinct.isEmpty()) return@reading emptySet()
+        rows(
+            "SELECT job_id FROM problems WHERE idx = 0 AND job_id IN (${distinct.joinToString(",") { "?" }}) AND (" +
+                "json_extract(problem, '$.benchCase') IS NULL OR " +
+                "json_extract(problem, '$.benchCase.attributes.recordSchema') = 'solver-v1')",
+            *distinct.toTypedArray(),
+        ) { it.getLong(1) }.toSet()
+    }
+
     /** The problem and arm of case [index] of [jobId]. */
     fun caseOf(jobId: Long, index: Int): Pair<Problem, Arm>? = reading {
         rows(
