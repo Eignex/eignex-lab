@@ -84,19 +84,54 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
     }
     /**
-     * The jobs with cloud (hard-quota) work not yet stopped: those preparing there, and those with a solve worker bound
+     * The jobs with a cloud (hard-quota) worker bound and not yet stopped: those preparing there, and those solving
      * there. One read through the partial index on live sessions.
      */
     internal fun cloudWork(): Pair<Set<Long>, Set<Long>> = store.executionRead { db ->
         val preparing = HashSet<Long>(); val solving = HashSet<Long>()
-        db.sqlRows("SELECT job_id, execution_class, allocation_id FROM execution_sessions INDEXED BY session_live WHERE desired != 'stop' AND cpu_enforcement = ?",
+        db.sqlRows("SELECT job_id, execution_class FROM execution_sessions INDEXED BY session_live WHERE desired != 'stop' AND allocation_id IS NOT NULL AND cpu_enforcement = ?",
             CpuEnforcement.HARD_QUOTA.stored) { row ->
             when (row.getString(2)) {
-                ExecutionClass.SOLVE.stored -> if (row.getString(3) != null) solving += row.getLong(1)
+                ExecutionClass.SOLVE.stored -> solving += row.getLong(1)
                 else -> preparing += row.getLong(1)
             }
         }
         preparing to solving
+    }
+
+    /** The jobs with at least one bound, non-stopped worker session (native or cloud). */
+    internal fun boundJobs(): Set<Long> = store.executionRead { db ->
+        db.sqlRows("SELECT DISTINCT job_id FROM execution_sessions INDEXED BY session_live WHERE desired != 'stop' AND allocation_id IS NOT NULL") {
+            it.getLong(1)
+        }.toHashSet()
+    }
+
+    internal data class PendingCloudSession(
+        val id: String,
+        val jobId: Long,
+        val executionClass: ExecutionClass,
+        val budget: ResourceBudget,
+        val nodeClass: String?,
+        val node: String? = null,
+    )
+
+    /** Unallocated cloud sessions still awaiting placement, through the partial index on live sessions. */
+    internal fun pendingCloudSessions(): List<PendingCloudSession> = store.executionRead { db ->
+        db.sqlRows("""SELECT s.id, s.job_id, s.execution_class, s.budget, s.placement, s.node_id, o.payload
+            FROM execution_sessions s INDEXED BY session_live
+            JOIN execution_outbox o ON o.id = s.id || ':submit'
+            WHERE s.desired != 'stop' AND s.desired = 'run' AND s.allocation_id IS NULL AND s.cpu_enforcement = ?
+            ORDER BY s.id""", CpuEnforcement.HARD_QUOTA.stored) { row ->
+            val placement = row.getString("placement")?.let(SessionPlacement::parse) ?: SessionPlacement.of(row.getString("payload"))
+            PendingCloudSession(
+                row.getString("id"),
+                row.getLong("job_id"),
+                ExecutionClass.of(row.getString("execution_class")),
+                Json.decodeFromString(row.getString("budget")),
+                placement.nodeClass,
+                row.getString("node_id"),
+            )
+        }
     }
 
     /**
@@ -212,7 +247,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         check(job.preparedAdmissionHold == null) { "job is awaiting a prepared admission decision" }
         check(expectedVcpus == null || job.vcpus == expectedVcpus) { "job width changed during admission" }
         check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
-        if (executionClass == ExecutionClass.PREPARE && job.experiment.host == HostPlacement.AUTO) {
+        if (executionClass == ExecutionClass.PREPARE && job.experiment.host != Experiments.LAB_HOST) {
             check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
             check(expectedPreparationRetry == null || !job.paused) { "job paused during preparation retry" }
         }
@@ -582,6 +617,19 @@ class ExecutionStore internal constructor(private val store: Store) {
             pending.isNotEmpty()
         }
 
+    /** One pending preparation placement move per job and cooldown. Check history and retire under the bind lock. */
+    internal fun moveUnallocatedPreparation(job: Long, id: String, reason: String, cooldownMs: Long, at: Long): Boolean =
+        store.executionTransaction { db ->
+            if (cooldownMs > 0 && db.sqlRows("""
+                SELECT 1 FROM execution_events WHERE job_id = ? AND detail = ? AND at BETWEEN ? AND ? LIMIT 1
+            """, job, "lost:$reason", at - cooldownMs, at) { true }.isNotEmpty()) return@executionTransaction false
+            val pending = db.session(id)?.takeIf {
+                it.jobId == job && it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN && it.allocation == null
+            } ?: return@executionTransaction false
+            db.retireUnbound(pending, reason, at)
+            true
+        }
+
     internal fun resizeSolves(db: Tx, job: Long, at: Long) {
         // Queue admission can rebuild solve manifests only for jobs with a committed preparation.
         if (db.sqlRows("SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",
@@ -711,7 +759,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         JOIN execution_events previous ON previous.id = (
             SELECT MAX(e.id) FROM execution_events e WHERE e.job_id = retry.job_id AND e.detail = 'session-created')
         JOIN execution_sessions s ON s.id = previous.session_id AND s.execution_class = 'prepare'
-        WHERE retry.job_id = ? AND retry.detail = 'manual-retry' AND retry.id > previous.id
+        WHERE retry.job_id = ? AND retry.detail IN ('manual-retry', 'lost:placement-native-capacity', 'lost:placement-warm-capacity') AND retry.id > previous.id
             AND EXISTS (SELECT 1 FROM execution_queue_recipes q WHERE q.job_id = retry.job_id)
             AND NOT EXISTS (SELECT 1 FROM execution_sessions live WHERE live.job_id = retry.job_id AND live.desired != 'stop')
             AND NOT EXISTS (SELECT 1 FROM iteration_attempts a WHERE a.job_id = retry.job_id AND a.iteration_id = ? AND a.state = 'committed')

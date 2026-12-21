@@ -103,4 +103,24 @@ class NomadBatchJobTest {
         assertFailsWith<IllegalArgumentException> { spec.copy(schemaVersion = 2) }
         assertFailsWith<IllegalArgumentException> { spec.copy(environment = mapOf("LAB_SESSION_PARALLEL" to "999")) }
     }
+
+    @Test
+    fun `lab priorities map monotonically into Nomad Priority with default 50`() {
+        assertEquals(1, nomadPriority(-100))
+        assertEquals(1, nomadPriority(-49))
+        assertEquals(48, nomadPriority(-2))
+        assertEquals(50, nomadPriority(0))
+        assertEquals(60, nomadPriority(10))
+        assertEquals(70, nomadPriority(20))
+        assertEquals(90, nomadPriority(40))
+        assertEquals(98, nomadPriority(100))
+        assertEquals(99, nomadPriority(101))
+        assertEquals(100, nomadPriority(200))
+        val tiers = listOf(-100, -10, -2, 0, 1, 10, 20, 40, 50, 100, 101, 200)
+        assertEquals(tiers.map(::nomadPriority).sorted(), tiers.map(::nomadPriority))
+        assertTrue(tiers.zipWithNext().all { (a, b) -> nomadPriority(a) < nomadPriority(b) })
+        assertEquals("50", spec.render().getValue("Priority").jsonPrimitive.content)
+        assertEquals("70", spec.render(20).getValue("Priority").jsonPrimitive.content)
+        assertEquals("98", spec.render(100).getValue("Priority").jsonPrimitive.content)
+    }
 }

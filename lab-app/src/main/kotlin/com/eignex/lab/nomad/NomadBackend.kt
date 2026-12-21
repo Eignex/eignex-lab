@@ -41,6 +41,7 @@ class NomadBackend(
     private val selectProblems: (Store, ExperimentSpec, List<List<Problem>>, () -> Unit) -> List<List<Problem>> = ::preparationSelection,
     private val solveAllowed: () -> Boolean = { true },
     private val pendingPlacement: (JsonObject, ResourceBudget) -> JsonObject = { job, _ -> job },
+    private val cloudPriority: (Long, String?) -> Boolean = { id, nodeClass -> CloudPriority(store).allows(id, nodeClass) },
 ) {
     val logs = WorkerLogs(store, jobDirectory)
     internal val diagnostics = WorkerDiagnostics(store, jobDirectory)
@@ -49,7 +50,7 @@ class NomadBackend(
     private val preparationAdmission = PreparationAdmission(store)
     private val reconciler = NomadReconciler(
         store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, nativeNodeTags,
-        ::mayStartSolve, ::placement, ::project, { replace(it) },
+        ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority,
     )
 
     /** Separate from volume/acceptance health: a hold never revokes already-owned work. */
@@ -103,7 +104,7 @@ class NomadBackend(
             "LAB_WORKER_EXPERIMENT" to jobId.toString(), "LAB_WORKER_SESSION" to id, "LAB_WORKER_TOKEN" to token,
             "LAB_WORKER_API" to (template.environment["LAB_WORKER_API"] ?: api),
             "LAB_WORKER_RELEASE" to manifest.release, "LAB_WORKER_IDENTITY_FILE" to "${'$'}{NOMAD_TASK_DIR}/lab-worker.jwt",
-        )).render()
+        )).render(job.priority)
         val preparation = if (manifest.preparationTimeoutSec == null) original else PreparationAdmission.mark(original,
             template.environment["LAB_WORKER_MAX_CONCURRENT_BUILDS"]?.toIntOrNull() ?: 2)
         val calibrated = placement(preparation, manifest.budget)
@@ -394,7 +395,9 @@ class NomadBackend(
         val replacingSolve = previous.id.takeIf { previous.executionClass == ExecutionClass.SOLVE }
         // Queue admission recalculates the grant from the accepted plan and the new job width.
         if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
-        val previousPool = store.execution.placement(previous.id).pool
+        val previousPlacement = store.execution.placement(previous.id)
+        val previousPool = previousPlacement.pool
+        if (previousPool is WorkerPool.Cloud && !cloudPriority(previous.jobId, previousPlacement.nodeClass)) return
         if (previousPool is WorkerPool.Native) {
             val cpu = nativeCpu(previous.executionClass)
             // Headroom keeps solves' cores free; a preparation on cores of its own takes none of them.
@@ -417,6 +420,7 @@ class NomadBackend(
         val original = placement(preparation, previous.budget)
         // A Spot fallback uses the destination pool's compiler slots.
         val target = SessionPlacement.of(original)
+        if (target.pool is WorkerPool.Cloud && !cloudPriority(previous.jobId, target.nodeClass)) return
         if (previous.executionClass == ExecutionClass.PREPARE &&
             !preparationAdmission.allows(target.nodeClass, target.native, limit)) return
         val groups = original.getValue("TaskGroups").jsonArray.map { group -> JsonObject(group.jsonObject + ("Tasks" to JsonArray(group.jsonObject.getValue("Tasks").jsonArray.map { task ->
@@ -435,7 +439,9 @@ class NomadBackend(
             }
         }
         val jobId = "lab-${previous.jobId}-${previous.executionClass}-$id-1"
-        val job = authenticatedJob(JsonObject(original + mapOf("ID" to JsonPrimitive(jobId), "Name" to JsonPrimitive(jobId), "TaskGroups" to JsonArray(groups), "Meta" to JsonObject(originalMeta))), id, manifest.release)
+        val priority = nomadPriority(store.job(previous.jobId)?.priority ?: 0)
+        val job = authenticatedJob(JsonObject(original + mapOf("ID" to JsonPrimitive(jobId), "Name" to JsonPrimitive(jobId),
+            "Priority" to JsonPrimitive(priority), "TaskGroups" to JsonArray(groups), "Meta" to JsonObject(originalMeta))), id, manifest.release)
         if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
         store.execution.createSession(id, previous.jobId, previous.executionClass, manifest.release, previous.budget, token, job.toString(),
             manifest = Json.encodeToString(manifest), replacingSolve = replacingSolve, expectedPreparationRetry = expectedPreparationRetry)
