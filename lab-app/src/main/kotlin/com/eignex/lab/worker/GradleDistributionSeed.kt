@@ -1,5 +1,6 @@
 package com.eignex.lab.worker
 
+import com.eignex.lab.execution.SharedInputs
 import com.eignex.lab.util.hashFile
 import com.eignex.lab.util.LeaseLost
 import com.eignex.lab.util.NotRetryable
@@ -25,6 +26,14 @@ internal interface GradleDistributionStore {
     fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean
     /** Best-effort conditional upload of verified [source] under [sha256], bounded by [remainingMs]. */
     fun publish(sha256: String, source: Path, remainingMs: () -> Long)
+}
+
+/** Views `input-blobs/<sha256>` as a regional cache for checksum-pinned Gradle distributions. */
+internal fun SharedInputs.asDistributionStore(): GradleDistributionStore = object : GradleDistributionStore {
+    override fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean =
+        fetchBlob(sha256, target, maxBytes, remainingMs)
+    override fun publish(sha256: String, source: Path, remainingMs: () -> Long) =
+        publishBlob(sha256, source, remainingMs)
 }
 
 internal class GradleDistributionSeed(

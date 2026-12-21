@@ -380,14 +380,6 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         }
     }
 
-    /** Views `input-blobs/<sha256>` as a regional cache for checksum-pinned Gradle distributions. */
-    fun asDistributionStore(): com.eignex.lab.worker.GradleDistributionStore = object : com.eignex.lab.worker.GradleDistributionStore {
-        override fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean =
-            fetchBlob(sha256, target, maxBytes, remainingMs)
-        override fun publish(sha256: String, source: Path, remainingMs: () -> Long) =
-            publishBlob(sha256, source, remainingMs)
-    }
-
     private fun valid(path: Path, file: InputFile) = Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == file.bytes && hashFile(path) == file.sha256
 
     companion object {
