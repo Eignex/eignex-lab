@@ -49,6 +49,20 @@ class StatsTest {
     }
 
     @Test
+    fun `a thousand balanced pairs keep signed rank variance finite`() {
+        val differences = (1..512).flatMap { listOf(it.toDouble(), -it.toDouble()) }
+        assertEquals(1.0, Stats.wilcoxon(differences), 1e-7)
+    }
+
+    @Test
+    fun `large nearly balanced sweeps do not report significant flips`() {
+        // Exclude only the central binomial mass from the two-sided tail.
+        val expected = 1.0 - (1..1000).fold(1.0) { mass, i -> mass * (2 * i - 1) / (2 * i) }
+        assertEquals(expected, Stats.signTest(999, 1001), 1e-10)
+        assertEquals(expected, Confirm.signTest(999, 1001), 1e-10)
+    }
+
+    @Test
     fun `nine better of ten gives the exact two-sided sign test p`() {
         assertTrue(abs(Stats.signTest(9, 1) - 22.0 / 1024) < 1e-9)
     }
@@ -94,6 +108,17 @@ class StatsTest {
 
         assertEquals(listOf("p0"), Stats.of(listOf("a"), cases).noise.map { it.problem.problem })
     }
+
+    @Test
+    fun `opposite satisfaction verdicts with zero times are noisy with no time spread`() {
+        val sat = case("a", 0, 0)
+        val unsat = sat.copy(repeat = 1, record = Json.parseToJsonElement(
+            """{"kind":"satisfy","feasible":false,"elapsedMs":0,"budgetMs":1000}"""))
+        val noise = Stats.of(listOf("a"), listOf(sat, unsat)).noise.single()
+        assertEquals(2, noise.verdicts)
+        assertEquals(0.0, noise.spread)
+    }
+
     @Test
     fun `seeded intervals preserve sums means and paired log ratios`() {
         val cases = (0 until 8).flatMap { listOf(case("a", it, if (it % 3 == 0) null else it * 37L),

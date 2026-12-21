@@ -247,17 +247,7 @@ object Confirm {
         return anchored.copy(persistentObjectiveLost = anchored.objectiveLost.filter { identity(it) in earlier })
     }
 
-    fun signTest(a: Int, b: Int): Double {
-        val n = a + b
-        if (n == 0) return 1.0
-        var tail = 0.0
-        var term = Math.pow(0.5, n.toDouble())
-        for (k in 0..minOf(a, b)) {
-            tail += term
-            term = term * (n - k) / (k + 1)
-        }
-        return minOf(1.0, 2 * tail)
-    }
+    fun signTest(a: Int, b: Int): Double = Stats.signTest(a, b)
 
     private const val SHA_LENGTH = 9
 }
