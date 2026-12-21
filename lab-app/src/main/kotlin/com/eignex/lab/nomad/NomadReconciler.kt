@@ -224,7 +224,7 @@ internal class NomadReconciler(
                 ExecutionClass.PREPARE else ExecutionClass.SOLVE
             val previous = store.execution.latestSession(job.id, phase)?.takeIf { it.desired == Desired.STOP } ?: return
             if (previous.executionClass == ExecutionClass.PREPARE) {
-                if (current.experiment.host != Experiments.LAB_HOST && store.execution.pendingPreparationRetry(job.id) != null) return
+                if (store.execution.pendingPreparationRetry(job.id) != null) return
                 try { Experiments.requireExecutable(store.execution.manifest(previous.id).experiment) }
                 catch (failure: IllegalArgumentException) {
                     store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message}")

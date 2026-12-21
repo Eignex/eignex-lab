@@ -93,7 +93,7 @@ class NomadQueue(
                         sessions = store.execution.sessions(job.id)
                     }
                 }
-                val retry = if (sessions.isNotEmpty() && spec.host != Experiments.LAB_HOST && acceptedPreparation == null)
+                val retry = if (sessions.isNotEmpty() && acceptedPreparation == null)
                     store.execution.pendingPreparationRetry(job.id) else null
                 val frozen = retry?.let { store.execution.manifest(it.session) }
                 val acceptedRecipe = if (acceptedPreparation != null) store.execution.acceptedPreparationManifest(job.id) else null
@@ -115,10 +115,10 @@ class NomadQueue(
                 // A cloud preparation also takes what a running node of its target leaves idle, so a small job compiles
                 // with more than its own vCPUs on a node that would otherwise wait for it ([idlePreparationBudget]).
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
-                fun preparationBudget(target: NomadQueueTarget): ResourceBudget =
-                    preparationBudgetFor(settings, job, target, idle)
-                fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean): Boolean {
-                    val budget = preparationBudget(target)
+                fun preparationBudget(target: NomadQueueTarget, minMemoryMiB: Int = 0): ResourceBudget =
+                    preparationBudgetFor(settings, job, target, idle, minMemoryMiB)
+                fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean, minMemoryMiB: Int = 0): Boolean {
+                    val budget = preparationBudget(target, minMemoryMiB)
                     val canPrepare = backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
                         (!target.native && preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
                     return cloudMayRun(target, job, budget, settings, backlog, boundJobs, localCandidate) && canPrepare &&
@@ -168,8 +168,11 @@ class NomadQueue(
                         NodeTags.matches(NodeSelector(require = required), target.capabilities) &&
                         arms.all { arm -> bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } } }
                     require(compatible.isNotEmpty()) { "no preparation worker satisfies the committed runtime requirements" }
-                    val target = compatible.any { it.native }.let { local ->
-                        ordered(compatible, ::preparationBudget).firstOrNull { preparationAvailable(it, local) }
+                    val prepMemoryFloor = settings.preparationMemoryFloorMiB(bundles)
+                    val sized = settings.sizedPreparationTargets(job, compatible, prepMemoryFloor)
+                    require(sized.isNotEmpty()) { "no preparation worker satisfies the required $prepMemoryFloor MiB build memory floor" }
+                    val target = sized.any { it.native }.let { local ->
+                        ordered(sized) { preparationBudget(it, prepMemoryFloor) }.firstOrNull { preparationAvailable(it, local, prepMemoryFloor) }
                     } ?: continue
                     val replay = if (frozen != null) frozen.benchReplay else spec.work.bench?.let { benchReplay(replaySources(store, spec, arms), it) }
                     val reusable = if (settings.reuseAcceptedBuilds && spec.isBench && !target.native && replay == null &&
@@ -179,7 +182,7 @@ class NomadQueue(
                         if (settings.committedSelectionKeys && replay == null) selectionSources(spec, arms) else emptyMap()
                     if (committed.isNotEmpty()) admissionSelection(job.id, spec, arms, settings.release, committed)
                     val session = UUID.randomUUID().toString()
-                    val budget = preparationBudget(target)
+                    val budget = preparationBudget(target, prepMemoryFloor)
                     if (!target.native && !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) {
                         val victim = preemptibleCloudPreparation(job, active, target.template.nodeClass) ?: continue
                         if (!store.execution.loseUnallocatedSession(victim.id, "priority") ||
@@ -443,9 +446,9 @@ class NomadQueue(
         CloudPriority(store, settings.targets, capacitySettings?.pools?.mapTo(hashSetOf()) { it.nodeClass })
 
     private fun preparationBudgetFor(settings: NomadQueueSettings, job: Job, target: NomadQueueTarget,
-                                     idle: MutableMap<String, List<Pair<Long, Long>>>): ResourceBudget {
+                                     idle: MutableMap<String, List<Pair<Long, Long>>>, minMemoryMiB: Int = 0): ResourceBudget {
         if (target.native && config.buildCores > 0)
-            return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000)
+            return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000, minMemoryMiB)
         if (target.native) {
             // A native preparation waits for its whole budget, except beside a measured run ranked above it:
             // then it takes the room the headroom leaves (at least the least preparation), rather than wait
@@ -453,9 +456,9 @@ class NomadQueue(
             val cores = config.cores * 1000L
             val room = nativeCeiling(job.id, target)?.takeIf { it < cores }
                 ?.let { maxOf(it - store.execution.nativeReservation().first, settings.preparationBudget.cpuMillis.toLong()) }
-            return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt())
+            return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt(), minMemoryMiB)
         }
-        val floor = settings.preparationBudget(target, job, Int.MAX_VALUE)
+        val floor = settings.preparationBudget(target, job, Int.MAX_VALUE, minMemoryMiB)
         return settings.idlePreparationBudget(target, floor, idle.getOrPut(target.template.nodeClass) { idleCapacity(target) },
             this.settings.maxConcurrentBuildsPerNode)
     }
@@ -500,10 +503,13 @@ class NomadQueue(
                 NodeTags.matches(NodeSelector(require = required), target.capabilities) &&
                 frozen.arms.all { arm -> frozen.bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } }
         }
+        val prepMemoryFloor = prepQueue.preparationMemoryFloorMiB(frozen.bundles)
+        val sized = prepQueue.sizedPreparationTargets(job, compatible, prepMemoryFloor)
+        if (sized.isEmpty()) return
         val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
-        val nativeTarget = compatible.firstOrNull { it.native }
+        val nativeTarget = sized.firstOrNull { it.native }
         if (nativeTarget != null) {
-            val budget = preparationBudgetFor(prepQueue, job, nativeTarget, idle)
+            val budget = preparationBudgetFor(prepQueue, job, nativeTarget, idle, prepMemoryFloor)
             if (backend.canPrepare(nativeTarget.template, this.settings.maxConcurrentBuildsPerNode) &&
                 nativePreparationFits(job.id, nativeTarget, budget)) {
                 store.execution.moveUnallocatedPreparation(job.id, pending.id, "placement-native-capacity", 0L, clock.now())
@@ -513,13 +519,13 @@ class NomadQueue(
         val sourcePlacement = store.execution.placement(pending.id)
         val sourceClass = sourcePlacement.nodeClass
         val sourceExcluded = (sourcePlacement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
-        val source = compatible.firstOrNull { !it.native && it.template.nodeClass == sourceClass }
+        val source = sized.firstOrNull { !it.native && it.template.nodeClass == sourceClass }
         if (source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), pending.budget)) return
         val priority = cloudPriority(prepQueue)
-        val warm = compatible.any { target ->
+        val warm = sized.any { target ->
             !target.native && target.template.nodeClass != sourceClass &&
                 priority.allows(job.id, target.template.nodeClass) &&
-                backend.hasCapacity(target.template, preparationBudgetFor(prepQueue, job, target, idle)) &&
+                backend.hasCapacity(target.template, preparationBudgetFor(prepQueue, job, target, idle, prepMemoryFloor)) &&
                 (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
                     preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
         }
@@ -810,22 +816,29 @@ internal class TrustedQueueSources(private val config: Config, private val artif
         }
         val approved = arms.map { it.sha }.toSet()
         val inputs = SourceInputs({ repository, sha -> require(repository == spec.repository && sha in approved); trust.requireRepository() })
+        data class BenchDeclaration(val requiredTags: Set<String>, val preparation: WorkerPreparation?,
+                                    val sourceHistory: Boolean, val buildTasks: List<String>)
         val declarations = spec.work.bench?.let { bench -> arms.map { it.sha }.distinct().associateWith { sha ->
             val text = committedManifest({ args -> git(mirror, *args) }, sha, bench.manifest)
-            val value = com.eignex.lab.bench.BenchProtocol.json.parseToJsonElement(text).jsonObject["runtime"]
+            val parsed = com.eignex.lab.bench.BenchProtocol.json.parseToJsonElement(text).jsonObject
+            val value = parsed["runtime"]
             val runtime = value?.let { com.eignex.lab.bench.BenchProtocol.json.decodeFromJsonElement(BenchRuns.Runtime.serializer(), it) } ?: BenchRuns.Runtime()
             runtime.validate()
-            Triple(runtime.requiredTags, BenchRuns.preparation(text)?.also { it.target.validateRequirements(runtime.requiredTags) }, BenchRuns.sourceHistory(text))
+            BenchDeclaration(runtime.requiredTags, BenchRuns.preparation(text)?.also { it.target.validateRequirements(runtime.requiredTags) },
+                BenchRuns.sourceHistory(text), committedBuildTasks(parsed))
         } }.orEmpty()
-        val requirements = declarations.values.flatMap { it.first }.toSet()
-        val contracts = declarations.values.map { it.second }.distinct()
+        val requirements = declarations.values.flatMap { it.requiredTags }.toSet()
+        val contracts = declarations.values.map { it.preparation }.distinct()
         require(contracts.size <= 1) { "preparation contracts differ between comparison arms" }
-        val build = WorkerBuild(spec.work.profile?.let { ProfileRuns.buildTasks(spec.repository, it) } ?: emptyList(), settings.preparationTimeoutSec,
+        val profileTasks = spec.work.profile?.let { ProfileRuns.buildTasks(spec.repository, it) } ?: emptyList()
+        val baseBuild = WorkerBuild(profileTasks, settings.preparationTimeoutSec,
             benchManifest = spec.work.bench?.manifest, requiredTags = requirements, preparation = contracts.singleOrNull())
         val platforms = targets.distinctBy { it.os to it.arch }
         val bundles = arms.map { it.sha }.distinct().flatMap { sha ->
             val first = platforms.first()
-            val includeHistory = declarations[sha]?.third ?: true
+            val declaration = declarations[sha]
+            val includeHistory = declaration?.sourceHistory ?: true
+            val build = declaration?.let { baseBuild.copy(tasks = it.buildTasks) } ?: baseBuild
             val sourceBuild = if (!includeHistory && settings.packedSourceSnapshots) build.copy(gitBundle = PackedGitSource.MARKER) else build
             val reused = sourceCache.reuse(job.id, spec.repository, sha, first.os, first.arch, "jdk25", sourceBuild,
                 authorize = { require(sha in approved); trust.requireRepository() }, includeHistory = includeHistory) {
@@ -936,6 +949,13 @@ internal fun committedManifest(git: (Array<String>) -> Pair<Int, String>, sha: S
     if (listed == 0 && entry.isEmpty()) throw AdmissionRejected("bench manifest $manifest does not exist at commit ${sha.take(9)}; " +
         "every arm's commit must have the manifest at the submitted path")
     error("source operation failed")
+}
+
+/** Committed Gradle build tasks declared by a bench manifest, validated against [WorkerBuild]'s task pattern. */
+internal fun committedBuildTasks(manifest: kotlinx.serialization.json.JsonObject): List<String> {
+    val tasks = manifest["buildTasks"] as? kotlinx.serialization.json.JsonArray ?: return emptyList()
+    return tasks.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+        .filter { it.matches(Regex(":?[A-Za-z0-9_][A-Za-z0-9_-]*(?::[A-Za-z0-9_][A-Za-z0-9_-]*)*")) && !it.startsWith("-") }
 }
 
 /** A job admission refuses for good, saying why: what [rejectsAdmission] reads as deliberate. */
