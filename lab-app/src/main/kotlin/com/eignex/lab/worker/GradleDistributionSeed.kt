@@ -1,7 +1,9 @@
 package com.eignex.lab.worker
 
+import com.eignex.lab.execution.SharedInputs
 import com.eignex.lab.util.hashFile
 import com.eignex.lab.util.LeaseLost
+import com.eignex.lab.util.NotRetryable
 import kotlinx.serialization.json.*
 import java.net.URI
 import java.net.http.HttpClient
@@ -19,10 +21,30 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
+internal interface GradleDistributionStore {
+    /** Fetches checksum-addressed blob [sha256] into [target] (at most [maxBytes]), bounded by [remainingMs]. */
+    fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean
+    /** Best-effort conditional upload of verified [source] under [sha256], bounded by [remainingMs]. */
+    fun publish(sha256: String, source: Path, remainingMs: () -> Long)
+}
+
+/** Views `input-blobs/<sha256>` as a regional cache for checksum-pinned Gradle distributions. */
+internal fun SharedInputs.asDistributionStore(): GradleDistributionStore = object : GradleDistributionStore {
+    override fun fetch(sha256: String, target: Path, maxBytes: Long, remainingMs: () -> Long): Boolean =
+        fetchBlob(sha256, target, maxBytes, remainingMs)
+    override fun publish(sha256: String, source: Path, remainingMs: () -> Long) =
+        publishBlob(sha256, source, remainingMs)
+}
+
 internal class GradleDistributionSeed(
+    private val store: GradleDistributionStore? = null,
     private val download: (URI, String, Path, Long, () -> Long) -> Boolean = ::downloadGradleAsset,
 ) {
     data class Receipt(val bytes: Long, val sha256: String, val downloaded: Boolean)
+
+    companion object {
+        internal const val MAX_BYTES = 512L * 1024 * 1024
+    }
 
     fun stage(tree: Path, home: Path, remainingMs: () -> Long): Receipt? {
         val propertiesFile = tree.resolve("gradle/wrapper/gradle-wrapper.properties")
@@ -53,6 +75,18 @@ internal class GradleDistributionSeed(
         val metadata = Files.createTempFile(directory, ".release-", ".json")
         val pending = Files.createTempFile(directory, ".$name-", ".part")
         try {
+            if (store != null) {
+                if (fetchFromStore(store, sha, pending, remainingMs)) {
+                    active()
+                    val storedBytes = if (Files.isRegularFile(pending, NOFOLLOW_LINKS)) Files.size(pending) else 0L
+                    if (storedBytes in 1..MAX_BYTES && hashFile(pending, ::active) == sha) {
+                        Files.move(pending, zip, ATOMIC_MOVE, REPLACE_EXISTING)
+                        return Receipt(storedBytes, sha, true)
+                    }
+                }
+                // Keep the staging file present and empty so downloadGradleAsset()'s size poll never sees stale or missing bytes.
+                Files.write(pending, ByteArray(0))
+            }
             val release = URI("https://api.github.com/repos/gradle/gradle-distributions/releases/tags/v$version")
             if (!download(release, "application/vnd.github+json", metadata, 2L * 1024 * 1024, remainingMs)) return null
             active()
@@ -61,7 +95,7 @@ internal class GradleDistributionSeed(
                 val assets = Json.parseToJsonElement(Files.readString(metadata)).jsonObject["assets"]?.jsonArray ?: return null
                 val asset = assets.map { it.jsonObject }.singleOrNull { it["name"]?.jsonPrimitive?.content == name } ?: return null
                 Triple(asset["id"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0 } ?: return null,
-                    asset["size"]?.jsonPrimitive?.longOrNull?.takeIf { it in 1..512L * 1024 * 1024 } ?: return null,
+                    asset["size"]?.jsonPrimitive?.longOrNull?.takeIf { it in 1..MAX_BYTES } ?: return null,
                     asset["digest"]?.jsonPrimitive?.contentOrNull ?: return null)
             } catch (_: IllegalArgumentException) { return null }
             require(published == "sha256:$sha") { "Gradle release digest differs from the pinned wrapper checksum" }
@@ -70,10 +104,27 @@ internal class GradleDistributionSeed(
             active()
             require(Files.size(pending) == bytes && hashFile(pending, ::active) == sha) { "Gradle distribution bytes failed verification" }
             Files.move(pending, zip, ATOMIC_MOVE, REPLACE_EXISTING)
+            if (store != null) { active(); publishToStore(store, sha, zip, remainingMs) }
             return Receipt(bytes, sha, true)
         } finally {
             Files.deleteIfExists(metadata)
             Files.deleteIfExists(pending)
+        }
+    }
+
+    private fun fetchFromStore(store: GradleDistributionStore, sha: String, target: Path, remainingMs: () -> Long): Boolean =
+        try {
+            store.fetch(sha, target, MAX_BYTES, remainingMs)
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
+            false
+        }
+
+    private fun publishToStore(store: GradleDistributionStore, sha: String, source: Path, remainingMs: () -> Long) {
+        try {
+            store.publish(sha, source, remainingMs)
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
         }
     }
 }
@@ -92,7 +143,7 @@ private fun downloadGradleAsset(uri: URI, accept: String, target: Path, maximum:
         while (true) {
             val remaining = remainingMs()
             if (remaining <= 0L) throw LeaseLost("Gradle distribution staging deadline expired")
-            if (Files.size(target) > maximum) return false
+            if (Files.exists(target, NOFOLLOW_LINKS) && Files.size(target) > maximum) return false
             try {
                 val response = future.get(minOf(100L, remaining), TimeUnit.MILLISECONDS)
                 return response.statusCode() == 200 && Files.size(target) <= maximum

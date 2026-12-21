@@ -27,9 +27,11 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.atomic.AtomicInteger
@@ -40,6 +42,14 @@ internal interface InputTransport {
     fun stored(key: String, sha: String): Long?
     fun put(key: String, source: Path, sha: String)
     fun get(key: String, destination: Path, maxBytes: Long = Long.MAX_VALUE)
+
+    /** Deadline-bounded variants that stop promptly when [remainingMs] expires or throws. */
+    fun stored(key: String, sha: String, remainingMs: () -> Long): Long? =
+        runBoundedTransport(remainingMs) { stored(key, sha) }
+    fun put(key: String, source: Path, sha: String, remainingMs: () -> Long): Unit =
+        runBoundedTransport(remainingMs) { put(key, source, sha) }
+    fun get(key: String, destination: Path, maxBytes: Long, remainingMs: () -> Long): Unit =
+        runBoundedTransport(remainingMs) { get(key, destination, maxBytes) }
 }
 
 /** [identity] names the remote store (its URL): a cached selection's inputs are reused only against the store that holds them. */
@@ -335,6 +345,41 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         } finally { Files.deleteIfExists(packed) }
     }
 
+    /** Fetches a checksum-addressed blob from `input-blobs/<sha256>` into [destination], bounded by [remainingMs]. */
+    fun fetchBlob(sha: String, destination: Path, maxBytes: Long, remainingMs: () -> Long): Boolean {
+        require(sha.matches(SHA256))
+        val key = "input-blobs/$sha"
+        fun active() { if (remainingMs() <= 0L) throw LeaseLost("shared input download deadline expired") }
+        active()
+        val size = try {
+            requests.run("metadata", ::active) { transport.stored(key, sha, remainingMs) }
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
+            return false
+        } ?: return false
+        if (size !in 1..maxBytes) return false
+        return try {
+            requests.run("download", ::active) { transport.get(key, destination, size, remainingMs) }
+            true
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
+            false
+        }
+    }
+
+    /** Best-effort conditional upload of verified [source] to `input-blobs/<sha256>`, bounded by [remainingMs]. */
+    fun publishBlob(sha: String, source: Path, remainingMs: () -> Long) {
+        require(sha.matches(SHA256))
+        val key = "input-blobs/$sha"
+        fun active() { if (remainingMs() <= 0L) throw LeaseLost("shared input upload deadline expired") }
+        active()
+        try {
+            requests.run("upload", ::active) { transport.put(key, source, sha, remainingMs) }
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
+        }
+    }
+
     private fun valid(path: Path, file: InputFile) = Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == file.bytes && hashFile(path) == file.sha256
 
     companion object {
@@ -363,15 +408,64 @@ private val inputSigningClient: HttpClient by lazy {
 }
 private val sharedInputMutex = Any()
 
-internal fun signInput(signer: URI, signature: InputSignature): SignedInput {
+internal fun signInput(signer: URI, signature: InputSignature, remainingMs: (() -> Long)? = null): SignedInput {
     require(signer.scheme == "http" && signer.host in setOf("127.0.0.1", "localhost", "::1") && signer.userInfo == null)
-    val request = HttpRequest.newBuilder(signer).timeout(Duration.ofSeconds(15)).header("Content-Type", "application/json")
-        .POST(HttpRequest.BodyPublishers.ofString(Json.encodeToString(InputSignature.serializer(), signature))).build()
-    val response = try { inputSigningClient.send(request, HttpResponse.BodyHandlers.ofString()) }
-    catch (failure: IOException) { throw IOException("input signing transport failed", failure) }
+    val builder = HttpRequest.newBuilder(signer).timeout(Duration.ofSeconds(15)).header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofString(Json.encodeToString(InputSignature.serializer(), signature)))
+    val response = if (remainingMs == null) {
+        try { inputSigningClient.send(builder.build(), HttpResponse.BodyHandlers.ofString()) }
+        catch (failure: IOException) { throw IOException("input signing transport failed", failure) }
+    } else sendBoundedHttp(inputSigningClient, "input signing", builder, HttpResponse.BodyHandlers.ofString(), 15_000L, remainingMs)
     if (response.statusCode() in setOf(408, 429, 500, 502, 503, 504)) throw IOException("input signing HTTP ${response.statusCode()}")
     check(response.statusCode() == 200) { "input signing unavailable" }
     return Json.decodeFromString<SignedInput>(response.body())
+}
+
+private fun <T> sendBoundedHttp(client: HttpClient, stage: String, builder: HttpRequest.Builder,
+                                handler: HttpResponse.BodyHandler<T>, maxTimeoutMs: Long,
+                                remainingMs: () -> Long): HttpResponse<T> {
+    val available = remainingMs()
+    if (available <= 0L) throw LeaseLost("$stage deadline expired")
+    val request = builder.timeout(Duration.ofMillis(minOf(available, maxTimeoutMs))).build()
+    val future = client.sendAsync(request, handler)
+    try {
+        while (true) {
+            val remaining = remainingMs()
+            if (remaining <= 0L) throw LeaseLost("$stage deadline expired")
+            try {
+                return future.get(minOf(100L, remaining), TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+            } catch (failure: ExecutionException) {
+                val cause = failure.cause ?: failure
+                if (cause is IOException) throw IOException("$stage transport failed", cause)
+                throw cause
+            }
+        }
+    } finally {
+        future.cancel(true)
+    }
+}
+
+private fun <T> runBoundedTransport(remainingMs: () -> Long, action: () -> T): T {
+    if (remainingMs() <= 0L) throw LeaseLost("shared input transfer deadline expired")
+    val result = CompletableFuture<T>()
+    val worker = Thread({
+        try { result.complete(action()) } catch (failure: Throwable) { result.completeExceptionally(failure) }
+    }, "shared-input-bounded").apply { isDaemon = true; start() }
+    try {
+        while (true) {
+            val remaining = remainingMs()
+            if (remaining <= 0L) throw LeaseLost("shared input transfer deadline expired")
+            try {
+                return result.get(minOf(100L, remaining), TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+            } catch (failure: ExecutionException) {
+                throw failure.cause ?: failure
+            }
+        }
+    } finally {
+        if (!result.isDone) worker.interrupt()
+    }
 }
 
 internal class HttpInputTransport(private val base: URI, private val signer: URI? = null,
@@ -388,11 +482,17 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
         if (response.statusCode() in setOf(408, 429, 500, 502, 503, 504)) throw IOException("shared input $stage HTTP ${response.statusCode()}")
         return response
     }
-    private fun request(method: String, key: String, sha: String? = null): Pair<HttpRequest.Builder, Map<String, String>> {
+    private fun <T> sendBounded(stage: String, builder: HttpRequest.Builder, handler: HttpResponse.BodyHandler<T>,
+                                maxTimeoutMs: Long, remainingMs: () -> Long): HttpResponse<T> {
+        val response = sendBoundedHttp(client, "shared input $stage", builder, handler, maxTimeoutMs, remainingMs)
+        if (response.statusCode() in setOf(408, 429, 500, 502, 503, 504)) throw IOException("shared input $stage HTTP ${response.statusCode()}")
+        return response
+    }
+    private fun request(method: String, key: String, sha: String? = null, remainingMs: (() -> Long)? = null): Pair<HttpRequest.Builder, Map<String, String>> {
         safeRelative(key)
         val signature = InputSignature(method, key, if (method == "PUT") sha else null)
         val signed = if ((method == "PUT" || signedReads) && publishSignature != null) publishSignature.invoke(signature) else if (signer != null) {
-            signInput(signer, signature)
+            signInput(signer, signature, remainingMs)
         } else SignedInput(base.toString().trimEnd('/') + "/" + key.split('/').joinToString("/") { java.net.URLEncoder.encode(it, Charsets.UTF_8).replace("+", "%20") })
         val uri = URI(signed.url); require(uri.scheme == "https" && uri.userInfo == null)
         val builder = HttpRequest.newBuilder(uri).timeout(if (method == "HEAD") Duration.ofSeconds(15) else Duration.ofMinutes(10))
@@ -410,27 +510,41 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
         val etag = response.headers().firstValue("ETag").orElse("").trim('"')
         return length == file.bytes && (checksum == file.sha256 || etag == md5)
     }
-    override fun stored(key: String, sha: String): Long? {
-        val response = send("metadata", request("HEAD", key).first.method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding())
+    override fun stored(key: String, sha: String): Long? =
+        storedResponse(send("metadata", request("HEAD", key).first.method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding()), sha)
+    override fun stored(key: String, sha: String, remainingMs: () -> Long): Long? =
+        storedResponse(sendBounded("metadata", request("HEAD", key, remainingMs = remainingMs).first.method("HEAD", HttpRequest.BodyPublishers.noBody()), HttpResponse.BodyHandlers.discarding(), 15_000L, remainingMs), sha)
+    private fun storedResponse(response: HttpResponse<*>, sha: String): Long? {
         if (response.statusCode() == 404) return null
         check(response.statusCode() == 200) { "shared input metadata unavailable (${response.statusCode()})" }
         if (metadataSha256(response) != sha) return null
         return response.headers().firstValue("Content-Length").orElse("").toLongOrNull()
     }
-    override fun put(key: String, source: Path, sha: String) {
-        val (builder, signedHeaders) = request("PUT", key, sha)
+    private fun putBuilder(key: String, source: Path, sha: String, remainingMs: (() -> Long)? = null): HttpRequest.Builder {
+        val (builder, signedHeaders) = request("PUT", key, sha, remainingMs)
         if (signedHeaders.isEmpty()) {
             val digest = sha.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
             builder.setHeader("If-None-Match", "*").setHeader("x-amz-meta-sha256", sha)
                 .setHeader("x-amz-checksum-sha256", Base64.getEncoder().encodeToString(digest))
         }
-        val response = send("upload", builder.PUT(HttpRequest.BodyPublishers.ofFile(source)).build(), HttpResponse.BodyHandlers.discarding())
+        return builder.PUT(HttpRequest.BodyPublishers.ofFile(source))
+    }
+    override fun put(key: String, source: Path, sha: String) {
+        val response = send("upload", putBuilder(key, source, sha).build(), HttpResponse.BodyHandlers.discarding())
+        check(response.statusCode() in setOf(200, 201, 204, 412)) { "shared input publication unavailable (${response.statusCode()})" }
+    }
+    override fun put(key: String, source: Path, sha: String, remainingMs: () -> Long) {
+        val response = sendBounded("upload", putBuilder(key, source, sha, remainingMs), HttpResponse.BodyHandlers.discarding(), 600_000L, remainingMs)
         check(response.statusCode() in setOf(200, 201, 204, 412)) { "shared input publication unavailable (${response.statusCode()})" }
     }
     override fun get(key: String, destination: Path, maxBytes: Long) {
         // Transient statuses surface as IOException for the caller's retry; each try writes [destination] afresh, so a
         // retry never leaves an earlier try's partial or error body ahead of or behind the bytes.
         val response = send("download", request("GET", key).first.GET().build(), storedInputBody(destination, maxBytes))
+        check(response.statusCode() == 200) { "shared input download unavailable (${response.statusCode()})" }
+    }
+    override fun get(key: String, destination: Path, maxBytes: Long, remainingMs: () -> Long) {
+        val response = sendBounded("download", request("GET", key, remainingMs = remainingMs).first.GET(), storedInputBody(destination, maxBytes), 600_000L, remainingMs)
         check(response.statusCode() == 200) { "shared input download unavailable (${response.statusCode()})" }
     }
 }

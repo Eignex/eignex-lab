@@ -432,15 +432,21 @@ and claims do not wait for that deletion. macOS deletion threads use background 
 restoring the caller policy afterward. Worker startup resumes interrupted tombstones. Pinned inputs
 and pending garbage can temporarily exceed the cache target; free-disk admission checks still apply.
 
-Cold JVM builds can stage checksum-pinned official Gradle distributions from the public
-Gradle release-asset API into the private dependency home. The configured URL, version,
-checksum and standard wrapper installer stay authoritative. Unpinned and custom URLs
-keep their wrapper download path; unsupported releases also fall back to it. Downloads
-check the preparation's remaining budget, publish only verified bytes by atomic rename,
+Cold JVM builds can stage checksum-pinned official Gradle distributions into the private
+dependency home, checking the regional shared input store (`input-blobs/<sha256>`) first
+and falling back to the public Gradle release-asset API (publishing verified downloads back
+to the regional store best-effort so later cloud nodes avoid internet and NAT traffic). The
+configured URL, version, checksum and standard wrapper installer stay authoritative. Unpinned
+and custom URLs keep their wrapper download path; unsupported releases also fall back to it.
+Downloads check the preparation's remaining budget, publish only verified bytes by atomic rename,
 and retain their size, digest and cache reuse in the build output. This needs no worker
 shell downloader or credentials. Malformed or unavailable release metadata also falls
-back to the wrapper path; a digest or byte mismatch fails the build. Tests use fake
-transfers only, so CI makes no Gradle release requests.
+back to the wrapper path; a digest or byte mismatch from the release API fails the build.
+Worker JVM builds also prepend Google's EU Maven Central mirror
+(`https://maven-central-eu.storage-download.googleapis.com/maven2`, overridable or disableable
+via `LAB_MAVEN_CENTRAL_MIRROR`) ahead of `mavenCentral()`, routing Maven Central releases over
+GCP Private Google Access without Cloud NAT data processing while keeping `mavenCentral()` as
+fallback. Tests use fake transfers only, so CI makes no Gradle release requests.
 
 Cold preparation placement respects the node's configured compiler-slot count as well as CPU and memory.
 The coordinator places one pending preparation per cloud class at a time and excludes nodes whose preparation

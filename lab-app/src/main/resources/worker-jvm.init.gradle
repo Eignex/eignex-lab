@@ -38,3 +38,94 @@ if (labCache) {
         }
     }
 }
+
+// Prefer Google's EU Maven Central mirror on workers so cold builds resolve Maven Central releases
+// over GCP Private Google Access (bypassing Cloud NAT data processing) and avoid Maven Central rate
+// limits, while keeping mavenCentral() right behind it as fallback. Set LAB_MAVEN_CENTRAL_MIRROR=""
+// to disable or to another mirror URL to override.
+def mavenCentralMirrorEnv = System.getenv('LAB_MAVEN_CENTRAL_MIRROR')
+def mavenCentralMirrorUrl = mavenCentralMirrorEnv != null
+    ? mavenCentralMirrorEnv.trim()
+    : 'https://maven-central-eu.storage-download.googleapis.com/maven2'
+if (mavenCentralMirrorUrl) {
+    def createCentralMirror = { repositories ->
+        repositories.maven {
+            name = 'googleCentralMirror'
+            url = java.net.URI.create(mavenCentralMirrorUrl)
+            mavenContent {
+                releasesOnly()
+            }
+            content {
+                excludeModule('com.eignex', 'kbuild')
+                excludeModule('com.eignex', 'kbuild-platform')
+                excludeModule('com.eignex', 'lab-bench')
+                excludeModule('org.minizinc', 'minizinc')
+                excludeModule(
+                    'org.gradle.toolchains.foojay-resolver-convention',
+                    'org.gradle.toolchains.foojay-resolver-convention.gradle.plugin',
+                )
+                excludeModule('org.gradle.toolchains', 'foojay-resolver')
+                excludeGroupByRegex('com\\.android.*')
+                excludeGroupByRegex('androidx\\..*')
+                excludeGroupByRegex('org\\.gradle\\.kotlin.*')
+                excludeGroupByRegex('gradle\\.plugin\\..*')
+            }
+        }
+    }
+    def prependCentralMirror = { repositories ->
+        if (repositories.findByName('googleCentralMirror') != null) return
+        def mirror = createCentralMirror(repositories)
+        repositories.remove(mirror)
+        repositories.addFirst(mirror)
+    }
+    def isMavenCentral = { repo ->
+        repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository &&
+            repo.url?.toString()?.replaceAll('/+$', '') == 'https://repo.maven.apache.org/maven2'
+    }
+    def insertCentralMirrorBeforeMavenCentral = { repositories ->
+        if (repositories.findByName('googleCentralMirror') != null) return
+        def index = repositories.findIndexOf(isMavenCentral)
+        if (index < 0) return
+        def mirror = createCentralMirror(repositories)
+        repositories.remove(mirror)
+        repositories.add(index, mirror)
+    }
+    def watchForMavenCentral = { repositories ->
+        insertCentralMirrorBeforeMavenCentral(repositories)
+        repositories.whenObjectAdded { repo ->
+            if (repo.name != 'googleCentralMirror' && isMavenCentral(repo)) {
+                insertCentralMirrorBeforeMavenCentral(repositories)
+            }
+        }
+    }
+
+    gradle.beforeSettings { settings ->
+        def repos = settings.pluginManagement.repositories
+        prependCentralMirror(repos)
+        // Adding a repository in beforeSettings suppresses Gradle's implicit Plugin Portal default;
+        // keep it as a fallback only when settings declares no plugin repositories of its own.
+        def fallbackPortal = repos.gradlePluginPortal()
+        repos.whenObjectAdded { repo ->
+            if (!repo.is(fallbackPortal)) {
+                repos.remove(fallbackPortal)
+            }
+        }
+    }
+    gradle.settingsEvaluated { settings ->
+        insertCentralMirrorBeforeMavenCentral(settings.dependencyResolutionManagement.repositories)
+    }
+    // projectsLoaded runs before any build.gradle's buildscript {} block is evaluated, so watching
+    // buildscript.repositories installs the mirror before buildscript classpath resolution starts.
+    gradle.projectsLoaded { g ->
+        g.allprojects { project ->
+            watchForMavenCentral(project.buildscript.repositories)
+            watchForMavenCentral(project.repositories)
+        }
+    }
+    gradle.projectsEvaluated {
+        gradle.rootProject.allprojects { project ->
+            insertCentralMirrorBeforeMavenCentral(project.buildscript.repositories)
+            insertCentralMirrorBeforeMavenCentral(project.repositories)
+        }
+    }
+}
