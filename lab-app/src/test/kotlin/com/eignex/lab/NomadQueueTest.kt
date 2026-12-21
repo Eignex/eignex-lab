@@ -2207,4 +2207,53 @@ class NomadQueueTest {
         assertEquals(1, cloudSolve.budget.parallel)
         assertEquals(8192, cloudSolve.budget.memoryMiB)
     }
+
+    @Test fun `simultaneous arms reject when source build memory eliminates the only target fitting a whole row`() {
+        val native = settings.targets.single { it.native }.let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(12000, 4), budget = ResourceBudget(4000, 12288, 1)))
+        }
+        val smallCloud = settings.targets.single { !it.native }.let {
+            it.copy(template = it.template.copy(nodeClass = "small-cloud",
+                cpuCapacity = NomadCpuCapacity(16000, 8), budget = ResourceBudget(8000, 3584, 4)))
+        }
+        val policy = settings.copy(
+            targets = listOf(native, smallCloud),
+            preparationBudget = ResourceBudget(2000, 4096, 1),
+            sessionMemoryMiB = 512,
+            maxVcpusPerJob = 4,
+            localFirstMs = 0,
+        )
+        // Two arms per row (rowWidth = 2), 1024 MiB per case => row needs 2560 MiB.
+        // smallCloud (3584 MiB) fits the row's case memory but cannot fit the 4096 MiB source-build floor.
+        // native is prebuilt (0 build floor) and fits 1 case (maxParallel = 1), so it cannot host a 2-arm paired row.
+        val spec = ExperimentSpec("paired-build-mem", bench = BenchSpec("bench.json"),
+            grid = mapOf("arm" to listOf("a", "b")), vcpus = 3, simultaneousArms = true, host = HostPlacement.AUTO)
+        val jobId = job(spec)
+        val q = NomadQueue(config.copy(cores = 4, maxParallel = 1), store, backend, artifacts,
+            policy, { true }, nativeAllowed = { true },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t -> input(j.id, t.os, t.arch).copy(build = WorkerBuild(benchManifest = "bench.json")) }
+            })
+        q.reconcile()
+        val (claim, recipe) = preparing(jobId)
+        val macPrepared = recipe.bundles.single { it.os == "mac" && it.arch == "arm64" }.copy(build = null)
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 1024, 60)),
+        ))
+        store.execution.phase(claim.owner, "preparing")
+        val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+        backend.commit(claim.owner, IterationResult(emptyList(),
+            artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+            preparation = PreparationResult(selected, listOf(macPrepared),
+                artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+                benchPlan = plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("paired", "paired"),
+                armPlans = recipe.arms.associate { it.arm.label to plan })))
+        backend.reconcile()
+        q.reconcile()
+        val failed = store.job(jobId)!!
+        assertEquals(Status.FAILED, failed.status)
+        assertTrue(failed.error.orEmpty().contains("simultaneousArms needs 2 case slots"), "got: ${failed.error}")
+    }
 }

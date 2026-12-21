@@ -235,19 +235,19 @@ class NomadQueue(
                 val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.casePlan(job.id)
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
                 val perHostParallel = this.settings.perHostParallel
-                if (rowWidth > 1) {
-                    val resources = preparedBench?.let(BenchCases::resources)
-                    val resizeLimit = if (firstSolve) Placement.resizeLimit(spec, config.workers) else 0
-                    requirePairedRowFits(config, settings, targets, current.vcpus, resources,
-                        resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true,
-                        resizeLimit = resizeLimit)
-                }
                 val bundles = if (buildTarget != null) preparation.bundles else
                     recipe.bundles.map { original -> preparation.bundles.singleOrNull {
                         it.commit == original.commit && it.os == original.os && it.arch == original.arch
                     } ?: original }
                 fun buildMemory(target: NomadQueueTarget): Int = settings.solveBuildMemoryMiB(
                     target, current, bundles, cpuCeiling = if (target.native) config.cores * 1000 else Int.MAX_VALUE)
+                if (rowWidth > 1) {
+                    val resources = preparedBench?.let(BenchCases::resources)
+                    val resizeLimit = if (firstSolve) Placement.resizeLimit(spec, config.workers) else 0
+                    requirePairedRowFits(config, settings, targets, current.vcpus, resources,
+                        resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true,
+                        resizeLimit = resizeLimit, minMemoryMiB = ::buildMemory)
+                }
                 targets = targets.filter { solveBudget(it, current, buildMemory(it)) != null }
                 require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
                 // Recheck the accepted plan at the current width until a first solve is admitted. Width can change
