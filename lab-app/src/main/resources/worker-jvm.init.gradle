@@ -78,16 +78,25 @@ if (mavenCentralMirrorUrl) {
         repositories.remove(mirror)
         repositories.addFirst(mirror)
     }
+    def isMavenCentral = { repo ->
+        repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository &&
+            repo.url?.toString()?.replaceAll('/+$', '') == 'https://repo.maven.apache.org/maven2'
+    }
     def insertCentralMirrorBeforeMavenCentral = { repositories ->
         if (repositories.findByName('googleCentralMirror') != null) return
-        def index = repositories.findIndexOf { repo ->
-            repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository &&
-                repo.url?.toString()?.replaceAll('/+$', '') == 'https://repo.maven.apache.org/maven2'
-        }
+        def index = repositories.findIndexOf(isMavenCentral)
         if (index < 0) return
         def mirror = createCentralMirror(repositories)
         repositories.remove(mirror)
         repositories.add(index, mirror)
+    }
+    def watchForMavenCentral = { repositories ->
+        insertCentralMirrorBeforeMavenCentral(repositories)
+        repositories.whenObjectAdded { repo ->
+            if (repo.name != 'googleCentralMirror' && isMavenCentral(repo)) {
+                insertCentralMirrorBeforeMavenCentral(repositories)
+            }
+        }
     }
 
     gradle.beforeSettings { settings ->
@@ -104,6 +113,14 @@ if (mavenCentralMirrorUrl) {
     }
     gradle.settingsEvaluated { settings ->
         insertCentralMirrorBeforeMavenCentral(settings.dependencyResolutionManagement.repositories)
+    }
+    // projectsLoaded runs before any build.gradle's buildscript {} block is evaluated, so watching
+    // buildscript.repositories installs the mirror before buildscript classpath resolution starts.
+    gradle.projectsLoaded { g ->
+        g.allprojects { project ->
+            watchForMavenCentral(project.buildscript.repositories)
+            watchForMavenCentral(project.repositories)
+        }
     }
     gradle.projectsEvaluated {
         gradle.rootProject.allprojects { project ->

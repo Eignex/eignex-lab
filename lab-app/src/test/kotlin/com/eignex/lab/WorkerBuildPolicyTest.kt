@@ -109,10 +109,12 @@ class WorkerBuildPolicyTest {
                     repositories {
                         mavenCentral()
                     }
+                    println('BUILDSCRIPT_DURING_EVAL=' + repositories.collect { it.name + ':' + it.url }.join(','))
                 }
                 repositories {
                     mavenCentral()
                 }
+                println('PROJECT_DURING_EVAL=' + repositories.collect { it.name + ':' + it.url }.join(','))
                 tasks.register('printRepos') {
                     doLast {
                         println('BUILDSCRIPT_REPOS=' + buildscript.repositories.collect { it.name + ':' + it.url }.join(','))
@@ -129,6 +131,8 @@ class WorkerBuildPolicyTest {
             val expectedMirror = "googleCentralMirror:https://maven-central-eu.storage-download.googleapis.com/maven2"
             assertContains(result.output, "PLUGIN_REPOS=$expectedMirror,Gradle Central Plugin Repository:")
             assertContains(result.output, "DRM_REPOS=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
+            assertContains(result.output, "BUILDSCRIPT_DURING_EVAL=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
+            assertContains(result.output, "PROJECT_DURING_EVAL=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
             assertContains(result.output, "BUILDSCRIPT_REPOS=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
             assertContains(result.output, "PROJECT_REPOS=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
 
