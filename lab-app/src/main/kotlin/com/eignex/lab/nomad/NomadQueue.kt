@@ -510,9 +510,11 @@ class NomadQueue(
                 return
             }
         }
-        val sourceClass = store.execution.placement(pending.id).nodeClass
+        val sourcePlacement = store.execution.placement(pending.id)
+        val sourceClass = sourcePlacement.nodeClass
+        val sourceExcluded = (sourcePlacement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
         val source = compatible.firstOrNull { !it.native && it.template.nodeClass == sourceClass }
-        if (source != null && backend.hasCapacity(source.template, pending.budget)) return
+        if (source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), pending.budget)) return
         val priority = cloudPriority(prepQueue)
         val warm = compatible.any { target ->
             !target.native && target.template.nodeClass != sourceClass &&
@@ -659,7 +661,10 @@ class NomadQueue(
             val placement = store.execution.placement(waiting.id)
             if (placement.native || placement.nodeClass in warmClasses) return@mapNotNull null
             val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass }
-            waiting.id.takeUnless { source != null && backend.hasCapacity(source.template, waiting.budget) }
+            val sourceExcluded = (placement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
+            waiting.id.takeUnless {
+                source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), waiting.budget)
+            }
         }
         if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())) return null
         return store.execution.sessions(job.id)

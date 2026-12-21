@@ -50,13 +50,19 @@ internal class NativePriority(private val store: Store, private val headroomCore
         val pendingCloudPrepare by lazy {
             store.execution.pendingCloudSessions().filter { it.executionClass != ExecutionClass.SOLVE }.groupBy { it.jobId }
         }
-        // A job whose pending or retired cloud preparation's committed contract excludes this native worker cannot hand off here.
+        // A job whose pending or retired cloud preparation's committed contract or frozen recipe excludes this native worker cannot hand off here.
         fun cloudOnlyPreparation(jobId: Long): Boolean {
             if (tags == null) return false
             val sessionIds = pendingCloudPrepare[jobId].orEmpty().map { it.id }.ifEmpty {
                 listOfNotNull(store.execution.pendingPreparationRetry(jobId)?.session)
             }
-            return sessionIds.isNotEmpty() && sessionIds.all { sessionId ->
+            if (sessionIds.isEmpty()) return false
+            val recipe = store.execution.storedQueueRecipe(jobId)
+            if (recipe != null && recipe.targets.none {
+                it.native && it.template.budget.cpuMillis >= recipe.preparationBudget.cpuMillis &&
+                    it.template.budget.memoryMiB >= recipe.preparationBudget.memoryMiB
+            }) return true
+            return sessionIds.all { sessionId ->
                 val manifest = runCatching { store.execution.manifest(sessionId) }.getOrNull() ?: return@all false
                 val required = manifest.bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
                 !NodeTags.matches(manifest.placementTags, tags) ||

@@ -178,4 +178,14 @@ class CloudPriorityTest {
         assertFalse(priority.allows(low, "arm-spot"))
         assertTrue(priority.allows(low, "amd-spot"), "high's frozen queue recipe cannot select the newly added amd-spot pool")
     }
+
+    @Test fun `pending cloud preparation whose frozen recipe has no native target does not block native work`() {
+        val macTags = setOf("local", "arch:arm64", "platform:mac")
+        val low = job("low-native", 0)
+        val high = job("high-cloud-recipe", 20)
+        store.execution.queueRecipe(high, NomadQueueSettings("release", "http://127.0.0.1:8091", targets))
+        pendingSession(high, amd, ExecutionClass.PREPARE, ResourceBudget(2000, 4096, 1))
+
+        assertTrue(NativePriority(store).allows(low, macTags), "frozen recipe has no native target, so it cannot hand off to native")
+    }
 }

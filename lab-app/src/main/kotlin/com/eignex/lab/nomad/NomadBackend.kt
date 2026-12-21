@@ -395,9 +395,7 @@ class NomadBackend(
         val replacingSolve = previous.id.takeIf { previous.executionClass == ExecutionClass.SOLVE }
         // Queue admission recalculates the grant from the accepted plan and the new job width.
         if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
-        val previousPlacement = store.execution.placement(previous.id)
-        val previousPool = previousPlacement.pool
-        if (previousPool is WorkerPool.Cloud && !cloudPriority(previous.jobId, previousPlacement.nodeClass)) return
+        val previousPool = store.execution.placement(previous.id).pool
         if (previousPool is WorkerPool.Native) {
             val cpu = nativeCpu(previous.executionClass)
             // Headroom keeps solves' cores free; a preparation on cores of its own takes none of them.
