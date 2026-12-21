@@ -1,0 +1,40 @@
+name: hetzner-capacity-expiry
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      deployment_id:
+        description: 'Optional override for vars.HETZNER_EXPIRY_DEPLOYMENT_ID'
+        required: false
+        type: string
+      pool:
+        description: 'Optional single Hetzner pool to check'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hetzner-capacity-expiry
+  cancel-in-progress: false
+
+jobs:
+  expire:
+    if: vars.HETZNER_EXPIRY_DEPLOYMENT_ID != '' || inputs.deployment_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Expire unrenewed Hetzner Cloud workers
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          DEPLOYMENT_ID: ${{ inputs.deployment_id || vars.HETZNER_EXPIRY_DEPLOYMENT_ID }}
+          POOL: ${{ inputs.pool || '' }}
+        run: |
+          args=(--deployment "$DEPLOYMENT_ID")
+          if [[ -n "$POOL" ]]; then args+=(--pool "$POOL"); fi
+          bash deploy/infra/hetzner/expire-hetzner.sh "${args[@]}"

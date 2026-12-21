@@ -302,7 +302,7 @@ to pin a process to a performance core, so the lab keeps at most that many busy 
 still takes some performance core time from them. `taskpolicy -b` would prevent that, at about a fifth of the build's speed. Memory remains one budget for both. A
 release older than this split cannot read the placements it records: drain native sessions before rolling back past it.
 A higher-priority job holds lower-priority native work off only while it needs the machine: it waits to prepare
-natively, or its rows wait and its native solve sessions hold fewer than its vCPUs. Running at its full width (a
+natively (including while its cloud preparation is still unallocated), or its rows wait and its native solve sessions hold fewer than its vCPUs. Running at its full width (a
 one-vCPU sweep or confirmation, say), it lets lower-priority work backfill the rest. While that job is a scheduled run
 with a native session, backfill keeps the native reservation `nativeHeadroomCores` (queue settings, default 0) below
 `LAB_CORES`; beside a confirmation, `confirmationHeadroomCores` (default 0). The largest headroom of the runs above a job applies. A backfilled job's

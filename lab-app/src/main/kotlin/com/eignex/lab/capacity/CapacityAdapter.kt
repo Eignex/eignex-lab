@@ -27,11 +27,11 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 
 /**
- * `capacity-adapter gcp CONFIG [--once]`: the Mac's provider inventory and renewal adapter, a supervised service
- * of its own. Every ten seconds it publishes the provider's view of the capacity pools as the inventory the coordinator
- * reads ([CapacityInventory]), and, independently, it asks the coordinator for each pool's signed grant and hands it to
- * the pool's cloud renewal function. It can neither open a pool nor write a lease itself. `--once` publishes and renews
- * once and exits 1 if either failed.
+ * `capacity-adapter gcp|hetzner CONFIG [--once]`: the Mac's provider inventory and renewal adapter, a supervised
+ * service of its own. Every ten seconds it publishes the provider's view of the capacity pools as the inventory the
+ * coordinator reads ([CapacityInventory]), and, independently, it asks the coordinator for each pool's signed grant
+ * and hands it to the pool's cloud renewal function (or, for Hetzner, reconciles servers directly against the verified
+ * grant). `--once` publishes and renews once and exits 1 if either failed.
  */
 object CapacityAdapter {
     /** How old a published inventory may be when it is written; the coordinator accepts it for 30 seconds. */
@@ -41,12 +41,16 @@ object CapacityAdapter {
     fun main(args: List<String>): Int {
         val once = "--once" in args
         val rest = args.filter { it != "--once" }
-        if (rest.size != 2 || rest[0] != "gcp") {
-            System.err.println("usage: eignex-lab capacity-adapter gcp CONFIG [--once]")
+        if (rest.size != 2 || rest[0] !in setOf("gcp", "hetzner")) {
+            System.err.println("usage: eignex-lab capacity-adapter gcp|hetzner CONFIG [--once]")
             return 2
         }
         val config = Json.parseToJsonElement(Files.readString(Path.of(rest[1]))) as JsonObject
-        return GcpCapacityAdapter.run(config, once)
+        return when (rest[0]) {
+            "gcp" -> GcpCapacityAdapter.run(config, once)
+            "hetzner" -> HetznerCapacityAdapter.run(config, once)
+            else -> 2
+        }
     }
 
     /**
@@ -174,6 +178,29 @@ object CapacityAdapter {
         val response = coordinatorClient.send(request, HttpResponse.BodyHandlers.ofString())
         if (response.statusCode() !in 200..299) throw CoordinatorStatus(response.statusCode())
         return Json.parseToJsonElement(response.body())
+    }
+
+    /** Request a fresh single-use host bootstrap token for [pool] from [coordinator], authorized by [key]. */
+    fun issueBootstrapToken(
+        coordinator: String,
+        pool: String,
+        key: String,
+        ttlSeconds: Long = HostBootstrapTokens.DEFAULT_TTL_SECONDS,
+    ): String {
+        val payload = buildJsonObject {
+            put("pool", pool)
+            put("ttlSeconds", ttlSeconds)
+        }.toString()
+        val request = HttpRequest.newBuilder(URI(coordinator.trimEnd('/') + "/capacity/bootstrap-tokens"))
+            .timeout(Duration.ofSeconds(10))
+            .header("Authorization", "Bearer $key")
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(payload))
+            .build()
+        val response = coordinatorClient.send(request, HttpResponse.BodyHandlers.ofString())
+        if (response.statusCode() !in 200..299) throw CoordinatorStatus(response.statusCode())
+        val body = Json.parseToJsonElement(response.body()) as JsonObject
+        return body.getValue("token").jsonPrimitive.content
     }
 
     /** A bounded name for [error]: a provider's error code, the coordinator's status, else the exception's class. */

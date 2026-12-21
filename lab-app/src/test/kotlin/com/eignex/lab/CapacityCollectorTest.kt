@@ -408,6 +408,44 @@ class CapacityCollectorTest {
         assertEquals(HttpStatusCode.ServiceUnavailable, client.get("/capacity/metrics") { bearerAuth(token) }.status)
     }
 
+    @Test fun `host bootstrap tokens are issued only on authenticated capacity API and redeemed once on worker API`() = testApplication {
+        sample(); val c = collector(); c.collect()
+        val secretFile = root.resolve("host-bootstrap.json")
+        val secretJson = """{"ca":"-----BEGIN CERTIFICATE-----\nCA","certificate":"-----BEGIN CERTIFICATE-----\nCERT","privateKey":"-----BEGIN PRIVATE KEY-----\nKEY"}"""
+        Files.writeString(secretFile, secretJson)
+        val bootstrapTokens = HostBootstrapTokens(secretFile)
+        val artifacts = LocalArtifactStore(root.resolve("artifacts"))
+        val backend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        application {
+            workerApi(store, backend, artifacts, bootstrapTokens = bootstrapTokens) { true }
+            capacityApi(c, bootstrapTokens = bootstrapTokens)
+        }
+        // Unauthenticated or wrong token cannot mint bootstrap tokens.
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/capacity/bootstrap-tokens") {
+            setBody("""{"pool":"general"}""")
+        }.status)
+        // Unknown pool is rejected.
+        assertEquals(HttpStatusCode.BadRequest, client.post("/capacity/bootstrap-tokens") {
+            bearerAuth(token); setBody("""{"pool":"unknown-pool"}""")
+        }.status)
+        // Valid pool mints a single-use token.
+        val issued = client.post("/capacity/bootstrap-tokens") {
+            bearerAuth(token); setBody("""{"pool":"general","ttlSeconds":300}""")
+        }
+        assertEquals(HttpStatusCode.OK, issued.status)
+        val oneTimeToken = Json.parseToJsonElement(issued.bodyAsText()).jsonObject.getValue("token").jsonPrimitive.content
+
+        // First redemption on /worker/v1/host-bootstrap returns the PEM secret JSON with no-store.
+        val first = client.post("/worker/v1/host-bootstrap") { bearerAuth(oneTimeToken) }
+        assertEquals(HttpStatusCode.OK, first.status)
+        assertEquals("no-store", first.headers[HttpHeaders.CacheControl])
+        assertEquals(secretJson, first.bodyAsText())
+
+        // Second redemption with the same token is rejected.
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/worker/v1/host-bootstrap") { bearerAuth(oneTimeToken) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/worker/v1/host-bootstrap").status)
+    }
+
     @Test fun `leases survive pool changes without blocking collection or exceeding the new limit`() {
         val retired = store.capacityLeases.request("retired", 1, 60_000, at)
         val existing = store.capacityLeases.request(pool.id, 3, 60_000, at)

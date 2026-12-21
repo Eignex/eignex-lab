@@ -1,10 +1,11 @@
 # Cloud capacity modules
 
-OpenTofu modules and host scripts for disposable Linux Spot workers on GCP that join the Mac's Nomad server:
+OpenTofu modules and host scripts for disposable Linux cloud workers (GCP Spot and Hetzner Cloud) that join the Mac's Nomad server:
 `gcp/` (one GCP pool), `gcp-fleet/` (multi-pool GCP fleet with shared read-only adapter/build identities,
-independent per-pool scaler identities, and optional VPC/Cloud NAT), `common/` (image bake, bootstrap and
-interruption scripts), `tests/` (bash tests against stubs) and `validate.sh` (offline format/schema check).
-The renewal and expiry functions they deploy are built from the `lab-capacity` module.
+independent per-pool scaler identities, and optional VPC/Cloud NAT), `hetzner/` (Hetzner Cloud outbound-only firewall,
+optional private network, host bootstrap/bake scripts and independent expiry watchdog for self-scaling EU shared pools),
+`common/` (image bake, bootstrap and interruption scripts), `tests/` (bash tests against stubs) and `validate.sh`
+(offline format/schema check). The renewal and expiry functions they deploy are built from the `lab-capacity` module.
 
 ## Regional input cache
 
@@ -176,11 +177,44 @@ Git and exported artifacts. Normal lab updates must not restart Nomad agents or 
 control host restart should independently restart the inventory adapter, collector and autoscaler. Expiry requires
 none of them.
 
+## Hetzner Cloud
+
+`hetzner/` provisions an outbound-only `hcloud_firewall` (TCP 443, TCP 4647, DNS 53, NTP 123; zero inbound rules),
+optional private networking, and pool metadata for disposable Hetzner Cloud workers (such as EU Cost-Optimized `cx43` /
+`cx53` in `hel1` / `fsn1`, or `cax31` / `cax41` ARM64 when in stock). Because Hetzner Cloud has no managed instance
+groups, Cloud Functions, or Secrets Manager:
+
+1. **Self-scaling adapter (`capacity-adapter hetzner CONFIG`):** Every ten seconds it lists servers labeled
+   `eignex-managed=true,eignex-deployment=ID,eignex-pool=POOL`, publishes `CapacityInventory`, fetches and verifies each
+   pool's signed grant (`/capacity/grant/POOL`), renews `eignex-lease-until` labels on live servers, creates servers up
+   to `desired` (capped at `maxNodes`), replaces stuck unregistered servers named in schema-2 startup retirement grants,
+   and drains+deletes only Nomad-empty nodes on scale-in using the `autoscaler.token` ACL (`node { policy = "write" }`).
+   When running alongside GCP pools under Nomad Autoscaler, list the Hetzner pool IDs under `externalPools` in the
+   Autoscaler settings so `autoscaler.sh` leaves them to `capacity-adapter hetzner`.
+2. **One-time host mTLS bootstrap:** Set `capacity.hostBootstrapSecretFile` in `coordinator.json` to the private JSON
+   file holding `ca`, `certificate` and `privateKey`. On each server launch, the adapter mints a single-use, 10-minute
+   bootstrap token through loopback `POST /capacity/bootstrap-tokens` and passes it in cloud-init user-data; on boot,
+   `hetzner/bootstrap-hetzner.sh` exchanges that token once at `https://lab.eignex.com/worker/v1/host-bootstrap` (behind
+   Caddy's existing `/worker/v1/*` proxy) and pipes the returned mTLS secret to `common/bootstrap.sh` on stdin without
+   storing static private keys in cloud user-data.
+3. **Baking a Hetzner snapshot:** Launch a temporary Ubuntu 24.04 VM of the target architecture (`x86_64` for `cx*`,
+   `arm64` for `cax*`), run `LAB_WORKER_IMAGE=REGISTRY/WORKER@sha256:DIGEST sudo -E bash deploy/infra/hetzner/bake-hetzner.sh`,
+   power off the VM, take a Hetzner snapshot, delete the builder VM, and record the numeric snapshot ID as `image`.
+4. **Independent offline expiry:** Powered-off Hetzner servers still bill until deleted. Enable
+   `.github/workflows/hetzner-expiry.yml` (set repository variable `HETZNER_EXPIRY_DEPLOYMENT_ID` and secret
+   `HCLOUD_TOKEN`) or run `bash deploy/infra/hetzner/expire-hetzner.sh --deployment ID` /
+   `eignex-lab hetzner-expire --deployment ID` from an independent scheduler every 10 minutes to delete any managed
+   server whose `eignex-lease-until` label has expired or whose age exceeds 6 hours.
+5. **Shared input reads & cost ranking:** Set `LAB_SHARED_INPUT_SIGNED_READS=true` on Hetzner queue targets so workers
+   fetch corpus and build blobs via short-lived signed URLs from the existing regional store, and set `hourlyUsd` on
+   each pool (with `market: "spot"` if you want normal cloud jobs to route to Hetzner automatically by cost).
+
 ## Validation and live gates
 
 `./gradlew :lab-capacity:check` tests grant freshness, ownership, IAM lease renewal and expiry ordering and checks
-the function package holds its Java 21 handlers. `CapacityAdapterTest` and `GcpCapacityAdapterTest` test the
-inventory adapter's boot accounting, publication and independent renewals.
+the function package holds its Java 21 handlers. `CapacityAdapterTest`, `GcpCapacityAdapterTest` and
+`HetznerCapacityAdapterTest` test the inventory adapters' boot accounting, publication, independent renewals and
+self-scaling reconciliation.
 `bash deploy/infra/tests/test_host_scripts.sh` tests host bootstrap rejection, the rendered Nomad client, secret
 handling and preemption draining against stubs. `bash deploy/infra/validate.sh` installs a checksum-pinned OpenTofu
 on Linux amd64 and checks formatting/schema without account credentials or applying changes. Provider schemas and

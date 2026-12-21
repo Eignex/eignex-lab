@@ -590,8 +590,12 @@ class NomadQueueTest {
                 Experiments.arms(job.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
             })
         cloudOnly.reconcile()
-        assertContains(store.execution.submission(store.execution.sessions(ordinary).single().id), "hard-quota")
-        // While it prepares on a cloud node, the reference keeps the otherwise idle native worker.
+        val cloudPrepare = store.execution.sessions(ordinary).single()
+        assertContains(store.execution.submission(cloudPrepare.id), "hard-quota")
+        // Unallocated, it still waits for a worker and may hand off to native: it still comes first.
+        assertFalse(native())
+        // Once bound on a cloud node, the reference keeps the otherwise idle native worker while it compiles there.
+        store.execution.bind(cloudPrepare.id, solveToken(cloudPrepare), "prep-${cloudPrepare.id}", "preparation-node", "release")
         assertTrue(native())
         prepare(ordinary, 3); backend.reconcile(); cloudOnly.reconcile()
         val solves = store.execution.sessions(ordinary).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
@@ -2382,5 +2386,224 @@ class NomadQueueTest {
         val retried = store.execution.sessions(id).single { it.desired == Desired.RUN }
         assertEquals("gcp-general-spot", store.execution.placement(retried.id).nodeClass)
         assertEquals(ResourceBudget(8000, 16384, 1), retried.budget)
+    }
+
+    @Test fun `lower priority work cannot enter a warm cloud node or alternate pool while higher priority cloud work is unallocated`() {
+        val armTarget = target(NomadPlatform.LINUX, "arm-spot").let {
+            it.copy(template = it.template.copy(budget = ResourceBudget(8000, 8192, 6)), tags = setOf("arch:arm64"))
+        }
+        val amdTarget = target(NomadPlatform.LINUX, "amd-spot").let {
+            it.copy(template = it.template.copy(budget = ResourceBudget(8000, 8192, 6)), tags = setOf("arch:x86_64"))
+        }
+        val policy = settings.copy(targets = listOf(armTarget, amdTarget), localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
+            CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ), 16)
+        val high = job(ExperimentSpec("high-p20", vcpus = 6, host = HostPlacement.AUTO))
+        store.setPriority(high, 20)
+        val low = job(ExperimentSpec("low-p0", vcpus = 2, host = HostPlacement.AUTO))
+        // Partially free warm node on amd-spot: fits low (2 vCPU), too small for high (6 vCPU).
+        control.nodeInventory["warm-amd"] = buildJsonObject {
+            put("ID", "warm-amd"); put("NodeClass", "amd-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        control.nodeTasks["warm-amd"] = listOf(buildJsonObject {
+            put("ID", "busy"); put("ClientStatus", "running")
+            putJsonObject("AllocatedResources") {
+                putJsonObject("Tasks") {
+                    putJsonObject("worker") {
+                        putJsonObject("Cpu") { put("CpuShares", 5000) }
+                        putJsonObject("Memory") { put("MemoryMB", 2048) }
+                    }
+                }
+            }
+        })
+        queue(policy = policy, capacity = cap, nativeFree = false).reconcile()
+        val highPrep = store.execution.sessions(high).single()
+        assertEquals("arm-spot", store.execution.placement(highPrep.id).nodeClass)
+        assertEquals("70", Json.parseToJsonElement(store.execution.submission(highPrep.id)).jsonObject.getValue("Priority").jsonPrimitive.content)
+        assertTrue(store.execution.sessions(low).isEmpty(), "smaller low-priority job must not slip into warm amd-spot ahead of unallocated p20")
+
+        // Once the p20 preparation binds, low-priority work may immediately reuse the warm amd-spot capacity.
+        store.execution.bind(highPrep.id, solveToken(highPrep), "prep-high", "arm-node", "release")
+        queue(policy = policy, capacity = cap, nativeFree = false).reconcile()
+        val lowPrep = store.execution.sessions(low).single()
+        assertEquals("amd-spot", store.execution.placement(lowPrep.id).nodeClass)
+        assertEquals("50", Json.parseToJsonElement(store.execution.submission(lowPrep.id)).jsonObject.getValue("Priority").jsonPrimitive.content)
+    }
+
+    @Test fun `reprioritizing to p20 revokes lower priority unallocated cloud solves without touching bound workers`() {
+        val cloudOnly = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 2, maxVcpusPerJob = 4, localFirstMs = 0)
+        val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            cloudPriority = CloudPriority(store, cloudOnly.targets, setOf("portable-spot"))::allows)
+        val low = job(ExperimentSpec("low", vcpus = 2, host = HostPlacement.AUTO))
+        val promoted = job(ExperimentSpec("promoted", vcpus = 2, host = HostPlacement.AUTO))
+        val admission = queue(policy = cloudOnly, capacity = pools(), admitting = cloudBackend, nativeFree = false)
+        admission.reconcile()
+        prepare(low, 4); prepare(promoted, 4)
+        cloudBackend.reconcile()
+        admission.reconcile()
+        val lowSolves = store.execution.sessions(low).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertEquals(2, lowSolves.size)
+        // Bind one of low's workers; leave the second unallocated.
+        val bound = lowSolves.first()
+        val unbound = lowSolves.last()
+        control.allocations["bound-low"] = NomadAllocation("bound-low", bound.nomadJobId, "n1", "running", "run")
+        store.execution.bind(bound.id, solveToken(bound), "bound-low", "n1", "release")
+
+        // Bump promoted to priority 20: low's unallocated cloud session is retired and not resurrected, while bound keeps running.
+        store.setPriority(promoted, 20)
+        cloudBackend.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(bound.id)!!.desired)
+        assertEquals(Desired.STOP, store.execution.session(unbound.id)!!.desired)
+        assertEquals("priority", store.execution.reports(low).single { it.session.id == unbound.id }.observation)
+        admission.reconcile()
+        assertEquals(listOf(bound.id), store.execution.sessions(low).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }.map { it.id })
+
+        // Once promoted binds all of its sessions, low can open its second solve again.
+        for ((i, s) in store.execution.sessions(promoted).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }.withIndex()) {
+            control.allocations["prom-$i"] = NomadAllocation("prom-$i", s.nomadJobId, "n2", "running", "run")
+            store.execution.bind(s.id, solveToken(s), "prom-$i", "n2", "release")
+        }
+        admission.reconcile()
+        assertEquals(2, store.execution.sessions(low).count { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
+    }
+
+    @Test fun `higher priority preparation preempts a lower priority unbound cloud compiler slot`() {
+        val cloudOnly = settings.copy(targets = settings.targets.filter { !it.native }, maxConcurrentBuildsPerNode = 2, localFirstMs = 0)
+        val first = job(ExperimentSpec("low-1", host = Experiments.AWS_HOST))
+        val second = job(ExperimentSpec("low-2", host = Experiments.AWS_HOST))
+        val admission = queue(policy = cloudOnly, capacity = pools(), nativeFree = false)
+        admission.reconcile()
+        assertEquals(1, store.execution.sessions(first).count { it.desired == Desired.RUN })
+        assertEquals(1, store.execution.sessions(second).count { it.desired == Desired.RUN })
+
+        val urgent = job(ExperimentSpec("urgent-p20", host = Experiments.AWS_HOST))
+        store.setPriority(urgent, 20)
+        admission.reconcile()
+        assertEquals(1, store.execution.sessions(urgent).count { it.desired == Desired.RUN })
+        assertEquals(Desired.STOP, store.execution.sessions(second).single().desired, "newest lower-priority unbound prepare yields its slot")
+    }
+
+    @Test fun `a piled up lower priority backlog lets newer higher priority auto work enter cloud first`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        val olderLow = job(ExperimentSpec("older-low", host = HostPlacement.AUTO))
+        val olderCreated = store.job(olderLow)!!.createdAt
+        while (now() <= olderCreated) Thread.sleep(2)
+        val newerHigh = job(ExperimentSpec("newer-high", host = HostPlacement.AUTO))
+        store.setPriority(newerHigh, 20)
+        val highCreated = store.job(newerHigh)!!.createdAt
+        val fakeNow = olderCreated + policy.localFirstMs
+        assertTrue(fakeNow - olderCreated >= policy.localFirstMs)
+        assertTrue(fakeNow - highCreated < policy.localFirstMs, "newerHigh itself has not waited localFirstMs")
+
+        queue(policy = policy, capacity = pools(), nativeFree = false, clock = { fakeNow }).reconcile()
+        assertEquals(1, store.execution.sessions(newerHigh).size, "p20 takes the cloud ahead of older p0")
+        assertTrue(store.execution.sessions(olderLow).isEmpty(), "older p0 does not jump ahead of p20")
+    }
+
+    @Test fun `an older cloud-tagged auto job does not let a fresh native-eligible job skip localFirstMs`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        val olderCloudTagged = job(ExperimentSpec("older-cloud-tag", host = HostPlacement.AUTO,
+            nodeTags = NodeSelector(require = setOf("cloud"))))
+        val olderCreated = store.job(olderCloudTagged)!!.createdAt
+        while (now() <= olderCreated) Thread.sleep(2)
+        val freshLocal = job(ExperimentSpec("fresh-local-p20", host = HostPlacement.AUTO))
+        store.setPriority(freshLocal, 20)
+        val fakeNow = olderCreated + policy.localFirstMs
+        assertTrue(fakeNow - store.job(freshLocal)!!.createdAt < policy.localFirstMs)
+
+        queue(policy = policy, capacity = pools(), nativeFree = false, clock = { fakeNow }).reconcile()
+        assertTrue(store.execution.sessions(freshLocal).isEmpty(), "cloud-tagged job is not locally eligible and must not waive localFirstMs")
+        assertEquals(1, store.execution.sessions(olderCloudTagged).size)
+    }
+
+    @Test fun `an unallocated cloud preparation hands off to the native worker without republishing source`() {
+        val high = job(ExperimentSpec("handoff-prep", vcpus = 2, host = HostPlacement.AUTO))
+        store.setPriority(high, 20)
+        val low = job(ExperimentSpec("low-native", vcpus = 2, host = Experiments.LAB_HOST))
+
+        // Mac is busy initially: high admits an unallocated cloud prepare.
+        queue(capacity = pools(), nativeFree = false).reconcile()
+        val cloudPrep = store.execution.sessions(high).single()
+        assertFalse(store.execution.placement(cloudPrep.id).native)
+        assertEquals(1, publications)
+        assertFalse(NativePriority(store).allows(low), "unallocated cloud prepare still holds native priority")
+
+        // Mac frees up: high hands off its frozen preparation to native and low stays behind high.
+        queue(capacity = pools(), nativeFree = true).reconcile()
+        assertEquals(Desired.STOP, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals("placement-native-capacity", store.execution.reports(high).single { it.session.id == cloudPrep.id }.observation)
+        val nativePrep = store.execution.sessions(high).single { it.desired == Desired.RUN }
+        assertTrue(store.execution.placement(nativePrep.id).native)
+        assertTrue(store.execution.sessions(low).isEmpty(), "lower-priority local job stays behind high")
+        assertEquals(1, publications, "handoff reuses the frozen preparation manifest")
+        // Reconciling backend does not resurrect the retired cloud preparation.
+        backend.reconcile()
+        assertEquals(listOf(nativePrep.id), store.execution.sessions(high).filter { it.desired == Desired.RUN }.map { it.id })
+    }
+
+    @Test fun `unallocated cloud solve moves from a full pool to another compatible warm pool with cooldown`() {
+        val armTarget = target(NomadPlatform.LINUX, "arm-spot").copy(tags = setOf("arch:arm64"))
+        val amdTarget = target(NomadPlatform.LINUX, "amd-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(armTarget, amdTarget), maxSessionsPerJob = 1, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
+            CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ), 16)
+        var now = 1_000_000L
+        val id = job(ExperimentSpec("warm-move", vcpus = 4, host = HostPlacement.AUTO))
+        store.setPriority(id, 20)
+        val admission = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now })
+        admission.reconcile(); prepare(id, 4); backend.reconcile()
+        admission.reconcile()
+        val initial = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertEquals("arm-spot", store.execution.placement(initial.id).nodeClass)
+
+        // A ready node opens up on amd-spot while arm-spot has no free capacity.
+        control.nodeInventory["warm-amd"] = buildJsonObject {
+            put("ID", "warm-amd"); put("NodeClass", "amd-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        now += 1_000
+        val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            cloudPriority = CloudPriority(store, policy.targets, setOf("arm-spot", "amd-spot"))::allows)
+        queue(policy = policy, capacity = cap, admitting = freshBackend, nativeFree = false, clock = { now }).reconcile()
+        assertEquals(Desired.STOP, store.execution.session(initial.id)!!.desired)
+        assertEquals(WARM_CLOUD_ALTERNATIVE, store.execution.reports(id).single { it.session.id == initial.id }.observation)
+        val moved = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertEquals("amd-spot", store.execution.placement(moved.id).nodeClass)
+        freshBackend.reconcile()
+        assertEquals(listOf(moved.id), store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }.map { it.id })
+    }
+
+    @Test fun `a priority-retired cloud preparation returns to queue admission and can take an available native worker`() {
+        val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            cloudPriority = CloudPriority(store, settings.targets, setOf("portable-spot"))::allows)
+        val low = job(ExperimentSpec("low-auto", vcpus = 2, host = HostPlacement.AUTO))
+        // Initially native is busy, so low opens an unallocated cloud preparation.
+        queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
+        val cloudPrep = store.execution.sessions(low).single()
+        assertFalse(store.execution.placement(cloudPrep.id).native)
+        assertEquals(1, publications)
+
+        // A higher-priority cloud-only job arrives and takes cloud priority; reconciler retires low's cloud prepare.
+        val highCloud = job(ExperimentSpec("high-cloud-only", vcpus = 2, host = Experiments.AWS_HOST))
+        store.setPriority(highCloud, 20)
+        queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
+        assertEquals(1, store.execution.sessions(highCloud).size)
+        assertEquals(2, publications)
+        cloudBackend.reconcile()
+        assertEquals(Desired.STOP, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals("priority", store.execution.reports(low).single { it.session.id == cloudPrep.id }.observation)
+
+        // Native becomes free while highCloud is still unallocated on cloud: low's frozen preparation moves to native.
+        queue(capacity = pools(), admitting = cloudBackend, nativeFree = true).reconcile()
+        val nativePrep = store.execution.sessions(low).single { it.desired == Desired.RUN }
+        assertTrue(store.execution.placement(nativePrep.id).native)
+        assertEquals(2, publications, "re-admitting the retired preparation reuses its frozen manifest")
     }
 }

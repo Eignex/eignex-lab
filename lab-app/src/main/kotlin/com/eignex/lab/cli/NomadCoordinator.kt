@@ -79,6 +79,7 @@ internal class NomadCoordinator(
     private val caseChecks = closing(CoordinatorCaseChecks(store, CaseChecks(store, { Checkers.of(config.paths) }, ::appendSetupLog),
         ::appendSetupLog, reconcileSignal::wake))
     private val capacity = capacityCollector()
+    private val hostBootstrapTokens = settings.capacity?.hostBootstrapSecretFile?.let { HostBootstrapTokens(Path.of(it)) }
     private val backend = backend()
 
     // Admission.
@@ -107,8 +108,8 @@ internal class NomadCoordinator(
     /** Serve the worker protocol, and the capacity API when capacity is integrated; with [wait], until the server stops. */
     fun serve(wait: Boolean) {
         val server = embeddedServer(Netty, configure = { workerListeners(settings) }) {
-            workerApi(store, backend, artifacts, gradleCache = gradleCache, workAllowed = disk::allowsWork)
-            capacity?.let { capacityApi(it, artifacts::status) }
+            workerApi(store, backend, artifacts, gradleCache = gradleCache, workAllowed = disk::allowsWork, bootstrapTokens = hostBootstrapTokens)
+            capacity?.let { capacityApi(it, bootstrapTokens = hostBootstrapTokens, journal = artifacts::status) }
         }
         this.server = server
         server.start(wait = wait)
@@ -189,7 +190,8 @@ internal class NomadCoordinator(
             nativeBuildCores = config.buildCores,
             admit = { manifest, template -> Placement.admit(cluster, manifest, template, config.cores, config.maxParallel) },
             nativeNodeTags = config.localNodeTags, nativeHeadroomCores = queueSettings.nativeHeadroomCores,
-            confirmationHeadroomCores = queueSettings.confirmationHeadroomCores)
+            confirmationHeadroomCores = queueSettings.confirmationHeadroomCores,
+            cloudPriority = CloudPriority(store, queueSettings.targets, cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass })::allows)
     }
 
     /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */
