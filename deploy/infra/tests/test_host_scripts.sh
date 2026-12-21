@@ -303,4 +303,76 @@ test_gcp_secret_reaches_bootstrap_on_stdin_with_metadata_credentials() {
   check "passes the token as config" grep -qx 'header = "Authorization: Bearer BEARER"' "$root/config"
 }
 
+test_hetzner_secret_reaches_bootstrap_on_stdin_with_one_time_token() {
+  setup
+  wrapper hetzner bootstrap-hetzner.sh
+  printf '%s' "$secret" > "$root/secret"
+  mkdir -p "$root/host/var/lib/cloud/instance"
+  printf 'cached-userdata' > "$root/host/var/lib/cloud/instance/user-data.txt"
+  metadata_stub 'case "$url" in
+    http://169.254.169.254/hetzner/v1/metadata/instance-id) printf "1234567\n" ;;
+    https://lab.eignex.com/worker/v1/host-bootstrap) cat "$root/secret" ;;
+    *) exit 22 ;;
+    esac'
+  check "bootstraps" bash -c 'printf "ONE-TIME-SECRET-TOKEN\n" | env LAB_HOST_ROOT="$1" PATH="$2:$PATH" "$3" https://lab.eignex.com/worker/v1 /etc/node.json' \
+    _ "$root/host" "$root/bin" "$root/opt/bootstrap-hetzner.sh"
+  equal "$secret" "$(cat "$root/stdin")" "secret on stdin"
+  equal $'/etc/node.json\nhetzner/1234567' "$(cat "$root/args")" "configuration and Hetzner instance id"
+  check "keeps the one-time token out of argv" test -z "$(grep ONE-TIME-SECRET-TOKEN "$root/argv")"
+  check "passes the one-time token as curl config" grep -qx 'header = "Authorization: Bearer ONE-TIME-SECRET-TOKEN"' "$root/config"
+  check "scrubs cached cloud-init user-data" test ! -e "$root/host/var/lib/cloud/instance/user-data.txt"
+
+  # Refuses when the coordinator rejects the token.
+  setup
+  wrapper hetzner bootstrap-hetzner.sh
+  metadata_stub 'case "$url" in
+    http://169.254.169.254/hetzner/v1/metadata/instance-id) printf "1234567\n" ;;
+    */host-bootstrap) exit 22 ;;
+    *) exit 22 ;;
+    esac'
+  if printf 'USED-TOKEN\n' | env PATH="$root/bin:$PATH" "$root/opt/bootstrap-hetzner.sh" https://lab.eignex.com/worker/v1 /etc/node.json 2> /dev/null; then
+    echo "  failed: bootstrapped after rejected token" >&2; exit 1
+  fi
+  check "never bootstraps without secret" test ! -e "$root/stdin"
+}
+
+test_hetzner_interruption_adapter_stays_quiet_and_independent_expiry_deletes_unrenewed_servers() {
+  setup
+  metadata_stub 'case "$url" in
+    http://169.254.169.254/hetzner/v1/metadata/instance-id) printf "77\n" ;;
+    *) exit 22 ;;
+    esac'
+  printf '#!/usr/bin/env bash\nkill "$PPID"\n' > "$root/bin/sleep"
+  chmod +x "$root/bin/sleep"
+  { interruption hetzner > "$root/out"; } 2> /dev/null || true
+  equal "" "$(cat "$root/out")" "hetzner interruption loop emits no errors"
+  check "does not drain healthy hetzner server" test ! -e "$root/host/run/eignex-lab/status/draining"
+
+  # Independent expiry watchdog deletes expired and over-age servers, keeps fresh ones.
+  setup
+  # 2026-12-21T08:00:00Z = 1797840000
+  local now=1797840000
+  local fresh_created="2026-12-21T07:00:00Z"
+  local old_created="2026-12-21T00:00:00Z"
+  metadata_stub 'case "$url" in
+    *"/servers?label_selector="*)
+      cat <<JSON
+{"servers": [
+  {"id": 10, "created": "'"$fresh_created"'", "labels": {"eignex-managed": "true", "eignex-deployment": "lab-prod", "eignex-pool": "hetzner-cx43", "eignex-lease-until": "'"$((now + 900))"'"}},
+  {"id": 11, "created": "'"$fresh_created"'", "labels": {"eignex-managed": "true", "eignex-deployment": "lab-prod", "eignex-pool": "hetzner-cx43", "eignex-lease-until": "'"$((now - 10))"'"}},
+  {"id": 12, "created": "'"$old_created"'", "labels": {"eignex-managed": "true", "eignex-deployment": "lab-prod", "eignex-pool": "hetzner-cx43", "eignex-lease-until": "'"$((now + 900))"'"}}
+], "meta": {"pagination": {"page": 1, "next_page": null}}}
+JSON
+      ;;
+    *"/servers/11"|*"/servers/12") printf "200" ;;
+    *) exit 22 ;;
+    esac'
+  local summary
+  summary="$(env PATH="$root/bin:$PATH" HCLOUD_TOKEN=HCLOUD-SECRET HETZNER_NOW_EPOCH="$now" \
+    bash "$infra/hetzner/expire-hetzner.sh" --deployment lab-prod)"
+  equal '{"deployment":"lab-prod","checked":3,"expired":2,"deleted":[11,12]}' "$summary" "expired summary"
+  check "keeps HCLOUD_TOKEN out of argv" test -z "$(grep HCLOUD-SECRET "$root/argv")"
+  check "passes HCLOUD_TOKEN via curl config" grep -qx 'header = "Authorization: Bearer HCLOUD-SECRET"' "$root/config"
+}
+
 run_tests "$@"

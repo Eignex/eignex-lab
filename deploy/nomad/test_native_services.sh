@@ -142,7 +142,7 @@ test_capacity_adapter_runs_a_pinned_release_without_lab_configuration() {
   check "explains" grep -q "capacity adapter launcher must pin an immutable release" "$root/rendered"
   edit "$root/settings.json" '.capacityAdapter.launcher = "/lab/releases/adapter/bin/eignex-lab" | .capacityAdapter.provider = "azure"'
   render && { echo "  failed: accepted an unknown provider" >&2; exit 1; }
-  check "explains" grep -q "provider must be aws or gcp" "$root/rendered"
+  check "explains" grep -q "provider must be aws, gcp or hetzner" "$root/rendered"
   edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/adapter/bin/eignex-lab", provider: "aws",
     config: "/private/aws-adapter.json", python: "/venv/bin/python", script: "/lab/adapter.py"}'
   render && { echo "  failed: accepted the retired Python adapter" >&2; exit 1; }
@@ -513,6 +513,12 @@ test_multiple_capacity_adapters_run_independently_for_aws_and_gcp() {
     {name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/b.json"}]'
   render && { echo "  failed: accepted duplicate capacityAdapters names" >&2; exit 1; }
   check "explains duplicate names" grep -q "distinct lowercase names" "$root/rendered"
+  edit "$root/settings.json" '.capacityAdapters = [
+    {name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/gcp.json"},
+    {name: "hetzner", launcher: "/lab/releases/one/bin/eignex-lab", provider: "hetzner", config: "/hetzner.json"}]'
+  check "renders hetzner adapter alongside gcp" render
+  equal "/bin/sh|-c|exec \"\$0\" \"\$@\"|/lab/releases/one/bin/eignex-lab|capacity-adapter|hetzner|/hetzner.json" \
+    "$(plist_strings "$root/out/com.eignex.lab.capacity-adapter-hetzner.plist" ProgramArguments | paste -sd'|' -)" "hetzner adapter command"
 }
 
 run_tests "$@"

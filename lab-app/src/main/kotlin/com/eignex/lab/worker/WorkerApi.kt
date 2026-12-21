@@ -59,6 +59,8 @@ fun Application.workerApi(
     inputSigner: URI? = System.getenv("LAB_SHARED_INPUT_SIGNER")?.takeIf { it.isNotBlank() }?.let(::URI),
     /** The shared Gradle remote build cache for preparations; null answers every lookup as a miss. */
     gradleCache: GradleBuildCache? = null,
+    /** Optional single-use host bootstrap token store for providers without a Secrets Manager (such as Hetzner). */
+    bootstrapTokens: HostBootstrapTokens? = null,
     workAllowed: () -> Boolean,
 ) {
     install(ContentNegotiation) { json(Json { encodeDefaults = false }) }
@@ -388,6 +390,22 @@ fun Application.workerApi(
                     call.respond(UploadReply(result))
                 }
             }
+        }
+        // Single-use host mTLS bootstrap endpoint (served behind Caddy's existing /worker/v1/* proxy).
+        post("/worker/v1/host-bootstrap") {
+            val issuer = bootstrapTokens
+            if (issuer == null) {
+                call.respond(HttpStatusCode.NotFound, "host bootstrap not configured")
+                return@post
+            }
+            val token = call.request.headers[HttpHeaders.Authorization]?.removePrefix("Bearer ")?.trim().orEmpty()
+            val secret = withContext(CoordinatorIo.capacity) { issuer.consume(token) }
+            if (secret == null) {
+                call.respond(HttpStatusCode.Unauthorized, "invalid or expired bootstrap token")
+                return@post
+            }
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.respondText(secret, ContentType.Application.Json)
         }
     }
 }

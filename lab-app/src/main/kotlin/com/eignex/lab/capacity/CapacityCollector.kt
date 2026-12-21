@@ -28,7 +28,9 @@ data class CapacityError(val code: String, val at: Long)
 @Serializable
 data class CapacityIntegration(val settingsFile: String, val inventoryFiles: List<String>, val healthTokenFile: String,
     /** The file whose appearance makes the scaler's service restart it ([ScalerWatch]); none leaves a stall only reported. */
-    val scalerRestartFile: String? = null)
+    val scalerRestartFile: String? = null,
+    /** Optional private Nomad client mTLS secret JSON file served once per host via short-lived bootstrap tokens (for providers without a Secrets Manager, such as Hetzner). */
+    val hostBootstrapSecretFile: String? = null)
 @Serializable
 data class CapacitySnapshot(val generatedAt: Long, val ageMs: Long, val decision: CapacityDecision, val nodes: List<CapacityNode>, val failures: Map<String, String>, val pools: List<CapacityPool> = emptyList(), val healthy: Boolean = true,
     val spotFallbacks: Map<String, String> = emptyMap(),

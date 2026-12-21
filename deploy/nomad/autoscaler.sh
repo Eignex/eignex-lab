@@ -30,9 +30,13 @@ trimmed() {
 # render: the files to write as one JSON object, relative path to content; fails before anything is written.
 render() {
   [[ "$output" == /* ]] || fail "private output directory must be absolute"
-  jq -e --argjson settings "$settings" '[.pools[].id] | unique == ([$settings.targets[].pool] | unique)' \
+  jq -e '(.externalPools // []) | type == "array" and all(.[]; type == "string" and length > 0) and (unique | length) == length' \
+    <<< "$settings" > /dev/null || fail "externalPools must be distinct pool names"
+  jq -e '((.externalPools // []) as $ext | [(.targets[].pool)] | all(.[]; . as $p | ($ext | index($p)) == null))' \
+    <<< "$settings" > /dev/null || fail "pool listed in both targets and externalPools"
+  jq -e --argjson settings "$settings" '[.pools[].id] | unique == (([$settings.targets[].pool] + ($settings.externalPools // [])) | unique)' \
     <<< "$capacity" > /dev/null || fail "configure exactly one target for every capacity pool"
-  jq -e --argjson settings "$settings" '($settings.targets | length) == ([.pools[].id] | unique | length)' \
+  jq -e --argjson settings "$settings" '(($settings.targets | length) + (($settings.externalPools // []) | length)) == ([.pools[].id] | unique | length)' \
     <<< "$capacity" > /dev/null || fail "duplicate target pool"
   local token nomad_token
   token="$(trimmed "$(jq -r .capacityTokenFile <<< "$settings")")" || exit 1

@@ -32,6 +32,12 @@ interrupted() {
     status="$(printf '%s' "${status%"${status##*[![:space:]]}"}" | tr '[:upper:]' '[:lower:]')"
     [[ "$status" == true ]]
     ;;
+  hetzner)
+    # Hetzner Cloud does not preempt servers; confirm the metadata service responds and remain healthy (status 1).
+    curl -fsS -m 2 "$metadata/hetzner/v1/metadata/instance-id" > /dev/null ||
+      { echo "metadata unavailable"; return 2; }
+    return 1
+    ;;
   *) echo "unknown infrastructure interruption adapter"; return 2 ;;
   esac
 }
