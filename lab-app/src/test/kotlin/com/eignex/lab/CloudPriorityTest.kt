@@ -2,6 +2,7 @@ package com.eignex.lab
 
 import com.eignex.lab.capacity.*
 import com.eignex.lab.domain.*
+import com.eignex.lab.execution.*
 import com.eignex.lab.nomad.*
 import com.eignex.lab.store.*
 import com.eignex.lab.util.*
@@ -113,5 +114,31 @@ class CloudPriorityTest {
             manifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(), manifest))
 
         assertTrue(NativePriority(store).allows(low, macTags), "linux-only preparation contract cannot run natively")
+    }
+
+    @Test fun `prepared solve runtime requiredTags do not block an incompatible pool`() {
+        val avx512 = cloudTarget("amd-avx512-spot", setOf("arch:x86_64", "simd:avx512"))
+        val priorityWithAvx = CloudPriority(store, listOf(amd, avx512), setOf("amd-spot", "amd-avx512-spot"))
+        val low = job("low-amd", 0)
+        val high = store.create("high-avx512", "main", emptyList(), priority = 20,
+            experiment = ExperimentSpec("high-avx512", problems = emptyList(), bench = BenchSpec("bench.json"), host = Experiments.AUTO_HOST))
+        markPreparedWithUnclaimed(high)
+        val id = "sess-avx512-solve"
+        val token = ExecutionStore.token()
+        val budget = ResourceBudget(4000, 4096, 3)
+        val payload = avx512.template.copy(id = "lab-$high-solve-$id-1", budget = budget).render(20).toString()
+        val avxCase = com.eignex.lab.bench.BenchCase("p0",
+            resources = com.eignex.lab.bench.BenchResources(timeoutSeconds = 5, requiredTags = setOf("simd:avx512")))
+        val manifest = WorkManifest(id, "release", store.job(high)!!.experiment,
+            listOf(PlannedArm(Arm("base", emptyMap()), "a".repeat(40))),
+            listOf(WorkCase(0, 0, BenchRuns.problem(avxCase), 1L, 0, 5L, avxCase)),
+            listOf(WorkerBundle("2".repeat(64), listOf(InputFile("f", "2".repeat(64), 1)), Repositories.DEFAULT,
+                "a".repeat(40), "linux", "amd64", "jdk25")),
+            budget)
+        store.execution.createSession(id, high, ExecutionClass.SOLVE, "release", budget, token, payload,
+            manifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(), manifest))
+
+        assertFalse(priorityWithAvx.allows(low, "amd-avx512-spot"))
+        assertTrue(priorityWithAvx.allows(low, "amd-spot"), "ordinary amd64 pool lacks simd:avx512 required by the prepared cases")
     }
 }

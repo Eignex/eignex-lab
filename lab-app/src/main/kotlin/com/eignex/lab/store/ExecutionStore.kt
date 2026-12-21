@@ -759,12 +759,15 @@ class ExecutionStore internal constructor(private val store: Store) {
         JOIN execution_events previous ON previous.id = (
             SELECT MAX(e.id) FROM execution_events e WHERE e.job_id = retry.job_id AND e.detail = 'session-created')
         JOIN execution_sessions s ON s.id = previous.session_id AND s.execution_class = 'prepare'
-        WHERE retry.job_id = ? AND retry.detail IN ('manual-retry', 'lost:placement-native-capacity', 'lost:placement-warm-capacity') AND retry.id > previous.id
+        WHERE retry.job_id = ?
+            AND (retry.detail IN ('manual-retry', 'lost:placement-native-capacity', 'lost:placement-warm-capacity')
+                OR (retry.detail = 'lost:priority' AND s.cpu_enforcement = ?))
+            AND retry.id > previous.id
             AND EXISTS (SELECT 1 FROM execution_queue_recipes q WHERE q.job_id = retry.job_id)
             AND NOT EXISTS (SELECT 1 FROM execution_sessions live WHERE live.job_id = retry.job_id AND live.desired != 'stop')
             AND NOT EXISTS (SELECT 1 FROM iteration_attempts a WHERE a.job_id = retry.job_id AND a.iteration_id = ? AND a.state = 'committed')
         ORDER BY retry.id DESC LIMIT 1
-    """, jobId, PREPARATION) { PreparationRetry(it.getLong(1), it.getString(2)) }.singleOrNull()
+    """, jobId, CpuEnforcement.HARD_QUOTA.stored, PREPARATION) { PreparationRetry(it.getLong(1), it.getString(2)) }.singleOrNull()
     /** Each accepted iteration's case indices, without reading its result. */
     fun acceptedIndices(jobId: Long): List<Pair<String, List<Int>>> = store.executionRead { db ->
         db.sqlRows("SELECT iteration_id, indices FROM iteration_attempts WHERE job_id = ? AND state = 'committed' ORDER BY iteration_id", jobId) {

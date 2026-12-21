@@ -45,9 +45,11 @@ internal class CloudPriority(
                 waiting.budget.memoryMiB > target.template.budget.memoryMiB) return@none false
             val manifest = runCatching { store.execution.manifest(waiting.id) }.getOrNull()
             val selector = manifest?.placementTags ?: spec.nodeTags
-            val required = manifest?.bundles.orEmpty().flatMap {
+            val required = (manifest?.bundles.orEmpty().flatMap {
                 it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty()
-            }.toSet()
+            } + manifest?.cases.orEmpty().flatMap {
+                (it.executionCase ?: it.problem.benchCase)?.resources?.requiredTags.orEmpty()
+            }).toSet()
             NodeTags.matches(selector, target.capabilities) &&
                 (required.isEmpty() || NodeTags.matches(NodeSelector(require = required), target.capabilities)) &&
                 (manifest == null || manifest.bundles.isEmpty() || manifest.bundles.any { it.os == target.os && it.arch == target.arch })

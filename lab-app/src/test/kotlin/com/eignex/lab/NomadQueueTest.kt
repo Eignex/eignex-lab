@@ -2482,4 +2482,31 @@ class NomadQueueTest {
         freshBackend.reconcile()
         assertEquals(listOf(moved.id), store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }.map { it.id })
     }
+
+    @Test fun `a priority-retired cloud preparation returns to queue admission and can take an available native worker`() {
+        val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            cloudPriority = CloudPriority(store, settings.targets, setOf("portable-spot"))::allows)
+        val low = job(ExperimentSpec("low-auto", vcpus = 2, host = HostPlacement.AUTO))
+        // Initially native is busy, so low opens an unallocated cloud preparation.
+        queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
+        val cloudPrep = store.execution.sessions(low).single()
+        assertFalse(store.execution.placement(cloudPrep.id).native)
+        assertEquals(1, publications)
+
+        // A higher-priority cloud-only job arrives and takes cloud priority; reconciler retires low's cloud prepare.
+        val highCloud = job(ExperimentSpec("high-cloud-only", vcpus = 2, host = Experiments.AWS_HOST))
+        store.setPriority(highCloud, 20)
+        queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
+        assertEquals(1, store.execution.sessions(highCloud).size)
+        assertEquals(2, publications)
+        cloudBackend.reconcile()
+        assertEquals(Desired.STOP, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals("priority", store.execution.reports(low).single { it.session.id == cloudPrep.id }.observation)
+
+        // Native becomes free while highCloud is still unallocated on cloud: low's frozen preparation moves to native.
+        queue(capacity = pools(), admitting = cloudBackend, nativeFree = true).reconcile()
+        val nativePrep = store.execution.sessions(low).single { it.desired == Desired.RUN }
+        assertTrue(store.execution.placement(nativePrep.id).native)
+        assertEquals(2, publications, "re-admitting the retired preparation reuses its frozen manifest")
+    }
 }
