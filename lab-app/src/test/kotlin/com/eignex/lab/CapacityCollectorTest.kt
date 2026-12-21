@@ -504,4 +504,43 @@ class CapacityCollectorTest {
         at += 60_000; nanos += 60_000_000_000
         assertFailsWith<IllegalArgumentException> { c.collect() }
     }
+
+    @Test fun `a stale pool reserves its quotaGroup without starving another group`() {
+        val gcpA = CapacityPool("gcp-a", "gcp-a", 8, 32768, 4, setOf("arch:x86_64"), sustainedMs = 0, quotaGroup = "gcp")
+        val gcpB = CapacityPool("gcp-b", "gcp-b", 8, 32768, 4, setOf("arch:arm64", "simd:neon"), sustainedMs = 0, quotaGroup = "gcp")
+        val hetzner = CapacityPool("hetzner-a", "hetzner-a", 8, 32768, 4, setOf("arch:x86_64"), sustainedMs = 0, quotaGroup = "hetzner")
+        val multi = CapacitySettings(listOf(gcpA, gcpB, hetzner), maxVcpus = 48, quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
+        val gcpAInv = root.resolve("gcp-a.json")
+        val gcpBInv = root.resolve("gcp-b.json")
+        val hetznerInv = root.resolve("hetzner.json")
+        fun write(path: java.nio.file.Path, poolId: String, instances: List<CapacityInstance> = emptyList()) =
+            Files.writeString(path, Json.encodeToString(CapacityInventory(at, setOf(poolId), instances)))
+        val c = CapacityCollector(multi, listOf(gcpAInv, gcpBInv, hetznerInv), tokenFile, state, store, control,
+            { true }, setOf("local"), { at }, { nanos })
+        write(gcpAInv, gcpA.id, listOf(CapacityInstance("g1", gcpA.id)))
+        write(gcpBInv, gcpB.id)
+        write(hetznerInv, hetzner.id)
+        val leaseA = store.capacityLeases.request(gcpA.id, 1, 3_600_000, at)
+        c.collect()
+        assertEquals(1, c.snapshot().decision.desired[gcpA.id])
+        store.capacityLeases.release(leaseA.id)
+        // gcp-a goes stale while holding 1 node (8 vCPU); fresh gcp-b asks for 2 nodes (16 vCPU) and hetzner asks for 4 (32 vCPU).
+        at += 60_000; nanos += 60_000_000_000
+        write(gcpBInv, gcpB.id)
+        write(hetznerInv, hetzner.id)
+        store.capacityLeases.request(gcpB.id, 2, 3_600_000, at)
+        store.capacityLeases.request(hetzner.id, 4, 3_600_000, at)
+        c.collect()
+        // gcp-a holds 8 vCPU of gcp's 16 vCPU limit, so gcp-b gets only 1 node (8 vCPU) while hetzner still gets all 4 (32 vCPU).
+        assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 4), c.snapshot().decision.desired)
+        // All 48/48 global vCPUs are now committed, so every pool is quota-limited.
+        assertEquals(setOf(gcpA.id, gcpB.id, hetzner.id), c.snapshot().quotaLimitedPools)
+
+        // With hetzner requesting only 2 nodes (16/32 vCPUs), gcp is still full (16/16) while hetzner has headroom.
+        store.capacityLeases.active(at).filter { it.pool == hetzner.id }.forEach { store.capacityLeases.release(it.id) }
+        store.capacityLeases.request(hetzner.id, 2, 3_600_000, at)
+        c.collect()
+        assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 2), c.snapshot().decision.desired)
+        assertEquals(setOf(gcpA.id, gcpB.id), c.snapshot().quotaLimitedPools)
+    }
 }

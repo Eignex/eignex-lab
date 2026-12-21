@@ -235,9 +235,9 @@ internal class NomadReconciler(
             // solves; do not recreate the original cloud intent in between.
             val observation = store.execution.reports(job.id).firstOrNull { it.session.id == previous.id }?.observation
             if (previous.executionClass == ExecutionClass.SOLVE &&
-                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, "priority")) return
+                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return
             if (previous.executionClass == ExecutionClass.PREPARE &&
-                observation in setOf("placement-native-capacity", WARM_CLOUD_ALTERNATIVE)) return
+                observation in setOf("placement-native-capacity", WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE)) return
             // pauseClock above has retained all accrued allowance once every real session stopped.
             if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
             // Worker/node loss revokes ownership, never the experiment. Keep its frozen inputs and
