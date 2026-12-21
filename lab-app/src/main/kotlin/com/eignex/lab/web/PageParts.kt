@@ -198,7 +198,9 @@ internal fun hostCell(
                         } ?: "/jobs/${job.id}/execution"
                     buildHtml {
                         a(href = (href)) {
-                            attributes["title"] = "Nomad node ${node.id}"
+                            attributes["title"] =
+                                node.fullName?.let { "$it (Nomad node ${node.id})" }
+                                    ?: "Nomad node ${node.id}"
                             emit(node.name)
                         }
                         emit(
