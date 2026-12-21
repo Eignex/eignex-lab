@@ -1,6 +1,6 @@
 # eignex-lab working notes
 
-Benchmark lab: a Kotlin coordinator on a Mac schedules Nomad worker sessions on the Mac and on AWS spot nodes.
+Benchmark lab: a Kotlin coordinator on a Mac schedules Nomad worker sessions on the Mac and on GCP spot nodes.
 Repository map: [README](README.md). Operations: [deploy/SETUP.md](deploy/SETUP.md) and the
 [Nomad runbook](deploy/nomad/README.md).
 
@@ -19,6 +19,9 @@ Repository map: [README](README.md). Operations: [deploy/SETUP.md](deploy/SETUP.
 
 ## Planning
 
+- Submit ordinary single-threaded jobs with `"vcpus": 1`. The lab adds up to 0.25 vCPU per cloud solve
+  session for worker overhead. Paired arms then run sequentially on the same worker. When timing requires
+  simultaneous starts, set `"simultaneousArms": true` and request `arms × CPUs per case + 1` vCPUs.
 - A bench's `plan` (and `describe`) makes no network requests and finishes in seconds. It selects from committed
   metadata — set files and committed corpus indexes — and declares corpus inputs by sha256; the lab fetches each
   case's bytes by hash at execution. Fix a slow or fetching planner in the consuming repository, not with lab

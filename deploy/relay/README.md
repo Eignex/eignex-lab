@@ -10,10 +10,10 @@ Separate connections keep artifact traffic out of Nomad's SSH transport.
 
 ## Provision and verify
 
-Provision an Ubuntu ARM EC2 instance with an Elastic IP and a dedicated security group allowing public TCP
+Provision a small Ubuntu VM with a static external IPv4 address and a dedicated firewall rule allowing public TCP
 22, 80, 443 and 4647. Use key-only SSH, with password, keyboard-interactive and root login disabled. The tunnel
-must accept a changing home source IP. Keep the instance outside worker Auto Scaling groups and omit worker
-ownership tags so worker cleanup cannot retire it.
+must accept a changing home source IP. Keep the instance outside worker managed instance groups and omit worker
+ownership labels so worker cleanup cannot retire it.
 
 Configure HAProxy for TCP passthrough with these routes:
 
@@ -26,7 +26,7 @@ Configure HAProxy for TCP passthrough with these routes:
 Give the Mac a dedicated tunnel key and restrict its relay account to remote forwarding on exactly these
 three loopback listeners. Disable shell commands, local and Unix-socket forwarding, PTYs, X11 and agent
 forwarding for that account. Leave `GatewayPorts` disabled. Configure server keepalives to detect dead clients.
-Verify the relay's SSH host key against authenticated EC2 console output before saving it in the Mac's
+Verify the relay's SSH host key against authenticated console output before saving it in the Mac's
 `~/.ssh/eignex-relay-known-hosts`.
 
 Run one supervised SSH process per route on the Mac, with the corresponding remote and local ports:
@@ -70,6 +70,6 @@ the old DNS record's cache lifetime to expire before unloading the HTTP and HTTP
 plists from launchd's service directories so a later login or reboot cannot reconnect to the retired relay.
 Verify the authenticated API externally again with all reverse tunnels disabled.
 
-Only then terminate the relay, release its Elastic IP, and remove its dedicated root disk, security group
-and EC2 key-pair entry after confirming they have no other users. Save the verification and retirement
+Only then terminate the relay, release its static IP, and remove its dedicated boot disk, firewall rules
+and SSH key entry after confirming they have no other users. Save the verification and retirement
 receipts in the lab's private operations directory.

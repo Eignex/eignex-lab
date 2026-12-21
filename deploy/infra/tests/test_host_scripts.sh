@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests of the cloud worker host scripts: deploy/infra/common/{bootstrap,interruption}.sh and the provider wrappers
-# aws/bootstrap-aws.sh and gcp/bootstrap-gcp.sh, against stub host commands and a stub metadata service. Needs jq and GNU coreutils.
+# Tests of the cloud worker host scripts: deploy/infra/common/{bootstrap,interruption}.sh and the provider wrapper
+# gcp/bootstrap-gcp.sh, against stub host commands and a stub metadata service. Needs jq and GNU coreutils.
 # bash deploy/infra/tests/test_host_scripts.sh [test name...]
 # shellcheck disable=SC1091,SC2016,SC2154,SC2329 # sourced script and its values; literal shell text in stubs; tests called indirectly
 set -uo pipefail
@@ -194,34 +194,6 @@ interruption() {  # interruption <provider>
   env LAB_HOST_ROOT="$root/host" PATH="$root/bin:$PATH" timeout 10 bash "$infra/common/interruption.sh"
 }
 
-test_aws_workers_are_never_terminated_to_rebalance_zones() {
-  local suspended
-  suspended="$(awk '/resource "aws_autoscaling_group" "workers"/ { inside = 1 } inside && /suspended_processes *=/ { gsub(/[ \t]+/, ""); print; exit }' \
-    "$infra/aws/main.tf")"
-  equal 'suspended_processes=["AZRebalance"]' "$suspended" "the worker group's suspended processes"
-}
-
-test_aws_bootstrap_configuration_activates_the_interruption_service() {
-  setup
-  local provider
-  provider="$(awk '/node_config = \{/ { inside = 1 } inside && /provider *=/ { gsub(/[",]/, ""); print $3; exit }' \
-    "$infra/aws/main.tf")"
-  equal aws "$provider" "the AWS node configuration's provider"
-  # Two quiet polls, then the Spot warning.
-  metadata_stub 'case "$url" in
-    */latest/api/token) echo token ;;
-    */spot/instance-action) n=$(cat "$root/polls" 2>/dev/null || echo 0); echo $((n + 1)) > "$root/polls"
-      (( n < 2 )) && printf 404 || printf 200 ;;
-    *) exit 22 ;;
-    esac'
-  check "drains and exits" interruption "$provider"
-  check "writes the drain marker" test -f "$root/host/run/eignex-lab/status/draining"
-  equal "sleep 5
-sleep 5
-systemctl stop nomad-client.service" "$(cat "$root/calls")" "polls, then stops the client"
-  check "uses the IMDSv2 token" grep -q 'X-aws-ec2-metadata-token: token' "$root/argv"
-}
-
 test_unanswered_metadata_holds_and_gcp_preemption_drains() {
   setup
   metadata_stub 'n=$(cat "$root/polls" 2>/dev/null || echo 0); echo $((n + 1)) > "$root/polls"
@@ -252,34 +224,6 @@ wrapper() {
   cp "$infra/$1/$2" "$root/opt/"
   printf '#!/usr/bin/env bash\ncat > %q/stdin\nprintf "%%s\\n" "$@" > %q/args\n' "$root" "$root" > "$root/opt/bootstrap.sh"
   chmod +x "$root/opt/bootstrap.sh"
-}
-
-test_aws_secret_reaches_bootstrap_on_stdin_with_signed_role_credentials() {
-  setup
-  wrapper aws bootstrap-aws.sh
-  metadata_stub 'case "$url" in
-    */latest/api/token) echo imds-token ;;
-    */meta-data/instance-id) echo i-0123 ;;
-    */iam/security-credentials/) printf "lab-worker\n" ;;
-    */iam/security-credentials/lab-worker) echo "{\"AccessKeyId\": \"AKID\", \"SecretAccessKey\": \"SECRETKEY\", \"Token\": \"SESSION\"}" ;;
-    https://secretsmanager.eu-north-1.amazonaws.com/) jq -n --arg value "$(cat "$root/secret")" "{SecretString: \$value}" ;;
-    *) exit 22 ;;
-    esac'
-  printf '%s' "$secret" > "$root/secret"
-  check "bootstraps" env PATH="$root/bin:$PATH" "$root/opt/bootstrap-aws.sh" arn:secret eu-north-1 /etc/node.json
-  equal "$secret" "$(cat "$root/stdin")" "secret on stdin"
-  equal $'/etc/node.json\ni-0123' "$(cat "$root/args")" "configuration and instance"
-  check "signs for Secrets Manager" grep -q -- '--aws-sigv4 aws:amz:eu-north-1:secretsmanager .*X-Amz-Target: secretsmanager.GetSecretValue .*{"SecretId":"arn:secret"}' "$root/argv"
-  check "keeps credentials out of argv" test -z "$(grep -e SECRETKEY -e SESSION -e imds-token -e PRIVATE "$root/argv")"
-  check "passes credentials as config" grep -qx 'user = "AKID:SECRETKEY"' "$root/config"
-  check "passes the session token as config" grep -qx 'header = "x-amz-security-token: SESSION"' "$root/config"
-  setup
-  wrapper aws bootstrap-aws.sh
-  metadata_stub 'case "$url" in */secretsmanager.*) exit 22 ;; */iam/security-credentials/) echo role ;; *) echo "{}" ;; esac'
-  if env PATH="$root/bin:$PATH" "$root/opt/bootstrap-aws.sh" arn:secret eu-north-1 /etc/node.json 2> /dev/null; then
-    echo "  failed: bootstrapped without a secret" >&2; exit 1
-  fi
-  check "never bootstraps without the secret" test ! -e "$root/stdin"
 }
 
 test_gcp_secret_reaches_bootstrap_on_stdin_with_metadata_credentials() {

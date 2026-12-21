@@ -126,11 +126,11 @@ test_installation_restarts_a_changed_signer_alone() {
 
 test_capacity_adapter_runs_a_pinned_release_without_lab_configuration() {
   setup
-  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/adapter/bin/eignex-lab", provider: "aws",
-    config: "/private/aws-adapter.json"}'
+  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/adapter/bin/eignex-lab", provider: "gcp",
+    config: "/private/gcp-adapter.json"}'
   check "renders" render
   local adapter="$root/out/com.eignex.lab.capacity-adapter.plist"
-  equal $'/bin/sh\n-c\nexec "$0" "$@"\n/lab/releases/adapter/bin/eignex-lab\ncapacity-adapter\naws\n/private/aws-adapter.json' \
+  equal $'/bin/sh\n-c\nexec "$0" "$@"\n/lab/releases/adapter/bin/eignex-lab\ncapacity-adapter\ngcp\n/private/gcp-adapter.json' \
     "$(plist_strings "$adapter" ProgramArguments)" "the adapter runs its pinned release"
   equal "EIGNEX_LAB_OPTS HOME JAVA_HOME PATH" "$(plist_strings "$adapter" EnvironmentVariables | sed -n 'p;n' | xargs)" \
     "the adapter inherits no lab configuration"
@@ -142,9 +142,9 @@ test_capacity_adapter_runs_a_pinned_release_without_lab_configuration() {
   check "explains" grep -q "capacity adapter launcher must pin an immutable release" "$root/rendered"
   edit "$root/settings.json" '.capacityAdapter.launcher = "/lab/releases/adapter/bin/eignex-lab" | .capacityAdapter.provider = "azure"'
   render && { echo "  failed: accepted an unknown provider" >&2; exit 1; }
-  check "explains" grep -q "provider must be aws, gcp or hetzner" "$root/rendered"
-  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/adapter/bin/eignex-lab", provider: "aws",
-    config: "/private/aws-adapter.json", python: "/venv/bin/python", script: "/lab/adapter.py"}'
+  check "explains" grep -q "provider must be gcp or hetzner" "$root/rendered"
+  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/adapter/bin/eignex-lab", provider: "gcp",
+    config: "/private/gcp-adapter.json", python: "/venv/bin/python", script: "/lab/adapter.py"}'
   render && { echo "  failed: accepted the retired Python adapter" >&2; exit 1; }
   check "explains" grep -q "remove its python and script settings" "$root/rendered"
 }
@@ -152,8 +152,8 @@ test_capacity_adapter_runs_a_pinned_release_without_lab_configuration() {
 test_installation_replaces_a_hand_installed_adapter_and_restarts_a_changed_one_alone() {
   setup
   stub_darwin
-  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", provider: "aws",
-    config: "/private/aws-adapter.json"}'
+  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp",
+    config: "/private/gcp-adapter.json"}'
   # A hand-installed adapter already runs under the same label.
   echo com.eignex.lab.capacity-adapter > "$root/running"
   echo '<plist>hand-installed adapter</plist>' > "$root/daemons/com.eignex.lab.capacity-adapter.plist"
@@ -174,8 +174,8 @@ test_installation_replaces_a_hand_installed_adapter_and_restarts_a_changed_one_a
 }
 
 autoscaler_settings='{binary: "/private/autoscaler/nomad-autoscaler-0.6.0", config: "/private/autoscaler/agent.json",
-  restartFile: "/private/autoscaler/restart", awaitHosts: ["sts.eu-north-1.amazonaws.com", "autoscaling.eu-north-1.amazonaws.com"],
-  environment: {AWS_PROFILE: "scaler", AWS_REGION: "eu-north-1"}}'
+  restartFile: "/private/autoscaler/restart", awaitHosts: ["compute.googleapis.com", "iamcredentials.googleapis.com"],
+  environment: {GOOGLE_CLOUD_PROJECT: "lab-gcp"}}'
 
 test_autoscaler_runs_under_its_service_script_with_its_own_environment() {
   setup
@@ -186,10 +186,10 @@ test_autoscaler_runs_under_its_service_script_with_its_own_environment() {
   equal "$(sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$nomad/scaler-service.sh")" \
     "$(plist_strings "$scaler" ProgramArguments | sed -e '1,2d' | sed -e :a -e '$d;N;2,5ba' -e 'P;D')" \
     "the service script is embedded whole, so the service needs no checkout"
-  equal $'/private/autoscaler/nomad-autoscaler-0.6.0\n/private/autoscaler/agent.json\n/private/autoscaler/restart\nsts.eu-north-1.amazonaws.com\nautoscaling.eu-north-1.amazonaws.com' \
+  equal $'/private/autoscaler/nomad-autoscaler-0.6.0\n/private/autoscaler/agent.json\n/private/autoscaler/restart\ncompute.googleapis.com\niamcredentials.googleapis.com' \
     "$(plist_strings "$scaler" ProgramArguments | tail -5)" "its binary, configuration, restart file and provider hosts"
-  equal "AWS_PROFILE AWS_REGION HOME JAVA_HOME PATH" "$(plist_strings "$scaler" EnvironmentVariables | sed -n 'p;n' | xargs)" \
-    "the autoscaler has its provider profile and no lab configuration"
+  equal "GOOGLE_CLOUD_PROJECT HOME JAVA_HOME PATH" "$(plist_strings "$scaler" EnvironmentVariables | sed -n 'p;n' | xargs)" \
+    "the autoscaler has its provider environment and no lab configuration"
   equal "$root/logs/autoscaler.log" "$(plist_strings "$scaler" StandardOutPath)" "its own log"
   edit "$root/settings.json" '.autoscaler.awaitHosts = []'
   render && { echo "  failed: accepted an autoscaler that waits for no host" >&2; exit 1; }
@@ -215,7 +215,7 @@ test_installation_replaces_a_hand_installed_autoscaler_and_restarts_a_changed_on
   equal "launchctl bootout system/com.eignex.lab.nomad-coordinator" "$(grep bootout "$root/sudo.log")" \
     "only the coordinator restarts"
   : > "$root/sudo.log"
-  edit "$root/settings.json" '.autoscaler.awaitHosts += ["ec2.eu-north-1.amazonaws.com"]'
+  edit "$root/settings.json" '.autoscaler.awaitHosts += ["storage.googleapis.com"]'
   check "a changed autoscaler installs without --restart-agents" install_services
   equal $'launchctl bootout system/com.eignex.lab.nomad-coordinator\nlaunchctl bootout system/com.eignex.lab.autoscaler' \
     "$(grep bootout "$root/sudo.log")" "the coordinator and the autoscaler restart"
@@ -239,7 +239,7 @@ STUB
 }
 scaler_service() {  # scaler_service: run the service script in the background; its pid in $service
   PATH="$root/bin:$PATH" LAB_SCALER_POLL_SECONDS=1 /bin/sh -c "$(cat "$nomad/scaler-service.sh")" \
-    "$root/autoscaler" "$root/agent.json" "$root/restart" sts.example autoscaling.example > "$root/service.log" 2>&1 &
+    "$root/autoscaler" "$root/agent.json" "$root/restart" compute.example iam.example > "$root/service.log" 2>&1 &
   service=$!
 }
 within() {  # within <seconds> <command...>: whether the command succeeds before the seconds pass
@@ -289,7 +289,7 @@ test_scaler_service_gives_up_on_an_unresolved_host_for_launchd_to_retry() {
   scaler_service
   wait "$service"
   equal 1 $? "exits unsuccessfully"
-  check "names the host" grep -q "sts.example does not resolve yet" "$root/service.log"
+  check "names the host" grep -q "compute.example does not resolve yet" "$root/service.log"
   check "never started the autoscaler" test ! -e "$root/started"
 }
 
@@ -473,7 +473,7 @@ test_downloads_are_verified_against_the_pins() {
 test_a_missing_setting_fails_once_with_its_own_reason() {
   local case filter reason
   for case in 'del(.labLauncher)|settings lack labLauncher' \
-    '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", provider: "aws"}|capacityAdapter lacks config' \
+    '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp"}|capacityAdapter lacks config' \
     '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", config: "/a.json"}|capacityAdapter lacks provider' \
     '.inputSigner = {enabled: true}|inputSigner lacks config'; do
     filter="${case%%|*}" reason="${case#*|}"
@@ -488,26 +488,26 @@ test_a_missing_setting_fails_once_with_its_own_reason() {
   equal "native-services: Nomad configuration $root/client.json lacks data_dir" "$(cat "$root/rendered")" "the one error"
 }
 
-test_multiple_capacity_adapters_run_independently_for_aws_and_gcp() {
+test_multiple_capacity_adapters_run_independently() {
   setup
-  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", provider: "aws", config: "/aws.json"}
-    | .capacityAdapters = [{name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/gcp.json"}]'
+  edit "$root/settings.json" '.capacityAdapter = {launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/gcp-primary.json"}
+    | .capacityAdapters = [{name: "gcp-secondary", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/gcp-secondary.json"}]'
   check "renders both adapters" render
-  local aws_plist="$root/out/com.eignex.lab.capacity-adapter.plist"
-  local gcp_plist="$root/out/com.eignex.lab.capacity-adapter-gcp.plist"
-  check "aws adapter plist exists" test -f "$aws_plist"
-  check "gcp adapter plist exists" test -f "$gcp_plist"
-  equal "/bin/sh|-c|exec \"\$0\" \"\$@\"|/lab/releases/one/bin/eignex-lab|capacity-adapter|gcp|/gcp.json" \
-    "$(plist_strings "$gcp_plist" ProgramArguments | paste -sd'|' -)" "gcp adapter command"
-  equal "EIGNEX_LAB_OPTS HOME JAVA_HOME PATH" "$(plist_strings "$gcp_plist" EnvironmentVariables | sed -n 'p;n' | xargs)" \
-    "gcp adapter inherits no lab configuration"
+  local primary_plist="$root/out/com.eignex.lab.capacity-adapter.plist"
+  local secondary_plist="$root/out/com.eignex.lab.capacity-adapter-gcp-secondary.plist"
+  check "primary adapter plist exists" test -f "$primary_plist"
+  check "secondary adapter plist exists" test -f "$secondary_plist"
+  equal "/bin/sh|-c|exec \"\$0\" \"\$@\"|/lab/releases/one/bin/eignex-lab|capacity-adapter|gcp|/gcp-secondary.json" \
+    "$(plist_strings "$secondary_plist" ProgramArguments | paste -sd'|' -)" "secondary adapter command"
+  equal "EIGNEX_LAB_OPTS HOME JAVA_HOME PATH" "$(plist_strings "$secondary_plist" EnvironmentVariables | sed -n 'p;n' | xargs)" \
+    "secondary adapter inherits no lab configuration"
   stub_darwin
   check "first installation registers both" install_services
   : > "$root/sudo.log"
   edit "$root/settings.json" '.capacityAdapters[0].config = "/gcp-updated.json"'
-  check "changed gcp adapter restarts without touching aws adapter or agents" install_services
-  check "restarts gcp adapter" grep -q "bootout system/com.eignex.lab.capacity-adapter-gcp" "$root/sudo.log"
-  check "leaves aws adapter running" test -z "$(grep 'bootout system/com.eignex.lab.capacity-adapter$' "$root/sudo.log")"
+  check "changed secondary adapter restarts without touching primary adapter or agents" install_services
+  check "restarts secondary adapter" grep -q "bootout system/com.eignex.lab.capacity-adapter-gcp-secondary" "$root/sudo.log"
+  check "leaves primary adapter running" test -z "$(grep 'bootout system/com.eignex.lab.capacity-adapter$' "$root/sudo.log")"
   edit "$root/settings.json" '.capacityAdapters = [
     {name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/a.json"},
     {name: "gcp", launcher: "/lab/releases/one/bin/eignex-lab", provider: "gcp", config: "/b.json"}]'

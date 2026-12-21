@@ -101,7 +101,12 @@ data class WorkManifest(
     val reusableBuilds: List<ReusableBuild>? = null,
     /** Per commit, the bench selection source identity the coordinator read from it at admission ([com.eignex.lab.execution.BenchSelections.committedSource]). */
     val selectionSources: Map<String, String> = emptyMap(),
+    /** Planned source-root inputs staged during preparation, carried to solve workers whose bundle lacks them. */
+    val sharedSourceInputs: List<SharedInput> = emptyList(),
+    /** Archive fallback for planned source-root inputs when shared input transport is not configured. */
+    val sourceInputs: WorkerBundle? = null,
     @kotlinx.serialization.EncodeDefault val schemaVersion: Int = when {
+        experiment.isBench && (sharedSourceInputs.isNotEmpty() || sourceInputs != null) -> 11
         experiment.isBench && selectionSources.isNotEmpty() -> 10
         experiment.isBench && reusableBuilds != null -> 9
         experiment.measurement == Measurement.NATIVE_STARTUP -> 8
@@ -121,7 +126,10 @@ data class WorkManifest(
         bundles.firstOrNull()?.build?.preparation?.selector(experiment.nodeTags) ?: experiment.nodeTags
 
     init {
-        require(schemaVersion in (if (!experiment.isBench) 1..1 else 2..10) && session.matches(Regex("[a-z0-9-]{1,64}")) && release.isNotBlank())
+        require(schemaVersion in (if (!experiment.isBench) 1..1 else 2..11) && session.matches(Regex("[a-z0-9-]{1,64}")) && release.isNotBlank())
+        require(sharedSourceInputs.isEmpty() && sourceInputs == null || schemaVersion >= 11 && experiment.isBench && preparationTimeoutSec == null) {
+            "staged source inputs require worker protocol 11"
+        }
         reusableBuilds?.let { offered ->
             require(schemaVersion >= 9 && preparationTimeoutSec != null && benchReplay == null) { "accepted build reuse requires worker protocol 9" }
             require(offered.map { it.bundle.commit }.distinct().size == offered.size && offered.all { hint ->
@@ -160,6 +168,10 @@ data class WorkManifest(
         require(inputCorpus == null || sharedInputs.isEmpty())
         require(sharedInputs.map { it.file.path }.distinct().size == sharedInputs.size)
         require(sharedInputs.fold(0L) { total, input -> Math.addExact(total, input.file.bytes) } in 0..32L * 1024 * 1024 * 1024)
+        require(sourceInputs == null || sourceInputs.repository == experiment.repository && sourceInputs.build == null)
+        require(sourceInputs == null || sharedSourceInputs.isEmpty())
+        require(sharedSourceInputs.map { it.file.path }.distinct().size == sharedSourceInputs.size)
+        require(sharedSourceInputs.fold(0L) { total, input -> Math.addExact(total, input.file.bytes) } in 0..32L * 1024 * 1024 * 1024)
         cases.forEach { case -> (listOfNotNull(case.problem.model, case.problem.data) + case.problem.includeDirs).forEach(::safeRelative) }
         require(bundles.all { it.repository == experiment.repository })
         require(arms.all { arm -> bundles.any { it.commit == arm.sha } })

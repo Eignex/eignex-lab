@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 import com.eignex.lab.domain.NomadBatchJob
 import com.eignex.lab.domain.NomadPlatform
 
+private const val SINGLE_CPU_CLOUD_OVERHEAD_MILLIS = 250
+
 @Serializable
 data class NomadQueueTarget(val template: NomadBatchJob, val tags: Set<String>, val market: CapacityMarket = CapacityMarket.SPOT) {
     init {
@@ -103,34 +105,56 @@ data class NomadQueueSettings(
     fun matching(spec: ExperimentSpec, name: String, cloudSchedule: Boolean = false): List<NomadQueueTarget> =
         matching(spec, JobOrigin.of(name), cloudSchedule)
     /**
-     * What a solve session of [job] reserves on [target]: the job's vCPUs ([ExperimentSpec.vcpus], at least its largest
-     * case's CPUs), within the target's CPU ceiling, running [Experiments.caseConcurrency] cases, each with its memory,
+     * What a solve session of [job] reserves on [target]: the job's vCPUs (at least its largest case's CPUs) plus
+     * fractional worker overhead for a one-CPU cloud job, within both CPU ceilings. It runs [Experiments.caseConcurrency] cases,
      * at most [maxCases] and as many as the target's memory holds; [cpuCeiling] is the local cores for the native worker.
      * [memoryCeiling] can fit a new native session into unreserved memory without reducing any case's requirements.
-     * A session claims whole paired rows until they fill those case slots ([ExecutionStore.claim]); null when fewer
-     * than [minCases] cases fit (a whole row, for [ExperimentSpec.simultaneousArms]).
+     * [minMemoryMiB] raises the session's memory floor (for example when it must run a source build, [solveBuildMemoryMiB])
+     * independently of how many solve slots remain. A session claims whole paired rows until they fill those case slots
+     * ([ExecutionStore.claim]); null when fewer than [minCases] cases fit (a whole row, for [ExperimentSpec.simultaneousArms])
+     * or [minMemoryMiB] does not fit within the target and [memoryCeiling].
      */
     fun solveBudget(target: NomadQueueTarget, job: Job, plan: com.eignex.lab.bench.BenchPlan? = null, maxCases: Int = Int.MAX_VALUE,
-                    cpuCeiling: Int = Int.MAX_VALUE, memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1): ResourceBudget? {
+                    cpuCeiling: Int = Int.MAX_VALUE, memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1,
+                    minMemoryMiB: Int = 0): ResourceBudget? {
         val resources = plan?.let(BenchCases::resources)
         val caseCpus = resources?.cpus ?: Experiments.caseCpus(job.experiment)
-        return solveBudget(target, job.vcpus, resources, caseCpus, maxCases, cpuCeiling, memoryCeiling, minCases)
+        return solveBudget(target, job.vcpus, resources, caseCpus, maxCases, cpuCeiling, memoryCeiling, minCases, minMemoryMiB)
     }
 
     internal fun solveBudget(target: NomadQueueTarget, jobVcpus: Int, resources: com.eignex.lab.bench.BenchResources?,
                              caseCpus: Int, maxCases: Int, cpuCeiling: Int,
-                             memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1): ResourceBudget? {
+                             memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1,
+                             minMemoryMiB: Int = 0): ResourceBudget? {
         val memory = resources?.memoryMiB?.let(Math::toIntExact) ?: caseMemoryMiB
         if (resources != null && !NodeTags.matches(NodeSelector(require = resources.requiredTags), target.capabilities)) return null
         val maximum = target.template.budget
-        val vcpus = maxOf(jobVcpus, caseCpus).coerceAtMost(minOf(maximum.cpuMillis, cpuCeiling) / 1000)
+        val availableMemory = minOf(maximum.memoryMiB, memoryCeiling)
+        if (minMemoryMiB > availableMemory) return null
+        val availableCpu = minOf(maximum.cpuMillis, cpuCeiling)
+        val vcpus = maxOf(jobVcpus, caseCpus).coerceAtMost(availableCpu / 1000)
         if (vcpus < caseCpus) return null
         val concurrency = Experiments.caseConcurrency(vcpus, caseCpus)
-        val cases = minOf(concurrency, maxCases, (minOf(maximum.memoryMiB, memoryCeiling) - sessionMemoryMiB) / memory)
+        val cases = minOf(concurrency, maxCases, (availableMemory - sessionMemoryMiB) / memory)
         if (cases < maxOf(1, minCases)) return null
         // Memory may hold fewer cases than the vCPUs would run: then reserve only their CPUs and the worker's one.
         val cpus = if (cases == concurrency) vcpus else minOf(vcpus, Math.addExact(Math.multiplyExact(cases, caseCpus), 1))
-        return ResourceBudget(Math.multiplyExact(cpus, 1000), sessionMemoryMiB + cases * memory, cases)
+        // A single-threaded cloud solve otherwise shares its entire hard quota with the worker JVM.
+        // Keep one-CPU targets and the last whole CPU under the job cap usable.
+        val cpuMillis = if (!target.native && jobVcpus == 1 && caseCpus == 1)
+            minOf(1000 + SINGLE_CPU_CLOUD_OVERHEAD_MILLIS, availableCpu)
+        else Math.multiplyExact(cpus, 1000)
+        return ResourceBudget(cpuMillis, maxOf(sessionMemoryMiB + cases * memory, minMemoryMiB), cases)
+    }
+
+    /**
+     * Minimum memory a solve session on [target] needs when [bundles] carry a source build for its platform, sized
+     * for that build ([preparationBudget]) independently of how many solve slots remain. 0 when [bundles] already
+     * supply prebuilt archives for [target].
+     */
+    fun solveBuildMemoryMiB(target: NomadQueueTarget, job: Job, bundles: List<WorkerBundle>, cpuCeiling: Int = Int.MAX_VALUE): Int {
+        if (bundles.none { it.os == target.os && it.arch == target.arch && it.build != null }) return 0
+        return maxOf(preparationBudget.memoryMiB, preparationBudget(target, job, cpuCeiling).memoryMiB)
     }
 
     /**

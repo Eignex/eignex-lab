@@ -48,7 +48,7 @@ internal object Termination {
     }
 
     /**
-     * Why an AWS case ended by signal: [exit] as `timeout -k` reported it after [elapsedMs] under a [timeoutSec] limit,
+     * Why a cloud case ended by signal: [exit] as `timeout -k` reported it after [elapsedMs] under a [timeoutSec] limit,
      * with the instance's kernel log lines about killed processes in [kernel]. `timeout` sends SIGTERM at the limit and
      * SIGKILL a grace period later, so a SIGKILL or SIGTERM once the limit passed is the timeout; one before it is
      * external. Null for an exit that is no such signal.

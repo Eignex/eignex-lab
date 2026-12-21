@@ -91,9 +91,9 @@ class NomadQueue(
                 }
                 // The native worker shares the local machine: its sessions run at most the cases its memory allows
                 // ([Config.maxParallel]), and neither they nor its preparation hold more than its cores.
-                fun solveBudget(target: NomadQueueTarget, of: Job) = if (target.native)
-                    settings.solveBudget(target, of, preparedBench, config.maxParallel, config.cores * 1000)
-                else settings.solveBudget(target, of, preparedBench)
+                fun solveBudget(target: NomadQueueTarget, of: Job, minMemoryMiB: Int = 0) = if (target.native)
+                    settings.solveBudget(target, of, preparedBench, config.maxParallel, config.cores * 1000, minMemoryMiB = minMemoryMiB)
+                else settings.solveBudget(target, of, preparedBench, minMemoryMiB = minMemoryMiB)
                 // A cloud preparation also takes what a running node of its target leaves idle, so a small job compiles
                 // with more than its own vCPUs on a node that would otherwise wait for it ([idlePreparationBudget]).
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
@@ -235,17 +235,21 @@ class NomadQueue(
                 val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.casePlan(job.id)
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
                 val perHostParallel = this.settings.perHostParallel
+                val bundles = if (buildTarget != null) preparation.bundles else
+                    recipe.bundles.map { original -> preparation.bundles.singleOrNull {
+                        it.commit == original.commit && it.os == original.os && it.arch == original.arch
+                    } ?: original }
+                fun buildMemory(target: NomadQueueTarget): Int = settings.solveBuildMemoryMiB(
+                    target, current, bundles, cpuCeiling = if (target.native) config.cores * 1000 else Int.MAX_VALUE)
                 if (rowWidth > 1) {
                     val resources = preparedBench?.let(BenchCases::resources)
                     val resizeLimit = if (firstSolve) Placement.resizeLimit(spec, config.workers) else 0
                     requirePairedRowFits(config, settings, targets, current.vcpus, resources,
                         resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true,
-                        resizeLimit = resizeLimit)
+                        resizeLimit = resizeLimit, minMemoryMiB = ::buildMemory)
                 }
-                if (preparedSimultaneous) {
-                    targets = targets.filter { solveBudget(it, current) != null }
-                    require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
-                }
+                targets = targets.filter { solveBudget(it, current, buildMemory(it)) != null }
+                require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
                 // Recheck the accepted plan at the current width until a first solve is admitted. Width can change
                 // between plan publication and admission, including while the result journal holds new solves.
                 if (firstSolve && !current.experiment.confirm) {
@@ -269,7 +273,7 @@ class NomadQueue(
                         cpuCeiling = minOf(remainingCpu.toLong(), ceiling - reservedCpu, nativeLimit - jobNativeCpu)
                             .coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
                         memoryCeiling = (target.template.budget.memoryMiB - reservedMemory).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
-                        minCases = rowWidth)
+                        minCases = rowWidth, minMemoryMiB = buildMemory(target))
                 }
                 // Unbound cloud intent must not occupy the last slot while compatible native capacity is idle.
                 // Retirement races registration under the store lock: a bound/claimed attempt is never moved.
@@ -295,7 +299,7 @@ class NomadQueue(
                     }
                     sessions = store.execution.sessions(job.id)
                 }
-                leaveShortage(current, targets, sessions) { checkNotNull(solveBudget(it, current)) }?.let { sessions = it }
+                leaveShortage(current, targets, sessions) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
                 val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                 var keptCpu = 0
                 var keptWorkers = 0
@@ -304,11 +308,7 @@ class NomadQueue(
                     else { keptWorkers++; keptCpu += session.budget.cpuMillis }
                 }
                 if (active.size >= limit) continue
-                val bundles = if (buildTarget != null) preparation.bundles else
-                    recipe.bundles.map { original -> preparation.bundles.singleOrNull {
-                        it.commit == original.commit && it.os == original.os && it.arch == original.arch
-                    } ?: original }
-                val ordered = ordered(targets) { checkNotNull(solveBudget(it, current)) }
+                val ordered = ordered(targets) { checkNotNull(solveBudget(it, current, buildMemory(it))) }
                 fun solving(enforcement: CpuEnforcement) = sessions.filter { session -> session.executionClass == ExecutionClass.SOLVE &&
                     session.desired != Desired.STOP && store.execution.placement(session.id).enforcement == enforcement }
                 fun cloudSessions() = solving(CpuEnforcement.HARD_QUOTA)
@@ -321,7 +321,8 @@ class NomadQueue(
                     val jobNativeParallel = nativeSessions.sumOf { it.budget.parallel }
                     val ceilings = ordered.filter { it.native }.associateWith { nativeCeiling(job.id, it) }
                     fun fitting(target: NomadQueueTarget): ResourceBudget? = if (!target.native)
-                        settings.solveBudget(target, current, preparedBench, cpuCeiling = remainingCpu, minCases = rowWidth)
+                        settings.solveBudget(target, current, preparedBench, cpuCeiling = remainingCpu, minCases = rowWidth,
+                            minMemoryMiB = buildMemory(target))
                     else
                         ceilings[target]?.let { fittingNative(target, it, remainingCpu, reserved.first, reserved.second, jobNativeCpu, jobNativeParallel) }
                     val available = ordered.mapNotNull { target -> fitting(target)?.takeIf { it.cpuMillis <= remainingCpu }?.let { target to it } }
@@ -337,8 +338,18 @@ class NomadQueue(
                                 reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         }
                     } ?: break
+                    val needsSourceInputs = (preparation.sharedSourceInputs.isNotEmpty() || preparation.sourceInputs != null) &&
+                        bundles.filter { it.os == target.os && it.arch == target.arch }.any { bundle ->
+                            if (bundle.build != null) true else {
+                                val held = bundle.files.associate { it.path to it.sha256 }
+                                val required = preparation.sharedSourceInputs.map { it.file } + preparation.sourceInputs?.files.orEmpty()
+                                required.any { file -> held[file.path] != file.sha256 }
+                            }
+                        }
                     val manifest = WorkManifest(UUID.randomUUID().toString(), settings.release, spec, recipe.arms, cases, bundles, budget,
-                        inputCorpus = preparation.corpus, sharedInputs = preparation.sharedInputs)
+                        inputCorpus = preparation.corpus, sharedInputs = preparation.sharedInputs,
+                        sharedSourceInputs = if (needsSourceInputs) preparation.sharedSourceInputs else emptyList(),
+                        sourceInputs = if (needsSourceInputs) preparation.sourceInputs else null)
                     val excluded = if (target.native || this.settings.perHostParallel == null) emptySet() else cloudSessions().filter { it.node != null }
                         .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
                             hosted.sumOf { it.budget.parallel.toLong() } + budget.parallel > this.settings.perHostParallel

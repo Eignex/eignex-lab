@@ -187,4 +187,13 @@ class GcpCapacityAdapterTest {
         val pools = GcpCapacityAdapter.definitions(example)
         assertEquals(listOf("gcp-general-spot", "gcp-general-small-spot"), pools.map { it.getValue("POOL").jsonPrimitive.content })
     }
+
+    @Test fun `the single-pool examples name that pool alike`() {
+        fun load(path: String) = Json.parseToJsonElement(Files.readString(repositoryFile(path))).jsonObject
+        fun ids(path: String, list: String, key: String) = load(path).getValue(list).jsonArray.map { it.jsonObject.getValue(key).jsonPrimitive.content }.toSet()
+        val single = ids("deploy/nomad/capacity.example.json", "pools", "id")
+        assertEquals(single, ids("deploy/nomad/autoscaler.example.json", "targets", "pool"))
+        assertEquals(single, setOf(load("deploy/infra/gcp/adapter.example.json").getValue("POOL").jsonPrimitive.content))
+        assertEquals(1, GcpCapacityAdapter.definitions(load("deploy/infra/gcp/adapter.example.json")).size)
+    }
 }

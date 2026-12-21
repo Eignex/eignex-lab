@@ -1533,7 +1533,7 @@ class NomadQueueTest {
         assertEquals(emptyList(), store.execution.benchSelections(claim.owner, stored.map { it.key }))
     }
 
-    @Test fun `normal API submissions choose Nomad and provider neutral cloud placement without AWS settings`() = testApplication {
+    @Test fun `normal API submissions choose Nomad and provider neutral cloud placement`() = testApplication {
         application { api(config.copy(auth = Auth.Disabled), store, HostReport("fixture", 4, "java")) }
         val response = client.post("/experiments") {
             contentType(ContentType.Application.Json)
@@ -1971,20 +1971,20 @@ class NomadQueueTest {
         assertEquals(ResourceBudget(3000, 33280, 2), solve.budget)
     }
 
-    @Test fun `one vCPU is the width of each session, not the job's total, and no session reserves a node`() {
+    @ParameterizedTest @ValueSource(ints = [1, 4, 8])
+    fun `one vCPU cloud jobs reserve worker overhead per session and share nodes`(cap: Int) {
+        val admission = queue(policy = settings.copy(maxVcpusPerJob = cap))
         val id = job(ExperimentSpec("one-vcpu", problems = listOf(mapOf("suite" to "s")), vcpus = 1, host = Experiments.AWS_HOST))
-        queue().reconcile(); prepare(id, 8); backend.reconcile()
-        repeat(3) { queue().reconcile() }
-        val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        assertEquals(settings.maxSessionsPerJob, solves.size, "eight waiting rows spread over the most sessions a job may have")
-        assertTrue(solves.all { it.budget == ResourceBudget(1000, 768, 1) })
+        admission.reconcile(); prepare(id, 8); backend.reconcile()
+        repeat(3) { admission.reconcile() }
+        val solves = liveSolves(id)
+        val expected = when (cap) {
+            1 -> listOf(1000) // The worker shares a CPU with its case.
+            4 -> listOf(1250, 1250, 1250) // The last 250 mCPU cannot run a fourth case.
+            else -> List(settings.maxSessionsPerJob) { 1250 }
+        }
+        assertEquals(expected.map { ResourceBudget(it, 768, 1) }, solves.map { it.budget })
         assertTrue(solves.none { store.execution.submission(it.id).contains("node.unique.id") })
-        val single = job(ExperimentSpec("one-vcpu-capped", problems = listOf(mapOf("suite" to "s")), vcpus = 1, host = Experiments.AWS_HOST))
-        val capped = settings.copy(maxVcpusPerJob = 1)
-        queue(policy = capped).reconcile(); prepare(single, 8); backend.reconcile()
-        repeat(3) { queue(policy = capped).reconcile() }
-        assertEquals(1, store.execution.sessions(single).count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP },
-            "the live total cap still holds a job to one worker")
     }
 
     @ParameterizedTest @ValueSource(ints = [8, 16])
@@ -2115,7 +2115,7 @@ class NomadQueueTest {
         assertEquals(listOf(ExecutionClass.PREPARE), store.execution.sessions(id).map { it.executionClass })
     }
 
-    @Test fun `cloud selection needs no AWS settings and profiles use Spot unless explicitly on demand`() {
+    @Test fun `cloud selection uses Spot unless explicitly on demand`() {
         val spec = ExperimentSpec("cloud", profile = ProfileMain(main = "com.eignex.Main", runTimeoutSec = 60, classpath = listOf("tools/lib/*")), nodeTags = NodeSelector(require = setOf("cloud")))
         assertEquals(listOf(CapacityMarket.SPOT), settings.matching(spec, spec.name).map { it.market })
         assertEquals(Experiments.AWS_HOST, Placement.host(spec, spec.name, config.workers))
@@ -2134,5 +2134,172 @@ class NomadQueueTest {
         assertEquals(2, store.execution.sessions(id).count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
         assertEquals(1, publications)
         assertEquals(6, store.job(id)!!.commands.size)
+    }
+
+    @Test fun `solve sessions carrying a source build size memory for the build independently of remaining solve slots`() {
+        val cloud = settings.targets.single { !it.native }.let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(24000, 8), budget = ResourceBudget(8000, 28672, 6)))
+        }
+        val native = settings.targets.single { it.native }.let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(32000, 10), budget = ResourceBudget(8000, 24576, 6)))
+        }
+        val tiny = cloud.copy(template = cloud.template.copy(nodeClass = "tiny-cloud",
+            cpuCapacity = NomadCpuCapacity(4000, 2), budget = ResourceBudget(2000, 3840, 1)))
+        val policy = settings.copy(targets = listOf(native, cloud, tiny),
+            preparationBudget = ResourceBudget(2000, 4096), sessionMemoryMiB = 512, maxVcpusPerJob = 4)
+        val spec = ExperimentSpec("mps-build-mem", bench = BenchSpec("bench.json"), vcpus = 4, host = HostPlacement.AUTO)
+        val jobId = job(spec)
+        val job = store.job(jobId)!!
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(com.eignex.lab.bench.BenchCase("c1",
+            resources = com.eignex.lab.bench.BenchResources(cpus = 1, memoryMiB = 3072, timeoutSeconds = 60))))
+        val builtMac = input(jobId, "mac", "arm64").copy(build = null)
+        val sourceLinux = input(jobId, "linux", "amd64").copy(build = WorkerBuild(benchManifest = "bench.json"))
+        val bundles = listOf(builtMac, sourceLinux)
+
+        // A narrowed 1-slot cloud solve with a source build gets the job's preparation memory (8192 MiB), not 3584 MiB.
+        val cloudBuildMem = policy.solveBuildMemoryMiB(cloud, job, bundles)
+        assertEquals(8192, cloudBuildMem)
+        val narrowed = assertNotNull(policy.solveBudget(cloud, job, plan, maxCases = 1, cpuCeiling = 1000, minMemoryMiB = cloudBuildMem))
+        assertEquals(ResourceBudget(1000, 8192, 1), narrowed)
+
+        // A same-platform prebuilt archive adds no build memory overhead.
+        assertEquals(0, policy.solveBuildMemoryMiB(native, job, bundles))
+        val prebuilt = assertNotNull(policy.solveBudget(native, job, plan, maxCases = 1, cpuCeiling = 1000, minMemoryMiB = 0))
+        assertEquals(ResourceBudget(1000, 3584, 1), prebuilt)
+
+        // A target smaller than preparationBudget.memoryMiB cannot host a source-building solve, though it fits prebuilt work.
+        val tinyBuildMem = policy.solveBuildMemoryMiB(tiny, job, bundles)
+        assertEquals(4096, tinyBuildMem)
+        assertNull(policy.solveBudget(tiny, job, plan, maxCases = 1, minMemoryMiB = tinyBuildMem))
+        assertEquals(ResourceBudget(2000, 3584, 1),
+            policy.solveBudget(tiny, job, plan, maxCases = 1, minMemoryMiB = 0))
+
+        // End-to-end: after Mac preparation with 3072 MiB cases, a narrowed 1-vCPU cloud solve needing a source build gets 8192 MiB.
+        val q = NomadQueue(config.copy(cores = 3, maxParallel = 6), store, backend, artifacts,
+            policy.copy(targets = listOf(native, cloud)), { true }, nativeAllowed = { true },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t -> input(j.id, t.os, t.arch).copy(build = WorkerBuild(benchManifest = "bench.json")) }
+            })
+        q.reconcile()
+        val (claim, recipe) = preparing(jobId)
+        val macPrepared = recipe.bundles.single { it.os == "mac" && it.arch == "arm64" }.copy(build = null)
+        val twoCases = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 3072, 60)),
+            com.eignex.lab.bench.BenchCase("c2", resources = com.eignex.lab.bench.BenchResources(1, 3072, 60)),
+        ))
+        store.execution.phase(claim.owner, "preparing")
+        val selected = backend.selectPreparation(claim.owner, listOf(twoCases.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+        backend.commit(claim.owner, IterationResult(emptyList(),
+            artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+            preparation = PreparationResult(selected, listOf(macPrepared),
+                artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+                benchPlan = twoCases, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("mps", "mps"),
+                armPlans = recipe.arms.associate { it.arm.label to twoCases })))
+        // Native takes 3 vCPUs (leaving 1 vCPU of maxVcpusPerJob=4 for cloud), forcing cloud to narrow to 1 solve slot.
+        backend.reconcile()
+        q.reconcile()
+        val cloudSolve = store.execution.sessions(jobId).single {
+            it.executionClass == ExecutionClass.SOLVE && store.execution.placement(it.id).enforcement == CpuEnforcement.HARD_QUOTA
+        }
+        assertEquals(1000, cloudSolve.budget.cpuMillis)
+        assertEquals(1, cloudSolve.budget.parallel)
+        assertEquals(8192, cloudSolve.budget.memoryMiB)
+    }
+
+    @Test fun `simultaneous arms reject when source build memory eliminates the only target fitting a whole row`() {
+        val native = settings.targets.single { it.native }.let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(12000, 4), budget = ResourceBudget(4000, 12288, 1)))
+        }
+        val smallCloud = settings.targets.single { !it.native }.let {
+            it.copy(template = it.template.copy(nodeClass = "small-cloud",
+                cpuCapacity = NomadCpuCapacity(16000, 8), budget = ResourceBudget(8000, 3584, 4)))
+        }
+        val policy = settings.copy(
+            targets = listOf(native, smallCloud),
+            preparationBudget = ResourceBudget(2000, 4096, 1),
+            sessionMemoryMiB = 512,
+            maxVcpusPerJob = 4,
+            localFirstMs = 0,
+        )
+        // Two arms per row (rowWidth = 2), 1024 MiB per case => row needs 2560 MiB.
+        // smallCloud (3584 MiB) fits the row's case memory but cannot fit the 4096 MiB source-build floor.
+        // native is prebuilt (0 build floor) and fits 1 case (maxParallel = 1), so it cannot host a 2-arm paired row.
+        val spec = ExperimentSpec("paired-build-mem", bench = BenchSpec("bench.json"),
+            grid = mapOf("arm" to listOf("a", "b")), vcpus = 3, simultaneousArms = true, host = HostPlacement.AUTO)
+        val jobId = job(spec)
+        val q = NomadQueue(config.copy(cores = 4, maxParallel = 1), store, backend, artifacts,
+            policy, { true }, nativeAllowed = { true },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t -> input(j.id, t.os, t.arch).copy(build = WorkerBuild(benchManifest = "bench.json")) }
+            })
+        q.reconcile()
+        val (claim, recipe) = preparing(jobId)
+        val macPrepared = recipe.bundles.single { it.os == "mac" && it.arch == "arm64" }.copy(build = null)
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 1024, 60)),
+        ))
+        store.execution.phase(claim.owner, "preparing")
+        val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+        backend.commit(claim.owner, IterationResult(emptyList(),
+            artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+            preparation = PreparationResult(selected, listOf(macPrepared),
+                artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+                benchPlan = plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("paired", "paired"),
+                armPlans = recipe.arms.associate { it.arm.label to plan })))
+        backend.reconcile()
+        q.reconcile()
+        val failed = store.job(jobId)!!
+        assertEquals(Status.FAILED, failed.status)
+        assertTrue(failed.error.orEmpty().contains("simultaneousArms needs 2 case slots"), "got: ${failed.error}")
+    }
+
+    @Test fun `cross-platform solve manifests carry planner-staged source inputs while same-platform archives omit them`() {
+        val spec = ExperimentSpec("staged-source-cross", bench = BenchSpec("bench.json"), vcpus = 4, host = HostPlacement.AUTO)
+        val id = job(spec)
+        val q = NomadQueue(config.copy(cores = 2, maxParallel = 6), store, backend, artifacts,
+            settings.copy(maxVcpusPerJob = 4), { true }, nativeAllowed = { true },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t -> input(j.id, t.os, t.arch).copy(build = WorkerBuild(benchManifest = "bench.json")) }
+            })
+        q.reconcile()
+        val (claim, recipe) = preparing(id)
+        val stagedPath = "klause-bench/build/lab-inputs/${"b".repeat(64)}/input-normalized-ppp_1-12_16.opb"
+        val stagedFile = InputFile(stagedPath, "b".repeat(64), 42)
+        val macPrepared = recipe.bundles.single { it.os == "mac" && it.arch == "arm64" }.let {
+            it.copy(build = null, files = it.files + stagedFile)
+        }
+        val sharedSource = SharedInput(stagedFile, "input-blobs/${"b".repeat(64)}")
+        val plan = com.eignex.lab.bench.BenchPlan(List(2) { i ->
+            com.eignex.lab.bench.BenchCase("p$i",
+                inputs = listOf(com.eignex.lab.bench.BenchInput(stagedPath, com.eignex.lab.bench.BenchInputRoot.SOURCE, "model", "b".repeat(64))),
+                resources = com.eignex.lab.bench.BenchResources(1, 512, 60))
+        })
+        store.execution.phase(claim.owner, "preparing")
+        val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+        backend.commit(claim.owner, IterationResult(emptyList(),
+            artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+            preparation = PreparationResult(selected, listOf(macPrepared),
+                artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+                benchPlan = plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("pb", "pb"),
+                armPlans = recipe.arms.associate { it.arm.label to plan },
+                sharedSourceInputs = listOf(sharedSource))))
+        backend.reconcile()
+        q.reconcile()
+
+        val sessions = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
+        val nativeManifest = store.execution.manifest(sessions.single { store.execution.placement(it.id).native }.id)
+        val cloudManifest = store.execution.manifest(sessions.single { !store.execution.placement(it.id).native }.id)
+        // Mac solve uses the Mac prepared bundle which already holds the staged source input.
+        assertTrue(nativeManifest.sharedSourceInputs.isEmpty())
+        assertTrue(nativeManifest.schemaVersion <= 10)
+        // Linux solve builds from git source and receives sharedSourceInputs with protocol 11.
+        assertEquals(listOf(sharedSource), cloudManifest.sharedSourceInputs)
+        assertEquals(11, cloudManifest.schemaVersion)
     }
 }

@@ -14,6 +14,7 @@ For example, `pair.json` selects one Klause case:
 ```json
 {
   "name": "php4-ab",
+  "vcpus": 1,
   "description": "Measure the candidate revision on php4",
   "repository": "Eignex/klause",
   "bench": {
@@ -63,9 +64,14 @@ The examples below use `7` as the job ID. Use `deploy/lab show 7` for job-level 
 for the recorded artifacts. `base` supplies shared arm values, `configs` overrides them and `grid` crosses sets
 of values for experiments with several configurations.
 
-`vcpus` is the width of each of the job's worker sessions. Each session reserves that many and runs
-`max(1, vcpus - 1)` cases at once, divided by a case's CPUs when it needs more than one (at least one case), leaving
-one vCPU for the worker JVM and its helpers. A session claims whole rows until they fill those case slots.
+For ordinary single-threaded jobs, submit **`"vcpus": 1`**. Each cloud solve session gets one case slot and
+reserves 1.25 vCPUs, including 0.25 for the worker JVM and helpers. The lab trims that allowance if needed
+to fit the target or the job's remaining CPU budget. Native sessions use one core. Paired arms run sequentially
+in the same attempt at this width. For simultaneous timing comparisons, use the larger width described below.
+
+`vcpus` is a positive integer that sizes each worker session. A session runs `max(1, vcpus - 1)` cases at once,
+divided by a case's CPUs when it needs more than one (at least one case). A session claims whole rows until
+they fill those case slots.
 While rows wait, the lab adds sessions of that width, on other nodes when one is full, until the job's sessions
 together reach the queue's `maxVcpusPerJob`; a session wider than a worker can hold is narrowed to fit. On the local
 machine a job's sessions together hold at most its `vcpus`.
@@ -597,6 +603,23 @@ An index alone does not guarantee that every member has been published as an ind
 input blob; ordinary preparation must materialize/publish a selected input that is missing
 there. The index request never falls back to a complete pack download or generates metadata.
 Capture and commit metadata before running a planner: `plan` and `describe` remain offline.
+
+### Publishing exposed corpus inputs
+
+For generated or already-exposed collections with no custody restriction, publish zstd-compressed
+inputs and an immutable collection index directly through the authenticated client:
+
+```sh
+deploy/lab publish my-cohort ./staged-zst-dir > publish-receipt.json
+deploy/lab corpus-index my-cohort > my-cohort-index.json
+```
+
+`deploy/lab publish <collection> <dir>` hashes every `.zst` file under `<dir>`, uploads each unique
+blob to `PUT /corpus/blobs/{sha256}`, and publishes the catalog to `PUT /corpus/indexes/{collection}`.
+The server rejects any blob whose bytes do not hash to its URL or do not decode as valid zstd,
+refuses to overwrite an existing collection index (`409 Conflict`), and reads back every stored blob
+and the published catalog before returning verified stored/decoded hashes and byte counts. Reserved
+sources continue to use the reviewed custody procedure.
 
 HTTP 404 with `{"error":"no published corpus index for <collection>"}` means the configured
 backend has no index. Invalid collection IDs return 400. Storage, signing, authorization,

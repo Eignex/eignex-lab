@@ -348,7 +348,7 @@ fun Application.workerApi(
                 withContext(CoordinatorIo.artifacts) {
                     requireWritableStorage(); val s = call.session; val sha = call.parameters["sha"]!!
                     val manifest = store.execution.manifest(s.id)
-                    val bundle = requireNotNull((manifest.bundles + listOfNotNull(manifest.inputCorpus)).firstOrNull { it.sha256 == sha })
+                    val bundle = requireNotNull((manifest.bundles + listOfNotNull(manifest.inputCorpus, manifest.sourceInputs)).firstOrNull { it.sha256 == sha })
                     val exported = if (bundle.tree == null) null else requireNotNull(NativePreparedTrees.environment()).archive(bundle) { requireWritableStorage() }
                     val range = call.request.headers[HttpHeaders.Range] ?: "bytes=0-"
                     val match = requireNotNull(Regex("bytes=([0-9]+)-([0-9]*)").matchEntire(range))

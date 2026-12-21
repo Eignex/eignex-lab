@@ -29,6 +29,11 @@ class LocalUiTest {
                 assertEquals(HttpStatusCode.OK, page.status, path)
                 assertContains(page.bodyAsText(), "<main id=\"content\">", message = path)
             }
+            val references = client.get("/references") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
+            assertContains(references, "Klause vs references")
+            assertContains(references, "Best reference")
+            assertContains(references, "cp-sat")
+            assertContains(references, "choco")
             val bench = lab.store.jobs(name = "preview-bench").single()
             val benchPage = client.get("/jobs/${bench.id}") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
             assertContains(benchPage, "Checks, builds and downloads")

@@ -27,7 +27,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 
 /**
- * `capacity-adapter aws|gcp|hetzner CONFIG [--once]`: the Mac's provider inventory and renewal adapter, a supervised
+ * `capacity-adapter gcp|hetzner CONFIG [--once]`: the Mac's provider inventory and renewal adapter, a supervised
  * service of its own. Every ten seconds it publishes the provider's view of the capacity pools as the inventory the
  * coordinator reads ([CapacityInventory]), and, independently, it asks the coordinator for each pool's signed grant
  * and hands it to the pool's cloud renewal function (or, for Hetzner, reconciles servers directly against the verified
@@ -41,13 +41,12 @@ object CapacityAdapter {
     fun main(args: List<String>): Int {
         val once = "--once" in args
         val rest = args.filter { it != "--once" }
-        if (rest.size != 2 || rest[0] !in setOf("aws", "gcp", "hetzner")) {
-            System.err.println("usage: eignex-lab capacity-adapter aws|gcp|hetzner CONFIG [--once]")
+        if (rest.size != 2 || rest[0] !in setOf("gcp", "hetzner")) {
+            System.err.println("usage: eignex-lab capacity-adapter gcp|hetzner CONFIG [--once]")
             return 2
         }
         val config = Json.parseToJsonElement(Files.readString(Path.of(rest[1]))) as JsonObject
         return when (rest[0]) {
-            "aws" -> AwsCapacityAdapter.run(config, once)
             "gcp" -> GcpCapacityAdapter.run(config, once)
             "hetzner" -> HetznerCapacityAdapter.run(config, once)
             else -> 2
