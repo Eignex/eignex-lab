@@ -6,7 +6,7 @@ sandbox commands below create an isolated test cluster; managed services and aut
 
 The coordinator refreshes capacity independently every five seconds, so source checks and worker reconciliation
 cannot delay the 30-second freshness gate. Node details are cached by Nomad's `ModifyIndex`; node changes invalidate
-the cache. The AWS adapter also publishes inventory independently of pool renewals. Renewal failures identify the
+the cache. The capacity adapter also publishes inventory independently of pool renewals. Renewal failures identify the
 pool and error code without logging signed grants or response bodies.
 
 Every five minutes, the coordinator asks Nomad to garbage collect this lab's native allocations that have been
@@ -330,7 +330,7 @@ local-only, or its tags or market rule the pool out. Unset, `idleMs` applies thr
 restoring an obsolete provider target count. CPU budgets are logical vCPUs, separately from Nomad's MHz conversion.
 
 Set the coordinator's optional `capacity` object to `{"settingsFile":"/private/capacity.json",
-"inventoryFiles":["/private/aws-inventory.json"],"healthTokenFile":"/private/capacity.token"}`.
+"inventoryFiles":["/private/gcp-inventory.json"],"healthTokenFile":"/private/capacity.token"}`.
 The collector only publishes each pool's desired size; the Autoscaler applies it to the provider's group, and one that
 runs without acting (it never retries a policy whose first provider call failed, as on a boot before the network is up)
 leaves everything else healthy while no node is launched or removed. So the collector watches each pool's provider
@@ -359,7 +359,7 @@ least. Admission and node growth then rank compatible pools by what one case cos
 the CPU and memory shares the session takes, over its cases. A cheap node with little memory therefore does not win work
 it holds few cases of. Running nodes with room still come first and pools in a Spot shortage last, and equal costs fall
 back to the larger node, then the name. The price ignores how fast the CPU is and is not read from the provider: update it
-when Spot prices move (`aws ec2 describe-spot-price-history`). A market's pools must all have a price or none; without
+when Spot prices move. A market's pools must all have a price or none; without
 prices the largest node wins, then the first name. A release that predates the key refuses the file, so deploy the
 coordinator and API before setting it and remove it before rolling back.
 Inventory and Nomad observations must remain within 30 seconds, including collection time. Missing/stale inventory,
@@ -384,8 +384,8 @@ Worker credentials cannot create these requests. Existing wait/fetch/retry/cance
 ### Unavailable Spot capacity
 
 Set a Spot pool's `onDemandFallback` to a separate on-demand pool with the same vCPUs, memory/reserve and hardware tags,
-at least its node limit, and an equivalent queue target (only node class and purchasing market differ). The AWS adapter
-publishes the actual failed scaling activity's timestamp and `UnfulfillableCapacity` code. A report is fresh for ten
+at least its node limit, and an equivalent queue target (only node class and purchasing market differ). The GCP adapter
+publishes zone exhaustion failures (`ZONE_RESOURCE_POOL_EXHAUSTED*`) with their timestamp and `UnfulfillableCapacity` code. A report is fresh for ten
 minutes from that failure, then new admissions try that pool again. Quota, authentication, bootstrap and other errors
 never change purchasing. A reclaimed instance is a shortage for the same ten minutes: the collector infers it when a
 real instance of a Spot pool is terminating or gone although the pool did not want fewer nodes within the last three
@@ -416,20 +416,16 @@ metadata records `repeated-preparation-interruption`, and a pending-session move
 The coordinator fences and replaces only unallocated sessions, retaining source commits, prepared inputs, budgets and
 accepted paired rows. Replacement submissions record `lab_spot_fallback_from` and `lab_spot_fallback_reason`; execution
 logs record `placement-spot-unavailable`, and `/capacity` and Nodes report active `spotFallbacks` and actual pool markets.
-Fallback pools use normal idle retirement, leases and the same global vCPU limit. Empty AWS groups with a fresh signed
-zero target cancel their unfulfilled launch requests through renewal, avoiding the Autoscaler's need to drain a node
-that never registered. Groups with real instances still use the normal empty-node drain policy.
+Fallback pools use normal idle retirement, leases and the same global vCPU limit.
 
-Provision the on-demand counterparts before enabling the mapping. `deploy/nomad/spot-fallback-settings.sh CAPACITY QUEUE
-AWS_ADAPTER AUTOSCALER FLEET_OUTPUT OUTPUT` stages all four private settings files from `tofu output -json pools` of a
-fallback fleet; review them before installation. Deploy the updated renewal functions, coordinator and AWS adapter,
-then install the settings and render the Autoscaler policies with `autoscaler.sh`. Keep pinned worker runtimes unchanged.
+Provision the on-demand counterparts before enabling the mapping, then install the updated capacity, queue and
+adapter settings and render the Autoscaler policies with `autoscaler.sh`. Keep pinned worker runtimes unchanged.
 Verify a bounded manual request reaches an on-demand node after an injected shortage in an isolated inventory, then
 restore the real inventory, release the lease and verify idle retirement.
-The `eignex-lab capacity-adapter aws CONFIG` service batches group inventory, omits scaling-activity queries for idle groups, and skips Lambda renewal
-only when a fresh, verified zero-demand grant and fresh provider inventory both show no instances or pending launches.
-Dormant fallback pools therefore do not multiply Auto Scaling calls or keep their capacity leases open. Active pools and
-unfilled launch targets still renew independently; a cached shortage retains its original timestamp across adapter restarts.
+The `eignex-lab capacity-adapter gcp CONFIG` service skips renewal invocations when a fresh, verified zero-demand
+grant and fresh provider inventory both show no instances or pending launches. Dormant fallback pools therefore do
+not keep their capacity leases open. Active pools and unfilled launch targets still renew independently; a cached
+shortage retains its original timestamp across adapter restarts.
 
 Provider-side capacity expiry, bootstrap and live gates are in the [provider modules](../infra/README.md).
 
@@ -809,7 +805,7 @@ Workers fall back to the original protocol when a coordinator does not support i
 validated before each bounded batch, and accepted-manifest retries retain the same fencing and idempotency rules.
 Small commits use a separate bounded I/O dispatcher so bulk input/output streams cannot occupy all their execution slots.
 
-Cloud workers compress their results in transit, which AWS bills as egress. A coordinator that decodes zstd request
+Cloud workers compress their results in transit to reduce cloud egress. A coordinator that decodes zstd request
 bodies says so in its registration reply's `X-Lab-Accept-Encoding: zstd` header, for sessions on cloud targets only.
 A worker that sees it sends `/commit-inline`, `/commit-packed(-large)`, `/uploads-packed`, `/commit(-large)` and live
 `/logs` chunks with `Content-Encoding: zstd`, only when that makes the body smaller. Each body is one zstd stream with a

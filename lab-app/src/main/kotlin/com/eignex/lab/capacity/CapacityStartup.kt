@@ -26,7 +26,6 @@ internal object CapacityStartup {
     /** A misconfigured class/meta must not make a registered host look absent during destructive revalidation. */
     fun registered(node: JsonObject, id: String): Boolean =
         (node["Meta"] as? JsonObject)?.get(CapacityWire.CAPACITY_ID_META)?.jsonPrimitive?.content == id ||
-            (node["Attributes"] as? JsonObject)?.get("unique.platform.aws.instance-id")?.jsonPrimitive?.content == id ||
             node["Name"]?.jsonPrimitive?.content?.let { it == id || it.endsWith("-$id") } == true
 
     /** Unknown launch times, synthetic pending slots and any registered node are never destructive candidates. */

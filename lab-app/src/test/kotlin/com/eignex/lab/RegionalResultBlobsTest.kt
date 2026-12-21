@@ -62,7 +62,7 @@ class RegionalResultBlobsTest {
     }
 
     @Test fun `only cloud workers upload results to the regional store above a configurable size`() {
-        val url = "https://bucket.s3.eu-north-1.amazonaws.com"
+        val url = "https://storage.googleapis.com/bucket"
         assertEquals(ResultBlobs.DEFAULT_MIN_BYTES, ResultBlobs.worker(mapOf("LAB_SHARED_INPUT_URL" to url))?.minBytes)
         assertEquals(1024L, ResultBlobs.worker(mapOf("LAB_SHARED_INPUT_URL" to url, "LAB_RESULT_BLOB_MIN_BYTES" to "1024"))?.minBytes)
         assertEquals(ResultBlobs.DEFAULT_MIN_BYTES, ResultBlobs.worker(mapOf("LAB_SHARED_INPUT_URL" to url, "LAB_RESULT_BLOB_MIN_BYTES" to "-1"))?.minBytes)

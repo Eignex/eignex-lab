@@ -480,11 +480,11 @@ class PagesTest {
         }
     }
 
-    private fun lab(cores: Int = 4, aws: String? = ""): Config {
+    private fun lab(cores: Int = 4, cloud: String? = ""): Config {
         val root = testDir("lab")
         val queue = root.resolve("queue.json")
-        if (aws != null) writeWideExampleQueue(queue)
-        return Config(dataDir = root, auth = Auth.Disabled, cores = cores, nomadQueueSettings = queue.takeIf { aws != null })
+        if (cloud != null) writeWideExampleQueue(queue)
+        return Config(dataDir = root, auth = Auth.Disabled, cores = cores, nomadQueueSettings = queue.takeIf { cloud != null })
     }
 
     private fun work(id: Long, host: HostPlacement, cases: Int, done: Int = 0, status: Status = Status.QUEUED, priority: Int = 0) = Job(
@@ -507,7 +507,7 @@ class PagesTest {
 
     @Test
     fun `each estimate names where its case times came from`() {
-        val config = lab(cores = 8, aws = null)
+        val config = lab(cores = 8, cloud = null)
         val measured = work(1, Experiments.LAB_HOST, 100, done = 20, status = Status.RUNNING)
             .let { it.copy(counts = it.counts!!.copy(timed = 20, timedMs = 20 * 60_000)) }
         val unplanned = work(2, Experiments.LAB_HOST, 0)
@@ -524,7 +524,7 @@ class PagesTest {
 
     @Test
     fun `active jobs list running first, then queued in scheduling order, then paused`() {
-        val config = lab(cores = 8, aws = null)
+        val config = lab(cores = 8, cloud = null)
         val runningLow = work(1, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = -2)
         val runningMid = work(2, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = 0)
         val queuedHigh = work(3, Experiments.LAB_HOST, 10, status = Status.QUEUED, priority = 5)
@@ -579,7 +579,7 @@ class PagesTest {
     }
 
     @Test
-    fun `a queued AWS job waits for a node unless its cancel was requested`() {
+    fun `a queued cloud job waits for a node unless its cancel was requested`() {
         val config = Config(dataDir = testDir("lab"), auth = Auth.Disabled)
         val spec = ExperimentSpec("e", listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST)
         fun job(id: Long, cancelRequested: Boolean) =

@@ -360,7 +360,7 @@ object Experiments {
     private const val MS_PER_MIN = 60_000L
     /**
      * How long a case the lab stops at its time limit has between SIGTERM and SIGKILL: what `timeout -k 30` gives one
-     * on AWS, and time enough for a JVM's shutdown hooks, JFR's dump on exit among them.
+     * on cloud workers, and time enough for a JVM's shutdown hooks, JFR's dump on exit among them.
      */
     const val STOP_GRACE_SEC = 30L
     private val SHA256 = Regex("[0-9a-f]{64}")

@@ -3,7 +3,7 @@
 #
 # bootstrap.sh NODE_CONFIG INSTANCE_ID < SECRET_JSON
 #
-# A provider wrapper (bootstrap-aws.sh, bootstrap-gcp.sh) passes the host secret on stdin; it never appears in user
+# The provider wrapper (bootstrap-gcp.sh) passes the host secret on stdin; it never appears in user
 # data, argv or logs. Checks the host against its homogeneous pool (architecture, SIMD features, the optional
 # cpuFamily its cpu:<family> tag declares, shape), writes the Nomad client's TLS identity and configuration under
 # /etc/eignex-lab, blocks container access to the metadata service and starts the client, the interruption adapter

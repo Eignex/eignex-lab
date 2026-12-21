@@ -26,7 +26,6 @@ import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.time.Duration
-import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutionException
@@ -504,7 +503,7 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
         return builder to signed.headers
     }
     private fun metadataSha256(response: HttpResponse<*>): String =
-        response.headers().firstValue("x-amz-meta-sha256").or { response.headers().firstValue("x-goog-meta-sha256") }.orElse("")
+        response.headers().firstValue("x-goog-meta-sha256").orElse("")
     override fun matches(key: String, file: InputFile, md5: String): Boolean {
         val response = send("metadata", request("HEAD", key).first.method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding())
         if (response.statusCode() == 404) return false
@@ -527,9 +526,9 @@ internal class HttpInputTransport(private val base: URI, private val signer: URI
     private fun putBuilder(key: String, source: Path, sha: String, remainingMs: (() -> Long)? = null): HttpRequest.Builder {
         val (builder, signedHeaders) = request("PUT", key, sha, remainingMs)
         if (signedHeaders.isEmpty()) {
-            val digest = sha.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-            builder.setHeader("If-None-Match", "*").setHeader("x-amz-meta-sha256", sha)
-                .setHeader("x-amz-checksum-sha256", Base64.getEncoder().encodeToString(digest))
+            builder.setHeader("x-goog-if-generation-match", "0")
+                .setHeader("x-goog-meta-sha256", sha)
+                .setHeader("x-goog-content-sha256", sha)
         }
         return builder.PUT(HttpRequest.BodyPublishers.ofFile(source))
     }

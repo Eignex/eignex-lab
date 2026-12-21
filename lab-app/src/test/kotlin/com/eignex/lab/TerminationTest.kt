@@ -37,7 +37,7 @@ class TerminationTest {
     }
 
     @Test
-    fun `an AWS kill before the limit is external with the kernel's lines, and one after it is the timeout's`() {
+    fun `a cloud kill before the limit is external with the kernel's lines, and one after it is the timeout's`() {
         val oom = "[Sat Oct 17 10:00:00 2026] Out of memory: Killed process 4242 (java)"
 
         assertEquals("external: exit 137 is a SIGKILL the lab did not send; kernel: $oom",

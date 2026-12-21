@@ -1281,7 +1281,7 @@ class NomadBackendTest {
         val keptTemplate = NomadBatchJob("native", NomadPlatform.MAC, "lab-native", NomadCpuCapacity(4000, 4),
             ResourceBudget(2000, 4096), listOf("/new/bin/eignex-lab", "worker"),
             environment = mapOf("LAB_WORKER_LAUNCHER" to "/new/bin/eignex-lab"))
-        val retiredTemplate = NomadBatchJob("old-cloud", NomadPlatform.LINUX, "retired-aws", NomadCpuCapacity(4000, 4),
+        val retiredTemplate = NomadBatchJob("old-cloud", NomadPlatform.LINUX, "retired-cloud", NomadCpuCapacity(4000, 4),
             ResourceBudget(2000, 4096), listOf("worker"), "registry/old@sha256:" + "a".repeat(64))
         val frozen = NomadQueueSettings("old", "http://localhost:8091", listOf(
             NomadQueueTarget(keptTemplate.copy(command = listOf("/old/bin/eignex-lab", "worker"),

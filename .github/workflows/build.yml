@@ -217,7 +217,6 @@ jobs:
           --tests com.eignex.lab.CapacityCollectorTest
           --tests com.eignex.lab.CapacityWireTest
           --tests com.eignex.lab.CapacityAdapterTest
-          --tests com.eignex.lab.AwsCapacityAdapterTest
           --tests com.eignex.lab.GcpCapacityAdapterTest
           --tests com.eignex.lab.SharedInputCacheTest
           --tests com.eignex.lab.SharedInputsTest
