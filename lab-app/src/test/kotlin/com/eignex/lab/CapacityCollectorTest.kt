@@ -408,6 +408,44 @@ class CapacityCollectorTest {
         assertEquals(HttpStatusCode.ServiceUnavailable, client.get("/capacity/metrics") { bearerAuth(token) }.status)
     }
 
+    @Test fun `host bootstrap tokens are issued only on authenticated capacity API and redeemed once on worker API`() = testApplication {
+        sample(); val c = collector(); c.collect()
+        val secretFile = root.resolve("host-bootstrap.json")
+        val secretJson = """{"ca":"-----BEGIN CERTIFICATE-----\nCA","certificate":"-----BEGIN CERTIFICATE-----\nCERT","privateKey":"-----BEGIN PRIVATE KEY-----\nKEY"}"""
+        Files.writeString(secretFile, secretJson)
+        val bootstrapTokens = HostBootstrapTokens(secretFile)
+        val artifacts = LocalArtifactStore(root.resolve("artifacts"))
+        val backend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        application {
+            workerApi(store, backend, artifacts, bootstrapTokens = bootstrapTokens) { true }
+            capacityApi(c, bootstrapTokens = bootstrapTokens)
+        }
+        // Unauthenticated or wrong token cannot mint bootstrap tokens.
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/capacity/bootstrap-tokens") {
+            setBody("""{"pool":"general"}""")
+        }.status)
+        // Unknown pool is rejected.
+        assertEquals(HttpStatusCode.BadRequest, client.post("/capacity/bootstrap-tokens") {
+            bearerAuth(token); setBody("""{"pool":"unknown-pool"}""")
+        }.status)
+        // Valid pool mints a single-use token.
+        val issued = client.post("/capacity/bootstrap-tokens") {
+            bearerAuth(token); setBody("""{"pool":"general","ttlSeconds":300}""")
+        }
+        assertEquals(HttpStatusCode.OK, issued.status)
+        val oneTimeToken = Json.parseToJsonElement(issued.bodyAsText()).jsonObject.getValue("token").jsonPrimitive.content
+
+        // First redemption on /worker/v1/host-bootstrap returns the PEM secret JSON with no-store.
+        val first = client.post("/worker/v1/host-bootstrap") { bearerAuth(oneTimeToken) }
+        assertEquals(HttpStatusCode.OK, first.status)
+        assertEquals("no-store", first.headers[HttpHeaders.CacheControl])
+        assertEquals(secretJson, first.bodyAsText())
+
+        // Second redemption with the same token is rejected.
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/worker/v1/host-bootstrap") { bearerAuth(oneTimeToken) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/worker/v1/host-bootstrap").status)
+    }
+
     @Test fun `leases survive pool changes without blocking collection or exceeding the new limit`() {
         val retired = store.capacityLeases.request("retired", 1, 60_000, at)
         val existing = store.capacityLeases.request(pool.id, 3, 60_000, at)
@@ -465,5 +503,64 @@ class CapacityCollectorTest {
         // Every provider stale: nothing is decided.
         at += 60_000; nanos += 60_000_000_000
         assertFailsWith<IllegalArgumentException> { c.collect() }
+    }
+
+    @Test fun `a stale pool reserves its quotaGroup without starving another group`() {
+        val gcpA = CapacityPool("gcp-a", "gcp-a", 8, 32768, 4, setOf("arch:x86_64"), sustainedMs = 0, quotaGroup = "gcp")
+        val gcpB = CapacityPool("gcp-b", "gcp-b", 8, 32768, 4, setOf("arch:arm64", "simd:neon"), sustainedMs = 0, quotaGroup = "gcp")
+        val hetzner = CapacityPool("hetzner-a", "hetzner-a", 8, 32768, 4, setOf("arch:x86_64"), sustainedMs = 0, quotaGroup = "hetzner")
+        val multi = CapacitySettings(listOf(gcpA, gcpB, hetzner), maxVcpus = 48, quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
+        val gcpAInv = root.resolve("gcp-a.json")
+        val gcpBInv = root.resolve("gcp-b.json")
+        val hetznerInv = root.resolve("hetzner.json")
+        fun write(path: java.nio.file.Path, poolId: String, instances: List<CapacityInstance> = emptyList()) =
+            Files.writeString(path, Json.encodeToString(CapacityInventory(at, setOf(poolId), instances)))
+        val c = CapacityCollector(multi, listOf(gcpAInv, gcpBInv, hetznerInv), tokenFile, state, store, control,
+            { true }, setOf("local"), { at }, { nanos })
+        write(gcpAInv, gcpA.id, listOf(CapacityInstance("g1", gcpA.id)))
+        write(gcpBInv, gcpB.id)
+        write(hetznerInv, hetzner.id)
+        val leaseA = store.capacityLeases.request(gcpA.id, 1, 3_600_000, at)
+        c.collect()
+        assertEquals(1, c.snapshot().decision.desired[gcpA.id])
+        store.capacityLeases.release(leaseA.id)
+        // gcp-a goes stale while holding 1 node (8 vCPU); fresh gcp-b asks for 2 nodes (16 vCPU) and hetzner asks for 4 (32 vCPU).
+        at += 60_000; nanos += 60_000_000_000
+        write(gcpBInv, gcpB.id)
+        write(hetznerInv, hetzner.id)
+        store.capacityLeases.request(gcpB.id, 2, 3_600_000, at)
+        store.capacityLeases.request(hetzner.id, 4, 3_600_000, at)
+        c.collect()
+        // gcp-a holds 8 vCPU of gcp's 16 vCPU limit, so gcp-b gets only 1 node (8 vCPU) while hetzner still gets all 4 (32 vCPU).
+        assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 4), c.snapshot().decision.desired)
+        // All 48/48 global vCPUs are now committed, so every pool is quota-limited.
+        assertEquals(setOf(gcpA.id, gcpB.id, hetzner.id), c.snapshot().quotaLimitedPools)
+
+        // With hetzner requesting only 2 nodes (16/32 vCPUs), gcp is still full (16/16) while hetzner has headroom.
+        store.capacityLeases.active(at).filter { it.pool == hetzner.id }.forEach { store.capacityLeases.release(it.id) }
+        store.capacityLeases.request(hetzner.id, 2, 3_600_000, at)
+        c.collect()
+        assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 2), c.snapshot().decision.desired)
+        assertEquals(setOf(gcpA.id, gcpB.id), c.snapshot().quotaLimitedPools)
+    }
+
+    @Test fun `observeNodes propagates instance launchedAt to hold billing-increment nodes warm until rollover`() {
+        val hourly = pool.copy(idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val launchedAt = 1_000_000L
+        val atMidHour = launchedAt + 1_200_000L
+        val (nodes, idle) = CapacityObservation.observeNodes(
+            instances = listOf(CapacityInstance("hetzner/42", hourly.id, launchedAt = launchedAt)),
+            pools = mapOf(hourly.id to hourly),
+            byInstance = mapOf((hourly.nodeClass to "hetzner/42") to CapacityObservation.NodeView("n-42", "ready", eligible = true, draining = false)),
+            allocations = { emptyList() },
+            sessions = emptyMap(),
+            idleSince = mapOf("${hourly.id}:hetzner/42" to launchedAt + 600_000L),
+            at = atMidHour,
+        )
+        assertEquals(launchedAt, nodes.single().launchedAt)
+        assertEquals(launchedAt + 600_000L, idle["${hourly.id}:hetzner/42"])
+        val settings = CapacitySettings(listOf(hourly), 16)
+        assertEquals(1, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = atMidHour).desired[hourly.id])
+        assertEquals(0, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = launchedAt + 3_300_000L).desired[hourly.id])
     }
 }

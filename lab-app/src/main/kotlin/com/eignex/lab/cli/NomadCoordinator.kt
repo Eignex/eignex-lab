@@ -79,6 +79,7 @@ internal class NomadCoordinator(
     private val caseChecks = closing(CoordinatorCaseChecks(store, CaseChecks(store, { Checkers.of(config.paths) }, ::appendSetupLog),
         ::appendSetupLog, reconcileSignal::wake))
     private val capacity = capacityCollector()
+    private val hostBootstrapTokens = settings.capacity?.hostBootstrapSecretFile?.let { HostBootstrapTokens(Path.of(it)) }
     private val backend = backend()
 
     // Admission.
@@ -88,8 +89,7 @@ internal class NomadCoordinator(
     private val sources = SourcePublication(sourceWork, TrustedQueueSources(config, artifacts, store))
     private val queue = NomadQueue(config, store, backend, artifacts, queueSettings, disk::allowsWork,
         source = sources::poll, preparationPlan = { job, work -> planWork.poll(job, work) != null }, capacitySettings = cluster.capacity,
-        spotShortages = { runCatching { capacity?.snapshot() }.getOrNull()
-            ?.takeIf { it.healthy && it.ageMs in 0..CapacityCollector.FRESH_MS }?.spotShortages.orEmpty() })
+        capacitySnapshot = { runCatching { capacity?.snapshot() }.getOrNull() })
     private val buildVolumes = NomadBuildVolumes(nomad, queueSettings)
 
     // The maintenance loops.
@@ -107,8 +107,8 @@ internal class NomadCoordinator(
     /** Serve the worker protocol, and the capacity API when capacity is integrated; with [wait], until the server stops. */
     fun serve(wait: Boolean) {
         val server = embeddedServer(Netty, configure = { workerListeners(settings) }) {
-            workerApi(store, backend, artifacts, gradleCache = gradleCache, workAllowed = disk::allowsWork)
-            capacity?.let { capacityApi(it, artifacts::status) }
+            workerApi(store, backend, artifacts, gradleCache = gradleCache, workAllowed = disk::allowsWork, bootstrapTokens = hostBootstrapTokens)
+            capacity?.let { capacityApi(it, bootstrapTokens = hostBootstrapTokens, journal = artifacts::status) }
         }
         this.server = server
         server.start(wait = wait)
@@ -177,10 +177,12 @@ internal class NomadCoordinator(
     }
 
     private fun backend(): NomadBackend {
-        val spotFallback = NomadSpotFallback(cluster, { runCatching { capacity?.snapshot() }.getOrNull() },
+        val snapshot = { runCatching { capacity?.snapshot() }.getOrNull() }
+        val spotFallback = NomadSpotFallback(cluster, snapshot,
             { store.job(it)?.experiment }, store.execution::preparationInterruptions)
+        val billingAffinity = NomadBillingAffinity(snapshot)
         return NomadBackend(store, nomad, artifacts, config::createJobDir, disk::allowsWork,
-            pendingPlacement = spotFallback::apply,
+            pendingPlacement = { job, budget -> billingAffinity.apply(spotFallback.apply(job, budget)) },
             changed = { admissionSignal.wake(); reconcileSignal.wake() }, solveAllowed = artifacts::allowsNewSolve,
             projectResult = { job, iteration, work -> projections.poll(job to iteration, work) != null },
             writeLog = { job, work -> logWrites.submit(job, work) }, checkCase = caseChecks::check,
@@ -189,7 +191,8 @@ internal class NomadCoordinator(
             nativeBuildCores = config.buildCores,
             admit = { manifest, template -> Placement.admit(cluster, manifest, template, config.cores, config.maxParallel) },
             nativeNodeTags = config.localNodeTags, nativeHeadroomCores = queueSettings.nativeHeadroomCores,
-            confirmationHeadroomCores = queueSettings.confirmationHeadroomCores)
+            confirmationHeadroomCores = queueSettings.confirmationHeadroomCores,
+            cloudPriority = CloudPriority(store, queueSettings.targets, cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass })::allows)
     }
 
     /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */

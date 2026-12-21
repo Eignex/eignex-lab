@@ -84,4 +84,22 @@ test_renders_multiple_gcp_targets_and_refuses_unsupported_drivers() {
   check "explains unsupported driver" grep -q "unsupported reference target" "$root/reason"
 }
 
+test_external_pools_allow_self_scaling_hetzner_pools_alongside_autoscaler() {
+  setup
+  jq -n --arg key "$root/key" '{capacityTokenFile: $key, nomadTokenFile: $key, coordinator: "http://127.0.0.1:8091",
+    nomad: {address: "https://nomad:4646"},
+    externalPools: ["hetzner-cx43-hel1"],
+    targets: [{pool: "gcp-spot", driver: "gce-mig", options: {project: "lab-gcp", zone: "europe-north1-a", mig_name: "mig-1"}}]}' \
+    > "$root/settings.json"
+  printf '{"pools": [{"id": "gcp-spot", "nodeClass": "gcp-spot", "maxNodes": 6}, {"id": "hetzner-cx43-hel1", "nodeClass": "hetzner-cx43-hel1", "maxNodes": 4}]}' \
+    > "$root/capacity.json"
+  check "renders with external hetzner pool" bash "$script" "$root/settings.json" "$root/capacity.json" "$root/out"
+  check "creates gcp policy" test -f "$root/out/policies/gcp-spot.json"
+  check "skips external hetzner policy" test ! -e "$root/out/policies/hetzner-cx43-hel1.json"
+  jq '.externalPools = ["gcp-spot", "hetzner-cx43-hel1"]' "$root/settings.json" > "$root/overlap.json"
+  bash "$script" "$root/overlap.json" "$root/capacity.json" "$root/refused" 2> "$root/reason" &&
+    { echo "  failed: accepted overlapping target and externalPools" >&2; exit 1; }
+  check "explains overlap" grep -q "both targets and externalPools" "$root/reason"
+}
+
 run_tests "$@"

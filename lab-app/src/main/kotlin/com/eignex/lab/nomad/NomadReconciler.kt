@@ -27,6 +27,7 @@ internal class NomadReconciler(
     private val placement: (JsonObject, ResourceBudget) -> JsonObject,
     private val project: (Long, IterationResult) -> Unit,
     private val replace: (ExecutionSession) -> Unit,
+    private val cloudPriority: (Long, String?) -> Boolean = { _, _ -> true },
 ) {
     private val pendingLogs = mutableSetOf<Long>()
     /** What each job.log last projected: its newest event, status and error. Unchanged jobs skip the event read and
@@ -152,9 +153,13 @@ internal class NomadReconciler(
             if (s.executionClass == ExecutionClass.SOLVE && !mayStartSolve() &&
                 store.execution.loseUnallocatedSession(s.id, "journal-pressure")) continue
             // Pending allocations cannot reach the claim boundary themselves. Release their reservation
-            // so higher-priority native work can be admitted; bound workers yield on their next claim.
-            if (s.allocation == null && store.execution.placement(s.id).native &&
+            // so higher-priority work can be admitted; bound native workers yield on their next claim.
+            val sessionPlacement = store.execution.placement(s.id)
+            if (s.allocation == null && sessionPlacement.native &&
                 !NativePriority(store).allows(job.id, nativeNodeTags) &&
+                store.execution.loseUnallocatedSession(s.id, "priority")) continue
+            if (s.allocation == null && !sessionPlacement.native &&
+                !cloudPriority(job.id, sessionPlacement.nodeClass) &&
                 store.execution.loseUnallocatedSession(s.id, "priority")) continue
             if (current.paused) store.execution.drain(s.id)
             if (!current.paused && s.desired == Desired.RUN && s.allocation != null) {
@@ -170,10 +175,13 @@ internal class NomadReconciler(
             if (!current.paused && s.allocation == null && allocations.isEmpty()) {
                 val submission = Json.parseToJsonElement(store.execution.submission(s.id)).jsonObject
                 val next = placement(submission, s.budget)
-                val reason = if (SessionPlacement.of(next).nodeClass != SessionPlacement.of(submission).nodeClass) {
-                    if (next["Meta"]?.jsonObject?.get("lab_spot_fallback_reason")?.jsonPrimitive?.content == "repeated-preparation-interruption")
-                        "placement-preparation-interrupted" else "placement-spot-unavailable"
-                } else "placement-cpu-capacity"
+                val reason = when {
+                    SessionPlacement.of(next).nodeClass != SessionPlacement.of(submission).nodeClass ->
+                        if (next["Meta"]?.jsonObject?.get("lab_spot_fallback_reason")?.jsonPrimitive?.content == "repeated-preparation-interruption")
+                            "placement-preparation-interrupted" else "placement-spot-unavailable"
+                    next["Affinities"] != submission["Affinities"] -> "placement-billing-affinity"
+                    else -> "placement-cpu-capacity"
+                }
                 if (next != submission && store.execution.loseUnallocatedSession(s.id, reason)) continue
             }
             val bound = allocations.firstOrNull { it.id == s.allocation }
@@ -219,17 +227,20 @@ internal class NomadReconciler(
                 ExecutionClass.PREPARE else ExecutionClass.SOLVE
             val previous = store.execution.latestSession(job.id, phase)?.takeIf { it.desired == Desired.STOP } ?: return
             if (previous.executionClass == ExecutionClass.PREPARE) {
-                if (current.experiment.host == HostPlacement.AUTO && store.execution.pendingPreparationRetry(job.id) != null) return
+                if (store.execution.pendingPreparationRetry(job.id) != null) return
                 try { Experiments.requireExecutable(store.execution.manifest(previous.id).experiment) }
                 catch (failure: IllegalArgumentException) {
                     store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message}")
                     return
                 }
             }
-            // Queue admission owns intentional cloud-to-native handoff, and the move off a Spot pool that cannot be
-            // filled; do not recreate the original cloud intent in between.
-            if (previous.executionClass == ExecutionClass.SOLVE && store.execution.reports(job.id)
-                    .firstOrNull { it.session.id == previous.id }?.observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE)) return
+            // Queue admission owns intentional handoffs (native, warm cloud, Spot alternative) and priority-retired
+            // solves; do not recreate the original cloud intent in between.
+            val observation = store.execution.reports(job.id).firstOrNull { it.session.id == previous.id }?.observation
+            if (previous.executionClass == ExecutionClass.SOLVE &&
+                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return
+            if (previous.executionClass == ExecutionClass.PREPARE &&
+                observation in setOf("placement-native-capacity", WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE)) return
             // pauseClock above has retained all accrued allowance once every real session stopped.
             if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
             // Worker/node loss revokes ownership, never the experiment. Keep its frozen inputs and

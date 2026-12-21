@@ -47,10 +47,34 @@ internal class NativePriority(private val store: Store, private val headroomCore
         if (above.isEmpty()) return 0L
         val cloud by lazy { store.execution.cloudWork() }
         val native = store.execution.nativeWork()
+        val pendingCloudPrepare by lazy {
+            store.execution.pendingCloudSessions().filter { it.executionClass != ExecutionClass.SOLVE }.groupBy { it.jobId }
+        }
+        // A job whose pending or retired cloud preparation's committed contract or frozen recipe excludes this native worker cannot hand off here.
+        fun cloudOnlyPreparation(jobId: Long): Boolean {
+            if (tags == null) return false
+            val sessionIds = pendingCloudPrepare[jobId].orEmpty().map { it.id }.ifEmpty {
+                listOfNotNull(store.execution.pendingPreparationRetry(jobId)?.session)
+            }
+            if (sessionIds.isEmpty()) return false
+            val recipe = store.execution.storedQueueRecipe(jobId)
+            if (recipe != null && recipe.targets.none {
+                it.native && it.template.budget.cpuMillis >= recipe.preparationBudget.cpuMillis &&
+                    it.template.budget.memoryMiB >= recipe.preparationBudget.memoryMiB
+            }) return true
+            return sessionIds.all { sessionId ->
+                val manifest = runCatching { store.execution.manifest(sessionId) }.getOrNull() ?: return@all false
+                val required = manifest.bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
+                val memoryFloor = recipe?.preparationMemoryFloorMiB(manifest.bundles) ?: 0
+                !NodeTags.matches(manifest.placementTags, tags) ||
+                    (required.isNotEmpty() && !NodeTags.matches(NodeSelector(require = required), tags)) ||
+                    (recipe != null && recipe.targets.none { it.native && it.template.budget.memoryMiB >= memoryFloor })
+            }
+        }
         val needed = above.any {
             when {
                 it.experiment.isAnalysis -> true
-                !it.setupDone -> it.id !in cloud.first
+                !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
                 it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
                 // Running at its full width natively, it has no use for more of the machine.
                 else -> (native[it.id] ?: 0L) < it.sessionVcpus * 1000L

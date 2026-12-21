@@ -28,12 +28,16 @@ data class CapacityError(val code: String, val at: Long)
 @Serializable
 data class CapacityIntegration(val settingsFile: String, val inventoryFiles: List<String>, val healthTokenFile: String,
     /** The file whose appearance makes the scaler's service restart it ([ScalerWatch]); none leaves a stall only reported. */
-    val scalerRestartFile: String? = null)
+    val scalerRestartFile: String? = null,
+    /** Optional private Nomad client mTLS secret JSON file served once per host via short-lived bootstrap tokens (for providers without a Secrets Manager, such as Hetzner). */
+    val hostBootstrapSecretFile: String? = null)
 @Serializable
 data class CapacitySnapshot(val generatedAt: Long, val ageMs: Long, val decision: CapacityDecision, val nodes: List<CapacityNode>, val failures: Map<String, String>, val pools: List<CapacityPool> = emptyList(), val healthy: Boolean = true,
     val spotFallbacks: Map<String, String> = emptyMap(),
     /** The pools whose provider reports unavailable Spot capacity just now, with or without an on-demand fallback. */
-    val spotShortages: Set<String> = emptySet())
+    val spotShortages: Set<String> = emptySet(),
+    /** Pools that cannot launch another node just now because their [CapacityPool.quotaGroup] lacks room for one. */
+    val quotaLimitedPools: Set<String> = emptySet())
 @Serializable
 data class CapacityGrant(val payload: String, val signature: String)
 @Serializable
@@ -110,7 +114,7 @@ internal object CapacityObservation {
                 ready -> CapacityNodeState.READY
                 node?.status == "down" || !eligible -> CapacityNodeState.UNAVAILABLE
                 else -> CapacityNodeState.BOOTING
-            }, reservations, idle[id], instance.countedInTarget)
+            }, reservations, idle[id], instance.countedInTarget, instance.launchedAt)
         }
         return nodes to idle
     }
@@ -299,12 +303,18 @@ class CapacityCollector(
         val staleInstances = stale.flatMap { it.instances }.groupBy { it.pool }
         val counted = stalePools.associateWith { pool -> staleInstances[pool].orEmpty().count { it.countedInTarget } }
         val held = counted.mapValues { (pool, size) -> state.desired[pool] ?: size }
-        val reservedVcpus = held.entries.sumOf { (pool, target) ->
+        val staleVcpusByPool = held.mapValues { (pool, target) ->
             val extra = (target - counted.getValue(pool)).coerceAtLeast(0)
             (staleInstances[pool].orEmpty().size.toLong() + extra) * pools.getValue(pool).vcpus
         }
+        val reservedVcpus = staleVcpusByPool.values.sum()
+        val reservedGroupVcpus = staleVcpusByPool.entries
+            .mapNotNull { (pool, vcpus) -> pools.getValue(pool).quotaGroup?.let { it to vcpus } }
+            .groupingBy { it.first }
+            .fold(0L) { acc, (_, vcpus) -> acc + vcpus }
         val evaluated = CapacityPolicy.evaluate(effective, observations, demands, manual, state.history, at,
-            growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued, reservedVcpus = reservedVcpus)
+            growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued,
+            reservedVcpus = reservedVcpus, reservedGroupVcpus = reservedGroupVcpus)
         val decision = evaluated.copy(desired = evaluated.desired + held)
         state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired)
         saveState()
@@ -317,7 +327,26 @@ class CapacityCollector(
         // A provider's own account of a pool, and a startup failure, say more than the stall they cause.
         val failures = stalled + inventories.flatMap { it.failures.entries }.associate { it.toPair() } +
             stalePools.associateWith { "inventory stale: holding ${held[it]} nodes" } + startupFailures
-        val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools, spotFallbacks = fallbacks, spotShortages = short)
+        val observedByPool = observations.groupingBy { it.pool }.eachCount()
+        val countedByPool = observations.filter { it.countedInTarget }.groupingBy { it.pool }.eachCount()
+        val freshVcpusByPool = settings.pools.filter { it.id !in stalePools }.associate { pool ->
+            val observedCount = observedByPool[pool.id] ?: 0
+            val extraDesired = (decision.desired.getValue(pool.id) - (countedByPool[pool.id] ?: 0)).coerceAtLeast(0)
+            pool.id to (observedCount.toLong() + extraDesired) * pool.vcpus
+        }
+        val globalRemaining = settings.maxVcpus.toLong() - reservedVcpus - freshVcpusByPool.values.sum()
+        val spentByGroup = settings.quotaGroups.keys.associateWith { group ->
+            settings.pools.filter { it.quotaGroup == group && it.id !in stalePools }
+                .sumOf { freshVcpusByPool.getValue(it.id) } + (reservedGroupVcpus[group] ?: 0L)
+        }
+        val quotaLimitedPools = settings.pools.filter { pool ->
+            val groupRemaining = pool.quotaGroup?.let { group ->
+                settings.quotaGroups.getValue(group).toLong() - spentByGroup.getValue(group)
+            } ?: Long.MAX_VALUE
+            minOf(globalRemaining, groupRemaining) < pool.vcpus
+        }.mapTo(hashSetOf()) { it.id }
+        val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools,
+            spotFallbacks = fallbacks, spotShortages = short, quotaLimitedPools = quotaLimitedPools)
         val report = stateFile.resolveSibling("capacity-report.json")
         report.writeAtomically(Json.encodeToString(snapshot), durable = false)
         latest.set(Sample(snapshot, started - inventoryAge * 1_000_000))

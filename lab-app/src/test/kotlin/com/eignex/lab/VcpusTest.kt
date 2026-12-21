@@ -183,4 +183,24 @@ class VcpusTest {
         assertEquals(ResourceBudget(6000, 12288), example.preparationBudget(cloud, job(16)))
         assertEquals(ResourceBudget(6000, 512 + 5 * 4096, 5), example.solveBudget(cloud, job(16)))
     }
+
+    @Test fun `Kotlin Native link builds enforce an 8 GiB preparation memory floor across scaling and idle growth`() {
+        val floor = settings.copy(preparationBudget = ResourceBudget(2000, 4096, 1), maxVcpusPerJob = 32)
+        val linkBundle = WorkerBundle("a".repeat(64), listOf(InputFile("build.gradle.kts", "b".repeat(64), 1)),
+            "Eignex/klause", "c".repeat(40), "linux", "amd64", "jdk25",
+            build = WorkerBuild(listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")))
+        val jvmBundle = linkBundle.copy(build = WorkerBuild(listOf(":klause-cli:installDist")))
+        assertEquals(8192, floor.preparationMemoryFloorMiB(listOf(linkBundle)))
+        assertEquals(4096, floor.preparationMemoryFloorMiB(listOf(jvmBundle)))
+
+        // At 1-2 vCPUs the link floor still reserves 8,192 MiB; at 8 vCPUs proportional scaling (16,384 MiB) wins.
+        val twoVcpuLink = floor.preparationBudget(wide, job(2), minMemoryMiB = floor.preparationMemoryFloorMiB(listOf(linkBundle)))
+        assertEquals(ResourceBudget(2000, 8192), twoVcpuLink)
+        assertEquals(ResourceBudget(8000, 16384),
+            floor.preparationBudget(wide, job(8), minMemoryMiB = floor.preparationMemoryFloorMiB(listOf(linkBundle))))
+        // Idle growth preserves the 8,192 MiB floor even when a node has only 3 vCPUs (6,144 MiB proportional) idle.
+        assertEquals(ResourceBudget(3000, 8192), floor.idlePreparationBudget(wide, twoVcpuLink, listOf(3000L to 16384L)))
+        assertEquals(twoVcpuLink, floor.idlePreparationBudget(wide, twoVcpuLink, listOf(8000L to 6144L)))
+        assertEquals(8192, floor.solveBuildMemoryMiB(wide, job(2), listOf(linkBundle)))
+    }
 }

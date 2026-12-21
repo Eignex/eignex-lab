@@ -151,15 +151,15 @@ instance) work moves to another compatible Spot pool, and a configured
 equivalent on-demand pool is bought only after several jobs or one long wait (see the Nomad runbook). Explicit `spot` or
 `!on-demand` tags disable that fallback, while `on-demand` or `!spot` requests on-demand directly.
 
-Priority controls native admission and iteration claims; sweeps and reference runs win equal-priority ties.
-Locally eligible jobs below a cloud pool's growth priority may reuse compatible existing cloud capacity;
-they do not reserve workers that require new capacity. An unallocated cloud worker yields its slot when
-compatible native resources become available. A bound attempt keeps its machine through the complete row.
+Priority controls native and cloud admission, Nomad job priority, and native iteration claims; sweeps and reference runs win equal-priority ties on the local machine.
+Locally eligible jobs below a cloud pool's growth priority may reuse compatible existing cloud capacity once no higher-priority job has an unallocated cloud session competing for it;
+they do not reserve workers that require new capacity. Higher-priority pending cloud sessions also hold lower-priority work off compatible cloud pools (and reprioritizing a job retires lower-priority unallocated cloud sessions), and when a lower-priority waiting backlog has already exceeded `localFirstMs`, newer higher-priority work enters the cloud ahead of it. An unallocated cloud worker (preparation or solve) yields its slot when
+compatible native resources become available, and moves off a full cloud pool when another compatible cloud pool has ready free capacity. A bound attempt keeps its machine through the complete row.
 `lab placement <id>` and the job page distinguish requested slots, executing claim concurrency and slots
 awaiting allocation. Preparation, transfers and idle reservations do not count as executing solver slots.
 Lower-priority local workers yield between iterations when compatible higher-priority work arrives or is
 reprioritized, whether either job is automatic or local-only. Running paired iterations finish and accepted results
-are kept when the job resumes; cloud workers continue. Higher-priority work that is preparing on a cloud node, or whose
+are kept when the job resumes; cloud workers continue. Higher-priority work that is bound and preparing on a cloud node, or whose
 rows cloud workers are running, does not hold the local machine idle: lower-priority local work keeps it until that
 job waits for a worker again. Nor does higher-priority work already running locally at its full width (its local
 sessions hold its `sessionVcpus`, such as a one-vCPU sweep or confirmation): lower-priority work backfills the rest of the

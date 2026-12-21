@@ -128,6 +128,30 @@ class NodesPageTest {
         val response = client.get("/nodes") { basicAuth("lab", "fixture-password") }
         assertEquals(HttpStatusCode.OK, response.status)
     }
+
+    @Test fun `manual capacity UI and route enforce pool quotaGroup vCPU limits`() = testApplication {
+        val grouped = CapacitySettings(
+            listOf(pool.copy(quotaGroup = "gcp"), arm.copy(quotaGroup = "gcp")),
+            maxVcpus = 96,
+            quotaGroups = mapOf("gcp" to 32),
+        )
+        val root = testDir("nodes-page-groups")
+        val path = root.resolve("capacity.json")
+        Files.writeString(path, Json.encodeToString(grouped))
+        val config = Config(dataDir = root, auth = Auth.Disabled, nomadCapacitySettings = path)
+        val store = Store(config.database)
+        application { api(config, store, host) }
+
+        val page = client.get("/nodes").bodyAsText()
+        // pool is 16 vCPU with gcp quotaGroup=32 -> max 2 nodes (not 96/16=6).
+        assertContains(page, "value=\"avx512\" data-limit=\"2\"")
+        assertEquals(HttpStatusCode.BadRequest, client.post("/capacity/leases") {
+            contentType(ContentType.Application.Json); setBody("""{"pool":"avx512","nodes":3,"ttlSec":900}""")
+        }.status)
+        assertEquals(HttpStatusCode.Accepted, client.post("/capacity/leases") {
+            contentType(ContentType.Application.Json); setBody("""{"pool":"avx512","nodes":2,"ttlSec":900}""")
+        }.status)
+    }
 }
 
 class JournalHoldTextTest {

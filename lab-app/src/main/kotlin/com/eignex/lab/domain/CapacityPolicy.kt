@@ -38,9 +38,28 @@ data class CapacityPool(
     val onDemandBacklogMs: Long = 300_000,
     /** The expected price of one node per hour, which ranks compatible pools by [hourlyCostPerCase]. Every pool of a market has one, or none does. */
     val hourlyUsd: Double? = null,
+    /** Optional quota group sharing a vCPU ceiling in [CapacitySettings.quotaGroups] (for example, one cloud provider's quota). */
+    val quotaGroup: String? = null,
+    /**
+     * Optional billing quantum in milliseconds (for example `3_600_000` for hourly-billed providers such as Hetzner).
+     * When set, an idle ready node with a known [CapacityNode.launchedAt] stays warm until its current billing block
+     * is within [billingRolloverBufferMs] of rolling over, avoiding tearing down already-paid capacity early.
+     */
+    val billingIncrementMs: Long? = null,
+    /**
+     * Window before the end of a [billingIncrementMs] block during which an idle ready node may retire. Must lie in
+     * `1 until billingIncrementMs` when [billingIncrementMs] is set.
+     */
+    val billingRolloverBufferMs: Long = 300_000,
 ) {
     init {
         require(hourlyUsd == null || hourlyUsd.isFinite() && hourlyUsd > 0) { "hourlyUsd must be a positive price" }
+        require(quotaGroup == null || quotaGroup.matches(Regex("[a-z][a-z0-9-]{0,47}"))) { "invalid quotaGroup $quotaGroup" }
+        require(billingIncrementMs == null || billingIncrementMs > 0) { "billingIncrementMs must be positive" }
+        require(billingRolloverBufferMs >= 0) { "billingRolloverBufferMs must be non-negative" }
+        require(billingIncrementMs == null || billingRolloverBufferMs in 1 until billingIncrementMs) {
+            "billingRolloverBufferMs must be in 1 until billingIncrementMs"
+        }
         require(onDemandAfterJobs >= 1 && onDemandAfterMs >= 0 && onDemandBacklogMs >= 0)
         require(id.matches(Regex("[a-z][a-z0-9-]{0,47}")) && nodeClass.isNotBlank())
         require(vcpus in 1..1024 && memoryMiB > 0 && maxNodes in 1..1000)
@@ -62,6 +81,21 @@ data class CapacityPool(
         price * maxOf(budget.cpuMillis.toDouble() / cpuMillis, budget.memoryMiB.toDouble() / availableMemoryMiB) / budget.parallel
     }
     val capabilities get() = tags + setOf("cloud", "platform:linux", market.tag)
+    /**
+     * Remaining milliseconds in the current [billingIncrementMs] block for a node launched at [launchedAt] observed
+     * at [at], or `null` when this pool has no billing increment or [launchedAt] is absent/non-positive.
+     */
+    fun billingRemainingMs(launchedAt: Long?, at: Long): Long? {
+        val increment = billingIncrementMs ?: return null
+        if (launchedAt == null || launchedAt <= 0L) return null
+        val elapsed = (at - launchedAt).coerceAtLeast(0L)
+        return increment - (elapsed % increment)
+    }
+    /** Whether an idle node launched at [launchedAt] may retire at [at] under this pool's billing increment policy. */
+    fun inBillingRetirementWindow(launchedAt: Long?, at: Long): Boolean {
+        val remaining = billingRemainingMs(launchedAt, at) ?: return true
+        return remaining <= billingRolloverBufferMs
+    }
 }
 
 @Serializable
@@ -69,7 +103,7 @@ data class CapacityReservation(val id: String, val job: Long, val budget: Resour
     val caseParallel get() = if (work == CapacityWork.BUILD) 0 else budget.parallel
 }
 @Serializable
-data class CapacityNode(val id: String, val pool: String, val state: CapacityNodeState, val reservations: List<CapacityReservation> = emptyList(), val emptySince: Long? = null, val countedInTarget: Boolean = true)
+data class CapacityNode(val id: String, val pool: String, val state: CapacityNodeState, val reservations: List<CapacityReservation> = emptyList(), val emptySince: Long? = null, val countedInTarget: Boolean = true, val launchedAt: Long? = null)
 @Serializable
 data class CapacityDemand(
     val id: String, val job: Long, val budget: ResourceBudget, val priority: Int,
@@ -95,10 +129,27 @@ data class CapacityWait(val request: String, val reason: String)
 @Serializable
 data class CapacityDecision(val desired: Map<String, Int>, val placements: List<CapacityPlacement>, val waiting: List<CapacityWait>, val history: Map<String, CapacityHistory>)
 @Serializable
-data class CapacitySettings(val pools: List<CapacityPool>, val maxVcpus: Int) {
+data class CapacitySettings(
+    val pools: List<CapacityPool>,
+    val maxVcpus: Int,
+    /** Optional per-group physical vCPU ceilings shared by pools naming the same [CapacityPool.quotaGroup]. */
+    val quotaGroups: Map<String, Int> = emptyMap(),
+) {
     init {
         require(pools.isNotEmpty() && pools.map { it.id }.distinct().size == pools.size && pools.map { it.nodeClass }.distinct().size == pools.size)
         require(maxVcpus > 0)
+        for ((group, limit) in quotaGroups) {
+            require(group.matches(Regex("[a-z][a-z0-9-]{0,47}"))) { "invalid quotaGroup $group" }
+            require(limit > 0) { "quotaGroup $group limit must be positive" }
+        }
+        val usedGroups = pools.mapNotNull { it.quotaGroup }.toSet()
+        for (pool in pools) {
+            val group = pool.quotaGroup ?: continue
+            require(group in quotaGroups) { "pool ${pool.id} references unknown quotaGroup $group" }
+        }
+        for (group in quotaGroups.keys) {
+            require(group in usedGroups) { "quotaGroup $group is not assigned to any pool" }
+        }
         for ((market, priced) in pools.groupBy { it.market }) require(priced.all { it.hourlyUsd == null } || priced.none { it.hourlyUsd == null }) {
             "set hourlyUsd on every ${market.tag} pool or on none: ${priced.filter { it.hourlyUsd == null }.joinToString { it.id }} has no price"
         }
@@ -116,6 +167,13 @@ data class CapacitySettings(val pools: List<CapacityPool>, val maxVcpus: Int) {
             "on-demand fallback pools must be distinct"
         }
     }
+
+    /** Effective physical vCPU ceiling for [pool]: the lesser of [maxVcpus] and its [CapacityPool.quotaGroup] ceiling. */
+    fun vcpuLimit(pool: CapacityPool): Int =
+        pool.quotaGroup?.let { minOf(maxVcpus, quotaGroups.getValue(it)) } ?: maxVcpus
+
+    /** Maximum nodes [pool] can hold within both its own [CapacityPool.maxNodes] and effective vCPU ceilings. */
+    fun maxNodesFor(pool: CapacityPool): Int = minOf(pool.maxNodes, vcpuLimit(pool) / pool.vcpus)
 
     companion object {
         /** Settings an older lab read that decide nothing now: a file still naming one is refused, saying which. */
@@ -143,8 +201,16 @@ object CapacityPolicy {
                  /** Pools no active job could use ([CapacityPool.idleUnqueuedMs]). */
                  unqueued: Set<String> = emptySet(),
                  /** Quota held outside [nodes] by providers whose inventory is stale. */
-                 reservedVcpus: Long = 0): CapacityDecision {
+                 reservedVcpus: Long = 0,
+                 /** Per-group quota held outside [nodes] by providers whose inventory is stale. */
+                 reservedGroupVcpus: Map<String, Long> = emptyMap()): CapacityDecision {
         require(reservedVcpus >= 0)
+        require(reservedGroupVcpus.all { (group, vcpus) -> group in settings.quotaGroups && vcpus >= 0 }) {
+            "reservedGroupVcpus must reference configured quotaGroups with non-negative vCPUs"
+        }
+        require(reservedGroupVcpus.values.sum() <= reservedVcpus) {
+            "reservedGroupVcpus cannot exceed reservedVcpus"
+        }
         require(nodes.map { it.id }.distinct().size == nodes.size && demands.map { it.id }.distinct().size == demands.size)
         val pools = settings.pools.associateBy { it.id }
         require(nodes.all { it.pool in pools } && manual.all { it.pool in pools && it.nodes <= pools.getValue(it.pool).maxNodes })
@@ -156,6 +222,12 @@ object CapacityPolicy {
         val history = previous.toMutableMap()
         val placements = mutableListOf<CapacityPlacement>(); val waiting = mutableListOf<CapacityWait>()
         var quota = settings.maxVcpus.toLong() - reservedVcpus - nodes.sumOf { pools.getValue(it.pool).vcpus.toLong() }
+        val groupQuota = settings.quotaGroups.mapValues { (group, limit) ->
+            limit.toLong() - (reservedGroupVcpus[group] ?: 0L) -
+                nodes.filter { pools.getValue(it.pool).quotaGroup == group }.sumOf { pools.getValue(it.pool).vcpus.toLong() }
+        }.toMutableMap()
+        fun hasQuota(p: CapacityPool): Boolean =
+            quota >= p.vcpus && (p.quotaGroup == null || groupQuota.getValue(p.quotaGroup) >= p.vcpus)
         fun compatible(d: CapacityDemand, p: CapacityPool) = (d.pool == null || d.pool == p.id) && d.market == p.market && NodeTags.matches(d.selector, p.capabilities) && d.budget.cpuMillis <= p.cpuMillis && d.budget.memoryMiB <= p.availableMemoryMiB
         fun fits(d: CapacityDemand, b: Bin): Boolean {
             val p = pools.getValue(b.node.pool)
@@ -164,23 +236,30 @@ object CapacityPolicy {
                 (d.perHostParallel == null || b.allocations.filter { it.job == d.job }.sumOf { it.caseParallel.toLong() } + d.caseParallel <= d.perHostParallel) &&
                 (d.maxConcurrentBuildsPerNode == null || b.allocations.count { it.work == CapacityWork.BUILD } < d.maxConcurrentBuildsPerNode)
         }
-        // Best fit: ready nodes before booting ones, then the one [d] leaves the least CPU free on. It fills partial nodes
-        // across experiments.
+        // Best fit: ready nodes before booting ones, then nodes outside their billing retirement window before nodes
+        // nearing rollover (matching NomadBillingAffinity), then least CPU free (filling partial nodes across
+        // experiments), then more paid billing time remaining.
         fun bestFit(d: CapacityDemand): Bin? = bins.filter { fits(d, it) }.minWithOrNull(compareBy<Bin> { it.node.state != CapacityNodeState.READY }
+            .thenBy { pools.getValue(it.node.pool).inBillingRetirementWindow(it.node.launchedAt, at) }
             .thenBy { pools.getValue(it.node.pool).cpuMillis.toLong() - it.allocations.sumOf { a -> a.budget.cpuMillis.toLong() } }
+            .thenByDescending { pools.getValue(it.node.pool).billingRemainingMs(it.node.launchedAt, at) ?: Long.MIN_VALUE }
             .thenBy { it.node.id })
         fun place(d: CapacityDemand, bin: Bin) {
             bin.allocations += CapacityReservation(d.id, d.job, d.budget, d.work)
             placements += CapacityPlacement(d.id, bin.node.id, bin.node.pool, bin.node.state == CapacityNodeState.READY)
         }
-        fun grow(p: CapacityPool) { counts[p.id] = counts.getValue(p.id) + 1; quota -= p.vcpus }
+        fun grow(p: CapacityPool) {
+            counts[p.id] = counts.getValue(p.id) + 1
+            quota -= p.vcpus
+            p.quotaGroup?.let { group -> groupQuota[group] = groupQuota.getValue(group) - p.vcpus }
+        }
         // Nodes an earlier decision added that the provider does not list yet: the autoscaler and the provider's inventory
         // each take a few seconds to see a new size, and a decision that dropped them meanwhile would withdraw its own
         // growth before anything read it. Within the cooldown they are held as booting; unused ones are withdrawn below.
         for (p in settings.pools) {
             val increased = previous[p.id]?.lastIncrease ?: continue
             if (p.id in growthBlocked || at - increased >= p.cooldownMs) continue
-            while (counts.getValue(p.id) < minOf(launched[p.id] ?: 0, p.maxNodes) && quota >= p.vcpus) {
+            while (counts.getValue(p.id) < minOf(launched[p.id] ?: 0, p.maxNodes) && hasQuota(p)) {
                 bins += Bin(CapacityNode("launch:${p.id}:${counts.getValue(p.id)}", p.id, CapacityNodeState.BOOTING), mutableListOf())
                 grow(p)
             }
@@ -216,7 +295,7 @@ object CapacityPolicy {
                     val h = history.getValue(p.id)
                     val increased = previous[p.id]?.lastIncrease
                     return p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) && h.pressureSince != null && at - h.pressureSince >= p.sustainedMs &&
-                        (increased == null || at - increased >= p.cooldownMs) && counts.getValue(p.id) < p.maxNodes && quota >= p.vcpus && (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
+                        (increased == null || at - increased >= p.cooldownMs) && counts.getValue(p.id) < p.maxNodes && hasQuota(p) && (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
                 }
                 val p = candidates.firstOrNull { mayGrow(it) }
                 if (p != null) {
@@ -227,7 +306,7 @@ object CapacityPolicy {
                 } else waiting += CapacityWait(d.id, when {
                     candidates.isEmpty() -> "no compatible ${d.market.tag} pool"
                     candidates.all { it.id in growthBlocked } -> "startup replacement circuit open"
-                    candidates.all { counts.getValue(it.id) >= it.maxNodes || quota < it.vcpus } -> "capacity or vCPU limit"
+                    candidates.all { counts.getValue(it.id) >= it.maxNodes || !hasQuota(it) } -> "capacity or vCPU limit"
                     else -> "sustained pressure or cooldown"
                 })
             }
@@ -237,12 +316,16 @@ object CapacityPolicy {
             val floor = maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
             // With no active job that could use the pool, an empty node only waits for a job not yet submitted.
             val keep = if (p.id in unqueued) p.idleUnqueuedMs ?: p.idleMs else p.idleMs
-            val idle = bins.count { it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() && it.node.emptySince?.let { since -> at - since >= keep } == true }
+            val idle = bins.count {
+                it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() &&
+                    it.node.emptySince?.let { since -> at - since >= keep } == true &&
+                    p.inBillingRetirementWindow(it.node.launchedAt, at)
+            }
             // A launch request with no remaining work must not survive indefinitely when Spot is unavailable.
             val unusedLaunches = bins.count { it.node.pool == p.id && it.node.state in setOf(CapacityNodeState.BOOTING, CapacityNodeState.REPLACING) && it.allocations.isEmpty() }
             counts[p.id] = maxOf(counts.getValue(p.id) - idle - unusedLaunches, minOf(floor, counts.getValue(p.id)))
             // Manual capacity is still finite, quota-bounded and expires. It cannot change purchasing market.
-            while (p.id !in growthBlocked && counts.getValue(p.id) < floor && counts.getValue(p.id) < p.maxNodes && quota >= p.vcpus) {
+            while (p.id !in growthBlocked && counts.getValue(p.id) < floor && counts.getValue(p.id) < p.maxNodes && hasQuota(p)) {
                 grow(p)
             }
         }

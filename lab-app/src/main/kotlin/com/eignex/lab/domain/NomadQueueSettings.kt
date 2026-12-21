@@ -7,6 +7,15 @@ import com.eignex.lab.domain.NomadBatchJob
 import com.eignex.lab.domain.NomadPlatform
 
 private const val SINGLE_CPU_CLOUD_OVERHEAD_MILLIS = 250
+internal const val NATIVE_LINK_MEMORY_MIB = 8192
+
+/** Whether [task] invokes Kotlin/Native LLVM linking, which exceeds 4 GiB alongside Gradle. */
+internal fun isNativeLinkTask(task: String): Boolean {
+    val name = task.substringAfterLast(':')
+    if (!name.startsWith("link") || name.length <= 4 || !name[4].isUpperCase()) return false
+    return name.contains("Executable") || name.contains("Shared") || name.contains("Static") ||
+        name.contains("Framework") || name.contains("Linux") || name.contains("Macos") || name.contains("Mingw")
+}
 
 @Serializable
 data class NomadQueueTarget(val template: NomadBatchJob, val tags: Set<String>, val market: CapacityMarket = CapacityMarket.SPOT) {
@@ -148,27 +157,60 @@ data class NomadQueueSettings(
     }
 
     /**
+     * Minimum memory a preparation session needs for [bundles]: at least [preparationBudget]'s memory, and at least
+     * [NATIVE_LINK_MEMORY_MIB] when any bundle runs a Kotlin/Native link task, whose LLVM linker exceeds 4 GiB
+     * alongside Gradle.
+     */
+    fun preparationMemoryFloorMiB(bundles: List<WorkerBundle>): Int =
+        if (bundles.any { it.build?.tasks.orEmpty().any(::isNativeLinkTask) })
+            maxOf(preparationBudget.memoryMiB, NATIVE_LINK_MEMORY_MIB)
+        else preparationBudget.memoryMiB
+
+    /**
+     * Compatible preparation targets that satisfy [minMemoryMiB] and, among cloud targets, do not narrow below the
+     * largest attainable preparation memory and CPU budget for [job]. Empty when no compatible target meets
+     * [minMemoryMiB].
+     */
+    fun sizedPreparationTargets(job: Job, compatible: List<NomadQueueTarget>, minMemoryMiB: Int): List<NomadQueueTarget> {
+        val memorySized = compatible.filter { it.template.budget.memoryMiB >= minMemoryMiB }
+        val cloudCompatible = memorySized.filter { !it.native }
+        if (cloudCompatible.size <= 1) return memorySized
+        val cloudBudgets = cloudCompatible.associateWith { preparationBudget(it, job, Int.MAX_VALUE, minMemoryMiB) }
+        val bestMemory = cloudBudgets.values.maxOf { it.memoryMiB }
+        val bestCpu = cloudBudgets.values.filter { it.memoryMiB == bestMemory }.maxOf { it.cpuMillis }
+        val bestCloud = cloudCompatible.filter {
+            val b = cloudBudgets.getValue(it)
+            b.memoryMiB >= bestMemory && b.cpuMillis >= bestCpu
+        }.toSet()
+        return memorySized.filter { it.native || it in bestCloud }
+    }
+
+    /**
      * Minimum memory a solve session on [target] needs when [bundles] carry a source build for its platform, sized
      * for that build ([preparationBudget]) independently of how many solve slots remain. 0 when [bundles] already
      * supply prebuilt archives for [target].
      */
     fun solveBuildMemoryMiB(target: NomadQueueTarget, job: Job, bundles: List<WorkerBundle>, cpuCeiling: Int = Int.MAX_VALUE): Int {
-        if (bundles.none { it.os == target.os && it.arch == target.arch && it.build != null }) return 0
-        return maxOf(preparationBudget.memoryMiB, preparationBudget(target, job, cpuCeiling).memoryMiB)
+        val platform = bundles.filter { it.os == target.os && it.arch == target.arch && it.build != null }
+        if (platform.isEmpty()) return 0
+        val floor = preparationMemoryFloorMiB(platform)
+        return maxOf(floor, preparationBudget(target, job, cpuCeiling, minMemoryMiB = floor).memoryMiB)
     }
 
     /**
      * What [job]'s preparation reserves on [target]: the job's vCPUs, at least [preparationBudget]'s, with memory scaled
-     * from it in proportion; both within the target's ceilings and [cpuCeiling] (the local machine's cores for its
-     * native worker), never above [maxVcpusPerJob]. Builds take their heap and Gradle workers from it
-     * ([WorkerBuildCache]), so a job that asks for more vCPUs also prepares faster.
+     * from it in proportion (and at least [minMemoryMiB], e.g. [preparationMemoryFloorMiB]); both within the target's
+     * ceilings and [cpuCeiling] (the local machine's cores for its native worker), never above [maxVcpusPerJob]. Builds
+     * take their heap and Gradle workers from it ([WorkerBuildCache]), so a job that asks for more vCPUs also prepares
+     * faster.
      */
-    fun preparationBudget(target: NomadQueueTarget, job: Job, cpuCeiling: Int = Int.MAX_VALUE): ResourceBudget {
+    fun preparationBudget(target: NomadQueueTarget, job: Job, cpuCeiling: Int = Int.MAX_VALUE, minMemoryMiB: Int = 0): ResourceBudget {
         val base = preparationBudget
         val maximum = target.template.budget
         val asked = Math.multiplyExact(job.sessionVcpus.coerceAtMost(maxVcpusPerJob), 1000)
         val cpu = minOf(maxOf(base.cpuMillis, asked), maximum.cpuMillis, cpuCeiling)
-        val memory = (base.memoryMiB.toLong() * cpu / base.cpuMillis).coerceIn(1, maximum.memoryMiB.toLong()).toInt()
+        val scaled = (base.memoryMiB.toLong() * cpu / base.cpuMillis).coerceIn(1, maximum.memoryMiB.toLong()).toInt()
+        val memory = maxOf(scaled, minMemoryMiB).coerceAtMost(maximum.memoryMiB)
         return ResourceBudget(cpu, memory)
     }
 
@@ -177,9 +219,9 @@ data class NomadQueueSettings(
      * is each such node's free thousandths of a vCPU and MiB, after work already placed there and work still waiting to
      * be. The grown preparation takes at most that node's share per compiler slot ([slots], the live
      * [maxConcurrentBuildsPerNode]), so another preparation still fits beside it, the target's ceilings and
-     * [maxVcpusPerJob], in whole vCPUs with memory in [preparationBudget]'s proportion. The build then compiles with that
-     * many workers on a node that would otherwise sit idle ([com.eignex.lab.worker.WorkerBuildCache]); [floor] itself
-     * when no running node has more to give.
+     * [maxVcpusPerJob], in whole vCPUs with memory in [preparationBudget]'s proportion (never below [floor]'s memory).
+     * The build then compiles with that many workers on a node that would otherwise sit idle
+     * ([com.eignex.lab.worker.WorkerBuildCache]); [floor] itself when no running node has more to give.
      */
     fun idlePreparationBudget(target: NomadQueueTarget, floor: ResourceBudget, idle: List<Pair<Long, Long>>,
                               slots: Int = maxConcurrentBuildsPerNode): ResourceBudget {
@@ -188,10 +230,13 @@ data class NomadQueueSettings(
         val share = target.template.cpuCapacity.logicalCpus.toLong() * 1000 / slots
         val ceiling = minOf(share, maximum.cpuMillis.toLong(), maxVcpusPerJob * 1000L)
         val cpu = idle.maxOfOrNull { (cpu, memory) ->
-            val byMemory = minOf(memory, maximum.memoryMiB.toLong()) * base.cpuMillis / base.memoryMiB
+            val cappedMemory = minOf(memory, maximum.memoryMiB.toLong())
+            if (cappedMemory < floor.memoryMiB) return@maxOfOrNull 0L
+            val byMemory = cappedMemory * base.cpuMillis / base.memoryMiB
             minOf(cpu, ceiling, byMemory) / 1000 * 1000
         } ?: return floor
         if (cpu <= floor.cpuMillis) return floor
-        return ResourceBudget(cpu.toInt(), (base.memoryMiB.toLong() * cpu / base.cpuMillis).toInt())
+        val memory = (base.memoryMiB.toLong() * cpu / base.cpuMillis).coerceIn(floor.memoryMiB.toLong(), maximum.memoryMiB.toLong()).toInt()
+        return ResourceBudget(cpu.toInt(), memory)
     }
 }
