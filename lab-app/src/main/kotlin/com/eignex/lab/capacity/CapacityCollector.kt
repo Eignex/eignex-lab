@@ -114,7 +114,7 @@ internal object CapacityObservation {
                 ready -> CapacityNodeState.READY
                 node?.status == "down" || !eligible -> CapacityNodeState.UNAVAILABLE
                 else -> CapacityNodeState.BOOTING
-            }, reservations, idle[id], instance.countedInTarget)
+            }, reservations, idle[id], instance.countedInTarget, instance.launchedAt)
         }
         return nodes to idle
     }

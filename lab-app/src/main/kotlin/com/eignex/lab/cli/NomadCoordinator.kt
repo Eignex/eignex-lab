@@ -177,10 +177,12 @@ internal class NomadCoordinator(
     }
 
     private fun backend(): NomadBackend {
-        val spotFallback = NomadSpotFallback(cluster, { runCatching { capacity?.snapshot() }.getOrNull() },
+        val snapshot = { runCatching { capacity?.snapshot() }.getOrNull() }
+        val spotFallback = NomadSpotFallback(cluster, snapshot,
             { store.job(it)?.experiment }, store.execution::preparationInterruptions)
+        val billingAffinity = NomadBillingAffinity(snapshot)
         return NomadBackend(store, nomad, artifacts, config::createJobDir, disk::allowsWork,
-            pendingPlacement = spotFallback::apply,
+            pendingPlacement = { job, budget -> billingAffinity.apply(spotFallback.apply(job, budget)) },
             changed = { admissionSignal.wake(); reconcileSignal.wake() }, solveAllowed = artifacts::allowsNewSolve,
             projectResult = { job, iteration, work -> projections.poll(job to iteration, work) != null },
             writeLog = { job, work -> logWrites.submit(job, work) }, checkCase = caseChecks::check,
