@@ -108,6 +108,24 @@ class GcpCapacityTest {
         assertTrue(GcpCapacity.expire(cloud) { 1_000_000 }.getValue("expired").jsonPrimitive.boolean)
     }
 
+    @Test fun `expiry measures a concurrent renewal after the read and tolerates bounded clock skew`() {
+        var now = 1_000_000L
+        val delegate = FakeCloud()
+        val cloud = object : GcpCloud by delegate {
+            override fun readLease(): Long {
+                now = 1_001_000L
+                return delegate.readLease()
+            }
+        }
+        delegate.lease = 2806 // Renewed at 1001 seconds on a clock five seconds ahead.
+        assertFalse(GcpCapacity.expire(cloud) { now }.getValue("expired").jsonPrimitive.boolean)
+        assertEquals(listOf("readLease"), delegate.calls)
+        delegate.lease = 2807
+        assertTrue(GcpCapacity.expire(cloud) { now }.getValue("expired").jsonPrimitive.boolean)
+        delegate.lease = 1001
+        assertTrue(GcpCapacity.expire(cloud) { now }.getValue("expired").jsonPrimitive.boolean)
+    }
+
     private val config = mapOf("PROJECT" to "p", "ZONE" to "z", "GROUP" to "group", "BUCKET" to "b", "POOL" to "general", "OWNERSHIP" to "lab:pool")
 
     @Test fun `cloud expiry uses resize zero and refuses wrong group ownership`() {

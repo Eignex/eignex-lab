@@ -25,6 +25,11 @@ class CapacityRejected(message: String) : RuntimeException(message)
 object CapacityGrants {
     /** How long one renewal keeps a pool open. */
     const val LEASE_SECONDS = 1800L
+
+    /** A renewal can come from a clock slightly ahead of ours. Never extend an elapsed lease. */
+    internal fun leaseCurrent(until: Long, at: Long): Boolean =
+        at < until && until <= at + LEASE_SECONDS + CapacityWire.CLOCK_SKEW_MS / 1000
+
     private const val MAX_PAYLOAD = 8192
     private val HEX = Regex("[0-9a-f]{64}")
 

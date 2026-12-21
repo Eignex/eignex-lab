@@ -180,9 +180,10 @@ object GcpCapacity {
 
     /** Resize [cloud]'s group to zero unless its lease is current; a lease too far ahead counts as expired. */
     fun expire(cloud: GcpCloud, clock: () -> Long = System::currentTimeMillis): JsonObject {
-        val at = clock() / 1000
         val until = cloud.readLease()
-        if (at < until && until <= at + CapacityGrants.LEASE_SECONDS) return buildJsonObject { put("expired", false) }
+        // A concurrent renewal may have written the lease while the storage read was in flight.
+        val at = clock() / 1000
+        if (CapacityGrants.leaseCurrent(until, at)) return buildJsonObject { put("expired", false) }
         cloud.owned()
         // The scaler binding expires without this function. Resizing to zero stops MIG replacement independently.
         cloud.close()

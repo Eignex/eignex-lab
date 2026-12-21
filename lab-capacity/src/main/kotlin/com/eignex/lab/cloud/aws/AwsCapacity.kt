@@ -127,8 +127,7 @@ class AwsPool(val group: String, val deployment: String, val pool: String, val m
         // A concurrent renewal may write the row while GetItem is in flight, and runs on a different clock.
         val at = clock() / 1000
         val until = observed?.trim()?.toLongOrNull() ?: 0
-        val current = at < until && until <= at + CapacityGrants.LEASE_SECONDS + CapacityWire.CLOCK_SKEW_MS / 1000
-        if (current) return buildJsonObject { put("expired", false) }
+        if (CapacityGrants.leaseCurrent(until, at)) return buildJsonObject { put("expired", false) }
         val owner = UUID.randomUUID().toString()
         if (!leases.beginExpiry(pool, observed, owner, at, at + EXPIRY_LOCK_SECONDS)) {
             return buildJsonObject { put("expired", false) }

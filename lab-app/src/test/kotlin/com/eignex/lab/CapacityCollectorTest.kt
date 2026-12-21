@@ -408,6 +408,39 @@ class CapacityCollectorTest {
         assertEquals(HttpStatusCode.ServiceUnavailable, client.get("/capacity/metrics") { bearerAuth(token) }.status)
     }
 
+    @Test fun `leases survive pool changes without blocking collection or exceeding the new limit`() {
+        val retired = store.capacityLeases.request("retired", 1, 60_000, at)
+        val existing = store.capacityLeases.request(pool.id, 3, 60_000, at)
+        val limited = settings.copy(pools = listOf(pool.copy(maxNodes = 2)))
+        val c = CapacityCollector(limited, listOf(inventory), tokenFile, state, store, control, { true }, setOf("local"), { at }, { nanos })
+        sample(); c.collect()
+        assertEquals(mapOf(pool.id to 2), c.snapshot().decision.desired)
+        assertEquals(setOf(retired, existing), store.capacityLeases.active(at).toSet())
+    }
+
+    @Test fun `a stale target and its terminating instances still spend the shared quota`() {
+        val other = pool.copy(id = "other", nodeClass = "other")
+        val otherInventory = root.resolve("other-inventory.json")
+        val c = CapacityCollector(CapacitySettings(listOf(pool, other), 64), listOf(inventory, otherInventory), tokenFile, state,
+            store, control, { true }, setOf("local"), { at }, { nanos })
+        sample()
+        Files.writeString(otherInventory, Json.encodeToString(CapacityInventory(at, setOf(other.id), listOf(
+            CapacityInstance("boot", other.id), CapacityInstance("leaving", other.id, draining = true, countedInTarget = false),
+        ))))
+        val lease = store.capacityLeases.request(other.id, 2, 3_600_000, at)
+        c.collect()
+        assertEquals(2, c.snapshot().decision.desired[other.id])
+        store.capacityLeases.release(lease.id)
+        at += 60_000
+        store.capacityLeases.request(pool.id, 4, 3_600_000, at)
+        sample(); c.collect()
+        // Two held nodes (one still unobserved) plus one terminating leave room for just one fresh node.
+        assertEquals(mapOf(pool.id to 1, other.id to 2), c.snapshot().decision.desired)
+        Files.writeString(otherInventory, Json.encodeToString(CapacityInventory(at, setOf(other.id), emptyList())))
+        c.collect()
+        assertEquals(mapOf(pool.id to 4, other.id to 0), c.snapshot().decision.desired)
+    }
+
     @Test fun `a stale provider holds its pools while a fresh one is still decided`() {
         val other = CapacityPool("arm", "arm", 16, 65536, 4, setOf("arch:arm64", "simd:neon"), sustainedMs = 0)
         val armInventory = root.resolve("arm-inventory.json")
