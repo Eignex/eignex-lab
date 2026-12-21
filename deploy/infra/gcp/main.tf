@@ -166,17 +166,9 @@ resource "google_project_iam_member" "read" {
   role     = google_project_iam_custom_role.read.name
   member   = "serviceAccount:${google_service_account.roles[each.key].email}"
 }
-resource "google_project_iam_member" "scaler_lease" {
-  project = var.project_id
-  role    = google_project_iam_custom_role.resize.name
-  member  = "serviceAccount:${local.scaler_email}"
-  condition {
-    title      = local.lease_title
-    expression = "request.time < timestamp('1970-01-01T00:00:00Z')"
-  }
-  # Only the verified cloud renewal function advances this conditional deadline.
-  lifecycle { ignore_changes = [condition] }
-}
+# The scaler starts with no resize IAM binding. Only the verified cloud renewal function creates and advances its
+# conditional request.time binding; managing it as a google_project_iam_member would re-seed a duplicate expired
+# binding on every subsequent apply because the provider keys conditional bindings on their expression.
 resource "google_project_iam_member" "expiry_resize" {
   project = var.project_id
   role    = google_project_iam_custom_role.resize.name
@@ -279,7 +271,7 @@ resource "google_cloudfunctions2_function" "capacity" {
     ingress_settings                 = "ALLOW_ALL" # Platform IAM requires a dedicated invoker identity; never grant allUsers.
     all_traffic_on_latest_revision   = true
   }
-  depends_on = [google_project_service.required, google_storage_bucket_iam_member.build_read, google_artifact_registry_repository_iam_member.build_write, google_project_iam_member.logs, google_project_iam_member.build_source_read, google_project_iam_member.scaler_lease]
+  depends_on = [google_project_service.required, google_storage_bucket_iam_member.build_read, google_artifact_registry_repository_iam_member.build_write, google_project_iam_member.logs, google_project_iam_member.build_source_read, google_project_iam_member.lease_admin]
 }
 resource "google_cloud_run_service_iam_member" "invoke" {
   for_each = toset(["renew", "expiry"])

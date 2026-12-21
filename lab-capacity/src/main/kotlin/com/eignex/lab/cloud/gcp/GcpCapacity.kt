@@ -33,6 +33,11 @@ interface GcpCloud {
     /** The lease's expiry in epoch seconds; 0 when there is none or it is unreadable. */
     fun readLease(): Long
     fun renewIam(until: Long)
+    /** Validate IAM before invoking [beforeWrite] once, then apply the renewed policy. */
+    fun renewIam(until: Long, beforeWrite: () -> Unit) {
+        beforeWrite()
+        renewIam(until)
+    }
     /** Resize the group to zero. */
     fun close()
 }
@@ -103,11 +108,18 @@ class GcpRestCloud(override val config: Map<String, String>, private val token: 
         }
     }
 
-    override fun renewIam(until: Long) {
+    override fun renewIam(until: Long) = renewIam(until) {}
+
+    override fun renewIam(until: Long, beforeWrite: () -> Unit) {
         var attempt = 0
+        var prepared = false
         while (true) {
             val policy = request("POST", "$iam:getIamPolicy", body = """{"options":{"requestedPolicyVersion":3}}""")
             val renewed = GcpCapacity.renewBinding(policy, config.getValue("SCALER_ROLE"), config.getValue("SCALER_MEMBER"), config.getValue("LEASE_TITLE"), until)
+            if (!prepared) {
+                beforeWrite()
+                prepared = true
+            }
             val response = exchange("POST", "$iam:setIamPolicy", emptyMap(), buildJsonObject { put("policy", renewed) }.toString(), "application/json")
             if (response.status in 200..299) return
             if (response.status in setOf(409, 412) && attempt < IAM_CONFLICT_RETRIES) {
@@ -142,27 +154,54 @@ object GcpCapacity {
 
     /**
      * [policy] with the dedicated scaler binding (role [role], only [member], condition [title]) renewed until
-     * [until], and everything else, the etag included, exactly as it was; [CapacityRejected] when that binding is
-     * missing or widened or the policy has no concurrency token.
+     * [until], and everything else, the etag included, exactly as it was. Creates the conditional binding when
+     * absent and collapses duplicate bindings with the exact same role, sole member and condition title (such as a
+     * re-seeded Terraform binding); [CapacityRejected] when any matching binding is widened (shared, unconditional
+     * or another title) or the policy has no concurrency token.
      */
     fun renewBinding(policy: JsonObject, role: String, member: String, title: String, until: Long): JsonObject {
         val bindings = (policy["bindings"] as? JsonArray).orEmpty().map { it as JsonObject }
         fun members(binding: JsonObject) = (binding["members"] as? JsonArray).orEmpty().map { (it as? JsonPrimitive)?.content }
         val matching = bindings.filter { (it["role"] as? JsonPrimitive)?.content == role && member in members(it) }
-        val binding = matching.singleOrNull()
-        val condition = binding?.get("condition") as? JsonObject
-        if (binding == null || members(binding) != listOf(member) || (condition?.get("title") as? JsonPrimitive)?.content != title) {
+        if (matching.any { b -> members(b) != listOf(member) || ((b["condition"] as? JsonObject)?.get("title") as? JsonPrimitive)?.content != title }) {
             throw CapacityRejected("dedicated scaler lease binding missing or widened")
         }
         if ((policy["etag"] as? JsonPrimitive)?.content.isNullOrEmpty()) throw CapacityRejected("IAM policy concurrency token required")
-        val renewed = JsonObject(binding + ("condition" to JsonObject(condition!! + ("expression" to JsonPrimitive("request.time < timestamp('${timestamp(until)}')")))))
+        val expression = JsonPrimitive("request.time < timestamp('${timestamp(until)}')")
+        val existing = matching.firstOrNull { ((it["condition"] as? JsonObject)?.get("description") as? JsonPrimitive)?.content != null }
+            ?: matching.firstOrNull()
+        val renewed = if (existing != null) {
+            val condition = existing["condition"] as JsonObject
+            JsonObject(existing + ("condition" to JsonObject(condition + ("expression" to expression))))
+        } else {
+            buildJsonObject {
+                put("role", role)
+                put("members", JsonArray(listOf(JsonPrimitive(member))))
+                put("condition", buildJsonObject {
+                    put("title", title)
+                    put("expression", expression)
+                })
+            }
+        }
         // Keep the etag, all other bindings, and unrelated condition data exactly intact.
-        return JsonObject(policy + ("version" to JsonPrimitive(3)) + ("bindings" to JsonArray(bindings.map { if (it === binding) renewed else it })))
+        val updated = if (existing != null) {
+            bindings.mapNotNull {
+                when {
+                    it === existing -> renewed
+                    matching.any { other -> it === other } -> null
+                    else -> it
+                }
+            }
+        } else {
+            bindings + renewed
+        }
+        return JsonObject(policy + ("version" to JsonPrimitive(3)) + ("bindings" to JsonArray(updated)))
     }
 
     /**
-     * Renew [cloud]'s lease for [grant], a fresh grant signed with [key]: persist the lease, then advance the scaler's
-     * IAM deadline to it. Startup retirements are not supported on GCP and are refused before any change.
+     * Renew [cloud]'s lease for [grant], a fresh grant signed with [key]: validate the IAM policy, persist the lease,
+     * then advance the scaler's IAM deadline to it. Startup retirements are not supported on GCP and are refused
+     * before any change.
      */
     fun renew(grant: JsonElement?, cloud: GcpCloud, key: String, clock: () -> Long = System::currentTimeMillis): JsonObject {
         val pool = cloud.config.getValue("POOL")
@@ -173,8 +212,10 @@ object GcpCapacity {
         }
         fresh(); cloud.owned(); fresh()
         val until = clock() / 1000 + CapacityGrants.LEASE_SECONDS
-        cloud.writeLease(until)
-        fresh(); cloud.renewIam(until)
+        cloud.renewIam(until) {
+            cloud.writeLease(until)
+            fresh()
+        }
         return buildJsonObject { put("leaseUntil", until) }
     }
 
