@@ -14,14 +14,23 @@ import kotlinx.serialization.json.*
 
 /** An operator may approve a compatible worker patch without resolving source, changing arguments or losing results. */
 internal class NomadWorkerRuntime(private val settings: NomadQueueSettings) {
-    fun queue(frozen: NomadQueueSettings): NomadQueueSettings =
-        if (frozen.release in settings.workerReplaces) currentLaunchers(frozen) else frozen
+    fun queue(frozen: NomadQueueSettings): NomadQueueSettings = when {
+        frozen.release in settings.workerReplaces -> currentLaunchers(frozen)
+        frozen.release == settings.release -> activeTargets(frozen)
+        else -> frozen
+    }
 
     /** A preparation may already have moved to an approved release since the queue policy was frozen. */
     fun preparationQueue(frozen: NomadQueueSettings, release: String): NomadQueueSettings? = when {
         release == frozen.release -> queue(frozen)
         release == settings.release || release in settings.workerReplaces -> currentLaunchers(frozen)
         else -> null
+    }
+
+    private fun activeTargets(frozen: NomadQueueSettings): NomadQueueSettings {
+        val active = settings.targets.mapTo(hashSetOf()) { it.template.nodeClass }
+        val targets = frozen.targets.filter { it.template.nodeClass in active }
+        return if (targets.isEmpty() || targets.size == frozen.targets.size) frozen else frozen.copy(targets = targets)
     }
 
     private fun currentLaunchers(frozen: NomadQueueSettings): NomadQueueSettings {

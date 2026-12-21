@@ -212,7 +212,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         check(job.preparedAdmissionHold == null) { "job is awaiting a prepared admission decision" }
         check(expectedVcpus == null || job.vcpus == expectedVcpus) { "job width changed during admission" }
         check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
-        if (executionClass == ExecutionClass.PREPARE && job.experiment.host == HostPlacement.AUTO) {
+        if (executionClass == ExecutionClass.PREPARE) {
             check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
             check(expectedPreparationRetry == null || !job.paused) { "job paused during preparation retry" }
         }

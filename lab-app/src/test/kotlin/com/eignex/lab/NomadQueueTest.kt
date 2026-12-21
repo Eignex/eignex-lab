@@ -2302,4 +2302,85 @@ class NomadQueueTest {
         assertEquals(listOf(sharedSource), cloudManifest.sharedSourceInputs)
         assertEquals(11, cloudManifest.schemaVersion)
     }
+
+    @Test fun `cloud preparation does not narrow an 8 vCPU or Kotlin Native link build onto a small node`() {
+        val large = target(NomadPlatform.LINUX, "gcp-general-spot").let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(8000, 8), budget = ResourceBudget(8000, 28672, 6)))
+        }
+        val small = large.copy(template = large.template.copy(nodeClass = "gcp-general-small-spot",
+            cpuCapacity = NomadCpuCapacity(2000, 2), budget = ResourceBudget(2000, 6144, 2)))
+        val policy = settings.copy(
+            targets = listOf(small, large),
+            preparationBudget = ResourceBudget(2000, 4096, 1),
+            maxVcpusPerJob = 16,
+        )
+        val capacity = CapacitySettings(listOf(
+            CapacityPool("small", "gcp-general-small-spot", 2, 6144, 4, setOf("arch:x86_64"), hourlyUsd = 0.02),
+            CapacityPool("large", "gcp-general-spot", 8, 28672, 4, setOf("arch:x86_64"), hourlyUsd = 0.08),
+        ), 32)
+        // Even with a warm running small node that is cheaper per hour for parallel=1, an 8-vCPU job must not narrow to 2 vCPU / 4 GiB.
+        control.nodeInventory["warm-small"] = buildJsonObject {
+            put("ID", "warm-small"); put("NodeClass", "gcp-general-small-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "2000"); put("cpu.numcores", "2") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 6144) } }
+        }
+        val wideId = job(ExperimentSpec("wide-prep", problems = listOf(mapOf("suite" to "s")), vcpus = 8, host = Experiments.AWS_HOST))
+        queue(policy = policy, capacity = capacity).reconcile()
+        val widePrep = store.execution.sessions(wideId).single()
+        assertEquals("gcp-general-spot", store.execution.placement(widePrep.id).nodeClass)
+        assertEquals(ResourceBudget(8000, 16384, 1), widePrep.budget)
+
+        // A 2-vCPU job running a Kotlin/Native link task also skips the 6 GiB small node and reserves at least 8,192 MiB.
+        val linkSpec = ExperimentSpec("kn-link",
+            profile = ProfileMain(script = "run.sh", buildTasks = listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")),
+            vcpus = 2, host = Experiments.AWS_HOST)
+        val linkId = job(linkSpec)
+        val linkQueue = NomadQueue(config, store, backend, artifacts, policy, { true }, capacitySettings = capacity,
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t ->
+                        input(j.id, t.os, t.arch).copy(build = WorkerBuild(listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")))
+                    }
+            })
+        linkQueue.reconcile()
+        val linkPrep = store.execution.sessions(linkId).single()
+        assertEquals("gcp-general-spot", store.execution.placement(linkPrep.id).nodeClass)
+        assertEquals(ResourceBudget(2000, 8192, 1), linkPrep.budget)
+    }
+
+    @Test fun `manual retry of a cloud-only failed preparation readmits on live targets and updated vcpus`() {
+        val large = target(NomadPlatform.LINUX, "gcp-general-spot").let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(8000, 8), budget = ResourceBudget(8000, 28672, 6)))
+        }
+        val small = large.copy(template = large.template.copy(nodeClass = "gcp-general-small-spot",
+            cpuCapacity = NomadCpuCapacity(2000, 2), budget = ResourceBudget(2000, 6144, 2)))
+        val initialPolicy = settings.copy(targets = listOf(small, large), preparationBudget = ResourceBudget(2000, 4096, 1), maxVcpusPerJob = 16)
+        control.nodeInventory["warm-small"] = buildJsonObject {
+            put("ID", "warm-small"); put("NodeClass", "gcp-general-small-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "2000"); put("cpu.numcores", "2") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 6144) } }
+        }
+        val id = job(ExperimentSpec("cloud-retry-prep", problems = listOf(mapOf("suite" to "s")), vcpus = 2, host = Experiments.AWS_HOST))
+        queue(policy = initialPolicy).reconcile()
+        val first = store.execution.sessions(id).single()
+        assertEquals("gcp-general-small-spot", store.execution.placement(first.id).nodeClass)
+        assertEquals(ResourceBudget(2000, 4096, 1), first.budget)
+
+        val (claim, _) = preparing(id, first)
+        store.execution.rejectBuild(claim.owner, "oom during linking")
+        assertEquals(Status.FAILED, store.job(id)!!.status)
+
+        // Small node class is retired and job vcpus raised before manual retry; backend.reconcile must yield to NomadQueue.
+        control.nodeInventory.remove("warm-small")
+        store.setVcpus(id, 8)
+        assertTrue(store.retry(id))
+        backend.reconcile()
+        assertEquals(listOf(first.id), store.execution.sessions(id).map { it.id })
+
+        val updatedPolicy = initialPolicy.copy(targets = listOf(large))
+        queue(policy = updatedPolicy).reconcile()
+        val retried = store.execution.sessions(id).single { it.desired == Desired.RUN }
+        assertEquals("gcp-general-spot", store.execution.placement(retried.id).nodeClass)
+        assertEquals(ResourceBudget(8000, 16384, 1), retried.budget)
+    }
 }

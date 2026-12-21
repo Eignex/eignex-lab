@@ -74,7 +74,7 @@ class NomadQueue(
                 Experiments.requireExecutable(spec)
                 val acceptedPreparation = store.execution.acceptedPreparation(job.id)
                 var sessions = store.execution.sessions(job.id)
-                val retry = if (sessions.isNotEmpty() && spec.host == HostPlacement.AUTO && acceptedPreparation == null)
+                val retry = if (sessions.isNotEmpty() && acceptedPreparation == null)
                     store.execution.pendingPreparationRetry(job.id) else null
                 val frozen = retry?.let { store.execution.manifest(it.session) }
                 val acceptedRecipe = if (acceptedPreparation != null) store.execution.acceptedPreparationManifest(job.id) else null
@@ -97,9 +97,9 @@ class NomadQueue(
                 // A cloud preparation also takes what a running node of its target leaves idle, so a small job compiles
                 // with more than its own vCPUs on a node that would otherwise wait for it ([idlePreparationBudget]).
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
-                fun preparationBudget(target: NomadQueueTarget): ResourceBudget {
+                fun preparationBudget(target: NomadQueueTarget, minMemoryMiB: Int = 0): ResourceBudget {
                     if (target.native && config.buildCores > 0)
-                        return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000)
+                        return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000, minMemoryMiB)
                     if (target.native) {
                         // A native preparation waits for its whole budget, except beside a measured run ranked above it:
                         // then it takes the room the headroom leaves (at least the least preparation), rather than wait
@@ -107,14 +107,14 @@ class NomadQueue(
                         val cores = config.cores * 1000L
                         val room = nativeCeiling(job.id, target)?.takeIf { it < cores }
                             ?.let { maxOf(it - store.execution.nativeReservation().first, settings.preparationBudget.cpuMillis.toLong()) }
-                        return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt())
+                        return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt(), minMemoryMiB)
                     }
-                    val floor = settings.preparationBudget(target, job, Int.MAX_VALUE)
+                    val floor = settings.preparationBudget(target, job, Int.MAX_VALUE, minMemoryMiB)
                     return settings.idlePreparationBudget(target, floor, idle.getOrPut(target.template.nodeClass) { idleCapacity(target) },
                         this.settings.maxConcurrentBuildsPerNode)
                 }
-                fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean): Boolean {
-                    val budget = preparationBudget(target)
+                fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean, minMemoryMiB: Int = 0): Boolean {
+                    val budget = preparationBudget(target, minMemoryMiB)
                     return cloudMayRun(target, job, budget, localCandidate) && backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) &&
                         (!target.native || preparationCeiling(job.id, target)?.let { ceiling -> store.execution.nativeReservation(nativeCpu(ExecutionClass.PREPARE)).let { held ->
                             held.first + budget.cpuMillis <= ceiling && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
@@ -164,8 +164,22 @@ class NomadQueue(
                         NodeTags.matches(NodeSelector(require = required), target.capabilities) &&
                         arms.all { arm -> bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } } }
                     require(compatible.isNotEmpty()) { "no preparation worker satisfies the committed runtime requirements" }
-                    val target = compatible.any { it.native }.let { local ->
-                        ordered(compatible, ::preparationBudget).firstOrNull { preparationAvailable(it, local) }
+                    val prepMemoryFloor = settings.preparationMemoryFloorMiB(bundles)
+                    // Never narrow a preparation below its memory floor or requested width when a larger compatible cloud target fits more.
+                    val memorySized = compatible.filter { it.template.budget.memoryMiB >= prepMemoryFloor }.ifEmpty { compatible }
+                    val cloudCompatible = memorySized.filter { !it.native }
+                    val sized = if (cloudCompatible.size <= 1) memorySized else {
+                        val cloudBudgets = cloudCompatible.associateWith { settings.preparationBudget(it, job, Int.MAX_VALUE, prepMemoryFloor) }
+                        val bestMemory = cloudBudgets.values.maxOf { it.memoryMiB }
+                        val bestCpu = cloudBudgets.values.filter { it.memoryMiB == bestMemory }.maxOf { it.cpuMillis }
+                        val bestCloud = cloudCompatible.filter {
+                            val b = cloudBudgets.getValue(it)
+                            b.memoryMiB >= bestMemory && b.cpuMillis >= bestCpu
+                        }.toSet()
+                        memorySized.filter { it.native || it in bestCloud }
+                    }
+                    val target = sized.any { it.native }.let { local ->
+                        ordered(sized) { preparationBudget(it, prepMemoryFloor) }.firstOrNull { preparationAvailable(it, local, prepMemoryFloor) }
                     } ?: continue
                     val replay = if (frozen != null) frozen.benchReplay else spec.work.bench?.let { benchReplay(replaySources(store, spec, arms), it) }
                     val reusable = if (settings.reuseAcceptedBuilds && spec.isBench && !target.native && replay == null &&
@@ -175,7 +189,7 @@ class NomadQueue(
                         if (settings.committedSelectionKeys && replay == null) selectionSources(spec, arms) else emptyMap()
                     if (committed.isNotEmpty()) admissionSelection(job.id, spec, arms, settings.release, committed)
                     val session = UUID.randomUUID().toString()
-                    val budget = preparationBudget(target)
+                    val budget = preparationBudget(target, prepMemoryFloor)
                     val manifest = frozen?.copy(session = session, release = settings.release, budget = budget, reusableBuilds = reusable)
                         ?: WorkManifest(session, settings.release, spec, arms, emptyList(), bundles, budget,
                             preparationTimeoutSec = settings.preparationTimeoutSec,
