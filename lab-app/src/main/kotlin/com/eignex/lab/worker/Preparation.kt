@@ -346,6 +346,67 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                     materialize(); sharing.publish(inputPaths, ::checkActive, declared)
                 }
         } }
+        val sourceTreePaths = trees.filter { it.root == com.eignex.lab.bench.BenchInputRoot.SOURCE && (it.root to it.path) !in undeclared }.map { it.path }.toSet()
+        val declaredSources = plannedCases.flatMap { it.inputs }
+            .filter { it.root == com.eignex.lab.bench.BenchInputRoot.SOURCE && it.sha256 != null && it !in trees }.associate { it.path to it.sha256!! }
+        val stagedSourceInputs = linkedMapOf<String, Triple<Path, Path, String>>()
+        for (arm in manifest.arms) {
+            val plan = armPlans[arm.arm.label] ?: continue
+            val tree = prepared[arm.sha] ?: continue
+            val canonicalTree = tree.toRealPath()
+            val original = manifest.bundles.single { it.commit == arm.sha && it.os == os && it.arch == arch }
+            val held = original.files.associate { it.path to it.sha256 }
+            val armSourcePaths = plan.cases.flatMap { it.inputs }
+                .filter { it.root == com.eignex.lab.bench.BenchInputRoot.SOURCE }.map { it.path }.distinct()
+                .filterNot { it in sourceTreePaths }
+            for (relativeInput in armSourcePaths) {
+                val target = tree.resolve(safeRelative(relativeInput))
+                if (!Files.exists(target, NOFOLLOW_LINKS)) continue
+                require(target.toRealPath().startsWith(canonicalTree)) { "source input escapes worktree" }
+                val files = if (Files.isDirectory(target, NOFOLLOW_LINKS)) Files.walk(target).use { walk ->
+                    walk.filter { Files.isRegularFile(it, NOFOLLOW_LINKS) }.toList()
+                } else listOf(target)
+                for (file in files) {
+                    checkActive()
+                    require(Files.isRegularFile(file, NOFOLLOW_LINKS) && file.toRealPath().startsWith(canonicalTree))
+                    val relative = tree.relativize(file).toString().replace('\\', '/')
+                    val sha = inputDigests.checksum(tree, file)
+                    if (held[relative] == sha) continue
+                    val previous = stagedSourceInputs[relative]
+                    if (previous != null) require(previous.third == sha) { "arm source inputs disagree on staged file $relative" }
+                    else stagedSourceInputs[relative] = Triple(tree, file, sha)
+                }
+            }
+        }
+        val sharedSourceInputs = if (sharing != null && stagedSourceInputs.isNotEmpty()) {
+            trace.step("shared-inputs") {
+                stagedSourceInputs.entries.groupBy { it.value.first }.flatMap { (tree, entries) ->
+                    val paths = entries.map { it.key }
+                    val declaredForTree = declaredSources.filterKeys { it in paths }
+                    sharing.forRoot(tree).publish(paths, ::checkActive, declaredForTree)
+                }.sortedBy { it.file.path }
+            }
+        } else emptyList()
+        val sourceInputsBundle = if (sharing == null && stagedSourceInputs.isNotEmpty()) {
+            trace.step("archive") {
+                val stageRoot = directory.resolve("source-inputs-stage")
+                Files.createDirectories(stageRoot)
+                val selectedFiles = stagedSourceInputs.entries.sortedBy { it.key }.map { (relative, entry) ->
+                    checkActive()
+                    val dest = stageRoot.resolve(safeRelative(relative))
+                    Files.createDirectories(dest.parent)
+                    Files.copy(entry.second, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    dest
+                }
+                val dirs = selectedFiles.flatMap { file ->
+                    generateSequence(stageRoot.relativize(file).parent) { it.parent }.map { it.toString().replace('\\', '/') + "/" }
+                }.distinct().sorted()
+                archiveInventory(stageRoot, directory.resolve("source-inputs.zip"),
+                    manifest.bundles.first().copy(os = os, arch = arch, build = null, tree = null, toolchain = "source-inputs-v1"),
+                    selectedFiles, dirs, ::checkActive)
+                    .also { artifacts["preparation/source-inputs.zip"] = transfer(directory.resolve("source-inputs.zip")) }
+            }
+        } else null
         val selectionCache = plannedSelections.values.mapNotNull { entry ->
             val corpusPaths = BenchSelections.corpusPaths(entry.plan)
             if (corpusPaths.isEmpty()) entry
@@ -411,7 +472,9 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
             val path = directory.resolve(name)
             if (Files.isRegularFile(path)) artifacts["preparation/$name"] = transfer(path)
         }
-        require(bundles.all { artifacts[preparationArtifact(it)] == it.sha256 } && (corpusBundle == null || artifacts["preparation/corpus.zip"] == corpusBundle.sha256))
+        require(bundles.all { artifacts[preparationArtifact(it)] == it.sha256 } &&
+            (corpusBundle == null || artifacts["preparation/corpus.zip"] == corpusBundle.sha256) &&
+            (sourceInputsBundle == null || artifacts["preparation/source-inputs.zip"] == sourceInputsBundle.sha256))
         val cacheFile = directory.resolve("preparation-cache.json")
         Files.writeString(cacheFile, Json.encodeToString(trace.snapshot().caches))
         artifacts["preparation/cache.json"] = transfer(cacheFile)
@@ -423,7 +486,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         println("worker preparation timing: " + timings.entries.joinToString(" ") { "${it.key}Ms=${it.value}" })
         return PreparationResult(selections, bundles, corpusBundle, artifacts = artifacts, sharedInputs = sharedInputs,
             benchPlan = benchPlan, benchDescriptor = descriptor, armPlans = armPlans, selectionCache = selectionCache,
-            builds = preparedBuilds)
+            builds = preparedBuilds, sharedSourceInputs = sharedSourceInputs, sourceInputs = sourceInputsBundle)
     }
 }
 

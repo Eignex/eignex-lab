@@ -62,6 +62,9 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
     /** A rejected plan/local binding is deterministic, not a transport failure or missing input. */
     class DeclaredInputMismatch(val detail: String) : IllegalArgumentException(detail)
 
+    /** A view publishing files rooted under [other] directly to content-addressed `input-blobs/<sha256>`. */
+    fun forRoot(other: Path): SharedInputs = SharedInputs(other, transport, existingPrefix = "", maxBytes = maxBytes, identity = identity, requests = requests)
+
     /**
      * Publishes [paths] under the shared root and returns their inventory. A file in [declared] (path to sha256, from
      * the bench plan) is resolved by content hash first: when `input-blobs/<sha>` already exists its local bytes are
@@ -156,9 +159,9 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
                 while (true) { val count = stream.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
                 digest.digest().hex()
             }
-            val original = "$existingPrefix/${file.path}" + if (source == path) "" else ".zst"
+            val original = if (existingPrefix.isNotEmpty()) "$existingPrefix/${file.path}" + if (source == path) "" else ".zst" else null
             fun matches(key: String) = requests.run("metadata", checkActive) { transport.matches(key, stored, md5) }
-            val key = if (matches(original)) original else "input-blobs/${stored.sha256}"
+            val key = if (original != null && matches(original)) original else "input-blobs/${stored.sha256}"
             if (key != original && !matches(key)) requests.run("upload", checkActive) { transport.put(key, source, stored.sha256) }
             SharedInput(file, key, if (source == path) "identity" else "zstd", stored.sha256, stored.bytes)
         }

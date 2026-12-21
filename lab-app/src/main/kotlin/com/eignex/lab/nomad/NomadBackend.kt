@@ -202,7 +202,7 @@ class NomadBackend(
             }) { "prepared builds differ from the source bundles" }
             val target = manifest.bundles.firstOrNull()?.build?.preparation?.target
             if (target != null) require(preparation.bundles.all(target::matches)) { "prepared output differs from the declared cross-build target" }
-            for (bundle in preparation.bundles + listOfNotNull(preparation.corpus)) {
+            for (bundle in preparation.bundles + listOfNotNull(preparation.corpus, preparation.sourceInputs)) {
                 require(bundle.repository == manifest.experiment.repository && bundle.build == null)
                 require(manifest.bundles.any { it.commit == bundle.commit && it.os == bundle.os && it.arch == bundle.arch })
                 require(bundle.sha256 in preparation.artifacts.values)
@@ -263,6 +263,9 @@ class NomadBackend(
             require(preparation.corpus == null || preparation.sharedInputs.isEmpty())
             require(preparation.sharedInputs.map { it.file.path }.distinct().size == preparation.sharedInputs.size)
             require(preparation.sharedInputs.fold(0L) { total, input -> Math.addExact(total, input.file.bytes) } in 0..32L * 1024 * 1024 * 1024)
+            require(preparation.sourceInputs == null || preparation.sharedSourceInputs.isEmpty())
+            require(preparation.sharedSourceInputs.map { it.file.path }.distinct().size == preparation.sharedSourceInputs.size)
+            require(preparation.sharedSourceInputs.fold(0L) { total, input -> Math.addExact(total, input.file.bytes) } in 0..32L * 1024 * 1024 * 1024)
             preparation.selections.flatten().forEach { p -> (listOfNotNull(p.model, p.data) + p.includeDirs).forEach(::safeRelative) }
         }
         if (result.regionalBlobs.isNotEmpty()) {

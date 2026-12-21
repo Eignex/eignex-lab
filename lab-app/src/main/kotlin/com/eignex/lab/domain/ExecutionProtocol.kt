@@ -149,6 +149,10 @@ data class PreparationResult(
     val selectionCache: List<BenchSelectionEntry> = emptyList(),
     /** The builds behind [bundles], reported only when the manifest offered [WorkManifest.reusableBuilds]. */
     val builds: List<PreparedBuild> = emptyList(),
+    /** Planned source-root inputs staged during preparation, carried to cross-platform solve workers. */
+    val sharedSourceInputs: List<SharedInput> = emptyList(),
+    /** Archive fallback for planned source-root inputs when shared input transport is not configured. */
+    val sourceInputs: WorkerBundle? = null,
 )
 
 /**

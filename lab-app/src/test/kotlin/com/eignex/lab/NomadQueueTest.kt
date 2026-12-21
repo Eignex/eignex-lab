@@ -2256,4 +2256,50 @@ class NomadQueueTest {
         assertEquals(Status.FAILED, failed.status)
         assertTrue(failed.error.orEmpty().contains("simultaneousArms needs 2 case slots"), "got: ${failed.error}")
     }
+
+    @Test fun `cross-platform solve manifests carry planner-staged source inputs while same-platform archives omit them`() {
+        val spec = ExperimentSpec("staged-source-cross", bench = BenchSpec("bench.json"), vcpus = 4, host = HostPlacement.AUTO)
+        val id = job(spec)
+        val q = NomadQueue(config.copy(cores = 2, maxParallel = 6), store, backend, artifacts,
+            settings.copy(maxVcpusPerJob = 4), { true }, nativeAllowed = { true },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t -> input(j.id, t.os, t.arch).copy(build = WorkerBuild(benchManifest = "bench.json")) }
+            })
+        q.reconcile()
+        val (claim, recipe) = preparing(id)
+        val stagedPath = "klause-bench/build/lab-inputs/${"b".repeat(64)}/input-normalized-ppp_1-12_16.opb"
+        val stagedFile = InputFile(stagedPath, "b".repeat(64), 42)
+        val macPrepared = recipe.bundles.single { it.os == "mac" && it.arch == "arm64" }.let {
+            it.copy(build = null, files = it.files + stagedFile)
+        }
+        val sharedSource = SharedInput(stagedFile, "input-blobs/${"b".repeat(64)}")
+        val plan = com.eignex.lab.bench.BenchPlan(List(2) { i ->
+            com.eignex.lab.bench.BenchCase("p$i",
+                inputs = listOf(com.eignex.lab.bench.BenchInput(stagedPath, com.eignex.lab.bench.BenchInputRoot.SOURCE, "model", "b".repeat(64))),
+                resources = com.eignex.lab.bench.BenchResources(1, 512, 60))
+        })
+        store.execution.phase(claim.owner, "preparing")
+        val selected = backend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+        backend.commit(claim.owner, IterationResult(emptyList(),
+            artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+            preparation = PreparationResult(selected, listOf(macPrepared),
+                artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
+                benchPlan = plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("pb", "pb"),
+                armPlans = recipe.arms.associate { it.arm.label to plan },
+                sharedSourceInputs = listOf(sharedSource))))
+        backend.reconcile()
+        q.reconcile()
+
+        val sessions = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
+        val nativeManifest = store.execution.manifest(sessions.single { store.execution.placement(it.id).native }.id)
+        val cloudManifest = store.execution.manifest(sessions.single { !store.execution.placement(it.id).native }.id)
+        // Mac solve uses the Mac prepared bundle which already holds the staged source input.
+        assertTrue(nativeManifest.sharedSourceInputs.isEmpty())
+        assertTrue(nativeManifest.schemaVersion <= 10)
+        // Linux solve builds from git source and receives sharedSourceInputs with protocol 11.
+        assertEquals(listOf(sharedSource), cloudManifest.sharedSourceInputs)
+        assertEquals(11, cloudManifest.schemaVersion)
+    }
 }
