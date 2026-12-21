@@ -71,6 +71,30 @@ class NomadBackendTest {
         assertFailsWith<ExecutionFenced> { restarted.execution.bind(original.id, originalToken, "late", "node", "release") }
     }
 
+    @Test fun `a worker claiming the last row during observation keeps its attempt`() {
+        val id = setup(1)
+        val spare = backend().enqueue(id, manifest.copy(session = "earlier"),
+            NomadBatchJob("placeholder", NomadPlatform.LINUX, "fixture", NomadCpuCapacity(4000, 4), manifest.budget,
+                listOf("worker"), "registry/worker@sha256:" + "d".repeat(64)), "http://127.0.0.1:8091")
+        lateinit var claim: IterationClaim
+        val racing = object : NomadControl by control {
+            override fun allocations(job: String): List<NomadAllocation> {
+                // Sessions are observed in ID order. Bind the second after both were read as unallocated.
+                if (job == spare.nomadJobId) {
+                    register()
+                    claim = assertNotNull(backend().claim(session.id, token, "allocation"))
+                }
+                return control.allocations(job)
+            }
+        }
+        NomadBackend(store, racing, artifacts, { root.resolve("jobs/$it") }).reconcile()
+        assertEquals(id, store.execution.authorize(claim.owner))
+        assertEquals(0, store.unclaimed(id))
+        backend().reconcile()
+        assertEquals(Desired.STOP, store.execution.session(spare.id)!!.desired)
+        assertEquals(Desired.RUN, store.execution.session(session.id)!!.desired)
+    }
+
     @Test fun `pausing an unregistered worker retires it without waiting for capacity`() {
         val id = setup()
         control.allocations.clear()
@@ -1600,6 +1624,19 @@ class NomadBackendTest {
         assertEquals(Desired.STOP, store.execution.session(previous.id)!!.desired)
     }
 
+    @Test fun `handoff of the newest solve is respected even when an older session sorts last`() {
+        val id = setup(1, sessionId = "z-old")
+        store.execution.loseSession(session.id, "infrastructure:lost")
+        backend().reconcile()
+        val replacement = store.execution.sessions(id).single { it.desired == Desired.RUN }
+        assertTrue(replacement.id < session.id)
+        assertTrue(store.execution.loseUnallocatedSession(replacement.id, "placement-native-capacity"))
+
+        backend(Store(file)).reconcile()
+        assertEquals(2, store.execution.sessions(id).size)
+        assertTrue(store.execution.sessions(id).all { it.desired == Desired.STOP })
+    }
+
     @Test fun `repeated Spot loss replaces preparation on new nodes before there are planned commands`() {
         val id = setup(preparation = true); backend().reconcile(); register()
         var allocation = "allocation"
@@ -2305,6 +2342,27 @@ class NomadBackendTest {
         assertEquals("benchmarks", control.jobs.getValue(session.nomadJobId).getValue("Namespace").jsonPrimitive.content)
         assertFailsWith<IllegalArgumentException> { backend().register(session.id, token, "allocation", jwt(namespace = "default"), "release") }
         assertEquals(manifest, register())
+    }
+
+    @Test fun `an outage longer than the refusal limit preserves submit and stop across restart`() {
+        val id = setup()
+        control.allocations.clear()
+        val offline = object : NomadControl by control {
+            override fun submit(job: JsonObject): Unit = throw java.net.ConnectException("offline")
+            override fun stop(id: String): Unit = throw java.net.http.HttpTimeoutException("timeout")
+        }
+        val unavailable = NomadBackend(store, offline, artifacts, { root.resolve("jobs/$it") })
+        repeat(NomadBackend.MAX_INTENT_ATTEMPTS) { unavailable.reconcile() }
+        assertEquals(IntentOp.SUBMIT, store.execution.intents().single().operation)
+        backend(Store(file)).reconcile()
+        assertTrue(control.jobs.containsKey(session.nomadJobId))
+
+        store.requestCancel(id)
+        repeat(NomadBackend.MAX_INTENT_ATTEMPTS) { unavailable.reconcile() }
+        assertEquals(IntentOp.STOP, store.execution.intents().single().operation)
+        backend(Store(file)).reconcile()
+        assertFalse(control.jobs.containsKey(session.nomadJobId))
+        assertTrue(store.execution.intents().isEmpty())
     }
 
     @Test fun `an intent Nomad keeps refusing neither blocks later intents nor stays forever`() {

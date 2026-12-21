@@ -100,6 +100,11 @@ class NomadClient(private val address: URI, private val tokenFile: Path, private
     private class NomadHttpFailure(val status: Int, val response: String, method: String) :
         IllegalStateException("Nomad $method failed with HTTP $status")
     companion object {
+        /** A failed connection or an unavailable server tells us nothing about acceptance of an intent. */
+        internal fun unavailable(failure: Exception): Boolean =
+            failure is java.io.IOException || failure is InterruptedException ||
+                failure is NomadHttpFailure && (failure.status in setOf(408, 429) || failure.status in 500..599)
+
         internal fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
         internal fun allocationRow(j: JsonObject) = NomadAllocation(j.getValue("ID").jsonPrimitive.content, j.getValue("JobID").jsonPrimitive.content,
             j.getValue("NodeID").jsonPrimitive.content, j.getValue("ClientStatus").jsonPrimitive.content, j.getValue("DesiredStatus").jsonPrimitive.content, j["CreateTime"]?.jsonPrimitive?.longOrNull ?: 0,

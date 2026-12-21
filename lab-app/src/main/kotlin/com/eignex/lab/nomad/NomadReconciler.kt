@@ -32,7 +32,7 @@ internal class NomadReconciler(
     /** What each job.log last projected: its newest event, status and error. Unchanged jobs skip the event read and
      * the file comparison; the job files live on the archive volume, so this saves a read per active job per pass. */
     private val projectedLogs = java.util.concurrent.ConcurrentHashMap<Long, Triple<Long?, Status, String?>>()
-    /** Consecutive delivery failures of each unacknowledged intent, until [MAX_INTENT_ATTEMPTS] abandons it. */
+    /** Consecutive refusals of each unacknowledged intent, until [MAX_INTENT_ATTEMPTS] abandons it. */
     private val intentFailures = mutableMapOf<String, Int>()
     private var fullProjectionScanAt = 0L
 
@@ -49,8 +49,15 @@ internal class NomadReconciler(
                 deliver(intent)
                 intentFailures.remove(intent.id)
             } catch (failure: Exception) {
-                val attempts = intentFailures.merge(intent.id, 1, Int::plus)!!
                 val reason = describeFailure(failure)
+                // Keep the durable request across outages. A lost submit leaves an unbound session
+                // waiting forever, and a lost stop can leave a worker running after cancellation.
+                if (NomadClient.unavailable(failure)) {
+                    intentFailures.remove(intent.id)
+                    println("nomad intent ${intent.id} (${intent.operation}) deferred: $reason")
+                    continue
+                }
+                val attempts = intentFailures.merge(intent.id, 1, Int::plus)!!
                 println("nomad intent ${intent.id} (${intent.operation}) failed, attempt $attempts: $reason")
                 if (attempts >= MAX_INTENT_ATTEMPTS) {
                     store.execution.note(intent.jobId, intent.session, "intent-abandoned:${intent.operation}: $reason")
@@ -135,7 +142,8 @@ internal class NomadReconciler(
                 continue
             }
             if (s.executionClass == ExecutionClass.SOLVE && s.allocation == null && store.unclaimed(job.id) == 0) {
-                store.execution.loseSession(s.id, "no-unclaimed-work")
+                // This worker may itself have bound and claimed the last row since the session snapshot.
+                store.execution.loseUnallocatedSession(s.id, "no-unclaimed-work")
                 continue
             }
             // An unregistered worker cannot drain at a claim boundary and may never find capacity.
@@ -207,9 +215,9 @@ internal class NomadReconciler(
         if (!current.paused && (store.unclaimed(job.id) > 0 || !current.setupDone && !prepared && sessions.any { it.executionClass == ExecutionClass.PREPARE }) && stopped) {
             // Once preparation is accepted, only admission may create the first solve session. Replacing a
             // stopped preparation here races plan publication and recreates already accepted preparation.
-            val previous = if (!prepared && !current.setupDone && sessions.any { it.executionClass == ExecutionClass.PREPARE })
-                store.execution.latestPreparationSession(job.id) ?: return
-            else sessions.lastOrNull { !prepared || it.executionClass == ExecutionClass.SOLVE } ?: return
+            val phase = if (!prepared && !current.setupDone && sessions.any { it.executionClass == ExecutionClass.PREPARE })
+                ExecutionClass.PREPARE else ExecutionClass.SOLVE
+            val previous = store.execution.latestSession(job.id, phase)?.takeIf { it.desired == Desired.STOP } ?: return
             if (previous.executionClass == ExecutionClass.PREPARE) {
                 if (current.experiment.host == HostPlacement.AUTO && store.execution.pendingPreparationRetry(job.id) != null) return
                 try { Experiments.requireExecutable(store.execution.manifest(previous.id).experiment) }

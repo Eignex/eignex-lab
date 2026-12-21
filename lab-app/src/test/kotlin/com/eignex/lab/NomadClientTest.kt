@@ -139,6 +139,23 @@ class NomadClientTest {
         assertNull(pending.workerExit); assertNull(pending.termination)
     }
 
+    @Test fun `request timeouts throttling and server outages do not count as intent refusals`() {
+        val token = testDir("nomad-retry").resolve("token").also { Files.writeString(it, "fixture-token") }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { request ->
+            request.sendResponseHeaders(request.requestURI.path.substringAfterLast('/').toInt(), -1)
+            request.close()
+        }
+        server.start()
+        try {
+            val client = NomadClient(URI("http://127.0.0.1:${server.address.port}"), token, HttpClient.newHttpClient())
+            for (status in listOf(400, 403, 408, 429, 500, 503)) {
+                val failure = assertFailsWith<IllegalStateException> { client.job(status.toString()) }
+                assertEquals(status !in listOf(400, 403), NomadClient.unavailable(failure), "HTTP $status")
+            }
+        } finally { server.stop(0) }
+    }
+
     @Test fun `client GC handles already removed allocations without hiding other server failures`() {
         val root = testDir("nomad-client")
         val token = root.resolve("token").also { Files.writeString(it, "fixture-token") }

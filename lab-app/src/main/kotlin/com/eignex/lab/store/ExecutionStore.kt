@@ -171,12 +171,13 @@ class ExecutionStore internal constructor(private val store: Store) {
             *listOfNotNull(jobId).toTypedArray(), map = ::sessionRow)
     }
 
-    internal fun latestPreparationSession(jobId: Long): ExecutionSession? = store.executionRead { db ->
+    /** Creation order is the event sequence, even for sessions created in the same millisecond. */
+    internal fun latestSession(jobId: Long, executionClass: ExecutionClass): ExecutionSession? = store.executionRead { db ->
         db.sqlRows("""
             SELECT e.session_id FROM execution_events e JOIN execution_sessions s ON s.id = e.session_id
-            WHERE e.job_id = ? AND e.detail = 'session-created' AND s.execution_class = 'prepare'
+            WHERE e.job_id = ? AND e.detail = 'session-created' AND s.execution_class = ?
             ORDER BY e.id DESC LIMIT 1
-        """, jobId) { it.getString(1) }.singleOrNull()?.let { db.session(it) }
+        """, jobId, executionClass.stored) { it.getString(1) }.singleOrNull()?.let { db.session(it) }
     }
 
     /** Current assignments, including preparation before any case has started; stopped generations are omitted. */
