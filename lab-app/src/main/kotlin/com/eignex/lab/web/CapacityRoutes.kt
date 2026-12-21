@@ -51,6 +51,11 @@ internal fun Route.capacityRoutes(services: ApiServices) {
         val pool = settings.pools.singleOrNull { it.id == request.pool } ?: throw ApiError.NotFound("unknown pool ${request.pool}")
         require(request.nodes in 1..pool.maxNodes && request.ttlSec in 1..3600) { "capacity requests must fit the pool limit and expire within one hour" }
         require(request.nodes.toLong() * pool.vcpus <= settings.maxVcpus) { "capacity request exceeds the global vCPU limit" }
+        pool.quotaGroup?.let { group ->
+            require(request.nodes.toLong() * pool.vcpus <= settings.quotaGroups.getValue(group)) {
+                "capacity request exceeds quota group $group vCPU limit"
+            }
+        }
         call.respond(HttpStatusCode.Accepted, io { store.capacityLeases.request(pool.id, request.nodes, request.ttlSec * 1000) })
     }
     delete("/capacity/leases/{id}") {

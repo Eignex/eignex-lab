@@ -301,12 +301,18 @@ class CapacityCollector(
         val staleInstances = stale.flatMap { it.instances }.groupBy { it.pool }
         val counted = stalePools.associateWith { pool -> staleInstances[pool].orEmpty().count { it.countedInTarget } }
         val held = counted.mapValues { (pool, size) -> state.desired[pool] ?: size }
-        val reservedVcpus = held.entries.sumOf { (pool, target) ->
+        val staleVcpusByPool = held.mapValues { (pool, target) ->
             val extra = (target - counted.getValue(pool)).coerceAtLeast(0)
             (staleInstances[pool].orEmpty().size.toLong() + extra) * pools.getValue(pool).vcpus
         }
+        val reservedVcpus = staleVcpusByPool.values.sum()
+        val reservedGroupVcpus = staleVcpusByPool.entries
+            .mapNotNull { (pool, vcpus) -> pools.getValue(pool).quotaGroup?.let { it to vcpus } }
+            .groupingBy { it.first }
+            .fold(0L) { acc, (_, vcpus) -> acc + vcpus }
         val evaluated = CapacityPolicy.evaluate(effective, observations, demands, manual, state.history, at,
-            growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued, reservedVcpus = reservedVcpus)
+            growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued,
+            reservedVcpus = reservedVcpus, reservedGroupVcpus = reservedGroupVcpus)
         val decision = evaluated.copy(desired = evaluated.desired + held)
         state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired)
         saveState()

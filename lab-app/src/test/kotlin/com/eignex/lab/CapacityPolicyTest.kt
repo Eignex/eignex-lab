@@ -350,4 +350,64 @@ class CapacityPolicyTest {
         assertEquals(2, plan.placements.filter { it.request.startsWith("a") && it.node == "warm" }.size)
         assertEquals("warm", plan.placements.single { it.request == "build" }.node)
     }
+
+    @Test fun `quotaGroups cap pools per provider while other groups still grow within global maxVcpus`() {
+        val gcpX86 = pool.copy(id = "gcp-x86", nodeClass = "gcp-x86", vcpus = 8, memoryMiB = 32768, maxNodes = 4, hourlyUsd = 0.20, quotaGroup = "gcp")
+        val gcpArm = pool.copy(id = "gcp-arm", nodeClass = "gcp-arm", vcpus = 8, memoryMiB = 32768, maxNodes = 4,
+            tags = setOf("arch:arm64", "simd:neon"), hourlyUsd = 0.10, quotaGroup = "gcp")
+        val hetzner = pool.copy(id = "hetzner-x86", nodeClass = "hetzner-x86", vcpus = 8, memoryMiB = 32768, maxNodes = 4, hourlyUsd = 0.25, quotaGroup = "hetzner")
+        val multi = CapacitySettings(listOf(gcpX86, gcpArm, hetzner), maxVcpus = 48, quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
+
+        // GCP already uses 16/16 vCPUs across a ready arm node and a draining x86 node.
+        val nodes = listOf(
+            CapacityNode("arm-1", gcpArm.id, CapacityNodeState.READY, listOf(CapacityReservation("r1", 1, ResourceBudget(8000, 8192)))),
+            CapacityNode("x86-draining", gcpX86.id, CapacityNodeState.DRAINING, countedInTarget = false),
+        )
+        // Another ARM request is blocked by GCP's group quota; x86 requests spill over from cheaper gcp-x86 to hetzner-x86.
+        val armAsk = demand("arm-2", 4000, 8192).copy(selector = NodeSelector(require = setOf("arch:arm64")))
+        val x86Asks = (1..3).map { demand("x86-$it", 8000, 8192) }
+        val plan = CapacityPolicy.evaluate(multi, nodes, listOf(armAsk) + x86Asks)
+        assertEquals(mapOf(gcpX86.id to 0, gcpArm.id to 1, hetzner.id to 3), plan.desired)
+        assertEquals("capacity or vCPU limit", plan.waiting.single().reason)
+        assertEquals(armAsk.id, plan.waiting.single().request)
+        assertTrue(plan.placements.all { it.pool == hetzner.id })
+
+        // Global maxVcpus still caps total growth across groups even when individual groups have headroom.
+        val globalTight = multi.copy(maxVcpus = 24)
+        val tightPlan = CapacityPolicy.evaluate(globalTight, nodes, x86Asks)
+        assertEquals(mapOf(gcpX86.id to 0, gcpArm.id to 1, hetzner.id to 1), tightPlan.desired)
+        assertEquals(2, tightPlan.waiting.size)
+        assertTrue(tightPlan.waiting.all { it.reason == "capacity or vCPU limit" })
+
+        // Manual leases and warm nodes also respect quotaGroups.
+        val lease = ManualCapacityLease("manual", gcpX86.id, 3, 10_000)
+        val manualPlan = CapacityPolicy.evaluate(multi, listOf(nodes.first()), emptyList(), listOf(lease), at = 1000)
+        assertEquals(1, manualPlan.desired[gcpX86.id], "1 ready arm node (8 vCPU) leaves room for 1 gcp-x86 node within gcp's 16 vCPU cap")
+    }
+
+    @Test fun `quotaGroups settings validate names limits references and JSON reading`() {
+        val grouped = pool.copy(quotaGroup = "gcp")
+        assertFailsWith<IllegalArgumentException> { pool.copy(quotaGroup = "Bad_Name") }
+        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), 64) }
+        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), 64, mapOf("gcp" to 0)) }
+        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), 64, mapOf("gcp" to 32, "unused" to 16)) }
+        assertFailsWith<IllegalArgumentException> {
+            CapacityPolicy.evaluate(CapacitySettings(listOf(grouped), 64, mapOf("gcp" to 32)), emptyList(), emptyList(),
+                reservedVcpus = 8, reservedGroupVcpus = mapOf("gcp" to 16))
+        }
+        val root = testDir("quota-groups-settings")
+        try {
+            val file = root.resolve("capacity.json")
+            java.nio.file.Files.writeString(file, """{
+                "maxVcpus": 96,
+                "quotaGroups": {"gcp": 32},
+                "pools": [{"id": "gcp-a", "nodeClass": "gcp-a", "vcpus": 8, "memoryMiB": 32768, "maxNodes": 4, "tags": ["arch:x86_64"], "quotaGroup": "gcp"}]
+            }""")
+            val loaded = CapacitySettings.read(file)
+            assertEquals(mapOf("gcp" to 32), loaded.quotaGroups)
+            assertEquals("gcp", loaded.pools.single().quotaGroup)
+            assertEquals(32, loaded.vcpuLimit(loaded.pools.single()))
+            assertEquals(4, loaded.maxNodesFor(loaded.pools.single()))
+        } finally { deleteTree(root) }
+    }
 }

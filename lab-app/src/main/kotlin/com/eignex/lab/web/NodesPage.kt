@@ -136,9 +136,7 @@ internal fun nodesPage(
 
             h2 { text("Start or keep cloud nodes") }
             if (configured) {
-                val first = pools.firstOrNull {
-                    minOf(it.maxNodes, settings.maxVcpus / it.vcpus) > 0
-                }
+                val first = pools.firstOrNull { settings.maxNodesFor(it) > 0 }
                 p(classes = "muted small") {
                     text(
                         "Set a temporary minimum for one pool. The total includes nodes already running.",
@@ -161,8 +159,7 @@ internal fun nodesPage(
                                     attributes["required"] = ""
                                     attributes["aria-describedby"] = "node-pool-info"
                                     for (pool in pools) {
-                                        val limit =
-                                            minOf(pool.maxNodes, settings.maxVcpus / pool.vcpus)
+                                        val limit = settings.maxNodesFor(pool)
                                         option {
                                             value = pool.id
                                             attributes["data-limit"] = limit.toString()
