@@ -62,8 +62,19 @@ internal class CloudPriority(
                 (manifest != null && manifest.bundles.isNotEmpty() &&
                     manifest.bundles.none { it.os == candidateTarget.os && it.arch == candidateTarget.arch })) return@none false
             if (waiting.executionClass != ExecutionClass.SOLVE) {
-                candidateTarget.template.budget.cpuMillis >= policy.preparationBudget.cpuMillis &&
-                    candidateTarget.template.budget.memoryMiB >= policy.preparationBudget.memoryMiB
+                val bundles = manifest?.bundles.orEmpty()
+                val prepMemoryFloor = policy.preparationMemoryFloorMiB(bundles)
+                val compatibleCloud = (recipe?.targets ?: targets).filter { target ->
+                    !target.native &&
+                        (activeNodeClasses == null || target.template.nodeClass in activeNodeClasses) &&
+                        NodeTags.market(spec.nodeTags) == target.market &&
+                        NodeTags.matches(selector, target.capabilities) &&
+                        (required.isEmpty() || NodeTags.matches(NodeSelector(require = required), target.capabilities)) &&
+                        (bundles.isEmpty() || bundles.any { it.os == target.os && it.arch == target.arch }) &&
+                        target.template.budget.cpuMillis >= policy.preparationBudget.cpuMillis &&
+                        target.template.budget.memoryMiB >= policy.preparationBudget.memoryMiB
+                }
+                policy.sizedPreparationTargets(other, compatibleCloud, prepMemoryFloor).any { it.template.nodeClass == nodeClass }
             } else {
                 val minCases = if (!spec.simultaneousArms) 1 else manifest?.cases.orEmpty()
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1

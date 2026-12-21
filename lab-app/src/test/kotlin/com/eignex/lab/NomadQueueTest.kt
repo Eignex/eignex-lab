@@ -2350,6 +2350,29 @@ class NomadQueueTest {
         val linkPrep = store.execution.sessions(linkId).single()
         assertEquals("gcp-general-spot", store.execution.placement(linkPrep.id).nodeClass)
         assertEquals(ResourceBudget(2000, 8192, 1), linkPrep.budget)
+
+        // When no compatible target satisfies the 8,192 MiB Kotlin/Native link memory floor, admission rejects rather than OOMing on 6 GiB.
+        val smallOnlyPolicy = policy.copy(targets = listOf(small))
+        val rejectedId = job(linkSpec.copy(name = "kn-link-too-small"))
+        val smallOnlyQueue = NomadQueue(config, store, backend, artifacts, smallOnlyPolicy, { true },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t ->
+                        input(j.id, t.os, t.arch).copy(build = WorkerBuild(listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")))
+                    }
+            })
+        smallOnlyQueue.reconcile()
+        val rejected = store.job(rejectedId)!!
+        assertEquals(Status.FAILED, rejected.status)
+        assertTrue(rejected.error.orEmpty().contains("8192 MiB"), "got: ${rejected.error}")
+
+        // Committed bench manifests expose their buildTasks so bench Kotlin/Native link builds enforce the same floor.
+        val manifestJson = Json.parseToJsonElement(
+            """{"main":"fixture.Bench","classpath":["build/classes"],"buildTasks":[":klause:linkLpProfileReleaseExecutableLinuxX64"]}""").jsonObject
+        val benchTasks = committedBuildTasks(manifestJson)
+        assertEquals(listOf(":klause:linkLpProfileReleaseExecutableLinuxX64"), benchTasks)
+        assertEquals(8192, policy.preparationMemoryFloorMiB(listOf(
+            input(wideId, "linux", "amd64").copy(build = WorkerBuild(benchTasks, benchManifest = "bench.json")))))
     }
 
     @Test fun `manual retry of a cloud-only failed preparation readmits on live targets and updated vcpus`() {

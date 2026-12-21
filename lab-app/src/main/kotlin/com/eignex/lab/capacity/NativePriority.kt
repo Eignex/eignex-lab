@@ -65,8 +65,10 @@ internal class NativePriority(private val store: Store, private val headroomCore
             return sessionIds.all { sessionId ->
                 val manifest = runCatching { store.execution.manifest(sessionId) }.getOrNull() ?: return@all false
                 val required = manifest.bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
+                val memoryFloor = recipe?.preparationMemoryFloorMiB(manifest.bundles) ?: 0
                 !NodeTags.matches(manifest.placementTags, tags) ||
-                    (required.isNotEmpty() && !NodeTags.matches(NodeSelector(require = required), tags))
+                    (required.isNotEmpty() && !NodeTags.matches(NodeSelector(require = required), tags)) ||
+                    (recipe != null && recipe.targets.none { it.native && it.template.budget.memoryMiB >= memoryFloor })
             }
         }
         val needed = above.any {

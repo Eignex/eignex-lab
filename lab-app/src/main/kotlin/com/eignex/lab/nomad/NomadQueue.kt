@@ -169,7 +169,8 @@ class NomadQueue(
                         arms.all { arm -> bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } } }
                     require(compatible.isNotEmpty()) { "no preparation worker satisfies the committed runtime requirements" }
                     val prepMemoryFloor = settings.preparationMemoryFloorMiB(bundles)
-                    val sized = sizedPreparationTargets(settings, job, compatible, prepMemoryFloor)
+                    val sized = settings.sizedPreparationTargets(job, compatible, prepMemoryFloor)
+                    require(sized.isNotEmpty()) { "no preparation worker satisfies the required $prepMemoryFloor MiB build memory floor" }
                     val target = sized.any { it.native }.let { local ->
                         ordered(sized) { preparationBudget(it, prepMemoryFloor) }.firstOrNull { preparationAvailable(it, local, prepMemoryFloor) }
                     } ?: continue
@@ -462,22 +463,6 @@ class NomadQueue(
             this.settings.maxConcurrentBuildsPerNode)
     }
 
-    /** Never narrow a preparation below its memory floor or requested width when a larger compatible cloud target fits more. */
-    private fun sizedPreparationTargets(settings: NomadQueueSettings, job: Job, compatible: List<NomadQueueTarget>,
-                                        prepMemoryFloor: Int): List<NomadQueueTarget> {
-        val memorySized = compatible.filter { it.template.budget.memoryMiB >= prepMemoryFloor }.ifEmpty { compatible }
-        val cloudCompatible = memorySized.filter { !it.native }
-        if (cloudCompatible.size <= 1) return memorySized
-        val cloudBudgets = cloudCompatible.associateWith { settings.preparationBudget(it, job, Int.MAX_VALUE, prepMemoryFloor) }
-        val bestMemory = cloudBudgets.values.maxOf { it.memoryMiB }
-        val bestCpu = cloudBudgets.values.filter { it.memoryMiB == bestMemory }.maxOf { it.cpuMillis }
-        val bestCloud = cloudCompatible.filter {
-            val b = cloudBudgets.getValue(it)
-            b.memoryMiB >= bestMemory && b.cpuMillis >= bestCpu
-        }.toSet()
-        return memorySized.filter { it.native || it in bestCloud }
-    }
-
     private fun nativePreparationFits(jobId: Long, target: NomadQueueTarget, budget: ResourceBudget): Boolean =
         preparationCeiling(jobId, target)?.let { ceiling ->
             store.execution.nativeReservation(nativeCpu(ExecutionClass.PREPARE)).let { held ->
@@ -519,7 +504,8 @@ class NomadQueue(
                 frozen.arms.all { arm -> frozen.bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } }
         }
         val prepMemoryFloor = prepQueue.preparationMemoryFloorMiB(frozen.bundles)
-        val sized = sizedPreparationTargets(prepQueue, job, compatible, prepMemoryFloor)
+        val sized = prepQueue.sizedPreparationTargets(job, compatible, prepMemoryFloor)
+        if (sized.isEmpty()) return
         val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
         val nativeTarget = sized.firstOrNull { it.native }
         if (nativeTarget != null) {
@@ -830,22 +816,29 @@ internal class TrustedQueueSources(private val config: Config, private val artif
         }
         val approved = arms.map { it.sha }.toSet()
         val inputs = SourceInputs({ repository, sha -> require(repository == spec.repository && sha in approved); trust.requireRepository() })
+        data class BenchDeclaration(val requiredTags: Set<String>, val preparation: WorkerPreparation?,
+                                    val sourceHistory: Boolean, val buildTasks: List<String>)
         val declarations = spec.work.bench?.let { bench -> arms.map { it.sha }.distinct().associateWith { sha ->
             val text = committedManifest({ args -> git(mirror, *args) }, sha, bench.manifest)
-            val value = com.eignex.lab.bench.BenchProtocol.json.parseToJsonElement(text).jsonObject["runtime"]
+            val parsed = com.eignex.lab.bench.BenchProtocol.json.parseToJsonElement(text).jsonObject
+            val value = parsed["runtime"]
             val runtime = value?.let { com.eignex.lab.bench.BenchProtocol.json.decodeFromJsonElement(BenchRuns.Runtime.serializer(), it) } ?: BenchRuns.Runtime()
             runtime.validate()
-            Triple(runtime.requiredTags, BenchRuns.preparation(text)?.also { it.target.validateRequirements(runtime.requiredTags) }, BenchRuns.sourceHistory(text))
+            BenchDeclaration(runtime.requiredTags, BenchRuns.preparation(text)?.also { it.target.validateRequirements(runtime.requiredTags) },
+                BenchRuns.sourceHistory(text), committedBuildTasks(parsed))
         } }.orEmpty()
-        val requirements = declarations.values.flatMap { it.first }.toSet()
-        val contracts = declarations.values.map { it.second }.distinct()
+        val requirements = declarations.values.flatMap { it.requiredTags }.toSet()
+        val contracts = declarations.values.map { it.preparation }.distinct()
         require(contracts.size <= 1) { "preparation contracts differ between comparison arms" }
-        val build = WorkerBuild(spec.work.profile?.let { ProfileRuns.buildTasks(spec.repository, it) } ?: emptyList(), settings.preparationTimeoutSec,
+        val profileTasks = spec.work.profile?.let { ProfileRuns.buildTasks(spec.repository, it) } ?: emptyList()
+        val baseBuild = WorkerBuild(profileTasks, settings.preparationTimeoutSec,
             benchManifest = spec.work.bench?.manifest, requiredTags = requirements, preparation = contracts.singleOrNull())
         val platforms = targets.distinctBy { it.os to it.arch }
         val bundles = arms.map { it.sha }.distinct().flatMap { sha ->
             val first = platforms.first()
-            val includeHistory = declarations[sha]?.third ?: true
+            val declaration = declarations[sha]
+            val includeHistory = declaration?.sourceHistory ?: true
+            val build = declaration?.let { baseBuild.copy(tasks = it.buildTasks) } ?: baseBuild
             val sourceBuild = if (!includeHistory && settings.packedSourceSnapshots) build.copy(gitBundle = PackedGitSource.MARKER) else build
             val reused = sourceCache.reuse(job.id, spec.repository, sha, first.os, first.arch, "jdk25", sourceBuild,
                 authorize = { require(sha in approved); trust.requireRepository() }, includeHistory = includeHistory) {
@@ -956,6 +949,13 @@ internal fun committedManifest(git: (Array<String>) -> Pair<Int, String>, sha: S
     if (listed == 0 && entry.isEmpty()) throw AdmissionRejected("bench manifest $manifest does not exist at commit ${sha.take(9)}; " +
         "every arm's commit must have the manifest at the submitted path")
     error("source operation failed")
+}
+
+/** Committed Gradle build tasks declared by a bench manifest, validated against [WorkerBuild]'s task pattern. */
+internal fun committedBuildTasks(manifest: kotlinx.serialization.json.JsonObject): List<String> {
+    val tasks = manifest["buildTasks"] as? kotlinx.serialization.json.JsonArray ?: return emptyList()
+    return tasks.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+        .filter { it.matches(Regex(":?[A-Za-z0-9_][A-Za-z0-9_-]*(?::[A-Za-z0-9_][A-Za-z0-9_-]*)*")) && !it.startsWith("-") }
 }
 
 /** A job admission refuses for good, saying why: what [rejectsAdmission] reads as deliberate. */

@@ -188,4 +188,29 @@ class CloudPriorityTest {
 
         assertTrue(NativePriority(store).allows(low, macTags), "frozen recipe has no native target, so it cannot hand off to native")
     }
+
+    @Test fun `wide higher-priority cloud preparation does not block a smaller cloud pool it cannot narrow onto`() {
+        val large = NomadQueueTarget(
+            NomadBatchJob("template", NomadPlatform.LINUX, "gcp-general-spot", NomadCpuCapacity(8000, 8), ResourceBudget(8000, 28672, 6),
+                listOf("worker"), image = "registry/worker@sha256:${"a".repeat(64)}", statusHostVolume = "lab-status"),
+            setOf("arch:x86_64"), CapacityMarket.SPOT,
+        )
+        val small = NomadQueueTarget(
+            NomadBatchJob("template", NomadPlatform.LINUX, "gcp-general-small-spot", NomadCpuCapacity(2000, 2), ResourceBudget(2000, 6144, 2),
+                listOf("worker"), image = "registry/worker@sha256:${"a".repeat(64)}", statusHostVolume = "lab-status"),
+            setOf("arch:x86_64"), CapacityMarket.SPOT,
+        )
+        val policy = NomadQueueSettings("release", "http://127.0.0.1:8091", listOf(small, large),
+            preparationBudget = ResourceBudget(2000, 4096, 1))
+        val check = CloudPriority(store, policy.targets, setOf("gcp-general-spot", "gcp-general-small-spot"))
+        val low = job("low-2vcpu", 0)
+        val high = store.create("high-8vcpu", "main", emptyList(), vcpus = 8, priority = 20,
+            experiment = ExperimentSpec("high-8vcpu", problems = listOf(mapOf("suite" to "s")), vcpus = 8, host = Experiments.AWS_HOST))
+        store.execution.queueRecipe(high, policy)
+        pendingSession(high, large, ExecutionClass.PREPARE, ResourceBudget(8000, 16384, 1))
+
+        assertFalse(check.allows(low, "gcp-general-spot"))
+        assertTrue(check.allows(low, "gcp-general-small-spot"),
+            "an 8-vCPU preparation excludes the 2-vCPU small class, so lower-priority 2-vCPU work may still use it")
+    }
 }

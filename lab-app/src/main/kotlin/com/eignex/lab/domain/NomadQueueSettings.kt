@@ -167,6 +167,25 @@ data class NomadQueueSettings(
         else preparationBudget.memoryMiB
 
     /**
+     * Compatible preparation targets that satisfy [minMemoryMiB] and, among cloud targets, do not narrow below the
+     * largest attainable preparation memory and CPU budget for [job]. Empty when no compatible target meets
+     * [minMemoryMiB].
+     */
+    fun sizedPreparationTargets(job: Job, compatible: List<NomadQueueTarget>, minMemoryMiB: Int): List<NomadQueueTarget> {
+        val memorySized = compatible.filter { it.template.budget.memoryMiB >= minMemoryMiB }
+        val cloudCompatible = memorySized.filter { !it.native }
+        if (cloudCompatible.size <= 1) return memorySized
+        val cloudBudgets = cloudCompatible.associateWith { preparationBudget(it, job, Int.MAX_VALUE, minMemoryMiB) }
+        val bestMemory = cloudBudgets.values.maxOf { it.memoryMiB }
+        val bestCpu = cloudBudgets.values.filter { it.memoryMiB == bestMemory }.maxOf { it.cpuMillis }
+        val bestCloud = cloudCompatible.filter {
+            val b = cloudBudgets.getValue(it)
+            b.memoryMiB >= bestMemory && b.cpuMillis >= bestCpu
+        }.toSet()
+        return memorySized.filter { it.native || it in bestCloud }
+    }
+
+    /**
      * Minimum memory a solve session on [target] needs when [bundles] carry a source build for its platform, sized
      * for that build ([preparationBudget]) independently of how many solve slots remain. 0 when [bundles] already
      * supply prebuilt archives for [target].
