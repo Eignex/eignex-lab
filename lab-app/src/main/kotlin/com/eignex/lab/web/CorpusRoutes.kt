@@ -1,25 +1,39 @@
 package com.eignex.lab.web
 
 import com.eignex.lab.execution.*
+import com.eignex.lab.util.*
+import com.github.luben.zstd.ZstdIOException
+import com.github.luben.zstd.ZstdInputStreamNoFinalizer
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import io.ktor.server.routing.put
+import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.ByteBuffer
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.Flow
 
@@ -40,38 +54,68 @@ internal data class CorpusIndex(val collection: String, val files: List<Entry>, 
     }
 }
 
-/** Reads only an existing index. Never walks, downloads, decompresses or generates a corpus. */
+/** Verified readback returned after publishing a content-addressed zstd corpus blob. */
+@Serializable
+internal data class CorpusBlobReceipt(
+    val key: String,
+    val sha256: String,
+    val bytes: Long,
+    val decodedSha256: String,
+    val decodedBytes: Long,
+    val created: Boolean,
+)
+
+/** Verified stored and decoded readback for one member of a published corpus collection. */
+@Serializable
+internal data class CorpusPublishedFile(
+    val path: String,
+    val declaredPath: String,
+    val key: String,
+    val sha256: String,
+    val bytes: Long,
+    val decodedSha256: String,
+    val decodedBytes: Long,
+)
+
+/** Verified catalog and per-blob readback returned after publishing an immutable collection index. */
+@Serializable
+internal data class CorpusPublishReceipt(
+    val version: Int = 1,
+    val collection: String,
+    val indexKey: String,
+    val indexBytes: Long,
+    val indexSha256: String,
+    val archiveBytes: Long? = null,
+    val archiveSha256: String? = null,
+    val files: List<CorpusPublishedFile>,
+)
+
+/** Reads existing indexes and publishes content-addressed zstd blobs and immutable collection indexes. */
 internal class CorpusIndexes(
     private val root: Path,
     private val environment: Map<String, String> = System.getenv(),
     private val sign: (URI, InputSignature) -> SignedInput = ::signInput,
     private val download: (SignedInput) -> ByteArray? = ::downloadIndex,
+    private val exists: (SignedInput) -> Boolean = ::headRemote,
+    private val upload: (SignedInput, Path) -> Boolean = ::uploadRemote,
+    private val downloadFile: (SignedInput, Path, Long) -> Boolean = ::downloadRemoteFile,
 ) {
     fun get(collection: String): CorpusIndex? {
-        require(collection.length <= 200 && collection.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]*"))) { "invalid collection id" }
+        requireCollection(collection)
         try {
             val shared = environment["LAB_SHARED_INPUT_URL"]?.takeIf { it.isNotBlank() }
             val mirror = environment["LAB_CORPUS_MIRROR"]?.takeIf { it.isNotBlank() }
                 ?: shared?.let { it.trimEnd('/') + "/corpus-packs" }
             val bytes = if (mirror != null) {
-                val base = URI(mirror)
-                check(base.scheme == "https" && base.userInfo == null && base.rawQuery == null && base.rawFragment == null)
+                validateRemoteBase(mirror)
                 val key = "corpus-packs/$collection.index.tar"
                 val address = environment["LAB_SHARED_INPUT_SIGNER"]?.takeIf { it.isNotBlank() }?.let {
                     sign(URI(it), InputSignature("GET", key))
                 } ?: SignedInput(mirror.trimEnd('/') + "/$collection.index.tar")
                 val archive = download(address) ?: return null
-                TarArchiveInputStream(ByteArrayInputStream(archive)).use { tar ->
-                    val entry = checkNotNull(tar.nextEntry) { "empty corpus index archive" }
-                    check(entry.isFile && entry.name == "index.json" && entry.size in 0..MAX_INDEX_BYTES.toLong())
-                    val content = tar.readNBytes(entry.size.toInt())
-                    check(content.size.toLong() == entry.size && tar.nextEntry == null) { "invalid corpus index archive" }
-                    content
-                }
+                extractIndexTar(archive)
             } else {
-                // Require a readable root before treating a missing sidecar as an unpublished index.
-                val local = environment["LAB_SHARED_INPUT_ROOT"]?.let(Path::of) ?: root
-                Files.newDirectoryStream(local).use { }
+                val local = readableLocalRoot()
                 val path = local.resolve(".index/$collection.json")
                 try {
                     check(path.toRealPath().startsWith(local.toRealPath())) { "corpus index escapes storage root" }
@@ -88,6 +132,223 @@ internal class CorpusIndexes(
             throw ApiError.Unavailable("corpus index backend unavailable or invalid; check storage and signing configuration")
         }
     }
+
+    /**
+     * Store one zstd-compressed blob under `input-blobs/{sha256}` after verifying that the uploaded bytes hash to
+     * [sha256] and decode as a valid zstd stream, then read the stored blob back and return its verified receipt.
+     */
+    fun publishBlob(sha256: String, body: InputStream): CorpusBlobReceipt {
+        require(sha256.matches(INDEX_SHA256)) { "invalid corpus blob sha256" }
+        val incoming = Files.createTempFile("corpus-blob-in-", ".partial")
+        try {
+            val received = streamToFile(body, incoming, MAX_BLOB_BYTES)
+            if (received.sha256 != sha256) {
+                throw ApiError.Invalid("corpus blob checksum mismatch: declared $sha256, received ${received.sha256}")
+            }
+            val decoded = verifyZstd(incoming, received.bytes)
+            val key = "input-blobs/$sha256"
+            val signer = remoteSignerForPublish()
+            return if (signer != null) {
+                val created = if (exists(sign(signer, InputSignature("HEAD", key)))) false
+                else upload(sign(signer, InputSignature("PUT", key, sha256)), incoming)
+                val readback = Files.createTempFile("corpus-blob-out-", ".partial")
+                try {
+                    check(downloadFile(sign(signer, InputSignature("GET", key)), readback, MAX_BLOB_BYTES)) {
+                        "published corpus blob missing on readback"
+                    }
+                    val verified = verifyStoredZstdFile(readback, sha256, received.bytes)
+                    check(verified.decoded == decoded) { "published corpus blob decoded readback mismatch" }
+                    CorpusBlobReceipt(key, verified.stored.sha256, verified.stored.bytes,
+                        verified.decoded.sha256, verified.decoded.bytes, created)
+                } finally { Files.deleteIfExists(readback) }
+            } else {
+                val local = readableLocalRoot()
+                val blobs = ensureLocalDirectory(local, Path.of(".lab-inputs/blobs"))
+                val target = blobs.resolve(sha256)
+                check(!Files.isSymbolicLink(target)) { "unsafe local corpus blob target" }
+                val stage = Files.createTempFile(blobs, ".blob-$sha256-", ".partial")
+                val created = try {
+                    Files.copy(incoming, stage, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    try { Files.createLink(target, stage); true } catch (_: FileAlreadyExistsException) { false }
+                } finally { Files.deleteIfExists(stage) }
+                check(target.toRealPath().startsWith(local.toRealPath()) && Files.isRegularFile(target, NOFOLLOW_LINKS)) {
+                    "local corpus blob escapes storage root"
+                }
+                val verified = verifyStoredZstdFile(target, sha256, received.bytes)
+                check(verified.decoded == decoded) { "published corpus blob decoded readback mismatch" }
+                CorpusBlobReceipt(key, verified.stored.sha256, verified.stored.bytes,
+                    verified.decoded.sha256, verified.decoded.bytes, created)
+            }
+        } catch (failure: ApiError) {
+            throw failure
+        } catch (failure: IllegalArgumentException) {
+            throw failure
+        } catch (failure: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ApiError.Unavailable("corpus publish backend unavailable; retry later")
+        } catch (_: Exception) {
+            throw ApiError.Unavailable("corpus publish backend unavailable or invalid; check storage and signing configuration")
+        } finally {
+            Files.deleteIfExists(incoming)
+        }
+    }
+
+    /**
+     * Publish an immutable collection index after reading back and verifying every referenced blob, then read the
+     * published catalog back and return both catalog and per-blob readback metadata.
+     */
+    fun publishIndex(collection: String, index: CorpusIndex): CorpusPublishReceipt {
+        requireCollection(collection)
+        index.validate(collection)
+        require(index.files.isNotEmpty()) { "corpus index must list at least one file" }
+        require(index.files.size <= MAX_INDEX_FILES) { "corpus index exceeds file count limit" }
+        for (file in index.files) {
+            require(file.path.endsWith(".zst")) { "published corpus files must be zstd-compressed (.zst): ${file.path}" }
+            require(file.bytes in 4L..MAX_BLOB_BYTES) { "invalid corpus blob size for ${file.path}" }
+        }
+        val canonical = CorpusIndex(collection, index.files.sortedBy { it.path }, version = 1)
+        val indexBytes = indexJson.encodeToString(CorpusIndex.serializer(), canonical).toByteArray(Charsets.UTF_8)
+        require(indexBytes.size <= MAX_INDEX_BYTES) { "corpus index exceeds metadata limit" }
+        val indexSha256 = sha256Hex(indexBytes)
+        try {
+            val signer = remoteSignerForPublish()
+            val indexKey = if (signer != null) "corpus-packs/$collection.index.tar" else ".index/$collection.json"
+            val local = if (signer == null) readableLocalRoot() else null
+            if (signer != null) {
+                if (exists(sign(signer, InputSignature("HEAD", indexKey)))) {
+                    throw ApiError.Conflict("corpus index $collection already exists")
+                }
+            } else {
+                val existing = checkNotNull(local).resolve(".index/$collection.json")
+                if (Files.exists(existing, NOFOLLOW_LINKS)) {
+                    throw ApiError.Conflict("corpus index $collection already exists")
+                }
+            }
+            val verifiedBlobs = linkedMapOf<String, VerifiedZstd>()
+            for (sha in canonical.files.map { it.sha256 }.distinct()) {
+                val blobKey = "input-blobs/$sha"
+                verifiedBlobs[sha] = if (signer != null) {
+                    val readback = Files.createTempFile("corpus-verify-", ".partial")
+                    try {
+                        if (!downloadFile(sign(signer, InputSignature("GET", blobKey)), readback, MAX_BLOB_BYTES)) {
+                            throw ApiError.Invalid("corpus blob $sha is not published")
+                        }
+                        verifyStoredZstdFile(readback, sha)
+                    } finally { Files.deleteIfExists(readback) }
+                } else {
+                    val path = checkNotNull(local).resolve(".lab-inputs/blobs/$sha")
+                    if (!Files.exists(path, NOFOLLOW_LINKS)) {
+                        throw ApiError.Invalid("corpus blob $sha is not published")
+                    }
+                    check(path.toRealPath().startsWith(local.toRealPath()) && Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+                        "local corpus blob escapes storage root"
+                    }
+                    verifyStoredZstdFile(path, sha)
+                }
+            }
+            val files = canonical.files.map { entry ->
+                val blob = verifiedBlobs.getValue(entry.sha256)
+                if (blob.stored.bytes != entry.bytes) {
+                    throw ApiError.Invalid("corpus index byte count mismatch for ${entry.path}: declared ${entry.bytes}, stored ${blob.stored.bytes}")
+                }
+                CorpusPublishedFile(
+                    path = entry.path,
+                    declaredPath = "$collection/${entry.path}",
+                    key = "input-blobs/${entry.sha256}",
+                    sha256 = blob.stored.sha256,
+                    bytes = blob.stored.bytes,
+                    decodedSha256 = blob.decoded.sha256,
+                    decodedBytes = blob.decoded.bytes,
+                )
+            }
+            if (signer != null) {
+                val archiveBytes = buildIndexTar(indexBytes)
+                val archiveSha256 = sha256Hex(archiveBytes)
+                val tarTemp = Files.createTempFile("corpus-index-", ".tar")
+                try {
+                    Files.write(tarTemp, archiveBytes)
+                    if (!upload(sign(signer, InputSignature("PUT", indexKey, archiveSha256)), tarTemp)) {
+                        throw ApiError.Conflict("corpus index $collection already exists")
+                    }
+                } finally { Files.deleteIfExists(tarTemp) }
+                val readbackArchive = download(sign(signer, InputSignature("GET", indexKey)))
+                    ?: error("published corpus index missing on readback")
+                check(readbackArchive.size == archiveBytes.size && sha256Hex(readbackArchive) == archiveSha256) {
+                    "published corpus index archive readback mismatch"
+                }
+                val readbackIndexBytes = extractIndexTar(readbackArchive)
+                check(readbackIndexBytes.contentEquals(indexBytes)) { "published corpus index json readback mismatch" }
+                val parsed = indexJson.decodeFromString<CorpusIndex>(readbackIndexBytes.decodeToString(throwOnInvalidSequence = true))
+                parsed.validate(collection)
+                check(parsed == canonical) { "published corpus index parsed readback mismatch" }
+                return CorpusPublishReceipt(
+                    version = 1,
+                    collection = collection,
+                    indexKey = indexKey,
+                    indexBytes = readbackIndexBytes.size.toLong(),
+                    indexSha256 = sha256Hex(readbackIndexBytes),
+                    archiveBytes = readbackArchive.size.toLong(),
+                    archiveSha256 = sha256Hex(readbackArchive),
+                    files = files,
+                )
+            } else {
+                val base = checkNotNull(local)
+                val dir = ensureLocalDirectory(base, Path.of(".index"))
+                val target = dir.resolve("$collection.json")
+                check(!Files.isSymbolicLink(target)) { "unsafe local corpus index target" }
+                val stage = Files.createTempFile(dir, ".index-$collection-", ".partial")
+                try {
+                    Files.write(stage, indexBytes)
+                    try { Files.createLink(target, stage) }
+                    catch (_: FileAlreadyExistsException) { throw ApiError.Conflict("corpus index $collection already exists") }
+                } finally { Files.deleteIfExists(stage) }
+                check(target.toRealPath().startsWith(base.toRealPath()) && Files.isRegularFile(target, NOFOLLOW_LINKS)) {
+                    "local corpus index escapes storage root"
+                }
+                val readbackIndexBytes = Files.readAllBytes(target)
+                check(readbackIndexBytes.contentEquals(indexBytes) && sha256Hex(readbackIndexBytes) == indexSha256) {
+                    "published corpus index readback mismatch"
+                }
+                val parsed = indexJson.decodeFromString<CorpusIndex>(readbackIndexBytes.decodeToString(throwOnInvalidSequence = true))
+                parsed.validate(collection)
+                check(parsed == canonical) { "published corpus index parsed readback mismatch" }
+                return CorpusPublishReceipt(
+                    version = 1,
+                    collection = collection,
+                    indexKey = indexKey,
+                    indexBytes = readbackIndexBytes.size.toLong(),
+                    indexSha256 = sha256Hex(readbackIndexBytes),
+                    files = files,
+                )
+            }
+        } catch (failure: ApiError) {
+            throw failure
+        } catch (failure: IllegalArgumentException) {
+            throw failure
+        } catch (failure: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ApiError.Unavailable("corpus publish backend unavailable; retry later")
+        } catch (_: Exception) {
+            throw ApiError.Unavailable("corpus publish backend unavailable or invalid; check storage and signing configuration")
+        }
+    }
+
+    private fun remoteSignerForPublish(): URI? {
+        val shared = environment["LAB_SHARED_INPUT_URL"]?.takeIf { it.isNotBlank() }
+        val mirror = environment["LAB_CORPUS_MIRROR"]?.takeIf { it.isNotBlank() }
+            ?: shared?.let { it.trimEnd('/') + "/corpus-packs" }
+        if (mirror == null) return null
+        validateRemoteBase(mirror)
+        val signer = environment["LAB_SHARED_INPUT_SIGNER"]?.takeIf { it.isNotBlank() }
+            ?: throw ApiError.Unavailable("corpus publishing requires LAB_SHARED_INPUT_SIGNER")
+        return URI(signer)
+    }
+
+    private fun readableLocalRoot(): Path {
+        val local = environment["LAB_SHARED_INPUT_ROOT"]?.let(Path::of) ?: root
+        Files.newDirectoryStream(local).use { }
+        return local
+    }
 }
 
 internal fun Route.corpusRoutes(indexes: CorpusIndexes) {
@@ -100,18 +361,175 @@ internal fun Route.corpusRoutes(indexes: CorpusIndexes) {
         }
         call.respondText(text, ContentType.Application.Json)
     }
+    put("/corpus/blobs/{sha256}") {
+        call.response.header(HttpHeaders.CacheControl, "no-store")
+        val sha256 = checkNotNull(call.parameters["sha256"])
+        val text = io {
+            call.receiveChannel().toInputStream().use { input ->
+                val receipt = indexes.publishBlob(sha256, input)
+                indexJson.encodeToString(CorpusBlobReceipt.serializer(), receipt)
+            }
+        }
+        call.respondText(text, ContentType.Application.Json)
+    }
+    put("/corpus/indexes/{collection}") {
+        call.response.header(HttpHeaders.CacheControl, "no-store")
+        val collection = checkNotNull(call.parameters["collection"])
+        val text = io {
+            val bytes = call.receiveChannel().toInputStream().use { readBounded(it, MAX_INDEX_BYTES) }
+            val request = try {
+                publishIndexJson.decodeFromString<CorpusIndex>(bytes.decodeToString(throwOnInvalidSequence = true))
+            } catch (_: SerializationException) {
+                throw ApiError.Invalid("invalid corpus index JSON")
+            } catch (_: CharacterCodingException) {
+                throw ApiError.Invalid("invalid UTF-8 in corpus index")
+            }
+            val receipt = indexes.publishIndex(collection, request)
+            indexJson.encodeToString(CorpusPublishReceipt.serializer(), receipt)
+        }
+        call.respondText(text, ContentType.Application.Json)
+    }
 }
 
+private data class ByteDigest(val sha256: String, val bytes: Long)
+private data class VerifiedZstd(val stored: ByteDigest, val decoded: ByteDigest)
+
 private val indexJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+private val publishIndexJson = Json { ignoreUnknownKeys = false; encodeDefaults = true }
+private val COLLECTION_ID = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
 private val INDEX_SHA256 = Regex("[a-f0-9]{64}")
+private val ZSTD_MAGIC = byteArrayOf(0x28, 0xB5.toByte(), 0x2F, 0xFD.toByte())
 private const val MAX_INDEX_BYTES = 256 * 1024 * 1024
+private const val MAX_BLOB_BYTES = 256L * 1024 * 1024
+private const val MAX_DECODED_BLOB_BYTES = 1024L * 1024 * 1024
+private const val MAX_INDEX_FILES = 100_000
 private val indexClient by lazy { HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build() }
+
+private fun requireCollection(collection: String) {
+    require(collection.length <= 200 && collection.matches(COLLECTION_ID)) { "invalid collection id" }
+}
+
+private fun validateRemoteBase(url: String) {
+    val base = URI(url)
+    check(base.scheme == "https" && base.userInfo == null && base.rawQuery == null && base.rawFragment == null)
+}
+
+private fun ensureLocalDirectory(root: Path, relative: Path): Path {
+    val canonical = root.toRealPath()
+    var current = canonical
+    for (part in relative) {
+        current = current.resolve(part)
+        try { Files.createDirectory(current) } catch (_: FileAlreadyExistsException) { }
+        check(Files.isDirectory(current, NOFOLLOW_LINKS)) { "unsafe corpus storage directory" }
+    }
+    return current
+}
+
+private fun readBounded(input: InputStream, limit: Int): ByteArray {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    var total = 0L
+    while (true) {
+        val count = input.read(buffer)
+        if (count < 0) break
+        total += count
+        if (total > limit) throw ApiError.Invalid("request body exceeds size limit")
+        output.write(buffer, 0, count)
+    }
+    return output.toByteArray()
+}
+
+private fun streamToFile(input: InputStream, destination: Path, limit: Long): ByteDigest {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(64 * 1024)
+    var total = 0L
+    Files.newOutputStream(destination).use { output ->
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            total += count
+            if (total > limit) throw ApiError.Invalid("corpus blob exceeds ${limit / (1024 * 1024)} MiB limit")
+            digest.update(buffer, 0, count)
+            output.write(buffer, 0, count)
+        }
+    }
+    return ByteDigest(digest.digest().hex(), total)
+}
+
+private fun verifyZstd(file: Path, storedBytes: Long): ByteDigest {
+    if (storedBytes < ZSTD_MAGIC.size) throw ApiError.Invalid("corpus blob is not valid zstd")
+    val magic = ByteArray(ZSTD_MAGIC.size)
+    Files.newInputStream(file).use { input ->
+        if (input.readNBytes(magic, 0, magic.size) != magic.size || !magic.contentEquals(ZSTD_MAGIC)) {
+            throw ApiError.Invalid("corpus blob is not valid zstd")
+        }
+    }
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(64 * 1024)
+    var decodedBytes = 0L
+    try {
+        ZstdInputStreamNoFinalizer(Files.newInputStream(file)).setContinuous(true).use { stream ->
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                decodedBytes += count
+                if (decodedBytes > MAX_DECODED_BLOB_BYTES) {
+                    throw ApiError.Invalid("decoded corpus blob exceeds size limit")
+                }
+                digest.update(buffer, 0, count)
+            }
+        }
+    } catch (failure: ApiError) {
+        throw failure
+    } catch (_: ZstdIOException) {
+        throw ApiError.Invalid("corpus blob is not valid zstd")
+    }
+    return ByteDigest(digest.digest().hex(), decodedBytes)
+}
+
+private fun verifyStoredZstdFile(file: Path, expectedSha256: String, expectedBytes: Long? = null): VerifiedZstd {
+    val stored = ByteDigest(hashFile(file), Files.size(file))
+    check(stored.sha256 == expectedSha256) { "stored corpus blob checksum mismatch" }
+    if (expectedBytes != null) check(stored.bytes == expectedBytes) { "stored corpus blob size mismatch" }
+    val decoded = verifyZstd(file, stored.bytes)
+    return VerifiedZstd(stored, decoded)
+}
+
+private fun buildIndexTar(indexBytes: ByteArray): ByteArray {
+    val output = ByteArrayOutputStream()
+    TarArchiveOutputStream(output).use { tar ->
+        val entry = TarArchiveEntry("index.json").apply {
+            size = indexBytes.size.toLong()
+            setModTime(0L)
+            mode = 0b110_100_100
+            userId = 0
+            groupId = 0
+            userName = ""
+            groupName = ""
+        }
+        tar.putArchiveEntry(entry)
+        tar.write(indexBytes)
+        tar.closeArchiveEntry()
+    }
+    return output.toByteArray()
+}
+
+private fun extractIndexTar(archive: ByteArray): ByteArray =
+    TarArchiveInputStream(ByteArrayInputStream(archive)).use { tar ->
+        val entry = checkNotNull(tar.nextEntry) { "empty corpus index archive" }
+        check(entry.isFile && entry.name == "index.json" && entry.size in 0..MAX_INDEX_BYTES.toLong())
+        val content = tar.readNBytes(entry.size.toInt())
+        check(content.size.toLong() == entry.size && tar.nextEntry == null) { "invalid corpus index archive" }
+        content
+    }
+
+private fun signedUri(address: SignedInput): URI = URI(address.url).also { uri ->
+    check(uri.scheme == "https" && uri.userInfo == null)
+}
 
 /** A complete, bounded metadata response: the request deadline covers the body as well as headers. */
 private fun downloadIndex(address: SignedInput): ByteArray? {
-    val uri = URI(address.url)
-    check(uri.scheme == "https" && uri.userInfo == null)
-    val request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30)).GET().also { builder ->
+    val request = HttpRequest.newBuilder(signedUri(address)).timeout(Duration.ofSeconds(30)).GET().also { builder ->
         address.headers.forEach { (name, value) -> builder.header(name, value) }
     }.build()
     val response = indexClient.send(request, HttpResponse.BodyHandler { info ->
@@ -135,4 +553,57 @@ private fun downloadIndex(address: SignedInput): ByteArray? {
     if (response.statusCode() == 404) return null
     check(response.statusCode() == 200) { "corpus index download unavailable" }
     return response.body()
+}
+
+private fun headRemote(address: SignedInput): Boolean {
+    val request = HttpRequest.newBuilder(signedUri(address)).timeout(Duration.ofSeconds(30))
+        .method("HEAD", HttpRequest.BodyPublishers.noBody()).also { builder ->
+            address.headers.forEach { (name, value) -> builder.header(name, value) }
+        }.build()
+    val response = indexClient.send(request, HttpResponse.BodyHandlers.discarding())
+    return when (response.statusCode()) {
+        200 -> true
+        404 -> false
+        else -> error("corpus store HEAD unavailable")
+    }
+}
+
+private fun uploadRemote(address: SignedInput, file: Path): Boolean {
+    val request = HttpRequest.newBuilder(signedUri(address)).timeout(Duration.ofMinutes(5))
+        .PUT(HttpRequest.BodyPublishers.ofFile(file)).also { builder ->
+            address.headers.forEach { (name, value) -> builder.header(name, value) }
+        }.build()
+    val response = indexClient.send(request, HttpResponse.BodyHandlers.discarding())
+    return when (response.statusCode()) {
+        200, 201, 204 -> true
+        412 -> false
+        else -> error("corpus store PUT unavailable")
+    }
+}
+
+private fun downloadRemoteFile(address: SignedInput, destination: Path, limit: Long): Boolean {
+    val request = HttpRequest.newBuilder(signedUri(address)).timeout(Duration.ofMinutes(5)).GET().also { builder ->
+        address.headers.forEach { (name, value) -> builder.header(name, value) }
+    }.build()
+    val response = indexClient.send(request, HttpResponse.BodyHandlers.ofInputStream())
+    return response.body().use { stream ->
+        when (response.statusCode()) {
+            404 -> false
+            200 -> {
+                var total = 0L
+                val buffer = ByteArray(64 * 1024)
+                Files.newOutputStream(destination).use { output ->
+                    while (true) {
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        check(total <= limit) { "corpus store object exceeds limit" }
+                        output.write(buffer, 0, count)
+                    }
+                }
+                true
+            }
+            else -> error("corpus store GET unavailable")
+        }
+    }
 }
