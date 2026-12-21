@@ -114,6 +114,13 @@ class CloudPriorityTest {
             manifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(), manifest))
 
         assertTrue(NativePriority(store).allows(low, macTags), "linux-only preparation contract cannot run natively")
+
+        // Even after the cloud preparation is retired for priority, its frozen retry manifest still excludes native.
+        val queueSettings = NomadQueueSettings("release", "http://127.0.0.1:8091", targets)
+        store.execution.queueRecipe(high, queueSettings)
+        assertTrue(store.execution.loseUnallocatedSession(id, "priority"))
+        assertNotNull(store.execution.pendingPreparationRetry(high))
+        assertTrue(NativePriority(store).allows(low, macTags), "retired linux-only preparation contract must still not block native")
     }
 
     @Test fun `prepared solve runtime requiredTags do not block an incompatible pool`() {
