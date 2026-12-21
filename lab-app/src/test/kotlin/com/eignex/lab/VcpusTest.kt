@@ -97,6 +97,7 @@ class VcpusTest {
     @Test fun `one CPU cloud worker overhead respects both ceilings and buys no extra slots`() {
         assertEquals(ResourceBudget(1100, 1536), settings.solveBudget(target(1100, 4096), job(1)))
         assertEquals(ResourceBudget(1050, 1536), settings.solveBudget(wide, job(1), cpuCeiling = 1050))
+        assertEquals(ResourceBudget(1250, 4096), settings.solveBudget(wide, job(1), minMemoryMiB = 4096))
         assertEquals(ResourceBudget(1000, 1536), settings.solveBudget(wide, job(1), cpuCeiling = 1000))
         assertNull(settings.solveBudget(wide, job(1), cpuCeiling = 999))
         assertNull(settings.solveBudget(wide, job(1), minCases = 2))
