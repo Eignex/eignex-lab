@@ -74,7 +74,7 @@ class VcpusTest {
         fun budget(vcpus: Int, target: NomadQueueTarget = wide, maxCases: Int = Int.MAX_VALUE) =
             NomadQueueSettings("release", "http://localhost:8091", listOf(target), caseMemoryMiB = 1024, sessionMemoryMiB = 512)
                 .solveBudget(target, job(vcpus), maxCases = maxCases)
-        assertEquals(ResourceBudget(1000, 1536, 1), budget(1))
+        assertEquals(ResourceBudget(1250, 1536, 1), budget(1))
         assertEquals(ResourceBudget(4000, 512 + 3 * 1024, 3), budget(4))
         assertEquals(ResourceBudget(16000, 512 + 15 * 1024, 15), budget(16))
         // Capped by the target's CPUs, the session keeps one of them for the worker.
@@ -92,6 +92,15 @@ class VcpusTest {
         assertEquals(ResourceBudget(4000, 1536, 1), settings.solveBudget(wide, job(1, wideCase), plan))
         assertEquals(ResourceBudget(16000, 512 + 3 * 1024, 3), settings.solveBudget(wide, job(16, wideCase), plan))
         assertNull(settings.solveBudget(target(3000, 65536), job(16, wideCase), plan))
+    }
+
+    @Test fun `one CPU cloud worker overhead respects both ceilings and buys no extra slots`() {
+        assertEquals(ResourceBudget(1100, 1536), settings.solveBudget(target(1100, 4096), job(1)))
+        assertEquals(ResourceBudget(1050, 1536), settings.solveBudget(wide, job(1), cpuCeiling = 1050))
+        assertEquals(ResourceBudget(1000, 1536), settings.solveBudget(wide, job(1), cpuCeiling = 1000))
+        assertNull(settings.solveBudget(wide, job(1), cpuCeiling = 999))
+        assertNull(settings.solveBudget(wide, job(1), minCases = 2))
+        assertEquals(ResourceBudget(2000, 1536), settings.solveBudget(wide, job(2)))
     }
 
     @Test fun `simultaneous arms refuse a session narrower than a row instead of shrinking it`() {
