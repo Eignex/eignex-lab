@@ -1,6 +1,6 @@
 # eignex-lab working notes
 
-Benchmark lab: a Kotlin coordinator on a Mac schedules Nomad worker sessions on the Mac and on AWS spot nodes.
+Benchmark lab: a Kotlin coordinator on a Mac schedules Nomad worker sessions on the Mac and on GCP spot nodes.
 Repository map: [README](README.md). Operations: [deploy/SETUP.md](deploy/SETUP.md) and the
 [Nomad runbook](deploy/nomad/README.md).
 

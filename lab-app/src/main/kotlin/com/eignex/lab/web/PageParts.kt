@@ -223,7 +223,7 @@ internal fun hostCell(
                     }
                 }
         return buildHtml {
-            span(classes = "where${if (where == "cloud") " aws" else ""}") {
+            span(classes = "where${if (where == "cloud") " cloud" else ""}") {
                 emit(where)
             }
             emit(
@@ -290,7 +290,7 @@ internal fun hostCell(
             else -> null
         }
     return buildHtml {
-        span(classes = "where aws") {
+        span(classes = "where cloud") {
             text("cloud")
         }
         emit(

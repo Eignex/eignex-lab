@@ -12,7 +12,7 @@ Agents in consuming repositories use `deploy/lab` and the HTTP API at `https://l
 
 ## How the parts fit
 
-One Mac runs the controller and a native worker; Linux Spot instances on AWS (or GCP) add workers on demand.
+One Mac runs the controller and a native worker; Linux Spot instances on GCP add workers on demand.
 
 - **API** (`eignex-lab api`) serves the web UI and the authenticated HTTP API that `deploy/lab` calls, behind Caddy
   (`deploy/proxy`). State is one SQLite database under `LAB_DATA`.

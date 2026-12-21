@@ -119,7 +119,7 @@ class JobNodesTest {
         assertFalse(page.contains("old-node"))
     }
 
-    @Test fun `verbose GCP and AWS node IDs are compacted in queue, job, and nodes pages with full ID on hover`() = testApplication {
+    @Test fun `verbose GCP node IDs are compacted in queue, job, and nodes pages with full ID on hover`() = testApplication {
         val gcpPool = CapacityPool("gcp-general-spot", "linux-gcp-spot", 16, 32768, 8, setOf("arch:x86_64", "simd:avx512"))
         val fullId = "gcp-general-spot:projects/eignex-lab-gcp/zones/europe-north1-b/instances/lab-gcp-general-spot-1edb8671-9jzn"
         val id = job()
@@ -132,7 +132,6 @@ class JobNodesTest {
 
         assertEquals("gcp-general-spot · 9jzn", compactNodeName(fullId, gcpPool.id))
         assertEquals("gcp-sve2-spot · custom-vm", compactNodeName("gcp-sve2-spot:projects/p/zones/z/instances/custom-vm", "gcp-sve2-spot"))
-        assertEquals("aws-avx2 · i-0a1b2c3d", compactNodeName("aws-avx2:i-0a1b2c3d4e5f67890", "aws-avx2"))
         assertEquals("avx2:i-worker", compactNodeName("avx2:i-worker", "avx2"))
 
         val queue = client.queuePage()

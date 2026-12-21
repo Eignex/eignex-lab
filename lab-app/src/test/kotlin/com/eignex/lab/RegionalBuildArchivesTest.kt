@@ -115,7 +115,7 @@ class RegionalBuildArchivesTest {
     }
 
     @Test fun `only cloud workers keep build archives in the regional store`() {
-        val url = "https://bucket.s3.eu-north-1.amazonaws.com"
+        val url = "https://storage.googleapis.com/bucket"
         assertNotNull(BuildArchives.worker(mapOf("LAB_SHARED_INPUT_URL" to url)))
         assertNull(BuildArchives.worker(mapOf("LAB_SHARED_INPUT_URL" to url, "LAB_SHARED_INPUT_SIGNER" to "http://127.0.0.1:8093/")))
         assertNull(BuildArchives.worker(emptyMap()))

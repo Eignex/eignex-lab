@@ -5,7 +5,6 @@ set -euo pipefail
 : "${LAB_WORKER_IMAGE:?immutable OCI image digest required}"
 [[ "$LAB_WORKER_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]
 command -v jq > /dev/null || { echo "the host scripts need jq" >&2; exit 1; }
-# bootstrap-aws.sh signs its Secrets Manager request with curl's --aws-sigv4, signing the session token header too.
 curl_version="$(curl --version | awk 'NR == 1 { print $2 }')"
 [[ "${curl_version%%.*}" -ge 8 ]] || { echo "the host scripts need curl 8 or newer, not $curl_version" >&2; exit 1; }
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -15,7 +14,7 @@ hashicorp_fetch nomad "$(hashicorp_platform)" "$nomad"
 install -m 755 "$nomad" /usr/local/bin/nomad
 rm -f "$nomad"
 install -d -m 755 /opt/eignex-lab
-install -m 755 "$root"/deploy/infra/common/{bootstrap,interruption}.sh "$root/deploy/infra/aws/bootstrap-aws.sh" \
+install -m 755 "$root"/deploy/infra/common/{bootstrap,interruption}.sh \
   "$root/deploy/infra/gcp/bootstrap-gcp.sh" /opt/eignex-lab/
 install -m 755 "$root/lab-app/src/main/resources/node-capabilities.sh" /opt/eignex-lab/
 install -m 644 "$root"/deploy/infra/common/*.service "$root"/deploy/infra/common/*.timer /etc/systemd/system/

@@ -155,7 +155,7 @@ render() {
     json_path adapter_launcher "capacityAdapter lacks launcher" .capacityAdapter.launcher
     [[ "$adapter_launcher/" != */current/* ]] || fail "capacity adapter launcher must pin an immutable release"
     adapter_provider="$(jq -er '.capacityAdapter.provider' <<< "$settings")" || fail "capacityAdapter lacks provider"
-    [[ "$adapter_provider" == aws || "$adapter_provider" == gcp ]] || fail "capacityAdapter provider must be aws or gcp"
+    [[ "$adapter_provider" == gcp ]] || fail "capacityAdapter provider must be gcp"
     json_path adapter_config "capacityAdapter lacks config" .capacityAdapter.config
     roles+=(capacity-adapter)
     adapter_roles+=(capacity-adapter)
@@ -178,7 +178,7 @@ render() {
       [[ "$adapter_launcher/" != */current/* ]] || fail "capacity adapter launcher must pin an immutable release"
       adapter_provider="$(jq -er --argjson i "$adapter_index" '.capacityAdapters[$i].provider' <<< "$settings")" ||
         fail "capacityAdapters[$adapter_name] lacks provider"
-      [[ "$adapter_provider" == aws || "$adapter_provider" == gcp ]] || fail "capacityAdapter provider must be aws or gcp"
+      [[ "$adapter_provider" == gcp ]] || fail "capacityAdapter provider must be gcp"
       json_path adapter_config "capacityAdapters[$adapter_name] lacks config" ".capacityAdapters[$adapter_index].config"
       roles+=("capacity-adapter-$adapter_name")
       adapter_roles+=("capacity-adapter-$adapter_name")

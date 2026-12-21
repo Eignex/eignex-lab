@@ -27,7 +27,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 
 /**
- * `capacity-adapter aws|gcp CONFIG [--once]`: the Mac's provider inventory and renewal adapter, a supervised service
+ * `capacity-adapter gcp CONFIG [--once]`: the Mac's provider inventory and renewal adapter, a supervised service
  * of its own. Every ten seconds it publishes the provider's view of the capacity pools as the inventory the coordinator
  * reads ([CapacityInventory]), and, independently, it asks the coordinator for each pool's signed grant and hands it to
  * the pool's cloud renewal function. It can neither open a pool nor write a lease itself. `--once` publishes and renews
@@ -41,12 +41,12 @@ object CapacityAdapter {
     fun main(args: List<String>): Int {
         val once = "--once" in args
         val rest = args.filter { it != "--once" }
-        if (rest.size != 2 || rest[0] !in setOf("aws", "gcp")) {
-            System.err.println("usage: eignex-lab capacity-adapter aws|gcp CONFIG [--once]")
+        if (rest.size != 2 || rest[0] != "gcp") {
+            System.err.println("usage: eignex-lab capacity-adapter gcp CONFIG [--once]")
             return 2
         }
         val config = Json.parseToJsonElement(Files.readString(Path.of(rest[1]))) as JsonObject
-        return if (rest[0] == "aws") AwsCapacityAdapter.run(config, once) else GcpCapacityAdapter.run(config, once)
+        return GcpCapacityAdapter.run(config, once)
     }
 
     /**

@@ -9,7 +9,8 @@
     "client_key": "/Users/lab/eignex-lab-data/nomad/global-cli-nomad-key.pem"
   },
   "targets": [{
-    "pool": "general-spot", "driver": "aws-asg", "config": {"aws_region": "eu-north-1"},
-    "options": {"aws_asg_name": "COPY_MODULE_GROUP_NAME"}
+    "pool": "general-spot", "driver": "gce-mig",
+    "config": {"credentials": "/Users/lab/.config/gcloud/lab-scaler-adc.json"},
+    "options": {"project": "dedicated-lab-project", "zone": "europe-north1-a", "mig_name": "COPY_MODULE_GROUP_NAME"}
   }]
 }

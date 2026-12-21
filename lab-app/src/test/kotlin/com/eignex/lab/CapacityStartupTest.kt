@@ -39,7 +39,7 @@ class CapacityStartupTest {
         assertTrue(state.retiring.getValue(key).authorized)
         assertEquals(state, observe(state))
         assertEquals(state.retiring, observe(state, listOf(old.copy(launchedAt = null))).retiring,
-            "a missing EC2 record while ASG still lists the member must not forget retirement intent")
+            "missing launch metadata while the group still lists the member must not forget retirement intent")
         assertEquals(state.retiring, observe(state, instances = emptyList(), fresh = emptySet()).retiring, "stale inventory cannot acknowledge removal")
         assertTrue(observe(state, instances = emptyList()).retiring.isEmpty())
     }
@@ -96,7 +96,6 @@ class CapacityStartupTest {
         for (node in listOf(
             buildJsonObject { putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, old.id) }; put("NodeClass", "wrong") },
             buildJsonObject { put("Name", "another-pool-${old.id}") },
-            buildJsonObject { putJsonObject("Attributes") { put("unique.platform.aws.instance-id", old.id) } },
         )) assertTrue(CapacityStartup.registered(node, old.id))
         assertFalse(CapacityStartup.registered(buildJsonObject { put("Name", "another-i-host") }, old.id))
     }

@@ -100,7 +100,7 @@ the native service configuration. `deploy/lab update` asks for an update at once
 preflight, correct the settings it names, then rerun `deploy/update.sh` to retry the same commit.
 
 Worker images and native launchers follow separately: every five minutes the maintenance job runs
-`deploy/worker-rollout.sh`, which, once the release's commit has its worker images on public ECR (`<commit>-amd64`,
+`deploy/worker-rollout.sh`, which, once the release's commit has its worker images in GCP Artifact Registry (`<commit>-amd64`,
 `<commit>-arm64`, published by the `worker-image` workflow), pins them by digest in `$LAB_DATA/nomad/queue.json`,
 points the native launcher at the new release, keeps the old release in `workerReplaces` so its sessions finish,
 and restarts the coordinator. Its result is in `$LAB_DATA/maintenance/gradle-maintenance.json` (`workerRollout`);
@@ -126,7 +126,7 @@ that turn it off.
 
 Experiment execution uses Nomad exclusively; the local maintenance runner keeps schedules, capture
 analysis and reference checking. Use the [Nomad runbook](nomad/README.md) for the native Mac client, process
-supervisor, queue admission and capacity services. Provider infrastructure is separate: [AWS and GCP
+supervisor, queue admission and capacity services. Provider infrastructure is separate: [GCP
 modules](infra/README.md) supply disposable Spot workers, scoped identity and independent capacity expiry through the
 same worker protocol.
 

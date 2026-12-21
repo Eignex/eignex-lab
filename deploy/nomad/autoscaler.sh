@@ -4,7 +4,7 @@
 # autoscaler.sh SETTINGS CAPACITY_SETTINGS PRIVATE_OUTPUT [--install-runtime]
 #
 # Writes PRIVATE_OUTPUT/agent.json and one PRIVATE_OUTPUT/policies/POOL.json per capacity pool (directories 0700, files
-# 0600; they hold the Nomad ACL token and the capacity key). Every pool needs exactly one aws-asg or gce-mig target.
+# 0600; they hold the Nomad ACL token and the capacity key). Every pool needs exactly one gce-mig target.
 # Policies scale on the coordinator's fresh demand only, fail on query errors and remove only empty nodes.
 # --install-runtime also installs the checksum-pinned nomad-autoscaler binary of versions.json there.
 # Needs jq, and curl and unzip for --install-runtime. Written for macOS's bash 3.2.
@@ -41,7 +41,7 @@ render() {
   jq -e '(.nomad.skip_verify | . == null or . == false or . == 0 or . == "")
     and ((.nomad.address // "") | startswith("https://"))' <<< "$settings" > /dev/null ||
     fail "Nomad TLS verification required"
-  jq -e 'all(.targets[]; .driver == "aws-asg" or .driver == "gce-mig")' <<< "$settings" > /dev/null ||
+  jq -e 'all(.targets[]; .driver == "gce-mig")' <<< "$settings" > /dev/null ||
     fail "unsupported reference target"
   jq -n --argjson settings "$settings" --argjson capacity "$capacity" --arg output "$output" --arg token "$token" \
     --arg nomad_token "$nomad_token" --arg metric "$DESIRED_METRIC" '

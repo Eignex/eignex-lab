@@ -1533,7 +1533,7 @@ class NomadQueueTest {
         assertEquals(emptyList(), store.execution.benchSelections(claim.owner, stored.map { it.key }))
     }
 
-    @Test fun `normal API submissions choose Nomad and provider neutral cloud placement without AWS settings`() = testApplication {
+    @Test fun `normal API submissions choose Nomad and provider neutral cloud placement`() = testApplication {
         application { api(config.copy(auth = Auth.Disabled), store, HostReport("fixture", 4, "java")) }
         val response = client.post("/experiments") {
             contentType(ContentType.Application.Json)
@@ -2115,7 +2115,7 @@ class NomadQueueTest {
         assertEquals(listOf(ExecutionClass.PREPARE), store.execution.sessions(id).map { it.executionClass })
     }
 
-    @Test fun `cloud selection needs no AWS settings and profiles use Spot unless explicitly on demand`() {
+    @Test fun `cloud selection uses Spot unless explicitly on demand`() {
         val spec = ExperimentSpec("cloud", profile = ProfileMain(main = "com.eignex.Main", runTimeoutSec = 60, classpath = listOf("tools/lib/*")), nodeTags = NodeSelector(require = setOf("cloud")))
         assertEquals(listOf(CapacityMarket.SPOT), settings.matching(spec, spec.name).map { it.market })
         assertEquals(Experiments.AWS_HOST, Placement.host(spec, spec.name, config.workers))
