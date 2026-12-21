@@ -78,7 +78,6 @@ internal class IterationExecutor(
         }
         val stagedSourceDir = if (manifest.sourceInputs != null && matchedBundledSources.isNotEmpty()) {
             directory.resolve("staged-source-inputs").also { dir ->
-                Files.createDirectories(dir)
                 withInput(manifest.sourceInputs, ::checkRun, trace, attemptInput) { input -> copyTree(input, dir, ::checkRun) }
             }
         } else null
