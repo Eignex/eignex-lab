@@ -84,10 +84,18 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
     /** Execution has no setup between the trusted private copy and its first use. Keep its complete copy proof;
      * its receipt is RAM-only and dies with this Ready entry/session. Preparation callers still use [copy]
      * and persistent receipts, sealing again after their mutable planning/setup work. */
-    internal fun copySealed(key: String, source: Path, checkActive: () -> Unit): Path = guarded(key) {
+    internal fun copySealed(key: String, source: Path, checkActive: () -> Unit): Path =
+        copySealed(key, source, emptyList(), checkActive)
+
+    internal fun copySealed(key: String, source: Path, overlay: List<Pair<String, Path>>,
+                            checkActive: () -> Unit): Path = guarded(key) {
         val memory = TreeVerification.MemoryReceipt()
         val receipt = root.resolve("$key.verified.json")
-        val (tree, files) = copyWithProof(key, source, checkActive, null, memory)
+        val (tree, files) = if (overlay.isEmpty()) copyWithProof(key, source, checkActive, null, memory)
+        else create(key, checkActive) { destination ->
+            WorkerTrees.copy(source, destination, checkActive)
+            applySourceOverlay(destination, overlay, checkActive)
+        } to null
         checkActive()
         val sealing = System.nanoTime()
         val sealed = files ?: TreeVerification(memoryReceipt = memory).capture(tree, receipt, checkActive)

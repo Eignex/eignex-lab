@@ -59,9 +59,47 @@ internal class IterationExecutor(
                     .acquire(manifest.sharedInputs, ::checkRun, required = iterationInputPaths(selected))
             } else null
         }
+        val neededSourcePaths = iterationSourcePaths(selected)
+        val matchedSharedSources = manifest.sharedSourceInputs.filter { input ->
+            neededSourcePaths.any { input.file.path == it || input.file.path.startsWith(it.trimEnd('/') + "/") }
+        }
+        val matchedBundledSources = manifest.sourceInputs?.files.orEmpty().filter { file ->
+            neededSourcePaths.any { file.path == it || file.path.startsWith(it.trimEnd('/') + "/") }
+        }
+        var sourceLease: SharedInputLease? = null
         var slotStaging: WorkerSlotStaging? = null
         var heldSlots: Map<String, List<WorkerSlotStaging.Slot>> = emptyMap()
         try {
+        sourceLease = trace.step("inputs") {
+            if (matchedSharedSources.isNotEmpty()) {
+                requireNotNull(SharedInputs.environment(publishSignature = inputSignature)) { "shared input transport is not configured" }
+                    .acquire(manifest.sharedSourceInputs, ::checkRun, required = neededSourcePaths)
+            } else null
+        }
+        val stagedSourceDir = if (manifest.sourceInputs != null && matchedBundledSources.isNotEmpty()) {
+            directory.resolve("staged-source-inputs").also { dir ->
+                Files.createDirectories(dir)
+                withInput(manifest.sourceInputs, ::checkRun, trace, attemptInput) { input -> copyTree(input, dir, ::checkRun) }
+            }
+        } else null
+        val sourceOverlay: List<Pair<String, Path>> = when {
+            sourceLease != null -> matchedSharedSources
+                .map { it.file.path to sourceLease.directory.resolve(safeRelative(it.file.path)) }
+                .sortedBy { it.first }
+            stagedSourceDir != null -> matchedBundledSources
+                .map { it.path to stagedSourceDir.resolve(safeRelative(it.path)) }
+                .sortedBy { it.first }
+            else -> emptyList()
+        }
+        val sourceOverlayKey = when {
+            sourceOverlay.isEmpty() -> ""
+            sourceLease != null -> "\nsourceInputs=" + matchedSharedSources
+                .sortedBy { it.file.path }
+                .joinToString("\n") { "${it.file.path}:${it.file.sha256}" }
+            else -> "\nsourceInputs=" + matchedBundledSources
+                .sortedBy { it.path }
+                .joinToString("\n") { "${it.path}:${it.sha256}" }
+        }
         val corpus = inputs?.directory ?: directory.resolve("corpus")
         if (manifest.inputCorpus != null) {
             withInput(manifest.inputCorpus, ::checkRun, trace, attemptInput) { input -> copyTree(input, corpus, ::checkRun) }
@@ -74,7 +112,7 @@ internal class IterationExecutor(
         // slot numbers ([slotNumbers]), so they never share a tree either.
         val groups = selected.groupingBy { manifest.arms[it.arm].sha }.eachCount().mapValues { (sha, count) ->
             val bundle = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
-            val base = ExecutionStore.digest(kotlinx.serialization.json.Json.encodeToString(WorkerBundle.serializer(), bundle))
+            val base = ExecutionStore.digest(kotlinx.serialization.json.Json.encodeToString(WorkerBundle.serializer(), bundle) + sourceOverlayKey)
             slotNumbers.acquire(sha, minOf(count, concurrent)).map { slot ->
                 val key = if (slot == 0) base else ExecutionStore.digest("$base\nslot=$slot")
                 WorkerSlotStaging.Slot(sha, key, slot)
@@ -97,9 +135,9 @@ internal class IterationExecutor(
                     }
                 },
                 copy = { slot, source, check ->
-                    privateWorkspaces?.copySealed(slot.key, source, check)
+                    privateWorkspaces?.copySealed(slot.key, source, sourceOverlay, check)
                         ?: directory.resolve("worktrees").resolve(if (slot.number == 0) slot.source else "${slot.source}-${slot.number}")
-                            .also { copyTree(source, it, check) }
+                            .also { dest -> copyTree(source, dest, check); applySourceOverlay(dest, sourceOverlay, check) }
                 })
         }
         staging.finish()
@@ -206,9 +244,9 @@ internal class IterationExecutor(
             }
             return IterationResult(results, runTimedOut = timedOut.get())
         } finally { threads.shutdownNow() }
-        } finally { try { inputs?.close() } finally { try { slotStaging?.close() } finally {
+        } finally { try { inputs?.close() } finally { try { sourceLease?.close() } finally { try { slotStaging?.close() } finally {
             heldSlots.forEach { (sha, slots) -> slotNumbers.release(sha, slots.map { it.number }) }
-        } } }
+        } } } }
     }
 
     private val slotNumbers = SlotNumbers()
@@ -252,3 +290,27 @@ internal fun iterationInputPaths(cases: List<WorkCase>): List<String> = cases.fl
         (case.executionCase ?: case.problem.benchCase)?.inputs.orEmpty().filter { it.root == BenchInputRoot.CORPUS }.map { "lab-corpus/${it.path}" }
 }.filter { it == "lab-corpus" || it.startsWith("lab-corpus/") }
     .map { it.removePrefix("lab-corpus").removePrefix("/") }.distinct()
+
+/** Source-root paths planned for this iteration's cases, overlaid when the target built from source on another platform. */
+internal fun iterationSourcePaths(cases: List<WorkCase>): List<String> = cases.flatMap { case ->
+    (case.executionCase ?: case.problem.benchCase)?.inputs.orEmpty()
+        .filter { it.root == BenchInputRoot.SOURCE }.map { it.path }
+}.distinct()
+
+internal fun applySourceOverlay(destination: Path, overlay: List<Pair<String, Path>>, checkActive: () -> Unit) {
+    if (overlay.isEmpty()) return
+    val canonical = destination.toRealPath()
+    for ((relative, source) in overlay) {
+        checkActive()
+        val target = destination.resolve(safeRelative(relative))
+        Files.createDirectories(target.parent)
+        require(target.parent.toRealPath().startsWith(canonical) && !Files.isSymbolicLink(target)) { "staged source input escapes worktree" }
+        if (Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            require(Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) && hashFile(target) == hashFile(source)) {
+                "staged source input conflicts with worktree file: $relative"
+            }
+        } else {
+            Files.copy(source, target)
+        }
+    }
+}

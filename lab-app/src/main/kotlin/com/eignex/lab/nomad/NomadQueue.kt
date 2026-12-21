@@ -337,8 +337,18 @@ class NomadQueue(
                                 reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         }
                     } ?: break
+                    val needsSourceInputs = (preparation.sharedSourceInputs.isNotEmpty() || preparation.sourceInputs != null) &&
+                        bundles.filter { it.os == target.os && it.arch == target.arch }.any { bundle ->
+                            if (bundle.build != null) true else {
+                                val held = bundle.files.associate { it.path to it.sha256 }
+                                val required = preparation.sharedSourceInputs.map { it.file } + preparation.sourceInputs?.files.orEmpty()
+                                required.any { file -> held[file.path] != file.sha256 }
+                            }
+                        }
                     val manifest = WorkManifest(UUID.randomUUID().toString(), settings.release, spec, recipe.arms, cases, bundles, budget,
-                        inputCorpus = preparation.corpus, sharedInputs = preparation.sharedInputs)
+                        inputCorpus = preparation.corpus, sharedInputs = preparation.sharedInputs,
+                        sharedSourceInputs = if (needsSourceInputs) preparation.sharedSourceInputs else emptyList(),
+                        sourceInputs = if (needsSourceInputs) preparation.sourceInputs else null)
                     val excluded = if (target.native || this.settings.perHostParallel == null) emptySet() else cloudSessions().filter { it.node != null }
                         .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
                             hosted.sumOf { it.budget.parallel.toLong() } + budget.parallel > this.settings.perHostParallel
