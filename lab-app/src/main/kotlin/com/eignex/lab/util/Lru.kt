@@ -15,6 +15,8 @@ internal class Lru<K, V>(private val capacity: Int) {
         map[key] = value
     }
 
+    @Synchronized fun remove(key: K): V? = map.remove(key)
+
     /** The value kept for [key], else [compute]d outside the lock and kept: two callers may both compute it once. */
     fun getOrPut(key: K, compute: () -> V): V = get(key) ?: compute().also { set(key, it) }
 

@@ -83,6 +83,7 @@ class PageEscapingTest {
                     "/jobs/$id?commands",
                     "/jobs/$id/files",
                     "/references",
+                    "/references?job=$id",
                     "/problem?collection=collection$hostile&problem=problem$hostile",
                     "/disk",
                     "/nodes",

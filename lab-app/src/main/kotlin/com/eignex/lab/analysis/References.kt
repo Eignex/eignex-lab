@@ -137,6 +137,12 @@ object References {
             if (identities.size > 1) MIXED_SOURCES else identities.firstOrNull()
         }
 
+    /** The rows of each problem of [cases] that speak for the source its cases ran on ([sources], [applicable]). */
+    fun matching(rows: Map<ProblemKey, List<Reference>>, cases: List<CaseResult>): Map<ProblemKey, List<Reference>> {
+        val sources = sources(cases)
+        return rows.mapValues { (key, list) -> applicable(list, sources[key]) }.filterValues { it.isNotEmpty() }
+    }
+
     /**
      * The rows of one problem that speak for a run on [source]. A known source requires the identical source binding;
      * a problem name cannot bind a historical verdict to model bytes. The reference must also identify its version.
