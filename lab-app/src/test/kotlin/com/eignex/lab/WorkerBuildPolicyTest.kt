@@ -88,4 +88,55 @@ class WorkerBuildPolicyTest {
             assertTrue(result.tasks.none { it.path.contains("test", ignoreCase = true) }, result.tasks.toString())
         } finally { deleteTree(root) }
     }
+
+    @Test fun `worker init script inserts Google EU Maven Central mirror before mavenCentral and keeps fallback portal`() {
+        val root = testDir("worker-maven-mirror-policy")
+        try {
+            Files.writeString(root.resolve("settings.gradle"), """
+                rootProject.name = 'fixture'
+                dependencyResolutionManagement {
+                    repositories {
+                        mavenCentral()
+                    }
+                }
+                gradle.settingsEvaluated { s ->
+                    println('PLUGIN_REPOS=' + s.pluginManagement.repositories.collect { it.name + ':' + it.url }.join(','))
+                    println('DRM_REPOS=' + s.dependencyResolutionManagement.repositories.collect { it.name + ':' + it.url }.join(','))
+                }
+            """.trimIndent())
+            Files.writeString(root.resolve("build.gradle"), """
+                buildscript {
+                    repositories {
+                        mavenCentral()
+                    }
+                }
+                repositories {
+                    mavenCentral()
+                }
+                tasks.register('printRepos') {
+                    doLast {
+                        println('BUILDSCRIPT_REPOS=' + buildscript.repositories.collect { it.name + ':' + it.url }.join(','))
+                        println('PROJECT_REPOS=' + repositories.collect { it.name + ':' + it.url }.join(','))
+                    }
+                }
+            """.trimIndent())
+            val init = root.resolve("worker.init.gradle")
+            Files.writeString(init, requireNotNull(javaClass.getResource("/worker-jvm.init.gradle")).readText())
+            val env = System.getenv().toMutableMap().apply { remove("LAB_MAVEN_CENTRAL_MIRROR") }
+            val result = GradleRunner.create().withProjectDir(root.toFile()).withEnvironment(env).withArguments(
+                "printRepos", "--init-script", init.toString(), "--offline",
+            ).build()
+            val expectedMirror = "googleCentralMirror:https://maven-central-eu.storage-download.googleapis.com/maven2"
+            assertContains(result.output, "PLUGIN_REPOS=$expectedMirror,Gradle Central Plugin Repository:")
+            assertContains(result.output, "DRM_REPOS=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
+            assertContains(result.output, "BUILDSCRIPT_REPOS=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
+            assertContains(result.output, "PROJECT_REPOS=$expectedMirror,MavenRepo:https://repo.maven.apache.org/maven2/")
+
+            val disabled = GradleRunner.create().withProjectDir(root.toFile())
+                .withEnvironment(env + ("LAB_MAVEN_CENTRAL_MIRROR" to ""))
+                .withArguments("printRepos", "--init-script", init.toString(), "--offline")
+                .build()
+            assertFalse(disabled.output.contains("googleCentralMirror"), disabled.output)
+        } finally { deleteTree(root) }
+    }
 }

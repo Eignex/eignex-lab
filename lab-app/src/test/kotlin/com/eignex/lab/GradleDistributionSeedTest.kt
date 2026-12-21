@@ -117,4 +117,115 @@ class GradleDistributionSeedTest {
             assertFalse(Files.exists(target(root)))
         } finally { deleteTree(root) }
     }
+
+    @Test fun `a regional store hit avoids GitHub downloads and verifies the checksum`() {
+        val root = testDir("gradle-seed-store-hit")
+        try {
+            wrapper(root)
+            val published = mutableListOf<String>()
+            val store = object : GradleDistributionStore {
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean {
+                    assertEquals(sha, sha256)
+                    Files.write(target, bytes)
+                    return true
+                }
+                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) { published += sha256 }
+            }
+            val seed = GradleDistributionSeed(store = store) { _, _, _, _, _ -> error("GitHub should not be called on regional hit") }
+            val receipt = seed.stage(root, root.resolve("home")) { 10_000L }
+            assertEquals(GradleDistributionSeed.Receipt(bytes.size.toLong(), sha, true), receipt)
+            assertContentEquals(bytes, Files.readAllBytes(target(root)))
+            assertTrue(published.isEmpty())
+        } finally { deleteTree(root) }
+    }
+
+    @Test fun `a regional store miss downloads from GitHub and publishes back to the regional store`() {
+        val root = testDir("gradle-seed-store-miss")
+        try {
+            wrapper(root)
+            val published = mutableMapOf<String, ByteArray>()
+            val store = object : GradleDistributionStore {
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit) = false
+                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) {
+                    published[sha256] = Files.readAllBytes(source)
+                }
+            }
+            val seen = mutableListOf<Pair<URI, String>>()
+            val seed = GradleDistributionSeed(store = store) { uri, accept, path, _, _ ->
+                seen.add(uri to accept)
+                Files.write(path, if (uri.path.contains("/tags/")) metadata.toByteArray() else bytes)
+                true
+            }
+            val receipt = seed.stage(root, root.resolve("home")) { 10_000L }
+            assertEquals(GradleDistributionSeed.Receipt(bytes.size.toLong(), sha, true), receipt)
+            assertEquals(2, seen.size)
+            assertContentEquals(bytes, published[sha])
+        } finally { deleteTree(root) }
+    }
+
+    @Test fun `a corrupt or failing regional store falls back to GitHub without breaking the build`() {
+        val root = testDir("gradle-seed-store-corrupt")
+        try {
+            wrapper(root)
+            val store = object : GradleDistributionStore {
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean {
+                    Files.writeString(target, "corrupt regional bytes")
+                    return true
+                }
+                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) =
+                    throw java.io.IOException("regional upload unavailable")
+            }
+            val seed = GradleDistributionSeed(store = store) { uri, _, path, _, _ ->
+                Files.write(path, if (uri.path.contains("/tags/")) metadata.toByteArray() else bytes)
+                true
+            }
+            val receipt = seed.stage(root, root.resolve("home")) { 10_000L }
+            assertEquals(GradleDistributionSeed.Receipt(bytes.size.toLong(), sha, true), receipt)
+            assertContentEquals(bytes, Files.readAllBytes(target(root)))
+        } finally { deleteTree(root) }
+    }
+
+    @Test fun `SharedInputs distribution store round-trips input-blobs by sha256`() {
+        val root = testDir("gradle-seed-shared-inputs")
+        try {
+            wrapper(root)
+            val blobs = mutableMapOf<String, ByteArray>()
+            val transport = object : com.eignex.lab.execution.InputTransport {
+                override fun matches(key: String, file: com.eignex.lab.domain.InputFile, md5: String) = false
+                override fun stored(key: String, sha: String) = blobs[key]?.size?.toLong()
+                override fun put(key: String, source: Path, sha: String) { blobs[key] = Files.readAllBytes(source) }
+                override fun get(key: String, destination: Path, maxBytes: Long) { Files.write(destination, blobs.getValue(key)) }
+            }
+            val shared = com.eignex.lab.execution.SharedInputs(root.resolve("corpus"), transport)
+            val store = shared.asDistributionStore()
+            // First VM misses GCS, fetches from GitHub, and populates input-blobs/<sha>.
+            val first = GradleDistributionSeed(store = store) { uri, _, path, _, _ ->
+                Files.write(path, if (uri.path.contains("/tags/")) metadata.toByteArray() else bytes)
+                true
+            }.stage(root, root.resolve("home-1")) { 10_000L }
+            assertEquals(GradleDistributionSeed.Receipt(bytes.size.toLong(), sha, true), first)
+            assertTrue(blobs.containsKey("input-blobs/$sha"))
+            // Second VM hits input-blobs/<sha> without touching GitHub.
+            val second = GradleDistributionSeed(store = store) { _, _, _, _, _ -> error("unexpected GitHub fetch") }
+                .stage(root, root.resolve("home-2")) { 10_000L }
+            assertEquals(GradleDistributionSeed.Receipt(bytes.size.toLong(), sha, true), second)
+            assertContentEquals(bytes, Files.readAllBytes(root.resolve("home-2/wrapper/dists/gradle-9.7.1-bin/1w1c7tv4s851m17nbqdsro2tv/$name")))
+        } finally { deleteTree(root) }
+    }
+
+    @Test fun `run deadline exhaustion from the regional store is not swallowed`() {
+        val root = testDir("gradle-seed-store-deadline")
+        try {
+            wrapper(root)
+            val store = object : GradleDistributionStore {
+                override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean =
+                    throw RunDeadlineExceeded()
+                override fun publish(sha256: String, source: Path, checkActive: () -> Unit) = Unit
+            }
+            assertFailsWith<RunDeadlineExceeded> {
+                GradleDistributionSeed(store = store) { _, _, _, _, _ -> error("unexpected GitHub fetch") }
+                    .stage(root, root.resolve("home")) { 10_000L }
+            }
+        } finally { deleteTree(root) }
+    }
 }

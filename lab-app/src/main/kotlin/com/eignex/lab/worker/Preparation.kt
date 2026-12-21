@@ -20,7 +20,7 @@ import java.nio.file.Path
 internal fun workerEnvironment(mac: Boolean, environment: Map<String, String> = System.getenv()): Map<String, String> {
     val cache = environment["XDG_CACHE_HOME"] ?: if (mac) null else environment["LAB_WORKER_CACHE_ROOT"]?.let { "$it/consumer" }
     return environment.filterKeys {
-        it in setOf("PATH", "HOME", "TMPDIR", "JAVA_HOME", "LANG", "LC_ALL", "LAB_CORPUS_MIRROR", "LAB_CORPUS_MIRROR_WRITE") || mac && it == "DOCKER_HOST"
+        it in setOf("PATH", "HOME", "TMPDIR", "JAVA_HOME", "LANG", "LC_ALL", "LAB_CORPUS_MIRROR", "LAB_CORPUS_MIRROR_WRITE", "LAB_MAVEN_CENTRAL_MIRROR") || mac && it == "DOCKER_HOST"
     } + (cache?.let { mapOf("XDG_CACHE_HOME" to it) } ?: emptyMap()) +
         (if (environment["LAB_SHARED_INPUT_ROOT"] != null) mapOf("LAB_CORPUS_KEEP_PACKED" to "true") else emptyMap())
 }
@@ -193,7 +193,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
             val reused = if (hint != null && acceptedBuilds != null && bundle.build != null && replay == null) reuse(hint, acceptedBuilds) else null
             val tree = reused ?: if (bundle.tree != null && nativeTrees != null) nativeTrees.use(bundle, ::checkActive) { tree, _ -> copy(tree) }
             else if (bundle.build != null) builds.withPreparedSource(bundle, manifest.budget, env, remainingRunMs, ::remaining, trace, ::acquireSource,
-                declaredWorkspace = replay == null) { copy(it) }
+                declaredWorkspace = replay == null, distributionStore = shared?.asDistributionStore()) { copy(it) }
             else trace.step("inputs") {
                 inputCache?.use(bundle, ::checkActive, { download(bundle) }, trace) { copy(it) }
                     ?: copy(cache.stage(bundle, ::checkActive, { download(bundle) }, trace))

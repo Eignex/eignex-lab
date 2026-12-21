@@ -46,7 +46,7 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
 
     private fun prepareFrom(bundle: WorkerBundle, source: ((Path) -> Unit) -> Unit, budget: ResourceBudget, environment: Map<String, String>,
                             remainingRunMs: () -> Long?, trace: PreparationTrace, remainingLeaseMs: () -> Long, pinWaitingMs: Long = 0,
-                            declaredWorkspace: Boolean = false): Path {
+                            declaredWorkspace: Boolean = false, distributionStore: GradleDistributionStore? = null): Path {
         fun checkRun() { if (remainingRunMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded() }
         checkRun()
         val build = requireNotNull(bundle.build)
@@ -59,7 +59,7 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
             checkRun()
             cachedTree(destination, identity, build, trace, ::checkRun, waitingMs + pinWaitingMs, declaredWorkspace)
                 ?: buildCold(bundle, build, identity, destination, source, budget, environment, remainingRunMs, remainingLeaseMs,
-                    trace, ::checkRun, declaredWorkspace)
+                    trace, ::checkRun, declaredWorkspace, distributionStore)
         }
     }
 
@@ -85,7 +85,8 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
     /** Under the build lock: check out, compile and seal a fresh tree in pinned staging, then publish it. */
     private fun buildCold(bundle: WorkerBundle, build: WorkerBuild, identity: String, destination: Path, source: ((Path) -> Unit) -> Unit,
                           budget: ResourceBudget, environment: Map<String, String>, remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long,
-                          trace: PreparationTrace, checkRun: () -> Unit, declaredWorkspace: Boolean): Path {
+                          trace: PreparationTrace, checkRun: () -> Unit, declaredWorkspace: Boolean,
+                          distributionStore: GradleDistributionStore? = null): Path {
         if (Files.exists(destination, NOFOLLOW_LINKS)) deleteTree(destination)
         val storage = WorkerBuildStaging(root)
         val lease = trace.step("cache-cleanup") { storage.create(checkRun) }
@@ -95,7 +96,7 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
         var dependency: DependencyHome? = null
         return try {
             maintenance.requestMaintenance()
-            val cold = ColdBuild(bundle, build, staging, disk, budget, environment, remainingRunMs, remainingLeaseMs, trace, checkRun)
+            val cold = ColdBuild(bundle, build, staging, disk, budget, environment, remainingRunMs, remainingLeaseMs, trace, checkRun, distributionStore)
             source { source -> trace.step("checkout") { cold.checkout(source) } }
             val tasks = build.benchManifest?.let { BenchRuns.entry(cold.tree, BenchSpec(it)).buildTasks } ?: build.tasks
             if (tasks.isNotEmpty()) cold.compile(tasks) { dependency = it }
@@ -143,7 +144,8 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
     private inner class ColdBuild(private val bundle: WorkerBundle, private val build: WorkerBuild, private val staging: Path,
                                   private val disk: BuildDiskBudget, private val budget: ResourceBudget, environment: Map<String, String>,
                                   private val remainingRunMs: () -> Long?, private val remainingLeaseMs: () -> Long,
-                                  private val trace: PreparationTrace, private val checkRun: () -> Unit) {
+                                  private val trace: PreparationTrace, private val checkRun: () -> Unit,
+                                  private val distributionStore: GradleDistributionStore? = null) {
         val tree: Path = staging.resolve("tree")
         private val log = staging.resolve("build.out"); private val errors = staging.resolve("build.err")
         private var deadline = System.nanoTime() + build.timeoutSec * 1_000_000_000
@@ -221,7 +223,7 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                         Files.createDirectories(dependencyHome)
                         trace.step("compilation") {
                             distributionSeed = try {
-                                GradleDistributionSeed().stage(tree, dependencyHome) { checkRun(); remaining() }
+                                GradleDistributionSeed(store = distributionStore).stage(tree, dependencyHome) { checkRun(); remaining() }
                             } catch (failure: IllegalArgumentException) {
                                 throw WorkerBuildFailure("Gradle distribution seed: " + failure.message)
                             }
@@ -260,13 +262,14 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
      * workspace. Every other consumer retains complete-tree verification. */
     internal fun <T> withPreparedSource(bundle: WorkerBundle, budget: ResourceBudget, environment: Map<String, String>,
                                        remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long, trace: PreparationTrace = PreparationTrace(),
-                                       source: ((Path) -> Unit) -> Unit, declaredWorkspace: Boolean = false, use: (Path) -> T): T {
+                                       source: ((Path) -> Unit) -> Unit, declaredWorkspace: Boolean = false,
+                                       distributionStore: GradleDistributionStore? = null, use: (Path) -> T): T {
         Files.createDirectories(root)
         return withDependenciesPinned { trace.step("build-cache") {
             var waitingMs = 0L
             buildCacheLocked(root.resolve("${identity(bundle)}.pin"), remainingRunMs, remainingLeaseMs, { waitingMs = it }) {
                 var acquired = false
-                val tree = prepareFrom(bundle, { consume -> acquired = true; source(consume) }, budget, environment, remainingRunMs, trace, remainingLeaseMs, waitingMs, declaredWorkspace)
+                val tree = prepareFrom(bundle, { consume -> acquired = true; source(consume) }, budget, environment, remainingRunMs, trace, remainingLeaseMs, waitingMs, declaredWorkspace, distributionStore)
                 if (!acquired) trace.cache("input", "bypass", "build-hit")
                 use(tree)
             }

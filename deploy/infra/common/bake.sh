@@ -24,4 +24,7 @@ timeout 30s docker run --rm --network none "$LAB_WORKER_IMAGE" --smoke-test
 docker image inspect "$LAB_WORKER_IMAGE" > /opt/eignex-lab/worker-image.json
 { curl --version | head -n 1; jq --version; } > /opt/eignex-lab/host-tools.lock
 systemctl daemon-reload
+# Ephemeral Spot VMs run briefly from an immutable image; disable background apt traffic over Cloud NAT.
+systemctl disable apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
+systemctl mask apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
 # Leave all lab services disabled in the image. Boot fetches the private host identity and validates the shape first.

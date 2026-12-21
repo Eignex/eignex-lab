@@ -335,6 +335,45 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         } finally { Files.deleteIfExists(packed) }
     }
 
+    /** Fetches a checksum-addressed blob from `input-blobs/<sha256>` into [destination], returning false on miss or outage. */
+    fun fetchBlob(sha: String, destination: Path, maxBytes: Long, checkActive: () -> Unit = {}): Boolean {
+        require(sha.matches(SHA256))
+        val key = "input-blobs/$sha"
+        val size = try {
+            requests.run("metadata", checkActive) { transport.stored(key, sha) }
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
+            return false
+        } ?: return false
+        if (size !in 1..maxBytes) return false
+        return try {
+            requests.run("download", checkActive) { transport.get(key, destination, size) }
+            true
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
+            false
+        }
+    }
+
+    /** Best-effort conditional upload of verified [source] to `input-blobs/<sha256>`. */
+    fun publishBlob(sha: String, source: Path, checkActive: () -> Unit = {}) {
+        require(sha.matches(SHA256))
+        val key = "input-blobs/$sha"
+        try {
+            requests.run("upload", checkActive) { transport.put(key, source, sha) }
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is NotRetryable || failure is InterruptedException) throw failure
+        }
+    }
+
+    /** Views `input-blobs/<sha256>` as a regional cache for checksum-pinned Gradle distributions. */
+    fun asDistributionStore(): com.eignex.lab.worker.GradleDistributionStore = object : com.eignex.lab.worker.GradleDistributionStore {
+        override fun fetch(sha256: String, target: Path, maxBytes: Long, checkActive: () -> Unit): Boolean =
+            fetchBlob(sha256, target, maxBytes, checkActive)
+        override fun publish(sha256: String, source: Path, checkActive: () -> Unit) =
+            publishBlob(sha256, source, checkActive)
+    }
+
     private fun valid(path: Path, file: InputFile) = Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == file.bytes && hashFile(path) == file.sha256
 
     companion object {
