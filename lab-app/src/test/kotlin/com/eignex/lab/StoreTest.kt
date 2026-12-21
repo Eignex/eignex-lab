@@ -268,7 +268,7 @@ class StoreTest {
         val id = api.schedules.create(spec.name, "main", spec, 3600)
         api.schedules.launchNow(id)
         val before = runner.schedules.all().single()
-        val edited = spec.copy(vcpus = 8)
+        val edited = spec.copy(sessionVcpus = 8)
         api.schedules.update(id, edited, null)
         assertEquals(null, runner.createScheduled(before, "abc", spec.copy(name = "sweep@abc"), 1))
         assertTrue(runner.jobs().isEmpty())

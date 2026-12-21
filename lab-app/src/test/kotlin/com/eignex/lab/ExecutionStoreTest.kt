@@ -370,7 +370,7 @@ class ExecutionStoreTest {
     private fun job(problems: Int = 2, simultaneousArms: Boolean = false): Long {
         val spec = ExperimentSpec("ab", listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("1", "2")), seeds = listOf(1), host = HostPlacement.AUTO,
             simultaneousArms = simultaneousArms)
-        val id = store.create("ab", "main", emptyList(), vcpus = 2, experiment = spec)
+        val id = store.create("ab", "main", emptyList(), sessionVcpus = 2, experiment = spec)
         val cases = Experiments.cases(problems, 2, spec.seeds)
         store.plan(id, Experiments.arms(spec).map { PlannedArm(it, "sha") }, List(problems) { Problem("s", "p$it") }, cases, cases.map { "true" to 10L })
         return id

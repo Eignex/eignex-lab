@@ -22,7 +22,7 @@ class EstimatesTest {
     private val spec = ExperimentSpec("e", listOf(mapOf("suite" to "s", "max" to "10")), base = mapOf("timeout" to "360000"))
 
     private fun job(status: Status, counts: CommandCounts?, experiment: ExperimentSpec = spec, vcpus: Int = 1, name: String = "e") =
-        Job(1, name, "main", status = status, cancelRequested = false, setupDone = true, createdAt = 0, vcpus = vcpus,
+        Job(1, name, "main", status = status, cancelRequested = false, setupDone = true, createdAt = 0, sessionVcpus = vcpus,
             experiment = experiment, counts = counts)
 
     private val none: (Job) -> CaseHistory? = { null }

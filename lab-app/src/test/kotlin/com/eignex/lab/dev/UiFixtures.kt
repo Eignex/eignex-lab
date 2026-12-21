@@ -71,7 +71,7 @@ internal class UiFixtures(private val config: Config, private val store: Store, 
         val spec = ExperimentSpec("preview-bench", bench = BenchSpec("bench.json"),
             configs = listOf("root-off", "schedule-only", "bounded-root", "dense-unit").map { mapOf("label" to it) },
             description = "Synthetic solver benchmark with mixed build provenance, paired results, metrics and case artifacts.")
-        val id = store.create(spec.name, "main", emptyList(), vcpus = 4, experiment = spec)
+        val id = store.create(spec.name, "main", emptyList(), sessionVcpus = 4, experiment = spec)
         val arms = Experiments.arms(spec).map { PlannedArm(it, sha(20)) }
         val problems = (0 until 36).map { i -> BenchRuns.problem(BenchCase(
             "pb-comp/normalized-PB25/DEC-LIN/scheduling/normalized-workload-${i.toString().padStart(2, '0')}",
@@ -105,7 +105,7 @@ internal class UiFixtures(private val config: Config, private val store: Store, 
     }
 
     fun create(spec: ExperimentSpec, name: String = spec.name): Long {
-        val id = store.create(name, "main", emptyList(), vcpus = 4, experiment = spec)
+        val id = store.create(name, "main", emptyList(), sessionVcpus = 4, experiment = spec)
         val arms = Experiments.arms(spec).map { PlannedArm(it, sha(id.toInt())) }
         val cases = Experiments.cases(problems.size, arms.size, emptyList())
         store.plan(id, arms, problems, cases, cases.map { "preview solve ${problems[it.problem].problem} --arm ${arms[it.arm].arm.label}" to 60L })

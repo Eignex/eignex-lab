@@ -14,12 +14,12 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
     /** Set how many of [jobId]'s commands may run at once; false when there is no such job. */
     fun create(name: String, ref: String, experiment: ExperimentSpec, intervalSec: Long): Long = synchronized(lock) {
         connection.prepareStatement(
-            "INSERT INTO schedules (name, ref, parallel, priority, interval_sec, experiment) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO schedules (name, ref, session_vcpus, priority, interval_sec, experiment) VALUES (?, ?, ?, ?, ?, ?)",
             java.sql.Statement.RETURN_GENERATED_KEYS,
         ).use {
             it.setString(1, name)
             it.setString(2, ref)
-            it.setInt(3, experiment.vcpus ?: 0)
+            it.setInt(3, experiment.sessionVcpus ?: 0)
             it.setInt(4, experiment.priority)
             it.setLong(5, intervalSec)
             it.setString(6, Json.encodeToString(experiment))
@@ -37,7 +37,7 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
                     val experiment = storedExperiment(rows.getString("experiment"))
                     Schedule(
                         rows.getLong("id"), rows.getString("name"), rows.getString("ref"), experiment,
-                        experiment.vcpus ?: 0, experiment.priority,
+                        experiment.sessionVcpus ?: 0, experiment.priority,
                         rows.getLong("interval_sec"), rows.getString("last_sha"), rows.longOrNull("last_job"),
                         rows.longOrNull("checked_at"), rows.getInt("launch") == 1,
                     )
@@ -89,11 +89,11 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
             if (found && experiment != null) {
                 // Compared as the schedule runs them ([ValidationRequest.scheduled]), so saving the validation request a
                 // schedule already gets queues no extra run.
-                val changed = old == null || experiment.isBench && experiment.vcpus != old.vcpus ||
+                val changed = old == null || experiment.isBench && experiment.sessionVcpus != old.sessionVcpus ||
                     Experiments.fingerprint(ValidationRequest.scheduled(old)) != Experiments.fingerprint(ValidationRequest.scheduled(experiment))
                 update(
-                    "UPDATE schedules SET experiment = ?, parallel = ?, priority = ?" + (if (changed) ", last_sha = NULL" else "") + " WHERE id = ?",
-                    Json.encodeToString(experiment), experiment.vcpus ?: 0, experiment.priority, id,
+                    "UPDATE schedules SET experiment = ?, session_vcpus = ?, priority = ?" + (if (changed) ", last_sha = NULL" else "") + " WHERE id = ?",
+                    Json.encodeToString(experiment), experiment.sessionVcpus ?: 0, experiment.priority, id,
                 )
             }
             // A schedule is due one interval after its last check, so its next check sets the last one back by an interval.

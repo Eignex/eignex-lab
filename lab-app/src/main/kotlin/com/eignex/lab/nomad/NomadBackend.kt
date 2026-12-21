@@ -69,7 +69,7 @@ class NomadBackend(
 
     /** Admission is operator-only until source preparation and the canary gates are connected to normal submissions. */
     @Synchronized
-    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String, expectedVcpus: Int? = null,
+    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String, expectedSessionVcpus: Int? = null,
                 expectedPreparationRetry: Long? = null): ExecutionSession {
         check(workAllowed())
         if (manifest.preparationTimeoutSec != null && store.execution.session(manifest.session) == null)
@@ -111,7 +111,7 @@ class NomadBackend(
         val payload = authenticatedJob(JsonObject(calibrated + ("Namespace" to JsonPrimitive(nomad.namespace))), id, manifest.release)
         if (executionClass == ExecutionClass.SOLVE) check(mayStartSolve()) { "waiting for result journal drain" }
         return store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(),
-            manifest = Json.encodeToString(manifest), expectedVcpus = expectedVcpus,
+            manifest = Json.encodeToString(manifest), expectedSessionVcpus = expectedSessionVcpus,
             expectedPreparationRetry = expectedPreparationRetry).also { changed() }
     }
 

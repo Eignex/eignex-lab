@@ -282,7 +282,7 @@ class PagesTest {
 
     /** A finished compilation measurement A/B whose two cases have compilation reports from the committed HotSpot log sample. */
     private fun instrumentedJob(config: Config, store: Store): Long {
-        val spec = ExperimentSpec("compile-ab", listOf(mapOf("suite" to "s")), vcpus = 1, measurement = Measurement.COMPILATION_LOG)
+        val spec = ExperimentSpec("compile-ab", listOf(mapOf("suite" to "s")), sessionVcpus = 1, measurement = Measurement.COMPILATION_LOG)
         val id = store.create("compile-ab", "main", emptyList(), experiment = spec)
         val arms = listOf(PlannedArm(Arm("baseline", emptyMap()), "abc"), PlannedArm(Arm("candidate", emptyMap()), "def"))
         store.plan(id, arms, listOf(Problem("s", "p")), Experiments.cases(1, 2, emptyList()), listOf("true" to 1L, "true" to 1L))
@@ -467,16 +467,16 @@ class PagesTest {
             val created = client.post("/experiments") {
                 header(HttpHeaders.ContentType, "application/json")
                 setBody("""{"name": "e", "description": "d", "bench":{"manifest":"bench.json"},
-                    "base": {"ref": "0123456789abcdef", "param.cpus": "12"}, "vcpus": 40}""")
+                    "base": {"ref": "0123456789abcdef", "param.cpus": "12"}, "sessionVcpus": 40}""")
             }
             val body = Json.parseToJsonElement(created.bodyAsText()).jsonObject
             val job = store.job(body["id"]!!.jsonPrimitive.content.toLong())!!
             val notes = body["notes"]!!.jsonArray.map { it.jsonPrimitive.content }
 
             assertEquals(HttpStatusCode.Created, created.status)
-            assertEquals(listOf(Experiments.AUTO_HOST, "12", "16"), listOf(job.experiment!!.host, job.experiment!!.base["param.cpus"], "${job.vcpus}"))
-            assertEquals(listOf("capped: vcpus=40 was asked, capped at the 16 the largest worker offers"), notes)
-            assertContains(jobPage(config.status, job, failedOnly = false), "vcpus=40 was asked")
+            assertEquals(listOf(Experiments.AUTO_HOST, "12", "16"), listOf(job.experiment!!.host, job.experiment!!.base["param.cpus"], "${job.sessionVcpus}"))
+            assertEquals(listOf("capped: sessionVcpus=40 was asked, capped at the 16 the largest worker offers"), notes)
+            assertContains(jobPage(config.status, job, failedOnly = false), "sessionVcpus=40 was asked")
         }
     }
 
@@ -488,7 +488,7 @@ class PagesTest {
     }
 
     private fun work(id: Long, host: HostPlacement, cases: Int, done: Int = 0, status: Status = Status.QUEUED, priority: Int = 0) = Job(
-        id, "e$id", "main", status = status, cancelRequested = false, setupDone = true, createdAt = 0, vcpus = 5, priority = priority,
+        id, "e$id", "main", status = status, cancelRequested = false, setupDone = true, createdAt = 0, sessionVcpus = 5, priority = priority,
         experiment = ExperimentSpec("e", listOf(mapOf("suite" to "s")), base = mapOf("timeout" to "360000"), host = host),
         counts = CommandCounts(cases, done, 0, 0),
     )

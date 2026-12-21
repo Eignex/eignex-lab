@@ -84,13 +84,14 @@ class ExperimentService internal constructor(
         requireDescription(spec)
         placement.requireFits(spec)
         val coreLimit = placement.coreLimit(spec)
-        Experiments.validate(spec, if (spec.host == Experiments.AWS_HOST) coreLimit else width(spec), coreLimit)
+        val maxVcpus = if (spec.host == Experiments.AWS_HOST) coreLimit else width(spec)
+        Experiments.validate(spec, maxVcpus, coreLimit)
         spec.work.analysis?.let { return analysis(spec, it) }
         val arms = Experiments.arms(spec)
-        val vcpus = spec.vcpus ?: config.defaultParallel
-        requireFrozenAdmission(config, spec, origin, vcpus, arms)
+        val sessionVcpus = Experiments.defaultSessionVcpus(spec, config.defaultParallel, maxVcpus)
+        requireFrozenAdmission(config, spec, origin, sessionVcpus, arms)
         for (ref in arms.map { it.ref }.distinct()) requireRef(ref, Repositories.source(spec.repository), trust(spec.repository))
-        val id = store.create(spec.name, arms.first().ref, emptyList(), vcpus, spec.priority, spec)
+        val id = store.create(spec.name, arms.first().ref, emptyList(), sessionVcpus, spec.priority, spec)
         val notes = (if (spec.isProfile) {
             listOf("time limit: ${Experiments.profileLimitText(spec)}, at most ${Experiments.duration(Experiments.PROFILE_MAX_TIMEOUT_MS)}") +
                 Experiments.profileCaps(spec).map { "capped: $it" }

@@ -58,7 +58,7 @@ sealed interface PreparedAdmissionHold {
 
     @Serializable
     @SerialName("width")
-    data class Width(val minVcpus: Int) : PreparedAdmissionHold
+    data class Width(val minSessionVcpus: Int) : PreparedAdmissionHold
 }
 
 @Serializable
@@ -74,9 +74,9 @@ data class Job(
     val startedAt: Long? = null,
     val finishedAt: Long? = null,
     val error: String? = null,
-    /** vCPUs dedicated to the job ([ExperimentSpec.vcpus]), the stored `parallel` column. The queue rereads it, so it can
-     *  change mid-job. Jobs from before it counted vCPUs counted cases at once: they now run one case fewer. */
-    val vcpus: Int = 1,
+    /** vCPUs per worker session ([ExperimentSpec.sessionVcpus]), the stored `session_vcpus` column. The queue rereads
+     *  it, so it can change mid-job. */
+    val sessionVcpus: Int = 1,
     /** The runner takes the highest priority first, the oldest first within one. */
     val priority: Int = 0,
     /** A paused job is not started, and a running one stops starting commands and goes back to the queue. */
@@ -202,8 +202,8 @@ data class Schedule(
     val name: String,
     val ref: String,
     val experiment: ExperimentSpec,
-    /** [experiment]'s vCPUs (0 when it leaves them to the lab) and priority, which the schedule's runs take. */
-    val vcpus: Int,
+    /** [experiment]'s session vCPUs (0 when it leaves them to the lab) and priority, which the schedule's runs take. */
+    val sessionVcpus: Int,
     val priority: Int,
     val intervalSec: Long,
     val lastSha: String? = null,

@@ -231,7 +231,7 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     /** The coordinator chooses the credential before persisting intent; a retry must supply identical inputs. */
     fun createSession(id: String, jobId: Long, executionClass: ExecutionClass, release: String, budget: ResourceBudget,
-                      token: String, payload: String, at: Long = now(), manifest: String? = null, expectedVcpus: Int? = null,
+                      token: String, payload: String, at: Long = now(), manifest: String? = null, expectedSessionVcpus: Int? = null,
                       replacingSolve: String? = null, expectedPreparationRetry: Long? = null): ExecutionSession = store.executionTransaction { db ->
         require(id.matches(Regex("[a-z0-9-]{1,64}")))
         require(release.isNotBlank() && token.length >= 32)
@@ -245,7 +245,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             return@executionTransaction old
         }
         check(job.preparedAdmissionHold == null) { "job is awaiting a prepared admission decision" }
-        check(expectedVcpus == null || job.vcpus == expectedVcpus) { "job width changed during admission" }
+        check(expectedSessionVcpus == null || job.sessionVcpus == expectedSessionVcpus) { "job width changed during admission" }
         check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
         if (executionClass == ExecutionClass.PREPARE) {
             check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
@@ -807,25 +807,25 @@ class ExecutionStore internal constructor(private val store: Store) {
         db.sqlUpdate("UPDATE jobs SET run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL WHERE id = ? AND backend = 'nomad' AND status = 'RUNNING' AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND desired != 'stop')", now(), job, job)
     }
     /** Hold only before the first solve, while the evaluated width and the user's pause still match. */
-    internal fun holdPreparedAdmission(job: Long, hold: PreparedAdmissionHold, message: String, expectedVcpus: Int) =
+    internal fun holdPreparedAdmission(job: Long, hold: PreparedAdmissionHold, message: String, expectedSessionVcpus: Int) =
         store.executionTransaction { db ->
             val held = db.sqlUpdate("""UPDATE jobs SET paused = 1, error = ?, prepared_admission_hold = ?
                 WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING')
-                AND paused = 0 AND cancel_requested = 0 AND parallel = ?
+                AND paused = 0 AND cancel_requested = 0 AND session_vcpus = ?
                 AND EXISTS (SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed')
                 AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND execution_class = 'solve')""",
-                message, Json.encodeToString(hold), job, expectedVcpus, job, PREPARATION, job)
+                message, Json.encodeToString(hold), job, expectedSessionVcpus, job, PREPARATION, job)
             if (held == 1) db.event(job, null, "admission-held:$message", now())
         }
 
-    fun failIfActive(job: Long, error: String, expectedVcpus: Int? = null) =
-        store.executionTransaction { db -> db.failActive(job, error, now(), expectedVcpus) }
+    fun failIfActive(job: Long, error: String, expectedSessionVcpus: Int? = null) =
+        store.executionTransaction { db -> db.failActive(job, error, now(), expectedSessionVcpus) }
 
-    private fun Tx.failActive(job: Long, error: String, at: Long, expectedVcpus: Int? = null) {
+    private fun Tx.failActive(job: Long, error: String, at: Long, expectedSessionVcpus: Int? = null) {
         val changed = sqlUpdate("""UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?,
             run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0, prepared_admission_hold = NULL
             WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0
-            AND (? IS NULL OR parallel = ?)""", error, at, at, job, expectedVcpus, expectedVcpus)
+            AND (? IS NULL OR session_vcpus = ?)""", error, at, at, job, expectedSessionVcpus, expectedSessionVcpus)
         if (changed == 0) return
         stopWork(job, "failed", at)
         event(job, null, "failed:${error.take(1024)}", at)

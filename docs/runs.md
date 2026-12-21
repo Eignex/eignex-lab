@@ -14,7 +14,6 @@ For example, `pair.json` selects one Klause case:
 ```json
 {
   "name": "php4-ab",
-  "vcpus": 1,
   "description": "Measure the candidate revision on php4",
   "repository": "Eignex/klause",
   "bench": {
@@ -64,36 +63,38 @@ The examples below use `7` as the job ID. Use `deploy/lab show 7` for job-level 
 for the recorded artifacts. `base` supplies shared arm values, `configs` overrides them and `grid` crosses sets
 of values for experiments with several configurations.
 
-For ordinary single-threaded jobs, submit **`"vcpus": 1`**. Each cloud solve session gets one case slot and
-reserves 1.25 vCPUs, including 0.25 for the worker JVM and helpers. The lab trims that allowance if needed
-to fit the target or the job's remaining CPU budget. Native sessions use one core. Paired arms run sequentially
-in the same attempt at this width. For simultaneous timing comparisons, use the larger width described below.
+For ordinary single-threaded jobs, omit **`"sessionVcpus"`** (or submit **`"sessionVcpus": 1`**). Each cloud solve
+session gets one case slot and reserves 1.25 vCPUs, including 0.25 for the worker JVM and helpers. The lab trims that
+allowance if needed to fit the target or the job's remaining CPU budget. Native sessions use one core. Paired arms run
+sequentially in the same attempt at this width. For simultaneous timing comparisons, use `simultaneousArms` below.
 
-`vcpus` is a positive integer that sizes each worker session. A session runs `max(1, vcpus - 1)` cases at once,
-divided by a case's CPUs when it needs more than one (at least one case). A session claims whole rows until
-they fill those case slots.
+`sessionVcpus` is a positive integer that sizes each worker session (not the job's total vCPUs). A session runs
+`max(1, sessionVcpus - 1)` cases at once, divided by a case's CPUs when it needs more than one (at least one case). A
+session claims whole rows until they fill those case slots.
 While rows wait, the lab adds sessions of that width, on other nodes when one is full, until the job's sessions
 together reach the queue's `maxVcpusPerJob`; a session wider than a worker can hold is narrowed to fit. On the local
-machine a job's sessions together hold at most its `vcpus`.
+machine a job's sessions together hold at most its `sessionVcpus`.
 The job's preparation gets the same vCPUs, at least the queue's `preparationBudget`, with memory scaled in proportion,
-both within what the chosen worker offers, so a larger `vcpus` also builds faster. A cloud preparation also takes
+both within what the chosen worker offers, so a larger `sessionVcpus` also builds faster. A cloud preparation also takes
 what a running node leaves idle, up to that node's share per compiler slot, so a small job's build need not crawl on
 two vCPUs of an otherwise idle node; solves placed there, and work still waiting for a node, keep theirs. Jobs only the
-local machine may run have `vcpus` capped at its `LAB_CORES`, a Mac's performance cores; other jobs keep up to the
-widest worker's, and their local sessions are narrowed. Without `vcpus` the lab's default (`LAB_DEFAULT_PARALLEL`, 4) applies; recording
-modes default to 1.
-`lab vcpus <id> <n>` changes it for a running job. Pending solve requests are issued again at the new width.
+local machine may run have `sessionVcpus` capped at its `LAB_CORES`, a Mac's performance cores; other jobs keep up to the
+widest worker's, and their local sessions are narrowed. Without `sessionVcpus`, the lab's default
+(`LAB_DEFAULT_PARALLEL`, 1) applies — or `arms × case CPUs + 1` when `simultaneousArms` is true with multiple arms;
+recording modes always default to 1.
+`lab session-vcpus <id> <n>` changes it for a running job. Pending solve requests are issued again at the new width.
 Bound workers keep their grants, and accepted rows and preparation remain available.
 
 A session narrowed by remaining capacity can hold fewer slots than a row has arms; the row then still runs whole
 in one attempt, but its later arms start as earlier ones finish, so arms see different contention by launch
-position. For paired timing comparisons, set `"simultaneousArms": true` together with a `vcpus` that leaves one
-slot per arm: `arms × case CPUs + 1`, so `"vcpus": 5` for four CPU1 arms (more than the
-Mac's four performance cores, so a cloud node runs such a job). Automatic placement then admits a solve
+position. For paired timing comparisons, set `"simultaneousArms": true`. Omitting `sessionVcpus` sizes each session to
+`arms × case CPUs + 1` automatically (for example `3` for two CPU1 arms, or `5` for four CPU1 arms — more than the
+Mac's four performance cores, so a cloud node runs such a job); set `sessionVcpus` explicitly when a bench planner
+declares more CPUs per case than the spec. Automatic placement then admits a solve
 session only when its granted CPU and memory hold a whole row, and otherwise waits for such a grant instead of
 starting narrower. A worker never starts a row its free slots cannot hold, so every arm of a row starts at once.
-A job whose `vcpus` or the lab's limits can never grant that many slots is refused with the `vcpus` it needs;
-lowering `vcpus` below that on a running job is refused.
+A job whose `sessionVcpus` or the lab's limits can never grant that many slots is refused with the `sessionVcpus` it needs;
+lowering `sessionVcpus` below that on a running job is refused.
 
 A worker keeps its case slots full: each row runs as its own attempt, all arms together, and as soon as one
 row ends the worker claims the next row whose arms all fit the slots it has free, while its other rows keep
@@ -161,7 +162,7 @@ reprioritized, whether either job is automatic or local-only. Running paired ite
 are kept when the job resumes; cloud workers continue. Higher-priority work that is bound and preparing on a cloud node, or whose
 rows cloud workers are running, does not hold the local machine idle: lower-priority local work keeps it until that
 job waits for a worker again. Nor does higher-priority work already running locally at its full width (its local
-sessions hold its `vcpus`, such as a one-vCPU sweep or confirmation): lower-priority work backfills the rest of the
+sessions hold its `sessionVcpus`, such as a one-vCPU sweep or confirmation): lower-priority work backfills the rest of the
 machine, and yields between rows again when that job needs more room. While a scheduled run ranked above it runs
 locally, backfill leaves `nativeHeadroomCores` cores free; beside a confirmation, which decides whether a regression is
 real, it leaves `confirmationHeadroomCores`. Both default to 0: local solves together never hold more than the Mac's
@@ -184,7 +185,7 @@ runtime requirements, which the lab checks after preparation. These checks use t
 keep the lab's automatic placement.
 
 If the accepted plan needs a wider session and a compatible worker can supply it, the job pauses before any
-solves start. Run `deploy/lab vcpus <id> <n>` with the width in the job message, then `deploy/lab resume <id>`.
+solves start. Run `deploy/lab session-vcpus <id> <n>` with the width in the job message, then `deploy/lab resume <id>`.
 If the plan exceeds the experiment-hours limit, inspect the estimate with `deploy/lab show <id>` and use
 `deploy/lab resume <id> --confirm` to accept it (`POST /jobs/<id>/resume?confirm=true`). The job keeps its
 accepted preparation and the active time already charged to its whole-run limit. It can still be cancelled.

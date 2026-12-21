@@ -1497,8 +1497,8 @@ class NomadBackendTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = [false, true])
-    fun `registration keeps repetition ordering in the coordinator and off the worker wire`(preparation: Boolean) = testApplication {
-        setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, host = HostPlacement.AUTO),
+    fun `registration keeps coordinator-only experiment fields off the worker wire`(preparation: Boolean) = testApplication {
+        setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, sessionVcpus = 5, host = HostPlacement.AUTO),
             preparation = preparation)
         application { workerApi(store, backend(), artifacts) { true } }
 
@@ -1512,10 +1512,15 @@ class NomadBackendTest {
 
         assertEquals(HttpStatusCode.OK, response.status)
         val body = response.bodyAsText()
-        assertFalse("repeatOrder" in Json.parseToJsonElement(body).jsonObject.getValue("experiment").jsonObject)
-        assertEquals(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM)),
+        val experiment = Json.parseToJsonElement(body).jsonObject.getValue("experiment").jsonObject
+        assertFalse("repeatOrder" in experiment)
+        assertFalse("sessionVcpus" in experiment)
+        assertFalse("parallel" in experiment)
+        assertEquals(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM, sessionVcpus = null)),
             Json.decodeFromString<WorkManifest>(body))
-        assertEquals(RepeatOrder.PASS, store.execution.manifest(session.id).experiment.repeatOrder)
+        val stored = store.execution.manifest(session.id).experiment
+        assertEquals(RepeatOrder.PASS, stored.repeatOrder)
+        assertEquals(5, stored.sessionVcpus)
     }
 
     private val root = testDir("nomad-backend")
@@ -1561,7 +1566,7 @@ class NomadBackendTest {
                 resources = com.eignex.lab.bench.BenchResources(cpus = 1, memoryMiB = 512, timeoutSeconds = 5)))
             else Problem("s", "p$index")
         }
-        val id = store.create(name, "main", emptyList(), vcpus = 2, experiment = spec)
+        val id = store.create(name, "main", emptyList(), sessionVcpus = 2, experiment = spec)
         if (!preparation) store.plan(id, arms, plannedProblems, cases, cases.map { "true" to 5L })
         val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)), Repositories.DEFAULT, "a".repeat(40), "linux", "amd64", "test")
         manifest = WorkManifest(sessionId, "release", spec, arms, if (preparation) emptyList() else cases.mapIndexed { index, case -> WorkCase(index, case.arm, plannedProblems[case.problem], case.seed, case.repeat, 5) }, listOf(bundle), ResourceBudget(2000, 1024, 2), preparationTimeoutSec = if (preparation) 60 else null)

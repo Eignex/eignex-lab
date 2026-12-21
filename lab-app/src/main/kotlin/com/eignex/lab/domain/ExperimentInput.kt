@@ -54,23 +54,25 @@ internal fun experimentInput(body: JsonObject): JsonObject {
     }
     val retired = body.keys.intersect(RETIRED_PLACEMENT)
     require(retired.isEmpty()) { "unsupported placement fields: ${retired.sorted().joinToString()}; use tags: [\"arch:x86_64\", \"!spot\"], or omit tags for auto placement" }
-    // The stored recipe's key is not a public field: a submission naming it would set vcpus under another name.
-    require(STORED_VCPUS !in body) { "unknown field $STORED_VCPUS; use $VCPUS" }
+    val retiredVcpus = body.keys.intersect(RETIRED_SESSION_VCPUS)
+    require(retiredVcpus.isEmpty()) {
+        "unknown field ${retiredVcpus.sorted().joinToString()}; omit $SESSION_VCPUS for ordinary jobs (default 1), " +
+            "or use $SESSION_VCPUS (simultaneousArms defaults to arms × case CPUs + 1 when omitted)"
+    }
     val selector = inputTags(body["tags"])
-    val vcpus = body[VCPUS]?.takeUnless { it == JsonNull }
-    var canonical = JsonObject((body - "tags" - VCPUS) + (if (vcpus == null) emptyMap() else mapOf(STORED_VCPUS to vcpus)) +
+    var canonical = JsonObject((body - "tags") +
         if (NodeTags.labels(selector).isEmpty()) emptyMap() else mapOf("nodeTags" to Json.encodeToJsonElement(NodeSelector.serializer(), selector)))
-    // Recording modes default to one vCPU, so one case at a time.
+    // Recording modes default to one session vCPU, so one case at a time.
     val input = canonical["measurement"] ?: return canonical
     val mode = Json.decodeFromJsonElement(Measurement.serializer(), input)
-    if (mode != Measurement.NONE && STORED_VCPUS !in canonical) canonical = JsonObject(canonical + (STORED_VCPUS to JsonPrimitive(1)))
+    val explicit = canonical[SESSION_VCPUS]?.takeUnless { it == JsonNull }
+    if (mode != Measurement.NONE && explicit == null) canonical = JsonObject(canonical + (SESSION_VCPUS to JsonPrimitive(1)))
     return canonical
 }
 
-/** The public field: [ExperimentSpec.vcpus]. */
-private const val VCPUS = "vcpus"
-/** Its key in the stored recipe, kept so pinned workers and recorded fingerprints read it unchanged. */
-private const val STORED_VCPUS = "parallel"
+/** The public and stored field: [ExperimentSpec.sessionVcpus]. */
+private const val SESSION_VCPUS = "sessionVcpus"
+private val RETIRED_SESSION_VCPUS = setOf("parallel", "vcpus")
 
 /** Schedules use exactly the same input vocabulary as immediate runs. */
 internal fun scheduleInput(body: JsonObject): JsonObject {
@@ -94,7 +96,7 @@ internal fun scheduleExperiment(spec: ExperimentSpec): JsonObject {
         (spec.nodeTags ?: NodeSelector()).let { it.copy(require = it.require + "local") } else spec.nodeTags
     val labels = NodeTags.labels(selector)
     val stored = Json.encodeToJsonElement(ExperimentSpec.serializer(), spec).jsonObject
-    val body = JsonObject(stored.mapKeys { (key, _) -> if (key == STORED_VCPUS) VCPUS else key }) - RETIRED_PLACEMENT
+    val body = JsonObject(stored - RETIRED_PLACEMENT)
     return JsonObject(body + if (labels.isEmpty()) emptyMap() else
         mapOf("tags" to JsonArray(labels.map(::JsonPrimitive))))
 }

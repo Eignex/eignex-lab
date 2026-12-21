@@ -16,7 +16,7 @@ internal fun FlowContent.workerSlots(model: JobPageModel) {
         text(" of ")
         emit(
             Experiments.caseConcurrency(
-                job.vcpus,
+                job.sessionVcpus,
                 Experiments.caseCpus(job.experiment),
             ),
         )
@@ -89,19 +89,19 @@ private fun FlowContent.activeControls(job: Job) {
             text("set")
         }
         label {
-            text("vcpus ")
+            text("session vCPUs ")
             input {
-                attributes["aria-label"] = "Job vCPUs"
-                attributes["id"] = "vcpus"
+                attributes["aria-label"] = "Job session vCPUs"
+                attributes["id"] = "session-vcpus"
                 attributes["type"] = "number"
                 attributes["min"] = "1"
-                attributes["value"] = job.vcpus.toString()
+                attributes["value"] = job.sessionVcpus.toString()
             }
         }
         button {
             attributes["onclick"] =
-                "act('/jobs/${id}/vcpus', {vcpus: +document.getElementById('vcpus').value})"
-            attributes["aria-label"] = "Set vCPUs"
+                "act('/jobs/${id}/session-vcpus', {sessionVcpus: +document.getElementById('session-vcpus').value})"
+            attributes["aria-label"] = "Set session vCPUs"
             text("set")
         }
         if (!job.cancelRequested) {

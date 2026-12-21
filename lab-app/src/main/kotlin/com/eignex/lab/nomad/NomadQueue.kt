@@ -75,12 +75,12 @@ class NomadQueue(
         for (listed in active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
             .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })) {
             var job = listed
-            var evaluatedVcpus = job.vcpus
+            var evaluatedSessionVcpus = job.sessionVcpus
             try {
                 val queueRecipe = store.execution.queueRecipe(job.id, this.settings)
                 // A tags edit may have won before the admission transaction; read the frozen input afterwards.
                 job = store.job(job.id) ?: continue
-                evaluatedVcpus = job.vcpus
+                evaluatedSessionVcpus = job.sessionVcpus
                 if (job.paused || job.cancelRequested || job.status.isTerminal) continue
                 val spec = checkNotNull(job.experiment)
                 // Persisted jobs predate submission validation; refuse retired recipes before publishing or allocating.
@@ -222,7 +222,7 @@ class NomadQueue(
                 }
                 if (!job.setupDone && !preparationPlan(job.id) { plan(job, recipe, preparation) }) continue
                 val current = store.job(job.id) ?: continue
-                evaluatedVcpus = current.vcpus
+                evaluatedSessionVcpus = current.sessionVcpus
                 if (!current.setupDone || current.cancelRequested || current.paused || current.status.isTerminal) continue
                 if (store.unclaimed(job.id) == 0) continue
                 val firstSolve = sessions.none { it.executionClass == ExecutionClass.SOLVE }
@@ -246,8 +246,8 @@ class NomadQueue(
                 // maxVcpusPerJob caps all of them together, so a job wider than one worker spreads over several nodes.
                 // Both hold at least its largest single case.
                 val cpuLimit = maxOf(Math.multiplyExact(this.settings.maxVcpusPerJob, 1000), minimumCpu)
-                // The native worker is one node: there the job's sessions together hold at most its vCPUs.
-                val nativeLimit = maxOf(Math.multiplyExact(current.vcpus, 1000), minimumCpu)
+                // The native worker is one node: there the job's sessions together hold at most its sessionVcpus.
+                val nativeLimit = maxOf(Math.multiplyExact(current.sessionVcpus, 1000), minimumCpu)
                 // Simultaneous arms: every session holds a slot per arm of the widest row, or waits for one that does.
                 val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.casePlan(job.id)
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
@@ -261,7 +261,7 @@ class NomadQueue(
                 if (rowWidth > 1) {
                     val resources = preparedBench?.let(BenchCases::resources)
                     val resizeLimit = if (firstSolve) Placement.resizeLimit(spec, config.workers) else 0
-                    requirePairedRowFits(config, settings, targets, current.vcpus, resources,
+                    requirePairedRowFits(config, settings, targets, current.sessionVcpus, resources,
                         resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true,
                         resizeLimit = resizeLimit, minMemoryMiB = ::buildMemory)
                 }
@@ -270,7 +270,7 @@ class NomadQueue(
                 // Recheck the accepted plan at the current width until a first solve is admitted. Width can change
                 // between plan publication and admission, including while the result journal holds new solves.
                 if (firstSolve && !current.experiment.confirm) {
-                    val concurrency = Experiments.caseConcurrency(current.vcpus, recipe.arms.maxOf { it.arm.cores })
+                    val concurrency = Experiments.caseConcurrency(current.sessionVcpus, recipe.arms.maxOf { it.arm.cores })
                     val hours = if (preparation.benchPlan != null) {
                         val work = BenchWork(current.commands.sumOf { it.timeoutSec.toDouble() },
                             current.commands.sumOf { it.timeoutSec.toDouble() * it.cores })
@@ -375,7 +375,7 @@ class NomadQueue(
                         }.keys
                     backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target, ExecutionClass.SOLVE),
                         nativeBuildsApart = target.native && config.buildCores > 0, excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
-                        settings.workerApi, expectedVcpus = current.vcpus)
+                        settings.workerApi, expectedSessionVcpus = current.sessionVcpus)
                     sessions = store.execution.sessions(job.id)
                 }
             } catch (failure: Exception) {
@@ -384,13 +384,13 @@ class NomadQueue(
                     val resume = "lab resume ${job.id}"
                     val instruction = when (val hold = failure.hold) {
                         PreparedAdmissionHold.Hours -> "run $resume --confirm"
-                        is PreparedAdmissionHold.Width -> "run lab vcpus ${job.id} ${hold.minVcpus}, then $resume"
+                        is PreparedAdmissionHold.Width -> "run lab session-vcpus ${job.id} ${hold.minSessionVcpus}, then $resume"
                     }
                     store.execution.holdPreparedAdmission(job.id, failure.hold,
-                        "Nomad admission: ${failure.message}; $instruction", expectedVcpus = evaluatedVcpus)
+                        "Nomad admission: ${failure.message}; $instruction", expectedSessionVcpus = evaluatedSessionVcpus)
                 } else if (failure is IllegalArgumentException && failure.rejectsAdmission) {
                     store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message?.take(1024)}",
-                        expectedVcpus = evaluatedVcpus)
+                        expectedSessionVcpus = evaluatedSessionVcpus)
                 } else System.err.println("nomad queue job ${job.id}: ${describeFailure(failure)}; will retry")
             }
         }
