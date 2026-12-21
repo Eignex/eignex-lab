@@ -37,7 +37,7 @@ object Experiments {
             base = measured(spec.base - "ref"),
             configs = spec.configs.map(::measured),
             grid = spec.grid.toSortedMap(),
-            vcpus = spec.vcpus.takeIf { series },
+            sessionVcpus = spec.sessionVcpus.takeIf { series },
             simultaneousArms = spec.simultaneousArms && (!sweep || series),
             priority = 0,
             confirm = false,
@@ -49,7 +49,7 @@ object Experiments {
                 ?.takeIf { it.require.isNotEmpty() || it.exclude.isNotEmpty() },
         )
         val text = Json.encodeToString(ExperimentSpec.serializer(), measured)
-        return hash(if (series && (spec.vcpus ?: 1) > 1) "$text\nvcpus" else text)
+        return hash(if (series && (spec.sessionVcpus ?: 1) > 1) "$text\nsessionVcpus" else text)
     }
 
     /** Cases a worker session of [vcpus] vCPUs runs at once, each holding [caseCpus]: all but one vCPU, which the
@@ -59,6 +59,20 @@ object Experiments {
 
     /** The CPUs [spec]'s largest arm asks of a case, before a bench plan states its own; one for a spec without arms. */
     fun caseCpus(spec: ExperimentSpec): Int = arms(spec).maxOfOrNull { it.cores } ?: 1
+
+    /**
+     * Effective session vCPUs for [spec]: its explicit [ExperimentSpec.sessionVcpus], or the default for its shape when
+     * omitted. Ordinary jobs use [defaultParallel]; [ExperimentSpec.simultaneousArms] jobs with multiple arms default
+     * to `arms × caseCpus + 1` so a session holds a whole row, bounded by [maxSessionVcpus].
+     */
+    fun defaultSessionVcpus(spec: ExperimentSpec, defaultParallel: Int, maxSessionVcpus: Int = Int.MAX_VALUE): Int {
+        spec.sessionVcpus?.let { return it }
+        val limit = maxSessionVcpus.coerceAtLeast(1)
+        val arms = arms(spec)
+        if (!spec.simultaneousArms || arms.size <= 1) return defaultParallel.coerceIn(1, limit)
+        val needed = Math.addExact(Math.multiplyExact(arms.size.toLong(), arms.maxOf { it.cores }.toLong()), 1L)
+        return needed.coerceAtMost(limit.toLong()).toInt()
+    }
 
     /** What a run of [spec] measured over [problems], the ones it planned: its [sweepFingerprint] and its problem set,
      *  so a named set redrawn or a selection the reference filter shifts tells runs apart as an edited spec does. */
@@ -134,12 +148,12 @@ object Experiments {
         fun cap(values: Map<String, String>): Map<String, String> =
             values["processors"]?.let { values + ("processors" to capCores(it)) } ?: values
         val grid = spec.grid.mapValues { (key, values) -> if (key == "processors") values.map(::capCores).distinct() else values }
-        val vcpus = spec.vcpus?.takeIf { it > width }?.let {
-            notes += if (width == cores) "vcpus=$it was asked, capped at the local machine's $cores cores"
-                else "vcpus=$it was asked, capped at the $width the largest worker offers"
+        val sessionVcpus = spec.sessionVcpus?.takeIf { it > width }?.let {
+            notes += if (width == cores) "sessionVcpus=$it was asked, capped at the local machine's $cores cores"
+                else "sessionVcpus=$it was asked, capped at the $width the largest worker offers"
             width
-        } ?: spec.vcpus
-        val capped = spec.copy(base = cap(spec.base), configs = spec.configs.map(::cap), grid = grid, vcpus = vcpus)
+        } ?: spec.sessionVcpus
+        val capped = spec.copy(base = cap(spec.base), configs = spec.configs.map(::cap), grid = grid, sessionVcpus = sessionVcpus)
         return if (notes.isEmpty()) spec else capped.copy(capped = spec.capped + notes.distinct())
     }
 
@@ -214,7 +228,7 @@ object Experiments {
                 require(arm.values["fixed"] == null || arm.values["fixed"]?.toBooleanStrictOrNull() != null) { "reference arm ${arm.label}: fixed must be true or false" }
             }
         }
-        require(spec.vcpus == null || spec.vcpus in 1..maxVcpus) { "vcpus must be between 1 and $maxVcpus" }
+        require(spec.sessionVcpus == null || spec.sessionVcpus in 1..maxVcpus) { "sessionVcpus must be between 1 and $maxVcpus" }
     }
 
     private fun validateAnalysis(spec: ExperimentSpec, analyze: AnalyzeSpec) {

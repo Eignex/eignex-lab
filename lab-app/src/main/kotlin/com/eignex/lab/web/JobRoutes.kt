@@ -100,9 +100,9 @@ internal fun Route.jobRoutes(services: ApiServices) {
     post("/jobs/{id}/retry") { call.respondAction(jobs.retry(call.longParam())) }
     // Its directory goes too, and any worktree a failed setup left; the mirror forgets those at its next prune.
     post("/jobs/{id}/delete") { call.respondAction(jobs.delete(call.longParam())) }
-    post("/jobs/{id}/vcpus") {
+    post("/jobs/{id}/session-vcpus") {
         val id = call.longParam()
-        call.respondAction(io { jobs.setVcpus(id, call.receive<VcpusSpec>().vcpus) })
+        call.respondAction(io { jobs.setSessionVcpus(id, call.receive<SessionVcpusSpec>().sessionVcpus) })
     }
     post("/jobs/{id}/tags") {
         val id = call.longParam()

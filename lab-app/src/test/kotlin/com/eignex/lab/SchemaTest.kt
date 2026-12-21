@@ -174,18 +174,79 @@ class SchemaTest {
     }
 
     @Test
+    fun `step 25 migrates session width columns, stored specs, manifests, holds, and clears trend cache`() {
+        val file = file()
+        baseline21(file)
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().use { s ->
+                s.execute("ALTER TABLE iteration_attempts ADD COLUMN claim_id TEXT")
+                s.execute("DROP INDEX active_session_iteration")
+                s.execute("CREATE UNIQUE INDEX active_session_claim ON iteration_attempts (session_id, COALESCE(claim_id, '')) WHERE state IN ('claimed', 'preparing', 'executing', 'uploading')")
+                s.execute("DROP INDEX problems_identity")
+                s.execute("CREATE INDEX problems_identity ON problems (json_extract(problem, '$.collection'), COALESCE(json_extract(problem, '$.benchCase.attributes.problem'), json_extract(problem, '$.problem')))")
+                s.execute("ALTER TABLE jobs ADD COLUMN prepared_admission_hold TEXT")
+                s.execute("""INSERT INTO jobs (id, name, ref, status, created_at, parallel, priority, paused, experiment, prepared_admission_hold)
+                    VALUES (1, 'old-job', 'main', 'QUEUED', 0, 5, 0, 1,
+                    '{"name":"old-job","parallel":5,"bench":{"manifest":"bench.json"}}',
+                    '{"type":"width","minVcpus":5}')""")
+                s.execute("""INSERT INTO schedules (id, name, ref, parallel, priority, interval_sec, experiment)
+                    VALUES (1, 'sweep', 'main', 1, 100, 3600,
+                    '{"name":"sweep","parallel":1,"bench":{"manifest":"bench.json"}}')""")
+                val sha = "a".repeat(40)
+                val arm = PlannedArm(Arm("base", emptyMap()), sha)
+                val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)),
+                    Repositories.DEFAULT, sha, "linux", "amd64", "test")
+                val oldSpec = ExperimentSpec("old-job", sessionVcpus = 5, bench = BenchSpec("bench.json"))
+                val m1 = kotlinx.serialization.json.Json.encodeToString(
+                    WorkManifest.serializer(),
+                    WorkManifest("s1", "r1", oldSpec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(2000, 4096, 1), preparationTimeoutSec = 60),
+                ).replace("\"sessionVcpus\":5", "\"parallel\":5")
+                val m2 = kotlinx.serialization.json.Json.encodeToString(
+                    WorkManifest.serializer(),
+                    WorkManifest("s2", "r1", oldSpec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(5000, 4096, 4), preparationTimeoutSec = 60),
+                ).replace("\"sessionVcpus\":5", "\"parallel\":5")
+                s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at, manifest)
+                    VALUES ('s1', 1, 1, 'prepare', 'r1', '{"cpuMillis":2000,"memoryMiB":4096,"parallel":1}', 'nomad-1', 'stop', 'tok', 0, '$m1')""")
+                s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at)
+                    VALUES ('s2', 1, 1, 'solve', 'r1', '{"cpuMillis":5000,"memoryMiB":4096,"parallel":4}', 'nomad-2', 'stop', 'tok', 0)""")
+                s.execute("""INSERT INTO execution_manifests (session_id, manifest)
+                    VALUES ('s2', '$m2')""")
+                s.execute("""INSERT INTO trend_points (job_id, version, reference_stamp, computed_at, run, problems)
+                    VALUES (1, 'v1', NULL, 0, NULL, '[]')""")
+                s.execute("PRAGMA user_version = 24")
+            }
+        }
+
+        val store = Store(file)
+        assertEquals(Schema.version, version(file))
+
+        val job = store.job(1)!!
+        assertEquals(5, job.sessionVcpus)
+        assertEquals(5, job.experiment.sessionVcpus)
+        assertEquals(PreparedAdmissionHold.Width(5), job.preparedAdmissionHold)
+
+        val schedule = store.schedules.all().single()
+        assertEquals(1, schedule.sessionVcpus)
+        assertEquals(1, schedule.experiment.sessionVcpus)
+
+        assertEquals(5, store.execution.manifest("s1").experiment.sessionVcpus)
+        assertEquals(5, store.execution.manifest("s2").experiment.sessionVcpus)
+        assertTrue(store.trendPoints.load(listOf(1)).isEmpty())
+    }
+
+    @Test
     fun `a write inside a write joins it, and a read sees one committed snapshot`() {
         val store = Store(file())
         val id = store.create("e", "main", listOf("true" to 1L), experiment = ExperimentSpec("e"))
         assertFailsWith<IllegalStateException> {
             store.executionTransaction { db ->
                 db.sqlUpdate("UPDATE jobs SET priority = 9 WHERE id = ?", id)
-                store.executionTransaction { inner -> inner.sqlUpdate("UPDATE jobs SET parallel = 7 WHERE id = ?", id) }
+                store.executionTransaction { inner -> inner.sqlUpdate("UPDATE jobs SET session_vcpus = 7 WHERE id = ?", id) }
                 error("abort both")
             }
         }
         val job = store.job(id)!!
-        assertEquals(0 to 1, job.priority to job.vcpus)
+        assertEquals(0 to 1, job.priority to job.sessionVcpus)
         assertEquals(1, store.reading { store.job(id)!!.commands.size })
     }
 }

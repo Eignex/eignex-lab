@@ -659,7 +659,7 @@ private fun schedulesTable(schedules: List<Schedule>): Html = buildHtml {
                                 ?.toString() ?: "invalid"
                         td {
                             emit(arms)
-                            emit(if (schedule.vcpus > 0) " ${schedule.vcpus} vCPU" else "")
+                            emit(if (schedule.sessionVcpus > 0) " ${schedule.sessionVcpus} vCPU/session" else "")
                         }
                         td {
                             if (schedule.lastJob != null) {

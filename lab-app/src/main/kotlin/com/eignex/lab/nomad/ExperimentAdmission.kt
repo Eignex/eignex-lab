@@ -96,7 +96,7 @@ internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, ta
         parallelFits.maxOf { minOf(it.template.budget.cpuMillis, cpuCeiling(it)) / 1000 } < neededVcpus ->
             "the row requires $neededVcpus vCPUs, but the configured CPU limits cannot supply them on a worker matching $placement. " +
                 "Use a compatible worker and a lab CPU limit that allow $neededVcpus vCPUs."
-        vcpus < neededVcpus -> "the row requires $neededVcpus vCPUs; raise vcpus to at least $neededVcpus."
+        vcpus < neededVcpus -> "the row requires $neededVcpus session vCPUs; raise sessionVcpus to at least $neededVcpus."
         else -> "no configured worker can fit the whole row with $source. $compatibleWorker"
     }
     val message = "simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason"

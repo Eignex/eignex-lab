@@ -28,18 +28,18 @@ data class ExperimentSpec(
     /** Whether repetitions stay beside each workload or make separate passes through the full inventory. */
     val repeatOrder: RepeatOrder = RepeatOrder.PROBLEM,
     /**
-     * vCPUs dedicated to the job: each of its worker sessions runs `max(1, vcpus - 1)` cases at once (divided by a case's
-     * CPUs, at least one), leaving one for the worker JVM, and its preparation builds with at least as many. Unset, the
-     * lab's default. The stored recipe keeps its earlier key, `parallel`, so pinned workers and fingerprints read it
-     * unchanged; submissions say `vcpus` ([experimentInput]).
+     * vCPUs per worker session: each solve session runs `max(1, sessionVcpus - 1)` cases at once (divided by a case's
+     * CPUs, at least one), leaving one for the worker JVM (or 0.25 extra on cloud for `sessionVcpus = 1`), and its
+     * preparation builds with at least as many. Unset, the lab defaults to `LAB_DEFAULT_PARALLEL` (1), or
+     * `arms × caseCpus + 1` when [simultaneousArms] is enabled with multiple arms.
      */
-    @SerialName("parallel")
-    val vcpus: Int? = null,
+    val sessionVcpus: Int? = null,
     /**
      * Every arm of a paired row starts at once, each in its own case slot. A solve session is admitted only when its
      * granted slots hold a whole row, and otherwise waits for capacity rather than starting narrower; a session never
-     * starts a row its free slots cannot hold. [vcpus] must leave a slot per arm. Off, a row may run on fewer slots
-     * than it has arms, its later arms starting as earlier ones finish.
+     * starts a row its free slots cannot hold. When [sessionVcpus] is omitted, it defaults to `arms × caseCpus + 1` for
+     * multi-arm jobs; when set, it must leave a slot per arm. Off, a row may run on fewer slots than it has arms,
+     * its later arms starting as earlier ones finish.
      */
     val simultaneousArms: Boolean = false,
     val priority: Int = 0,

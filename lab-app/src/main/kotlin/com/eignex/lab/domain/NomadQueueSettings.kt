@@ -119,7 +119,7 @@ data class NomadQueueSettings(
                     minMemoryMiB: Int = 0): ResourceBudget? {
         val resources = plan?.let(BenchCases::resources)
         val caseCpus = resources?.cpus ?: Experiments.caseCpus(job.experiment)
-        return solveBudget(target, job.vcpus, resources, caseCpus, maxCases, cpuCeiling, memoryCeiling, minCases, minMemoryMiB)
+        return solveBudget(target, job.sessionVcpus, resources, caseCpus, maxCases, cpuCeiling, memoryCeiling, minCases, minMemoryMiB)
     }
 
     internal fun solveBudget(target: NomadQueueTarget, jobVcpus: Int, resources: com.eignex.lab.bench.BenchResources?,
@@ -166,7 +166,7 @@ data class NomadQueueSettings(
     fun preparationBudget(target: NomadQueueTarget, job: Job, cpuCeiling: Int = Int.MAX_VALUE): ResourceBudget {
         val base = preparationBudget
         val maximum = target.template.budget
-        val asked = Math.multiplyExact(job.vcpus.coerceAtMost(maxVcpusPerJob), 1000)
+        val asked = Math.multiplyExact(job.sessionVcpus.coerceAtMost(maxVcpusPerJob), 1000)
         val cpu = minOf(maxOf(base.cpuMillis, asked), maximum.cpuMillis, cpuCeiling)
         val memory = (base.memoryMiB.toLong() * cpu / base.cpuMillis).coerceIn(1, maximum.memoryMiB.toLong()).toInt()
         return ResourceBudget(cpu, memory)

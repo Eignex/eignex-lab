@@ -13,55 +13,75 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.*
 
-/** An experiment's `vcpus`: its input and stored key, and the solve and preparation budgets it buys. */
+/** An experiment's `sessionVcpus`: its input and stored key, defaults, and the solve and preparation budgets it buys. */
 class VcpusTest {
     private val spec = ExperimentSpec("e", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
-    private fun job(vcpus: Int, experiment: ExperimentSpec = spec) =
-        Job(1, "e", "main", status = Status.QUEUED, cancelRequested = false, setupDone = false, createdAt = 0, vcpus = vcpus, experiment = experiment)
+    private fun job(sessionVcpus: Int, experiment: ExperimentSpec = spec) =
+        Job(1, "e", "main", status = Status.QUEUED, cancelRequested = false, setupDone = false, createdAt = 0, sessionVcpus = sessionVcpus, experiment = experiment)
     private fun target(cpuMillis: Int, memoryMiB: Int, logicalCpus: Int = 16) = NomadQueueTarget(NomadBatchJob("t", NomadPlatform.LINUX, "linux-$cpuMillis",
         NomadCpuCapacity(logicalCpus * 1000, logicalCpus), ResourceBudget(cpuMillis, memoryMiB), listOf("worker"), "registry/worker@sha256:" + "d".repeat(64)), setOf("arch:x86_64"))
     private val wide = target(16000, 65536)
     private val settings = NomadQueueSettings("release", "http://localhost:8091", listOf(wide), caseMemoryMiB = 1024, sessionMemoryMiB = 512)
     private fun input(text: String) = Json.decodeFromJsonElement(ExperimentSpec.serializer(), experimentInput(Json.parseToJsonElement(text).jsonObject))
 
-    @Test fun `vcpus is the submitted field and the stored key is not accepted as input`() {
+    @Test fun `sessionVcpus is the submitted and stored field while vcpus and parallel are rejected`() {
         val base = """"name":"e","bench":{"manifest":"bench.json"}"""
-        assertEquals(4, input("{$base,\"vcpus\":4}").vcpus)
-        assertNull(input("{$base}").vcpus)
-        assertNull(input("{$base,\"vcpus\":null}").vcpus)
-        val stray = assertFailsWith<IllegalArgumentException> { input("{$base,\"parallel\":4}") }
-        assertContains(stray.message!!, "vcpus")
-        // The stored recipe keeps its key, so pinned workers and recorded specs read it unchanged.
-        val stored = Json.encodeToJsonElement(ExperimentSpec.serializer(), spec.copy(vcpus = 3)).jsonObject
-        assertEquals(3, stored["parallel"]!!.jsonPrimitive.int)
-        assertEquals(3, storedExperiment(stored.toString()).vcpus)
-        // Schedule responses speak the public vocabulary.
-        val public = scheduleExperiment(spec.copy(vcpus = 3))
-        assertEquals(3, public["vcpus"]!!.jsonPrimitive.int)
+        assertEquals(4, input("{$base,\"sessionVcpus\":4}").sessionVcpus)
+        assertNull(input("{$base}").sessionVcpus)
+        assertNull(input("{$base,\"sessionVcpus\":null}").sessionVcpus)
+        for (retired in listOf("vcpus", "parallel")) {
+            val stray = assertFailsWith<IllegalArgumentException>(retired) { input("{$base,\"$retired\":4}") }
+            assertContains(stray.message!!, "sessionVcpus")
+        }
+        val stored = Json.encodeToJsonElement(ExperimentSpec.serializer(), spec.copy(sessionVcpus = 3)).jsonObject
+        assertEquals(3, stored["sessionVcpus"]!!.jsonPrimitive.int)
+        assertNull(stored["parallel"])
+        assertEquals(3, storedExperiment(stored.toString()).sessionVcpus)
+        val public = scheduleExperiment(spec.copy(sessionVcpus = 3))
+        assertEquals(3, public["sessionVcpus"]!!.jsonPrimitive.int)
         assertNull(public["parallel"])
-        assertEquals(3, input(public.toString()).vcpus)
+        assertNull(public["vcpus"])
+        assertEquals(3, input(public.toString()).sessionVcpus)
+    }
+
+    @Test fun `default sessionVcpus is one for ordinary jobs and row width for simultaneous arms`() {
+        val twoArms = spec.copy(configs = listOf(mapOf("label" to "a"), mapOf("label" to "b")))
+        val fourArms = spec.copy(grid = mapOf("param.mode" to listOf("1", "2", "3", "4")))
+        val twoCpu4Arms = spec.copy(
+            configs = listOf(mapOf("label" to "a", "processors" to "4"), mapOf("label" to "b", "processors" to "4")),
+            simultaneousArms = true,
+        )
+        assertEquals(1, Defaults.DEFAULT_PARALLEL)
+        assertEquals(1, Experiments.defaultSessionVcpus(spec, Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 8))
+        assertEquals(1, Experiments.defaultSessionVcpus(twoArms, Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 8))
+        assertEquals(1, Experiments.defaultSessionVcpus(spec.copy(simultaneousArms = true), Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 8))
+        assertEquals(3, Experiments.defaultSessionVcpus(twoArms.copy(simultaneousArms = true), Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 8))
+        assertEquals(5, Experiments.defaultSessionVcpus(fourArms.copy(simultaneousArms = true), Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 8))
+        assertEquals(4, Experiments.defaultSessionVcpus(fourArms.copy(simultaneousArms = true), Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 4))
+        assertEquals(9, Experiments.defaultSessionVcpus(twoCpu4Arms, Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 16))
+        assertEquals(6, Experiments.defaultSessionVcpus(twoArms.copy(sessionVcpus = 6), Defaults.DEFAULT_PARALLEL, maxSessionVcpus = 8))
     }
 
     @Test fun `recording modes default to one vCPU`() {
-        assertEquals(1, input("""{"name":"e","bench":{"manifest":"bench.json"},"measurement":"resources"}""").vcpus)
-        assertEquals(2, input("""{"name":"e","bench":{"manifest":"bench.json"},"measurement":"resources","vcpus":2}""").vcpus)
+        assertEquals(1, input("""{"name":"e","bench":{"manifest":"bench.json"},"measurement":"resources"}""").sessionVcpus)
+        assertEquals(2, input("""{"name":"e","bench":{"manifest":"bench.json"},"measurement":"resources","sessionVcpus":2}""").sessionVcpus)
     }
 
     @Test fun `recorded vCPU width is readable and does not change the workload fingerprint`() {
-        val recorded = storedExperiment(Json.encodeToString(ExperimentSpec.serializer(), spec.copy(vcpus = 1)))
-        assertEquals(1, recorded.vcpus)
-        assertEquals(Experiments.fingerprint(recorded), Experiments.fingerprint(recorded.copy(vcpus = 16)))
+        val recorded = storedExperiment(Json.encodeToString(ExperimentSpec.serializer(), spec.copy(sessionVcpus = 1)))
+        assertEquals(1, recorded.sessionVcpus)
+        assertEquals(Experiments.fingerprint(recorded), Experiments.fingerprint(recorded.copy(sessionVcpus = 16)))
     }
 
     @Test fun `changing a bench schedule's worker width reruns the current revision`() {
         val store = Store(testDir("schedule width").resolve("lab.db"))
-        val id = store.schedules.create("bench", "main", spec.copy(vcpus = 1), 3600)
+        val id = store.schedules.create("bench", "main", spec.copy(sessionVcpus = 1), 3600)
         store.schedules.ran(id, "abc", 1)
 
-        store.schedules.update(id, spec.copy(vcpus = 2), intervalSec = null)
+        store.schedules.update(id, spec.copy(sessionVcpus = 2), intervalSec = null)
 
         val schedule = store.schedules.all().single()
-        assertEquals(2, schedule.experiment.vcpus)
+        assertEquals(2, schedule.experiment.sessionVcpus)
         assertNull(schedule.lastSha)
     }
 
@@ -116,7 +136,7 @@ class VcpusTest {
     }
 
     @Test fun `simultaneous arms are optional and affect the execution fingerprint`() {
-        assertTrue(input("""{"name":"e","bench":{"manifest":"bench.json"},"vcpus":5,"simultaneousArms":true}""").simultaneousArms)
+        assertTrue(input("""{"name":"e","bench":{"manifest":"bench.json"},"sessionVcpus":5,"simultaneousArms":true}""").simultaneousArms)
         assertFalse(input("""{"name":"e","bench":{"manifest":"bench.json"}}""").simultaneousArms)
         assertNotEquals(Experiments.fingerprint(spec), Experiments.fingerprint(spec.copy(simultaneousArms = true)))
         assertFalse(Json.encodeToString(ExperimentSpec.serializer(), spec).contains("simultaneousArms"))

@@ -30,6 +30,28 @@ internal object Schema {
         } },
         // 24: retain a prepared job in the active queue while it awaits an admission decision.
         { db -> db.createStatement().use { it.execute("ALTER TABLE jobs ADD COLUMN prepared_admission_hold TEXT") } },
+        // 25: rename job/schedule session-width columns and stored ExperimentSpec/hold JSON fields to sessionVcpus.
+        { db -> db.createStatement().use { s ->
+            s.execute("ALTER TABLE jobs RENAME COLUMN parallel TO session_vcpus")
+            s.execute("ALTER TABLE schedules RENAME COLUMN parallel TO session_vcpus")
+            s.execute("""UPDATE jobs
+                SET experiment = json_remove(json_set(experiment, '${'$'}.sessionVcpus', json_extract(experiment, '${'$'}.parallel')), '${'$'}.parallel')
+                WHERE experiment IS NOT NULL AND json_valid(experiment) AND json_type(experiment, '${'$'}.parallel') IS NOT NULL""")
+            s.execute("""UPDATE schedules
+                SET experiment = json_remove(json_set(experiment, '${'$'}.sessionVcpus', json_extract(experiment, '${'$'}.parallel')), '${'$'}.parallel')
+                WHERE json_valid(experiment) AND json_type(experiment, '${'$'}.parallel') IS NOT NULL""")
+            s.execute("""UPDATE execution_manifests
+                SET manifest = json_remove(json_set(manifest, '${'$'}.experiment.sessionVcpus', json_extract(manifest, '${'$'}.experiment.parallel')), '${'$'}.experiment.parallel')
+                WHERE json_valid(manifest) AND json_type(manifest, '${'$'}.experiment.parallel') IS NOT NULL""")
+            s.execute("""UPDATE execution_sessions
+                SET manifest = json_remove(json_set(manifest, '${'$'}.experiment.sessionVcpus', json_extract(manifest, '${'$'}.experiment.parallel')), '${'$'}.experiment.parallel')
+                WHERE manifest IS NOT NULL AND json_valid(manifest) AND json_type(manifest, '${'$'}.experiment.parallel') IS NOT NULL""")
+            s.execute("""UPDATE jobs
+                SET prepared_admission_hold = json_remove(json_set(prepared_admission_hold, '${'$'}.minSessionVcpus', json_extract(prepared_admission_hold, '${'$'}.minVcpus')), '${'$'}.minVcpus')
+                WHERE prepared_admission_hold IS NOT NULL AND json_valid(prepared_admission_hold) AND json_type(prepared_admission_hold, '${'$'}.minVcpus') IS NOT NULL""")
+            // Derived cache of trend points keyed by trendFingerprint; recomputed cleanly against migrated specs.
+            s.execute("DELETE FROM trend_points")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */

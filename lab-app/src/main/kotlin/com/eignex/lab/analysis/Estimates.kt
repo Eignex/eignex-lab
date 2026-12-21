@@ -70,7 +70,7 @@ object Estimates {
         if (job.total == 0) return null
         val mean = when {
             job.timed > 0 -> job.timedMs.toDouble() / job.timed
-            job.runMs > 0 -> runCatching { job.runMs.toDouble() * concurrency(spec, job.vcpus, cores) / job.total }.getOrNull()
+            job.runMs > 0 -> runCatching { job.runMs.toDouble() * concurrency(spec, job.sessionVcpus, cores) / job.total }.getOrNull()
             else -> null
         }
         return CaseHistory(job.id, job.total, mean)
@@ -115,7 +115,7 @@ object Estimates {
             }.coerceAtLeast(0)
             val fromEarlier = earlier?.takeIf { !planned && !spec.isProfile || it.meanCaseMs != null }
             val guessed = !planned && fromEarlier == null && !exact(spec)
-            val concurrent = concurrency(spec, job.vcpus, cores, maxParallel)
+            val concurrent = concurrency(spec, job.sessionVcpus, cores, maxParallel)
             val (ms, source) = when {
                 measured != null -> measured to EstimateSource.MEASURED
                 earlier?.meanCaseMs != null -> earlier.meanCaseMs to EstimateSource.HISTORY

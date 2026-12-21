@@ -685,15 +685,16 @@ Runtime pruning is documented in [setup](../SETUP.md#runtime-pruning). Keep acti
 immutable and retain frozen retry recipes. Reconciliation delivers cancellation and stop intents before allocation
 state is considered disposable; historical job results and provenance are never runtime-pruning candidates.
 
-Job `vcpus` sets the width of each solve session. For `vcpus: 1` with single-CPU cases, each cloud session
+Job `sessionVcpus` sets the width of each solve session (default `1`, or `arms × case CPUs + 1` with
+`simultaneousArms`). For `sessionVcpus: 1` with single-CPU cases, each cloud session
 requests 1,250 mCPU, including 250 mCPU for the worker. The target and remaining job budget can trim the
 allowance down to zero. The full reservation counts toward `maxVcpusPerJob`. Native solves and preparations
-receive no fractional allowance. Each session runs `max(1, vcpus - 1)` cases at once divided by the largest case's CPUs,
+receive no fractional allowance. Each session runs `max(1, sessionVcpus - 1)` cases at once divided by the largest case's CPUs,
 claiming whole paired rows to fill them; a target template's `parallel` does not limit that. While rows wait, the
 queue adds sessions of that width until all of the job's solve sessions together reach the operator's `maxVcpusPerJob`
 (default 16), so a job spreads over several nodes; `maxSessionsPerJob` and the pending rows bound the count too. On the
-native worker, one machine, a job's sessions together hold at most its vCPUs, and each runs at most `LAB_MAX_PARALLEL`
-cases. Preparation reserves the job's vCPUs too, at most `maxVcpusPerJob`, at least `preparationBudget`, with memory
+native worker, one machine, a job's sessions together hold at most its `sessionVcpus`, and each runs at most `LAB_MAX_PARALLEL`
+cases. Preparation reserves the job's `sessionVcpus` too, at most `maxVcpusPerJob`, at least `preparationBudget`, with memory
 scaled from it, within the target's budget and the local cores. A cloud preparation grows further into what one
 running node of its target leaves idle (the coordinator's ten-second node sample, less every unregistered session of
 that class): at most the node's logical CPUs divided by `maxConcurrentBuildsPerNode`, the target's budget and

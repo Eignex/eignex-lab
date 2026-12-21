@@ -28,9 +28,9 @@ class ExperimentsTest {
     @Test
     fun `adapter parameters do not change how job width is fingerprinted`() {
         val sweep = ExperimentSpec("sweep", bench = BenchSpec("bench.json",
-            BenchRequest(parameters = mapOf("comparison-series" to "sdk-linux-v1"))), vcpus = 1)
+            BenchRequest(parameters = mapOf("comparison-series" to "sdk-linux-v1"))), sessionVcpus = 1)
 
-        assertEquals(Experiments.fingerprint(sweep), Experiments.fingerprint(sweep.copy(vcpus = 2)))
+        assertEquals(Experiments.fingerprint(sweep), Experiments.fingerprint(sweep.copy(sessionVcpus = 2)))
     }
 
     @Test
@@ -281,7 +281,7 @@ class ExperimentsTest {
         val sweep = spec(base = mapOf("timeout" to "10000"))
 
         assertEquals(Experiments.fingerprint(sweep),
-            Experiments.fingerprint(sweep.copy(name = "x@abc", base = sweep.base + ("ref" to "abc"), priority = -1, vcpus = 3)))
+            Experiments.fingerprint(sweep.copy(name = "x@abc", base = sweep.base + ("ref" to "abc"), priority = -1, sessionVcpus = 3)))
         assertNotEquals(Experiments.fingerprint(sweep), Experiments.fingerprint(spec(base = mapOf("timeout" to "60000"))))
     }
 

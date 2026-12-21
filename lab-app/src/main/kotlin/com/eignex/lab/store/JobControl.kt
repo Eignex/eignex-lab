@@ -11,13 +11,13 @@ import kotlinx.serialization.json.Json
  * the store's job tables know nothing of the execution tables, and the execution sees a job only through the store.
  */
 
-/** Change the width and fence unbound solves sized from the old value in the same transaction. */
-fun Store.setVcpus(jobId: Long, vcpus: Int): Boolean = executionTransaction { db ->
-    val (current, backend) = db.sqlRows("SELECT parallel, backend FROM jobs WHERE id = ?", jobId) {
+/** Change the session width and fence unbound solves sized from the old value in the same transaction. */
+fun Store.setSessionVcpus(jobId: Long, sessionVcpus: Int): Boolean = executionTransaction { db ->
+    val (current, backend) = db.sqlRows("SELECT session_vcpus, backend FROM jobs WHERE id = ?", jobId) {
         it.getInt(1) to Backend.of(it.getString(2))
     }.singleOrNull() ?: return@executionTransaction false
-    if (current != vcpus) {
-        db.sqlUpdate("UPDATE jobs SET parallel = ? WHERE id = ?", vcpus, jobId)
+    if (current != sessionVcpus) {
+        db.sqlUpdate("UPDATE jobs SET session_vcpus = ? WHERE id = ?", sessionVcpus, jobId)
         if (backend == Backend.NOMAD) execution.resizeSolves(db, jobId, now())
     }
     true
@@ -29,7 +29,7 @@ fun Store.setVcpus(jobId: Long, vcpus: Int): Boolean = executionTransaction { db
  * Returns a refusal message, or null on success.
  */
 fun Store.resume(jobId: Long, confirmHours: Boolean = false): String? = executionTransaction { db ->
-    val (vcpus, message, hold) = db.sqlRows("""SELECT parallel, error, prepared_admission_hold FROM jobs
+    val (sessionVcpus, message, hold) = db.sqlRows("""SELECT session_vcpus, error, prepared_admission_hold FROM jobs
         WHERE id = ? AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0""", jobId) { row ->
         Triple(row.getInt(1), row.getString(2), row.getString(3)?.let { Json.decodeFromString<PreparedAdmissionHold>(it) })
     }.singleOrNull() ?: return@executionTransaction "no unfinished job"
@@ -37,14 +37,14 @@ fun Store.resume(jobId: Long, confirmHours: Boolean = false): String? = executio
         return@executionTransaction "the job is not awaiting experiment-hours confirmation"
     when (hold) {
         PreparedAdmissionHold.Hours -> if (!confirmHours) return@executionTransaction checkNotNull(message)
-        is PreparedAdmissionHold.Width -> if (vcpus < hold.minVcpus) return@executionTransaction checkNotNull(message)
+        is PreparedAdmissionHold.Width -> if (sessionVcpus < hold.minSessionVcpus) return@executionTransaction checkNotNull(message)
         null -> Unit
     }
     db.sqlUpdate("""UPDATE jobs SET paused = 0, prepared_admission_hold = NULL,
         error = CASE WHEN prepared_admission_hold IS NOT NULL THEN NULL ELSE error END,
         experiment = CASE WHEN ? THEN json_set(experiment, '$.confirm', json('true')) ELSE experiment END WHERE id = ?""",
         confirmHours, jobId)
-    if (hold != null) execution.note(jobId, null, if (confirmHours) "admission-hours-confirmed" else "admission-width-corrected:$vcpus")
+    if (hold != null) execution.note(jobId, null, if (confirmHours) "admission-hours-confirmed" else "admission-width-corrected:$sessionVcpus")
     null
 }
 

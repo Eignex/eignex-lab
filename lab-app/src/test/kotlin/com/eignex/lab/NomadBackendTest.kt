@@ -1561,7 +1561,7 @@ class NomadBackendTest {
                 resources = com.eignex.lab.bench.BenchResources(cpus = 1, memoryMiB = 512, timeoutSeconds = 5)))
             else Problem("s", "p$index")
         }
-        val id = store.create(name, "main", emptyList(), vcpus = 2, experiment = spec)
+        val id = store.create(name, "main", emptyList(), sessionVcpus = 2, experiment = spec)
         if (!preparation) store.plan(id, arms, plannedProblems, cases, cases.map { "true" to 5L })
         val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)), Repositories.DEFAULT, "a".repeat(40), "linux", "amd64", "test")
         manifest = WorkManifest(sessionId, "release", spec, arms, if (preparation) emptyList() else cases.mapIndexed { index, case -> WorkCase(index, case.arm, plannedProblems[case.problem], case.seed, case.repeat, 5) }, listOf(bundle), ResourceBudget(2000, 1024, 2), preparationTimeoutSec = if (preparation) 60 else null)

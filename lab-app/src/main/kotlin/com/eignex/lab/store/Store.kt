@@ -60,16 +60,16 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         name: String,
         ref: String,
         commands: List<Pair<String, Long>>,
-        vcpus: Int = 1,
+        sessionVcpus: Int = 1,
         priority: Int = 0,
         experiment: ExperimentSpec,
         origin: JobOrigin = JobOrigin.of(name),
     ): Long = transaction {
         val columns = JobColumns.of(experiment)
         val id = connection.sqlInsert(
-            "INSERT INTO jobs (name, ref, status, created_at, parallel, priority, experiment, backend, host, analysis, bench, measurement, " +
+            "INSERT INTO jobs (name, ref, status, created_at, session_vcpus, priority, experiment, backend, host, analysis, bench, measurement, " +
                 "origin, series) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            name, ref, Status.QUEUED.name, now(), vcpus, priority, Json.encodeToString(experiment), "nomad",
+            name, ref, Status.QUEUED.name, now(), sessionVcpus, priority, Json.encodeToString(experiment), "nomad",
             columns.host, if (columns.analysis) 1 else 0, if (columns.bench) 1 else 0, columns.measurement, origin.kind, origin.series,
         )
         plans.insertCommands(id, commands.map { (cmd, timeout) -> CaseCommand(cmd, timeout) })
@@ -78,11 +78,11 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
 
     /** A fetch can outlive a schedule edit, deletion, or another launch. Queue only the run still due,
      * recording its revision in the same transaction so a restart cannot queue the run twice. */
-    internal fun createScheduled(schedule: Schedule, sha: String, spec: ExperimentSpec, vcpus: Int): Long? = transaction {
+    internal fun createScheduled(schedule: Schedule, sha: String, spec: ExperimentSpec, sessionVcpus: Int): Long? = transaction {
         val current = schedules.all().singleOrNull { it.id == schedule.id } ?: return@transaction null
         if (current != schedule) return@transaction null
         if (current.lastJob?.let(::job)?.status?.isActive == true) return@transaction null
-        val id = create(spec.name, sha, emptyList(), vcpus, spec.priority, spec, JobOrigin.Scheduled(current.name))
+        val id = create(spec.name, sha, emptyList(), sessionVcpus, spec.priority, spec, JobOrigin.Scheduled(current.name))
         schedules.ran(current.id, sha, id)
         id
     }
@@ -350,7 +350,7 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         rows.getLong("id"), rows.getString("name"), rows.getString("ref"), rows.getString("sha"),
         Status.valueOf(rows.getString("status")), rows.getInt("cancel_requested") == 1, rows.getInt("setup_done") == 1,
         rows.getLong("created_at"), rows.longOrNull("started_at"), rows.longOrNull("finished_at"),
-        rows.getString("error"), rows.getInt("parallel"), rows.getInt("priority"), rows.getInt("paused") == 1,
+        rows.getString("error"), rows.getInt("session_vcpus"), rows.getInt("priority"), rows.getInt("paused") == 1,
         storedExperiment(rows.getString("experiment")),
         runMs = rows.getLong("run_ms"),
         runningSince = rows.longOrNull("running_since"),

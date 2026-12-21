@@ -80,7 +80,10 @@ internal class Schedules(
             // ([Placement.cloudOptIn]): its host says only whether it opted in, and the run is placed by the rules.
             val origin = JobOrigin.Scheduled(schedule.name)
             val spec = run.copy(host = Placement.host(run, origin, workers, listOf(schedule)))
-            val id = store.createScheduled(schedule, sha, spec, spec.vcpus ?: workers.local.defaultParallel) ?: continue
+            val cloudSchedule = Placement.cloudOptIn(schedule.experiment)
+            val maxVcpus = if (spec.host == Experiments.AWS_HOST) Placement.cloudCoreLimit(spec, workers, cloudSchedule)
+                else Placement.widthLimit(spec, workers, staysLocal = spec.host == Experiments.LAB_HOST, cloudSchedule = cloudSchedule)
+            val id = store.createScheduled(schedule, sha, spec, Experiments.defaultSessionVcpus(spec, workers.local.defaultParallel, maxVcpus)) ?: continue
             println("schedule ${schedule.name}: queued job $id for ${sha.take(9)}")
         }
     }

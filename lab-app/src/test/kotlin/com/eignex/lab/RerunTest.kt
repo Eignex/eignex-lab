@@ -33,7 +33,7 @@ class RerunTest {
 
     /** A bench job, [ended] or still queued, whose second workload failed when [failing]; it runs two arms of each. */
     private fun Store.ended(name: String, ended: Boolean = true, failing: Boolean = true): Long {
-        val spec = ExperimentSpec(name, description = "fixture census", bench = BenchSpec("bench.json"), vcpus = 3,
+        val spec = ExperimentSpec(name, description = "fixture census", bench = BenchSpec("bench.json"), sessionVcpus = 3,
             configs = listOf(mapOf("label" to "before", "ref" to sha), mapOf("label" to "after", "ref" to sha)))
         val id = create(spec.name, sha, emptyList(), experiment = spec)
         plan(id, Experiments.arms(spec).map { PlannedArm(it, sha) }, workloads.map(BenchRuns::problem),

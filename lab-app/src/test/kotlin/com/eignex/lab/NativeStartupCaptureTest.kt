@@ -63,7 +63,7 @@ class NativeStartupCaptureTest {
             """{"name":"capture","bench":{"manifest":"bench.json"},"measurement":"native-startup"}""").jsonObject))
         assertTrue(spec.instrumented)
         assertFalse(spec.measuresCli)
-        assertEquals(1, spec.vcpus)
+        assertEquals(1, spec.sessionVcpus)
         Experiments.validate(spec, 4)
         assertNotEquals(Experiments.fingerprint(spec.copy(measurement = Measurement.NONE)), Experiments.fingerprint(spec))
         val store = Store(testDir("native-startup-store").resolve("lab.db"))

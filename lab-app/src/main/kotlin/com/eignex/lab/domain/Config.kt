@@ -37,10 +37,9 @@ data class Config(
     /** The most cases one native worker session runs at once, whatever vCPUs its job has: each holds its own solve
      *  heap, so memory bounds this, where [cores] bounds the threads and a job's `vcpus`. */
     val maxParallel: Int = Defaults.MAX_PARALLEL,
-    /** vCPUs for an experiment that sets no `vcpus`: the local machine's performance cores, one of which its worker
-     *  keeps, so it runs one case fewer. A solve that lands on an efficiency core runs at a fraction of the speed, and
-     *  which ones do changes from run to run, so running more than there are performance cores trades timing noise
-     *  for throughput. */
+    /** vCPUs for an experiment that sets no `vcpus` (unless `simultaneousArms` sizes it to a whole row): 1 by default,
+     *  so ordinary single-threaded jobs pack densely on cloud nodes while scaling across sessions up to
+     *  `maxVcpusPerJob`. */
     val defaultParallel: Int = Defaults.DEFAULT_PARALLEL.coerceAtMost(maxParallel),
     /** Cores the running cases may hold together, a case holding its arm's `processors`: a Mac's performance cores, so
      *  that no case is pushed to an efficiency core ([Defaults.cores]). */
@@ -319,7 +318,7 @@ object Defaults {
     const val PORT = 8420
     const val HOST = "127.0.0.1"
     const val MAX_PARALLEL = 6
-    const val DEFAULT_PARALLEL = 4
+    const val DEFAULT_PARALLEL = 1
     const val UPDATE_CHECK_SEC = 300L
     const val MIN_FREE_GB = 10L
     const val TRIM_GRACE_HOURS = 6L

@@ -229,7 +229,7 @@ object Confirm {
             seeds = spec.seeds,
             repeats = REPEATS,
             repeatOrder = spec.repeatOrder,
-            vcpus = spec.vcpus,
+            sessionVcpus = spec.sessionVcpus,
             measurement = if (spec.measurement == Measurement.RESOURCES) Measurement.RESOURCES else Measurement.NONE,
             // One above its run's schedule, so it settles the run before that schedule's next run starts.
             priority = spec.priority + 1,
