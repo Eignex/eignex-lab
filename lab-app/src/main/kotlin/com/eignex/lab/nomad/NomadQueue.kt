@@ -554,6 +554,7 @@ class NomadQueue(
         return active.any { other ->
             other.id != job.id && other.priority <= job.priority && other.id !in boundJobs &&
                 other.experiment.host == HostPlacement.AUTO &&
+                Placement.localEligible(other.experiment, config.localNodeTags) &&
                 (now - other.createdAt).coerceAtLeast(0) >= this.settings.localFirstMs &&
                 (pool == null || other.priority >= pool.minPriority) &&
                 NodeTags.market(other.experiment.nodeTags) == target.market &&

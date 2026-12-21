@@ -148,4 +148,34 @@ class CloudPriorityTest {
         assertFalse(priorityWithAvx.allows(low, "amd-avx512-spot"))
         assertTrue(priorityWithAvx.allows(low, "amd-spot"), "ordinary amd64 pool lacks simd:avx512 required by the prepared cases")
     }
+
+    @Test fun `a wide higher-priority solve still blocks a smaller compatible pool it can resize down to`() {
+        val large = NomadQueueTarget(
+            NomadBatchJob("template", NomadPlatform.LINUX, "amd-16", NomadCpuCapacity(16_000, 16), ResourceBudget(16_000, 32_768, 16),
+                listOf("worker"), image = "registry/worker@sha256:${"a".repeat(64)}", statusHostVolume = "lab-status"),
+            setOf("arch:x86_64"), CapacityMarket.SPOT,
+        )
+        val small = amd // 8 vCPU
+        val check = CloudPriority(store, listOf(large, small), setOf("amd-16", "amd-spot"))
+        val low = job("low", 0)
+        val high = store.create("high-16", "main", emptyList(), vcpus = 16, priority = 20,
+            experiment = ExperimentSpec("high-16", problems = listOf(mapOf("suite" to "s")), vcpus = 16, host = Experiments.AUTO_HOST))
+        markPreparedWithUnclaimed(high)
+        pendingSession(high, large, ExecutionClass.SOLVE, ResourceBudget(16_000, 16_384, 15))
+
+        assertFalse(check.allows(low, "amd-16"))
+        assertFalse(check.allows(low, "amd-spot"), "16-vCPU single-threaded solve can cap down to the 8-vCPU pool")
+    }
+
+    @Test fun `a higher-priority job only blocks pools present in its frozen queue recipe`() {
+        val low = job("low", 0)
+        val high = job("high-frozen-arm", 20)
+        markPreparedWithUnclaimed(high)
+        // High's frozen recipe only knew about arm-spot; amd-spot was added later.
+        store.execution.queueRecipe(high, NomadQueueSettings("release", "http://127.0.0.1:8091", listOf(arm)))
+        pendingSession(high, arm)
+
+        assertFalse(priority.allows(low, "arm-spot"))
+        assertTrue(priority.allows(low, "amd-spot"), "high's frozen queue recipe cannot select the newly added amd-spot pool")
+    }
 }

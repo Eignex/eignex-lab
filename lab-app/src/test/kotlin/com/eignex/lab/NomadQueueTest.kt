@@ -2423,6 +2423,22 @@ class NomadQueueTest {
         assertTrue(store.execution.sessions(olderLow).isEmpty(), "older p0 does not jump ahead of p20")
     }
 
+    @Test fun `an older cloud-tagged auto job does not let a fresh native-eligible job skip localFirstMs`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        val olderCloudTagged = job(ExperimentSpec("older-cloud-tag", host = HostPlacement.AUTO,
+            nodeTags = NodeSelector(require = setOf("cloud"))))
+        val olderCreated = store.job(olderCloudTagged)!!.createdAt
+        while (now() <= olderCreated) Thread.sleep(2)
+        val freshLocal = job(ExperimentSpec("fresh-local-p20", host = HostPlacement.AUTO))
+        store.setPriority(freshLocal, 20)
+        val fakeNow = olderCreated + policy.localFirstMs
+        assertTrue(fakeNow - store.job(freshLocal)!!.createdAt < policy.localFirstMs)
+
+        queue(policy = policy, capacity = pools(), nativeFree = false, clock = { fakeNow }).reconcile()
+        assertTrue(store.execution.sessions(freshLocal).isEmpty(), "cloud-tagged job is not locally eligible and must not waive localFirstMs")
+        assertEquals(1, store.execution.sessions(olderCloudTagged).size)
+    }
+
     @Test fun `an unallocated cloud preparation hands off to the native worker without republishing source`() {
         val high = job(ExperimentSpec("handoff-prep", vcpus = 2, host = HostPlacement.AUTO))
         store.setPriority(high, 20)

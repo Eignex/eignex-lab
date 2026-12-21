@@ -1,5 +1,6 @@
 package com.eignex.lab.capacity
 
+import com.eignex.lab.bench.BenchPlan
 import com.eignex.lab.domain.*
 import com.eignex.lab.store.*
 import com.eignex.lab.util.*
@@ -9,14 +10,19 @@ import com.eignex.lab.util.*
  *
  * A lower-priority job may not open or keep an unallocated cloud session on a node class while a higher-priority
  * active job has an unallocated cloud session competing for it: either targeting the same [nodeClass], or compatible
- * with that target's capabilities, market, platform and budget. Once higher-priority work has bound its sessions (or
- * has no unclaimed rows left), lower-priority work may reuse warm capacity or grow nodes.
+ * with that target's capabilities, market, platform, frozen target list and destination-specific budget. Once
+ * higher-priority work has bound its sessions (or has no unclaimed rows left), lower-priority work may reuse warm
+ * capacity or grow nodes.
  */
 internal class CloudPriority(
     private val store: Store,
     private val targets: List<NomadQueueTarget> = emptyList(),
     private val activeNodeClasses: Set<String>? = null,
 ) {
+    private val fallbackSettings by lazy {
+        targets.takeIf { it.isNotEmpty() }?.let { NomadQueueSettings("default", "http://127.0.0.1", it) }
+    }
+
     /** Whether job [id] may open or retain an unallocated cloud session on [nodeClass] now. */
     fun allows(id: Long, nodeClass: String?): Boolean {
         if (nodeClass == null) return true
@@ -25,9 +31,9 @@ internal class CloudPriority(
         val byId = active.associateBy { it.id }
         val pending = store.execution.pendingCloudSessions()
         if (pending.isEmpty()) return true
-        val target = targets.firstOrNull { !it.native && it.template.nodeClass == nodeClass }
         val schedules by lazy { store.schedules.all() }
         val unclaimed = HashMap<Long, Int>()
+        val recipes = HashMap<Long, NomadQueueSettings?>()
         return pending.none { waiting ->
             val other = byId[waiting.jobId] ?: return@none false
             if (other.id == job.id || other.priority <= job.priority) return@none false
@@ -36,13 +42,14 @@ internal class CloudPriority(
                 unclaimed.getOrPut(other.id) { store.unclaimed(other.id) } == 0) return@none false
             if (activeNodeClasses != null && waiting.nodeClass !in activeNodeClasses) return@none false
             if (waiting.nodeClass == nodeClass) return@none true
-            if (target == null) return@none false
+            val recipe = recipes.getOrPut(other.id) { store.execution.storedQueueRecipe(other.id) }
+            val candidateTarget = (recipe?.targets ?: targets).firstOrNull { !it.native && it.template.nodeClass == nodeClass }
+                ?: return@none false
+            val policy = recipe ?: fallbackSettings ?: return@none false
             val spec = other.experiment
             if (spec.host == Experiments.LAB_HOST ||
                 Placement.localOnly(spec, other.origin, Placement.cloudSchedule(other.origin, schedules))) return@none false
-            if (NodeTags.market(spec.nodeTags) != target.market) return@none false
-            if (waiting.budget.cpuMillis > target.template.budget.cpuMillis ||
-                waiting.budget.memoryMiB > target.template.budget.memoryMiB) return@none false
+            if (NodeTags.market(spec.nodeTags) != candidateTarget.market) return@none false
             val manifest = runCatching { store.execution.manifest(waiting.id) }.getOrNull()
             val selector = manifest?.placementTags ?: spec.nodeTags
             val required = (manifest?.bundles.orEmpty().flatMap {
@@ -50,9 +57,21 @@ internal class CloudPriority(
             } + manifest?.cases.orEmpty().flatMap {
                 (it.executionCase ?: it.problem.benchCase)?.resources?.requiredTags.orEmpty()
             }).toSet()
-            NodeTags.matches(selector, target.capabilities) &&
-                (required.isEmpty() || NodeTags.matches(NodeSelector(require = required), target.capabilities)) &&
-                (manifest == null || manifest.bundles.isEmpty() || manifest.bundles.any { it.os == target.os && it.arch == target.arch })
+            if (!NodeTags.matches(selector, candidateTarget.capabilities) ||
+                (required.isNotEmpty() && !NodeTags.matches(NodeSelector(require = required), candidateTarget.capabilities)) ||
+                (manifest != null && manifest.bundles.isNotEmpty() &&
+                    manifest.bundles.none { it.os == candidateTarget.os && it.arch == candidateTarget.arch })) return@none false
+            if (waiting.executionClass != ExecutionClass.SOLVE) {
+                candidateTarget.template.budget.cpuMillis >= policy.preparationBudget.cpuMillis &&
+                    candidateTarget.template.budget.memoryMiB >= policy.preparationBudget.memoryMiB
+            } else {
+                val minCases = if (!spec.simultaneousArms) 1 else manifest?.cases.orEmpty()
+                    .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
+                val benchCases = manifest?.cases.orEmpty().mapNotNull { it.executionCase ?: it.problem.benchCase }
+                val plan = benchCases.takeIf { it.isNotEmpty() }?.let(::BenchPlan)
+                val minMemory = manifest?.let { policy.solveBuildMemoryMiB(candidateTarget, other, it.bundles) } ?: 0
+                policy.solveBudget(candidateTarget, other, plan, minCases = minCases, minMemoryMiB = minMemory) != null
+            }
         }
     }
 }

@@ -878,6 +878,11 @@ class ExecutionStore internal constructor(private val store: Store) {
         db.sqlRows("SELECT 1 FROM execution_sessions s JOIN jobs j ON j.id = s.job_id WHERE s.job_id != ? AND s.desired != 'stop' AND s.cpu_enforcement = ? AND j.status IN ('QUEUED', 'RUNNING') LIMIT 1",
             job, CpuEnforcement.ADVISORY_NATIVE.stored) { true }.isNotEmpty()
 
+    internal fun storedQueueRecipe(job: Long): NomadQueueSettings? = store.executionRead { db ->
+        db.sqlRows("SELECT settings FROM execution_queue_recipes WHERE job_id = ?", job) { it.getString(1) }
+            .singleOrNull()?.let { Json.decodeFromString(it) }
+    }
+
     fun queueRecipe(job: Long, proposed: NomadQueueSettings): NomadQueueSettings = store.executionTransaction { db ->
         val prior = db.sqlRows("SELECT settings FROM execution_queue_recipes WHERE job_id = ?", job) { it.getString(1) }.singleOrNull()
         if (prior != null) return@executionTransaction Json.decodeFromString(prior)
