@@ -410,4 +410,66 @@ class CapacityPolicyTest {
             assertEquals(4, loaded.maxNodesFor(loaded.pools.single()))
         } finally { deleteTree(root) }
     }
+
+    @Test fun `billingIncrementMs holds idle nodes warm until near rollover and retires inside the rollover window`() {
+        val hourly = pool.copy(id = "hetzner", nodeClass = "hetzner", idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val config = CapacitySettings(listOf(hourly), 64)
+        val launchedAt = 1_000_000L
+        val node = CapacityNode("h-1", hourly.id, CapacityNodeState.READY, emptySince = launchedAt + 600_000L, launchedAt = launchedAt)
+
+        // Idle for 10m at 20m uptime (40m left in hour 1): keep warm.
+        assertEquals(1, CapacityPolicy.evaluate(config, listOf(node), emptyList(), at = launchedAt + 1_200_000L).desired[hourly.id])
+        // Still 1 ms outside the 5m rollover window (54:59.999): keep warm.
+        assertEquals(1, CapacityPolicy.evaluate(config, listOf(node), emptyList(), at = launchedAt + 3_299_999L).desired[hourly.id])
+        // Inside the 5m rollover window (55:00.000) and idle >= idleMs: retire.
+        assertEquals(0, CapacityPolicy.evaluate(config, listOf(node), emptyList(), at = launchedAt + 3_300_000L).desired[hourly.id])
+        // Still inside the rollover window at 59:59.999: retire.
+        assertEquals(0, CapacityPolicy.evaluate(config, listOf(node), emptyList(), at = launchedAt + 3_599_999L).desired[hourly.id])
+        // If it crossed 60:00.000 into hour 2, the new hour is already paid for: hold warm until 1h55m.
+        assertEquals(1, CapacityPolicy.evaluate(config, listOf(node), emptyList(), at = launchedAt + 3_600_000L).desired[hourly.id])
+        assertEquals(1, CapacityPolicy.evaluate(config, listOf(node), emptyList(), at = launchedAt + 6_899_999L).desired[hourly.id])
+        assertEquals(0, CapacityPolicy.evaluate(config, listOf(node), emptyList(), at = launchedAt + 6_900_000L).desired[hourly.id])
+
+        // Even inside the rollover window, a node that just became empty still waits its idleMs before retiring.
+        val justFinished = node.copy(emptySince = launchedAt + 3_300_000L)
+        assertEquals(1, CapacityPolicy.evaluate(config, listOf(justFinished), emptyList(), at = launchedAt + 3_330_000L).desired[hourly.id])
+        assertEquals(0, CapacityPolicy.evaluate(config, listOf(justFinished), emptyList(), at = launchedAt + 3_360_000L).desired[hourly.id])
+
+        // Without launchedAt, fall back to plain idleMs so nodes are never stranded.
+        val unknownLaunch = node.copy(launchedAt = null)
+        assertEquals(0, CapacityPolicy.evaluate(config, listOf(unknownLaunch), emptyList(), at = launchedAt + 1_200_000L).desired[hourly.id])
+    }
+
+    @Test fun `bestFit prefers an empty node with more paid billing time remaining so a near-rollover node retires`() {
+        val hourly = pool.copy(id = "hetzner", nodeClass = "hetzner", idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val config = CapacitySettings(listOf(hourly), 64)
+        val now = 10_000_000L
+        val nearRollover = CapacityNode("a-near", hourly.id, CapacityNodeState.READY, emptySince = now - 600_000L, launchedAt = now - 3_360_000L) // 4m left
+        val freshHour = CapacityNode("z-fresh", hourly.id, CapacityNodeState.READY, emptySince = now - 600_000L, launchedAt = now - 1_200_000L) // 40m left
+        val plan = CapacityPolicy.evaluate(config, listOf(nearRollover, freshHour), listOf(demand("work", 2000, 4096)), at = now)
+        assertEquals("z-fresh", plan.placements.single().node, "place on node with 40m paid time remaining")
+        assertEquals(1, plan.desired[hourly.id], "leave near-rollover node empty so it retires before hour 2")
+    }
+
+    @Test fun `billingIncrementMs settings validate bounds and JSON reading`() {
+        assertFailsWith<IllegalArgumentException> { pool.copy(billingIncrementMs = 0) }
+        assertFailsWith<IllegalArgumentException> { pool.copy(billingIncrementMs = -1) }
+        assertFailsWith<IllegalArgumentException> { pool.copy(billingRolloverBufferMs = -1) }
+        assertFailsWith<IllegalArgumentException> { pool.copy(billingIncrementMs = 300_000, billingRolloverBufferMs = 300_000) }
+        assertFailsWith<IllegalArgumentException> { pool.copy(billingIncrementMs = 3_600_000, billingRolloverBufferMs = 0) }
+        val root = testDir("billing-increment-settings")
+        try {
+            val file = root.resolve("capacity.json")
+            java.nio.file.Files.writeString(file, """{
+                "maxVcpus": 64,
+                "pools": [{
+                    "id": "hetzner-a", "nodeClass": "hetzner-a", "vcpus": 8, "memoryMiB": 32768, "maxNodes": 3,
+                    "tags": ["arch:x86_64"], "idleMs": 60000, "billingIncrementMs": 3600000, "billingRolloverBufferMs": 300000
+                }]
+            }""")
+            val loaded = CapacitySettings.read(file).pools.single()
+            assertEquals(3_600_000L, loaded.billingIncrementMs)
+            assertEquals(300_000L, loaded.billingRolloverBufferMs)
+        } finally { deleteTree(root) }
+    }
 }

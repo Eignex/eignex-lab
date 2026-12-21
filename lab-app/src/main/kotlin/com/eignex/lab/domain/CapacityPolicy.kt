@@ -40,10 +40,26 @@ data class CapacityPool(
     val hourlyUsd: Double? = null,
     /** Optional quota group sharing a vCPU ceiling in [CapacitySettings.quotaGroups] (for example, one cloud provider's quota). */
     val quotaGroup: String? = null,
+    /**
+     * Optional billing quantum in milliseconds (for example `3_600_000` for hourly-billed providers such as Hetzner).
+     * When set, an idle ready node with a known [CapacityNode.launchedAt] stays warm until its current billing block
+     * is within [billingRolloverBufferMs] of rolling over, avoiding tearing down already-paid capacity early.
+     */
+    val billingIncrementMs: Long? = null,
+    /**
+     * Window before the end of a [billingIncrementMs] block during which an idle ready node may retire. Must lie in
+     * `1 until billingIncrementMs` when [billingIncrementMs] is set.
+     */
+    val billingRolloverBufferMs: Long = 300_000,
 ) {
     init {
         require(hourlyUsd == null || hourlyUsd.isFinite() && hourlyUsd > 0) { "hourlyUsd must be a positive price" }
         require(quotaGroup == null || quotaGroup.matches(Regex("[a-z][a-z0-9-]{0,47}"))) { "invalid quotaGroup $quotaGroup" }
+        require(billingIncrementMs == null || billingIncrementMs > 0) { "billingIncrementMs must be positive" }
+        require(billingRolloverBufferMs >= 0) { "billingRolloverBufferMs must be non-negative" }
+        require(billingIncrementMs == null || billingRolloverBufferMs in 1 until billingIncrementMs) {
+            "billingRolloverBufferMs must be in 1 until billingIncrementMs"
+        }
         require(onDemandAfterJobs >= 1 && onDemandAfterMs >= 0 && onDemandBacklogMs >= 0)
         require(id.matches(Regex("[a-z][a-z0-9-]{0,47}")) && nodeClass.isNotBlank())
         require(vcpus in 1..1024 && memoryMiB > 0 && maxNodes in 1..1000)
@@ -65,6 +81,21 @@ data class CapacityPool(
         price * maxOf(budget.cpuMillis.toDouble() / cpuMillis, budget.memoryMiB.toDouble() / availableMemoryMiB) / budget.parallel
     }
     val capabilities get() = tags + setOf("cloud", "platform:linux", market.tag)
+    /**
+     * Remaining milliseconds in the current [billingIncrementMs] block for a node launched at [launchedAt] observed
+     * at [at], or `null` when this pool has no billing increment or [launchedAt] is absent/non-positive.
+     */
+    fun billingRemainingMs(launchedAt: Long?, at: Long): Long? {
+        val increment = billingIncrementMs ?: return null
+        if (launchedAt == null || launchedAt <= 0L) return null
+        val elapsed = (at - launchedAt).coerceAtLeast(0L)
+        return increment - (elapsed % increment)
+    }
+    /** Whether an idle node launched at [launchedAt] may retire at [at] under this pool's billing increment policy. */
+    fun inBillingRetirementWindow(launchedAt: Long?, at: Long): Boolean {
+        val remaining = billingRemainingMs(launchedAt, at) ?: return true
+        return remaining <= billingRolloverBufferMs
+    }
 }
 
 @Serializable
@@ -72,7 +103,7 @@ data class CapacityReservation(val id: String, val job: Long, val budget: Resour
     val caseParallel get() = if (work == CapacityWork.BUILD) 0 else budget.parallel
 }
 @Serializable
-data class CapacityNode(val id: String, val pool: String, val state: CapacityNodeState, val reservations: List<CapacityReservation> = emptyList(), val emptySince: Long? = null, val countedInTarget: Boolean = true)
+data class CapacityNode(val id: String, val pool: String, val state: CapacityNodeState, val reservations: List<CapacityReservation> = emptyList(), val emptySince: Long? = null, val countedInTarget: Boolean = true, val launchedAt: Long? = null)
 @Serializable
 data class CapacityDemand(
     val id: String, val job: Long, val budget: ResourceBudget, val priority: Int,
@@ -205,10 +236,12 @@ object CapacityPolicy {
                 (d.perHostParallel == null || b.allocations.filter { it.job == d.job }.sumOf { it.caseParallel.toLong() } + d.caseParallel <= d.perHostParallel) &&
                 (d.maxConcurrentBuildsPerNode == null || b.allocations.count { it.work == CapacityWork.BUILD } < d.maxConcurrentBuildsPerNode)
         }
-        // Best fit: ready nodes before booting ones, then the one [d] leaves the least CPU free on. It fills partial nodes
-        // across experiments.
+        // Best fit: ready nodes before booting ones, then the one [d] leaves the least CPU free on (filling partial
+        // nodes across experiments), then among equally-free nodes the one with more paid billing time remaining so
+        // nodes nearing rollover stay empty and retire cleanly.
         fun bestFit(d: CapacityDemand): Bin? = bins.filter { fits(d, it) }.minWithOrNull(compareBy<Bin> { it.node.state != CapacityNodeState.READY }
             .thenBy { pools.getValue(it.node.pool).cpuMillis.toLong() - it.allocations.sumOf { a -> a.budget.cpuMillis.toLong() } }
+            .thenByDescending { pools.getValue(it.node.pool).billingRemainingMs(it.node.launchedAt, at) ?: Long.MIN_VALUE }
             .thenBy { it.node.id })
         fun place(d: CapacityDemand, bin: Bin) {
             bin.allocations += CapacityReservation(d.id, d.job, d.budget, d.work)
@@ -282,7 +315,11 @@ object CapacityPolicy {
             val floor = maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
             // With no active job that could use the pool, an empty node only waits for a job not yet submitted.
             val keep = if (p.id in unqueued) p.idleUnqueuedMs ?: p.idleMs else p.idleMs
-            val idle = bins.count { it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() && it.node.emptySince?.let { since -> at - since >= keep } == true }
+            val idle = bins.count {
+                it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() &&
+                    it.node.emptySince?.let { since -> at - since >= keep } == true &&
+                    p.inBillingRetirementWindow(it.node.launchedAt, at)
+            }
             // A launch request with no remaining work must not survive indefinitely when Spot is unavailable.
             val unusedLaunches = bins.count { it.node.pool == p.id && it.node.state in setOf(CapacityNodeState.BOOTING, CapacityNodeState.REPLACING) && it.allocations.isEmpty() }
             counts[p.id] = maxOf(counts.getValue(p.id) - idle - unusedLaunches, minOf(floor, counts.getValue(p.id)))

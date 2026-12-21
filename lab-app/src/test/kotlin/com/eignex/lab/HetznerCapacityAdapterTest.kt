@@ -371,4 +371,42 @@ class HetznerCapacityAdapterTest {
         val withContract = JsonObject(example + ("contract" to kotlinx.serialization.json.JsonPrimitive(contract.toString())))
         assertEquals(2, HetznerCapacityAdapter.definitions(withContract).size)
     }
+
+    @Test fun `scale-in retires the empty server closest to its hourly billing rollover first`() {
+        val pool = poolDef(maxNodes = 4)
+        val now = 1_766_300_000_000L
+        val leaseUntil = now / 1000L + 1500
+        fun server(id: Long, createdAt: Long) = HetznerServer(
+            id = id, name = "lab-$id", status = "running", serverType = "ccx33", location = "hel1",
+            createdAt = createdAt,
+            labels = HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, leaseUntil),
+        )
+        // Server 10 is oldest overall (80m ago -> 40m left in hour 2), but server 11 (56m ago -> 4m left in hour 1)
+        // is closest to rolling into a new billed hour and must be retired first.
+        val cloud = FakeHetznerCloud(listOf(
+            server(10L, now - 4_800_000L), // 80m elapsed -> 40m left in hour 2
+            server(11L, now - 3_360_000L), // 56m elapsed -> 4m left in hour 1
+            server(12L, now - 900_000L),   // 15m elapsed -> 45m left in hour 1
+        ))
+        val nomad = FakeNomadDrain(mutableListOf(
+            NomadNodeSummary("n-10", "hetzner/10", "ready", eligible = true, draining = false),
+            NomadNodeSummary("n-11", "hetzner/11", "ready", eligible = true, draining = false),
+            NomadNodeSummary("n-12", "hetzner/12", "ready", eligible = true, draining = false),
+        ))
+
+        val outcome = HetznerCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 2, maxNodes = 4, issuedAt = now),
+            key = key,
+            cloud = cloud,
+            nomad = nomad,
+            issueBootstrapToken = { error("no launches expected") },
+            nowMs = { now },
+        )
+
+        assertEquals(listOf(11L), outcome.deleted)
+        assertEquals(listOf(10L, 12L), cloud.servers.map { it.id })
+        assertEquals(listOf("n-11"), nomad.drained)
+        assertEquals(listOf("n-11"), nomad.purged)
+    }
 }

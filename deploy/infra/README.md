@@ -205,9 +205,13 @@ groups, Cloud Functions, or Secrets Manager:
    `HCLOUD_TOKEN`) or run `bash deploy/infra/hetzner/expire-hetzner.sh --deployment ID` /
    `eignex-lab hetzner-expire --deployment ID` from an independent scheduler every 10 minutes to delete any managed
    server whose `eignex-lease-until` label has expired or whose age exceeds 6 hours.
-5. **Shared input reads & cost ranking:** Set `LAB_SHARED_INPUT_SIGNED_READS=true` on Hetzner queue targets so workers
-   fetch corpus and build blobs via short-lived signed URLs from the existing regional store, and set `hourlyUsd` on
-   each pool (with `market: "spot"` if you want normal cloud jobs to route to Hetzner automatically by cost).
+5. **Shared input reads, cost ranking & hourly billing:** Set `LAB_SHARED_INPUT_SIGNED_READS=true` on Hetzner queue
+   targets so workers fetch corpus and build blobs via short-lived signed URLs from the existing regional store, and
+   set `hourlyUsd` on each pool (with `market: "spot"` if you want normal cloud jobs to route to Hetzner automatically
+   by cost). Because Hetzner Cloud bills servers in full started 1-hour increments, set `"billingIncrementMs": 3600000`,
+   `"billingRolloverBufferMs": 300000`, and a short `"idleMs": 60000` on Hetzner pools in `capacity.json` so idle nodes
+   stay warm for reuse until the last five minutes of their paid hour, and pass a registered key in `"sshKeys"` in the
+   Hetzner adapter config to suppress per-server root-password emails.
 
 ## Validation and live gates
 

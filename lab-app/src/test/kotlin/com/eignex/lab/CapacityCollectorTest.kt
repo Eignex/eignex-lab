@@ -543,4 +543,24 @@ class CapacityCollectorTest {
         assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 2), c.snapshot().decision.desired)
         assertEquals(setOf(gcpA.id, gcpB.id), c.snapshot().quotaLimitedPools)
     }
+
+    @Test fun `observeNodes propagates instance launchedAt to hold billing-increment nodes warm until rollover`() {
+        val hourly = pool.copy(idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val launchedAt = 1_000_000L
+        val atMidHour = launchedAt + 1_200_000L
+        val (nodes, idle) = CapacityObservation.observeNodes(
+            instances = listOf(CapacityInstance("hetzner/42", hourly.id, launchedAt = launchedAt)),
+            pools = mapOf(hourly.id to hourly),
+            byInstance = mapOf((hourly.nodeClass to "hetzner/42") to CapacityObservation.NodeView("n-42", "ready", eligible = true, draining = false)),
+            allocations = { emptyList() },
+            sessions = emptyMap(),
+            idleSince = mapOf("${hourly.id}:hetzner/42" to launchedAt + 600_000L),
+            at = atMidHour,
+        )
+        assertEquals(launchedAt, nodes.single().launchedAt)
+        assertEquals(launchedAt + 600_000L, idle["${hourly.id}:hetzner/42"])
+        val settings = CapacitySettings(listOf(hourly), 16)
+        assertEquals(1, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = atMidHour).desired[hourly.id])
+        assertEquals(0, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = launchedAt + 3_300_000L).desired[hourly.id])
+    }
 }

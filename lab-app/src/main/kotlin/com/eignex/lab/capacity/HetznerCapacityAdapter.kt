@@ -194,6 +194,15 @@ object HetznerCapacityAdapter {
     /** Renew a server's `eignex-lease-until` label whenever fewer than 20 minutes remain on its 30-minute lease. */
     const val LEASE_RENEW_THRESHOLD_SECONDS = 1200L
     const val DRAIN_DEADLINE_SECONDS = 60L
+    /** Hetzner Cloud bills servers in full started 1-hour increments. */
+    const val BILLING_INCREMENT_MS = 3_600_000L
+
+    /** Remaining milliseconds in the current [incrementMs] billing block, or [Long.MAX_VALUE] when unknown. */
+    internal fun billingRemainingMs(createdAt: Long?, at: Long, incrementMs: Long = BILLING_INCREMENT_MS): Long {
+        if (createdAt == null || createdAt <= 0L || incrementMs <= 0L) return Long.MAX_VALUE
+        val elapsed = (at - createdAt).coerceAtLeast(0L)
+        return incrementMs - (elapsed % incrementMs)
+    }
 
     private val CAPACITY_EXHAUSTION_CODES = setOf(
         "resource_unavailable",
@@ -228,6 +237,7 @@ object HetznerCapacityAdapter {
         val sshKeys: List<String>,
         val enableIpv4: Boolean,
         val enableIpv6: Boolean,
+        val billingIncrementMs: Long = BILLING_INCREMENT_MS,
     )
 
     /** Parse and validate every Hetzner pool definition from [config], inheriting shared top-level fields. */
@@ -284,6 +294,9 @@ object HetznerCapacityAdapter {
                 sshKeys = entry.optionalStringList("sshKeys").orEmpty(),
                 enableIpv4 = (entry["enableIpv4"] as? JsonPrimitive)?.booleanOrNull ?: true,
                 enableIpv6 = (entry["enableIpv6"] as? JsonPrimitive)?.booleanOrNull ?: true,
+                billingIncrementMs = ((entry["billingIncrementMs"] as? JsonPrimitive)?.longOrNull ?: BILLING_INCREMENT_MS).also {
+                    if (it <= 0L) throw CapacityRejected("billingIncrementMs must be positive")
+                },
             )
         }
         if (parsed.map { it.pool }.toSet().size != parsed.size) {
@@ -486,8 +499,12 @@ object HetznerCapacityAdapter {
         if (excess > 0) {
             val nomadByCapacityId = nomad.nodes(pool.nodeClass).associateBy { it.capacityId }
             var removed = 0
-            // Prefer oldest servers first so newer booting nodes aren't churned unnecessarily.
-            val candidates = liveServers.sortedBy { it.createdAt ?: Long.MAX_VALUE }
+            // Prefer servers closest to their hourly billing boundary first, breaking ties by oldest launch then id.
+            val candidates = liveServers.sortedWith(
+                compareBy<HetznerServer> { billingRemainingMs(it.createdAt, at, pool.billingIncrementMs) }
+                    .thenBy { it.createdAt ?: Long.MAX_VALUE }
+                    .thenBy { it.id }
+            )
             for (server in candidates) {
                 if (removed >= excess) break
                 val capacityId = HetznerLabels.capacityId(server.id)
