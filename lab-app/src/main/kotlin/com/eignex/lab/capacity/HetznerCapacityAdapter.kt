@@ -380,6 +380,7 @@ object HetznerCapacityAdapter {
         nomad: HetznerNodeDrain,
         issueBootstrapToken: (String) -> String,
         drainingIds: MutableSet<Long> = ConcurrentHashMap.newKeySet(),
+        drainingNodes: MutableMap<Long, String> = ConcurrentHashMap(),
         nowMs: () -> Long = System::currentTimeMillis,
         serverNameSuffix: () -> String = ::randomHexSuffix,
     ): ReconcileOutcome {
@@ -391,12 +392,29 @@ object HetznerCapacityAdapter {
         val leaseUntil = nowSec + CapacityGrants.LEASE_SECONDS
 
         val allServers = ownedServers(pool, cloud.listServers(HetznerLabels.selector(pool.deploymentId, pool.pool)))
-        val liveServers = allServers.filter { it.status !in setOf("deleting", "off") && it.id !in drainingIds }.toMutableList()
-        drainingIds.retainAll(allServers.map { it.id }.toSet())
+        val presentIds = allServers.map { it.id }.toSet()
+        drainingIds.retainAll(presentIds)
+        drainingNodes.keys.retainAll(presentIds)
 
         val renewed = mutableListOf<Long>()
         val deleted = mutableListOf<Long>()
         val launched = mutableListOf<Long>()
+
+        // 0. Finish any previously committed retirements (scale-in or startup) regardless of recalculated desired count.
+        for (server in allServers.filter { it.id in drainingIds }) {
+            val nodeId = drainingNodes[server.id]
+            if (nodeId != null) {
+                nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
+            }
+            cloud.deleteServer(server.id)
+            if (nodeId != null) {
+                try { nomad.purge(nodeId) } catch (_: Exception) {}
+                drainingNodes.remove(server.id)
+            }
+            deleted += server.id
+        }
+
+        val liveServers = allServers.filter { it.status !in setOf("deleting", "off") && it.id !in drainingIds }.toMutableList()
 
         // 1. Renew leases on servers that are staying active.
         if (desired > 0) {
@@ -416,8 +434,8 @@ object HetznerCapacityAdapter {
             val server = liveServers.firstOrNull { it.id == serverId } ?: continue
             val createdAt = server.createdAt
             if (createdAt != null && kotlin.math.abs(createdAt - expectedLaunchMs) > 60_000L) continue
-            cloud.deleteServer(server.id)
             drainingIds += server.id
+            cloud.deleteServer(server.id)
             liveServers.removeAll { it.id == server.id }
             deleted += server.id
         }
@@ -482,16 +500,13 @@ object HetznerCapacityAdapter {
                     nomad.setEligibility(node.id, true)
                     continue
                 }
+                // Commit retirement: if drain or delete fails, step 0 retries on the next pass regardless of desired.
                 drainingIds += server.id
-                try {
-                    nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
-                    cloud.deleteServer(server.id)
-                } catch (error: Exception) {
-                    // Roll back the draining marker so the next reconciliation retries deleting this ineligible node.
-                    drainingIds.remove(server.id)
-                    throw error
-                }
+                drainingNodes[server.id] = node.id
+                nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
+                cloud.deleteServer(server.id)
                 try { nomad.purge(node.id) } catch (_: Exception) {}
+                drainingNodes.remove(server.id)
                 deleted += server.id
                 removed++
             }
@@ -524,6 +539,7 @@ object HetznerCapacityAdapter {
         val coordinator = config.text("coordinator")
         val capacityTokenFile = Path.of(config.text("capacityTokenFile"))
         val drainingByPool = ConcurrentHashMap<String, MutableSet<Long>>()
+        val drainingNodesByPool = ConcurrentHashMap<String, MutableMap<Long, String>>()
         val failuresByPool = ConcurrentHashMap<String, String>()
         val shortagesByPool = ConcurrentHashMap<String, Long>()
         val latestServers = ConcurrentHashMap<String, List<HetznerServer>>()
@@ -565,6 +581,7 @@ object HetznerCapacityAdapter {
                     try {
                         val grant = CapacityAdapter.grant(coordinator, pool.pool, key)
                         val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
+                        val drainingNodes = drainingNodesByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap() }
                         val outcome = reconcilePool(
                             pool = pool,
                             grant = grant,
@@ -575,6 +592,7 @@ object HetznerCapacityAdapter {
                                 CapacityAdapter.issueBootstrapToken(coordinator, targetPool, key)
                             },
                             drainingIds = draining,
+                            drainingNodes = drainingNodes,
                         )
                         if (outcome.capacityExhausted) {
                             shortagesByPool.putIfAbsent(pool.pool, System.currentTimeMillis())
