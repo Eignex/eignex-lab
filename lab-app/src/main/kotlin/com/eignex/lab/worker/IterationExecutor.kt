@@ -112,7 +112,7 @@ internal class IterationExecutor(
         // slot numbers ([slotNumbers]), so they never share a tree either.
         val groups = selected.groupingBy { manifest.arms[it.arm].sha }.eachCount().mapValues { (sha, count) ->
             val bundle = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
-            val base = ExecutionStore.digest(kotlinx.serialization.json.Json.encodeToString(WorkerBundle.serializer(), bundle) + sourceOverlayKey)
+            val base = ExecutionStore.digest(kotlinx.serialization.json.Json.encodeToString(WorkerBundle.serializer(), bundle))
             slotNumbers.acquire(sha, minOf(count, concurrent)).map { slot ->
                 val key = if (slot == 0) base else ExecutionStore.digest("$base\nslot=$slot")
                 WorkerSlotStaging.Slot(sha, key, slot)
@@ -123,7 +123,7 @@ internal class IterationExecutor(
         val staging = WorkerSlotStaging(manifest.budget, slots.size, ::checkRun).also { slotStaging = it }
         val staged = trace.step("workspace") {
             staging.stage(slots,
-                reuse = { slot, check -> privateWorkspaces?.reuse(slot.key, check) },
+                reuse = { slot, check -> privateWorkspaces?.reuse(slot.key, sourceOverlayKey, check) },
                 source = { sha, check, consume ->
                     val bundle = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
                     val local = if (bundle.tree == null) null else nativeTrees
@@ -135,7 +135,7 @@ internal class IterationExecutor(
                     }
                 },
                 copy = { slot, source, check ->
-                    privateWorkspaces?.copySealed(slot.key, source, sourceOverlay, check)
+                    privateWorkspaces?.copySealed(slot.key, source, sourceOverlay, sourceOverlayKey, check)
                         ?: directory.resolve("worktrees").resolve(if (slot.number == 0) slot.source else "${slot.source}-${slot.number}")
                             .also { dest -> copyTree(source, dest, check); applySourceOverlay(dest, sourceOverlay, check) }
                 })

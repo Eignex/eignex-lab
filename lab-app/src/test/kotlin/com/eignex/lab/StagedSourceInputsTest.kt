@@ -82,27 +82,43 @@ class StagedSourceInputsTest {
         val resolvedDir = SharedInputs(Files.createDirectories(root.resolve("linux-cache")), transport).resolve(shared)
         val overlay = listOf(stagedRel to resolvedDir.resolve(stagedRel))
 
-        val workspaces = WorkerWorkspaces(Files.createDirectories(root.resolve("workspaces")))
+        val workspacesRoot = Files.createDirectories(root.resolve("workspaces"))
+        val workspaces = WorkerWorkspaces(workspacesRoot)
         val key = sha256Hex("workspace-with-staged-source")
-        val worktree = workspaces.copySealed(key, baseTree, overlay) {}
+        val variantA = "\nsourceInputs=$stagedRel:$sha"
+        val worktree = workspaces.copySealed(key, baseTree, overlay, variantA) {}
         val benchCase = BenchCase("ppp", inputs = listOf(BenchInput(stagedRel, BenchInputRoot.SOURCE, "model", sha)))
         BenchRuns.validateInputs(benchCase, worktree, Files.createDirectories(root.resolve("empty-corpus")))
 
-        // Second iteration reuses the sealed workspace and retains the overlaid source input while pruning undeclared junk.
+        // Second iteration with the same overlay variant reuses the sealed workspace and prunes undeclared junk.
         Files.writeString(worktree.resolve("scratch.tmp"), "junk")
-        val reused = assertNotNull(workspaces.reuse(key) {})
+        val reused = assertNotNull(workspaces.reuse(key, variantA) {})
         assertEquals(worktree, reused)
         assertFalse(Files.exists(worktree.resolve("scratch.tmp")))
         assertTrue(Files.isRegularFile(worktree.resolve(stagedRel)))
         BenchRuns.validateInputs(benchCase, reused, root.resolve("empty-corpus"))
 
+        // Switching to a different overlay variant misses reuse and replaces the slot in place without growing retained worktrees.
+        val stagedRelB = "klause-bench/build/lab-inputs/other/input-second.opb"
+        val stagedFileB = root.resolve("staged-b.opb").also { Files.writeString(it, "* #variable=3 #constraint=1\n+1 x3 >= 1;\n") }
+        val shaB = hashFile(stagedFileB)
+        val variantB = "\nsourceInputs=$stagedRelB:$shaB"
+        assertNull(workspaces.reuse(key, variantB) {})
+        val replaced = workspaces.copySealed(key, baseTree, listOf(stagedRelB to stagedFileB), variantB) {}
+        assertEquals(worktree, replaced)
+        assertTrue(workspaces.awaitCleanupIdle())
+        val retainedDirs = Files.list(workspacesRoot).use { entries -> entries.filter { Files.isDirectory(it) }.toList() }
+        assertEquals(listOf(replaced), retainedDirs)
+        assertFalse(Files.exists(replaced.resolve(stagedRel)))
+        assertTrue(Files.isRegularFile(replaced.resolve(stagedRelB)))
+
         // Conflicting overlay over an existing worktree file with different bytes is refused.
         val conflict = root.resolve("conflict.txt").also { Files.writeString(it, "different\n") }
         assertFailsWith<IllegalArgumentException> {
-            applySourceOverlay(worktree, listOf("README.md" to conflict)) {}
+            applySourceOverlay(replaced, listOf("README.md" to conflict)) {}
         }
         // Identical content over an existing file is accepted without clobbering.
-        applySourceOverlay(worktree, listOf("README.md" to committed)) {}
+        applySourceOverlay(replaced, listOf("README.md" to committed)) {}
     }
 
     @Test fun `iterationSourcePaths selects only SOURCE inputs of the iteration's cases`() {

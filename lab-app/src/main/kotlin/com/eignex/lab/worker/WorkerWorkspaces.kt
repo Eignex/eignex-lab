@@ -22,7 +22,8 @@ import java.util.concurrent.ConcurrentHashMap
 class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null,
                        private val detach: (Path, Path) -> Unit = { from, to -> Files.move(from, to, ATOMIC_MOVE) }) {
     private data class Ready(val tree: Path, val files: List<InputFile>, val receipt: Path,
-                             val memoryReceipt: TreeVerification.MemoryReceipt? = null)
+                             val memoryReceipt: TreeVerification.MemoryReceipt? = null,
+                             val variant: String = "")
     private val ready = ConcurrentHashMap<String, Ready>()
     private val eviction = Any()
     private val cleanup = WorkerCacheCleanup(root, cleanupExecutor)
@@ -31,9 +32,16 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
 
     private companion object { val operations = WorkspaceOperationLocks() }
 
-    internal fun reuse(key: String, checkActive: () -> Unit): Path? = guarded(key) {
+    internal fun reuse(key: String, checkActive: () -> Unit): Path? = reuse(key, "", checkActive)
+
+    internal fun reuse(key: String, variant: String, checkActive: () -> Unit): Path? = guarded(key) {
         val entry = ready[key] ?: run {
             println("worker workspace reuse: outcome=0 reason=0 elapsedMs=0 checkedFiles=0 hashedFiles=0 hashedBytes=0 removedFiles=0")
+            return@guarded null
+        }
+        if (entry.variant != variant) {
+            println("worker workspace reuse: outcome=0 reason=0 elapsedMs=0 checkedFiles=0 hashedFiles=0 hashedBytes=0 removedFiles=0")
+            ready.remove(key, entry)
             return@guarded null
         }
         val verification = TreeVerification(memoryReceipt = entry.memoryReceipt); val started = System.nanoTime()
@@ -85,10 +93,10 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
      * its receipt is RAM-only and dies with this Ready entry/session. Preparation callers still use [copy]
      * and persistent receipts, sealing again after their mutable planning/setup work. */
     internal fun copySealed(key: String, source: Path, checkActive: () -> Unit): Path =
-        copySealed(key, source, emptyList(), checkActive)
+        copySealed(key, source, emptyList(), "", checkActive)
 
     internal fun copySealed(key: String, source: Path, overlay: List<Pair<String, Path>>,
-                            checkActive: () -> Unit): Path = guarded(key) {
+                            variant: String, checkActive: () -> Unit): Path = guarded(key) {
         val memory = TreeVerification.MemoryReceipt()
         val receipt = root.resolve("$key.verified.json")
         val (tree, files) = if (overlay.isEmpty()) copyWithProof(key, source, checkActive, null, memory)
@@ -100,7 +108,7 @@ class WorkerWorkspaces(private val root: Path, cleanupExecutor: Executor? = null
         val sealing = System.nanoTime()
         val sealed = files ?: TreeVerification(memoryReceipt = memory).capture(tree, receipt, checkActive)
         checkActive()
-        ready[key] = Ready(tree, sealed, receipt, memory)
+        ready[key] = Ready(tree, sealed, receipt, memory, variant)
         println("worker workspace seal: copyProof=${if (files == null) 0 else 1} elapsedMs=${(System.nanoTime()-sealing)/1_000_000}")
         tree
     }
