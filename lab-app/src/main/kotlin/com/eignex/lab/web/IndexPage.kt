@@ -22,8 +22,6 @@ internal fun indexPage(
     limit: Int,
     before: Long?,
     name: String?,
-    /** The queued jobs in queue order ([Store.queue]), wherever each may run. */
-    queueOrder: List<Long> = emptyList(),
     /** The earlier run a job's estimate learns from ([EstimateHistory.lookup]). */
     caseHistory: (Job) -> CaseHistory? = { null },
     /** Each running job's hosts and their parts ([Store.hostProgress]), by job. */
@@ -35,7 +33,6 @@ internal fun indexPage(
      */
     free: Long? = runCatching { freeBytes(status.paths.dataDir) }.getOrNull(),
     held: String? = runCatching { Volumes.hold(status.paths, status.minFreeBytes) }.getOrNull(),
-    loading: Boolean = false,
 ): Html =
     page("eignex lab", live = true, script = PageScripts.queue) {
         val front = before == null && name == null
@@ -44,17 +41,8 @@ internal fun indexPage(
             div {
                 attributes["id"] = "summary"
                 attributes["data-live"] = ""
-                emit(
-                    if (loading) buildHtml { text("Loading queue…") }
-                    else summary(status, host, active, nodes, free, held),
-                )
+                emit(summary(status, host, active, nodes, free, held))
             }
-        }
-        p(classes = "muted small") {
-            attributes["id"] = "queue-snapshot"
-            attributes["data-live"] = ""
-
-            comment("queue-snapshot")
         }
         nav(classes = "queue-sections") {
             attributes["aria-label"] = "Queue sections"
@@ -98,25 +86,19 @@ internal fun indexPage(
                 div {
                     attributes["id"] = "work"
                     attributes["data-live"] = ""
-                    emit(
-                        if (loading) buildHtml { text("Loading…") }
-                        else workSummary(status, active, estimates),
-                    )
+                    emit(workSummary(status, active, estimates))
                 }
                 div {
                     attributes["id"] = "active"
                     attributes["data-live"] = ""
                     emit(
-                        if (loading) buildHtml { text("Loading…") }
-                        else
-                            activeTable(
-                                status,
-                                active,
-                                queueOrder,
-                                estimates,
-                                hosts,
-                                nodes,
-                            ),
+                        activeTable(
+                            status,
+                            active,
+                            estimates,
+                            hosts,
+                            nodes,
+                        ),
                     )
                 }
             }
@@ -135,18 +117,14 @@ internal fun indexPage(
                             attributes["id"] = "schedule-count"
                             attributes["data-live"] = ""
 
-                            emit(
-                                if (loading) "Loading…"
-                                else "${schedules.size} recurring schedules",
-                            )
+                            emit("${schedules.size} recurring schedules")
                         }
                     }
                     div {
                         attributes["id"] = "schedules"
                         attributes["data-live"] = ""
                         emit(
-                            if (loading) buildHtml { text("Loading…") }
-                            else if (schedules.isEmpty()) buildHtml { p { text("No schedules.") } }
+                            if (schedules.isEmpty()) buildHtml { p { text("No schedules.") } }
                             else schedulesTable(schedules),
                         )
                     }
@@ -210,24 +188,19 @@ internal fun indexPage(
 
                 attributes["role"] = "status"
             }
-            p(classes = "muted small") {
-                text("Filters apply to the runs loaded below.")
-            }
             div {
                 attributes["id"] = "history"
                 attributes["data-live"] = ""
                 val shown = if (front) history.filter { it.status.isTerminal } else history
                 emit(
-                    if (loading) buildHtml { p { text("Loading history…") } }
-                    else
-                        jobTable(
-                            status,
-                            shown,
-                            emptyMap(),
-                            filterable = true,
-                            hosts = hosts,
-                            nodes = nodes,
-                        ),
+                    jobTable(
+                        status,
+                        shown,
+                        emptyMap(),
+                        filterable = true,
+                        hosts = hosts,
+                        nodes = nodes,
+                    ),
                 )
                 p(classes = "empty-state") {
                     attributes["id"] = "history-empty"
@@ -391,7 +364,6 @@ private fun estimateText(status: StatusSettings, job: Job, estimate: WorkEstimat
 private fun activeTable(
     status: StatusSettings,
     active: List<Job>,
-    queueOrder: List<Long>,
     estimates: Map<Long, WorkEstimate>,
     hosts: Map<Long, List<HostProgress>> = emptyMap(),
     nodes: Map<Long, List<JobNode>> = emptyMap(),
@@ -402,18 +374,27 @@ private fun activeTable(
                 text("Nothing running or queued.")
             }
         }
-    // One queue by priority, whatever runs each job: the local machine and the cloud nodes take
-    // from it in this order
-    // as the lab places jobs, each passing over those it may not run. Higher priority lists first,
-    // running or not.
-    val positions = queueOrder.withIndex().associate { (index, id) -> id to index + 1 }
+    // Running jobs first, then queued jobs in exact scheduling order (priority DESC, id ASC),
+    // then paused or cancelling jobs at the bottom.
+    fun bucket(job: Job): Int {
+        val jobNodes = nodes[job.id].orEmpty()
+        return when {
+            isRunningForDisplay(job, jobNodes) -> 0
+            isQueuedForDisplay(job, jobNodes) -> 1
+            else -> 2
+        }
+    }
     val ordered =
         active.sortedWith(
-            compareByDescending<Job> { it.priority }
-                .thenBy { it.status != Status.RUNNING }
-                .thenBy { positions[it.id] ?: Int.MAX_VALUE }
+            compareBy<Job> { bucket(it) }
+                .thenByDescending { it.priority }
                 .thenBy { it.id },
         )
+    val positions =
+        ordered
+            .filter { bucket(it) == 1 }
+            .withIndex()
+            .associate { (index, job) -> job.id to index + 1 }
     return jobTable(
         status,
         ordered,

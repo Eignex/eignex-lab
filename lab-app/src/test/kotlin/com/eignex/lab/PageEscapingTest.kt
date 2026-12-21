@@ -98,19 +98,9 @@ class PageEscapingTest {
                     ) {
                         header(HttpHeaders.Accept, "text/html")
                     }
-                var response = readPage()
-                // The root intentionally returns immediately while its first display snapshot
-                // loads.
-                // Check escaping on the populated page rather than racing the background refresh.
-                if (path == "/")
-                    withTimeout(5_000) {
-                        while ("Queue snapshot is loading;" in response.bodyAsText()) {
-                            delay(10)
-                            response = readPage()
-                        }
-                    }
+                val response = readPage()
                 assertEquals(HttpStatusCode.OK, response.status, path)
-                val body = if (path == "/") client.queuePage() else response.bodyAsText()
+                val body = response.bodyAsText()
                 assertFalse(
                     "<script>alert(1)" in body || "<b onmouseover" in body,
                     "$path renders hostile text as markup",

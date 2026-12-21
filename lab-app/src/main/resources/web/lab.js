@@ -122,4 +122,9 @@ async function updateLiveParts() {
   } catch (e) {}
   finally { clearTimeout(timeout); }
 }
-if (document.body.hasAttribute('data-refresh')) timer = setInterval(refresh, 10000);
+if (document.body.hasAttribute('data-refresh')) {
+  timer = setInterval(refresh, 10000);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) refresh();
+  });
+}

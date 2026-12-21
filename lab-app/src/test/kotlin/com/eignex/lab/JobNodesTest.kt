@@ -62,19 +62,21 @@ class JobNodesTest {
         assertContains(client.get("/nodes").bodyAsText(), "id=\"node-avx2:i-worker\"")
     }
 
-    @Test fun `a started job without a worker waits for capacity in both pages and placement diagnostics`() = testApplication {
+    @Test fun `a started job without a worker shows as queued in both pages while placement diagnostics explain why`() = testApplication {
         val id = job()
         bind(id, "lost", "lost-allocation", "lost-node")
         store.execution.loseSession("lost", "infrastructure:spot")
         application { api(config, store, host) }
-        for (path in listOf("/", "/jobs/$id")) {
-            val page = if (path == "/") client.queuePage() else client.get(path) { accept(ContentType.Text.Html) }.bodyAsText()
-            assertContains(page, "class=\"QUEUED\">WAITING</span>")
-            assertContains(page, "waiting for compatible capacity")
-            assertFalse(page.contains("lost-node"))
-        }
         val queue = client.queuePage()
-        assertContains(queue, "0 running · 0 queued · 1 waiting for capacity")
+        assertContains(queue, "class=\"QUEUED\">QUEUED</span>")
+        assertContains(queue, "#1 in the queue")
+        assertContains(queue, "0 running · 1 queued")
+        assertFalse(queue.contains("Waiting for capacity"))
+        assertFalse(queue.contains("lost-node"))
+        val jobPage = client.get("/jobs/$id") { accept(ContentType.Text.Html) }.bodyAsText()
+        assertContains(jobPage, "class=\"QUEUED\">QUEUED</span>")
+        assertContains(jobPage, "waiting for a node")
+        assertFalse(jobPage.contains("lost-node"))
         val report = Waiting.report(config.status, store, { null })
         assertFalse(report.nodesUp)
         assertNotNull(report.jobs.single().waiting)

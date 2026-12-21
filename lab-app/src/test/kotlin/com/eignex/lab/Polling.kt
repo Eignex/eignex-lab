@@ -16,12 +16,5 @@ internal fun eventually(timeoutMs: Long = 10_000, pollMs: Long = 20, condition: 
     return condition()
 }
 
-/** The browser polls the display snapshot; tests also wait for its first background refresh. */
-internal suspend fun HttpClient.queuePage(): String = withTimeout(5_000) {
-    var page = get("/").bodyAsText()
-    while (page.contains("Queue snapshot is loading")) {
-        delay(10)
-        page = get("/").bodyAsText()
-    }
-    page
-}
+/** Fetch the live queue page. */
+internal suspend fun HttpClient.queuePage(): String = get("/").bodyAsText()

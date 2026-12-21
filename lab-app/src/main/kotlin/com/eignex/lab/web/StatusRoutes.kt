@@ -27,10 +27,14 @@ internal fun Route.statusRoutes(services: ApiServices) {
     get("/") {
         val before = call.parameters["before"]?.let { it.toLongOrNull() ?: throw ApiError.Invalid("before must be a number") }
         val name = call.parameters["name"]?.takeIf { it.isNotBlank() }
-        // A request only reads a display snapshot. Counting, estimates, rendering and probes run in the background.
         val started = System.nanoTime()
-        val page = services.queuePage.get(before, name)
-        call.response.header("Server-Timing", "snapshot;dur=${(System.nanoTime() - started) / 1_000_000.0}")
+        val page = io {
+            val view = services.pageQueries.index(before, name)
+            val histories = if (before == null && name == null) view.active.associate { it.id to services.estimates.lookup(it) } else emptyMap()
+            indexPage(config.status, services.host, view.active, view.schedules, view.history, PAGE_SIZE, view.before, view.name,
+                { histories[it.id] }, view.hosts, view.nodes, view.free, view.held)
+        }
+        call.response.header("Server-Timing", "render;dur=${(System.nanoTime() - started) / 1_000_000.0}")
         call.respondHtml(page)
     }
     get("/disk") {

@@ -454,3 +454,48 @@ test('throughput sorting ranks a decrease as a slowdown against that engines own
   assert.deepEqual(caseNames(ascending), ['gemm', 'dot']);
   assert.equal(descending[0].cells[0].ratio, 2);
 });
+
+test('trend.js plots only completed runs so in-flight solver and benchmark runs never jump in charts', () => {
+  class Node {
+    constructor(tag) {
+      this.tag = tag; this.attrs = {}; this.children = []; this.dataset = {}; this.style = {};
+      this.classList = {toggle() {}, add() {}}; this.innerHTML = ''; this.textContent = ''; this.clientWidth = 600;
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    appendChild(child) { this.children.push(child); return child; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = [...children]; }
+    addEventListener() {}
+    get lastElementChild() { return this.children[this.children.length - 1]; }
+  }
+  const byId = new Map();
+  const get = id => {
+    if (!byId.has(id)) byId.set(id, new Node('div'));
+    return byId.get(id);
+  };
+  const solverRuns = [
+    {job: 1, sha: 'a'.repeat(40), spec: 's', at: 1000, finished: true, problems: 10,
+      solved: {value: 0.5, low: 0.3, high: 0.7}, proven: 0.4, par2: {value: 10, low: 8, high: 12},
+      unsupported: 0, errors: 0, disagreements: 0, worse: 0, themes: {sat: {problems: 10, solved: 0.5, proven: 0.4}}},
+    {job: 2, sha: 'b'.repeat(40), spec: 's', at: 2000, finished: false, problems: 1,
+      solved: {value: 1.0, low: 0.2, high: 1.0}, proven: 1.0, par2: {value: 1, low: 0, high: 999},
+      unsupported: 0, errors: 0, disagreements: 0, worse: 0, themes: {sat: {problems: 1, solved: 1.0, proven: 1.0}}},
+  ];
+  get('trend-data').textContent = JSON.stringify(solverRuns);
+  const document = {
+    getElementById: id => byId.get(id) || get(id),
+    querySelectorAll: () => [],
+    createElement: tag => new Node(tag),
+    createElementNS: (_, tag) => new Node(tag),
+  };
+  const window = {addEventListener() {}};
+  vm.runInNewContext(readFileSync(require.resolve('../../main/resources/web/trend.js'), 'utf8'), {window, document});
+  const solvedSvg = get('chart-solved').children[0];
+  const circles = solvedSvg.children.filter(c => c.tag === 'circle');
+  // 2 series (solved + fully decided) x 1 finished run = 2 circles; the in-flight run is excluded.
+  assert.equal(circles.length, 2);
+  const par2Svg = get('chart-par2').children[0];
+  const par2Ticks = par2Svg.children.filter(c => c.tag === 'text').map(c => c.textContent);
+  // PAR-2 scale is driven only by the completed run (high: 12), never blown up by the in-flight run (high: 999).
+  assert.ok(par2Ticks.every(t => !t.includes('1000')), 'unexpected ticks: ' + par2Ticks.join(', '));
+});

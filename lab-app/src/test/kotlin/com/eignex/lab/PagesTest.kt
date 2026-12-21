@@ -137,9 +137,44 @@ class PagesTest {
             val page = referencesPage(coverage, ReferenceFilter(), emptyList(), 0)
 
             assertContains(page, "6 results from")
+            assertContains(page, "<option value=\"\">All solvers</option>")
+            assertContains(page, "<option value=\"\">All collections</option>")
+            assertContains(page, "<option value=\"\">All verdicts</option>")
             assertContains(page, "value=\"$collection\"")
             assertTrue(page.contains("value=\"klause-bench/smoke-corpus/smtlib\""))
         }
+    }
+
+    @Test
+    fun `reference search filters work with blank defaults and update immediately`() = testApplication {
+        val config = Config(dataDir = testDir("ref-filters"), auth = Auth.Disabled)
+        val store = Store(config.database)
+        store.references.put(
+            listOf(
+                ProblemKey("satlib", "alpha") to Reference("kissat", false, null, true, true, 10, 1000),
+                ProblemKey("miplib", "beta") to Reference("scip", false, 5.0, true, true, 20, 1000),
+            ),
+            "test",
+        )
+        application { api(config, store, host) }
+
+        val landing = client.get("/references") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
+        assertContains(landing, "<option value=\"\">All solvers</option>")
+        assertFalse(landing.contains("value=\"Every solver\""))
+
+        // Submitting the form with only q set sends empty solver/collection/verdict params.
+        val byQuery = client.get("/references?q=alpha&solver=&collection=&verdict=") {
+            header(HttpHeaders.Accept, "text/html")
+        }.bodyAsText()
+        assertContains(byQuery, "<code>alpha</code>")
+        assertFalse(byQuery.contains("<code>beta</code>"))
+        assertContains(byQuery, "satlib")
+
+        val bySolver = client.get("/references?q=&solver=scip&collection=&verdict=") {
+            header(HttpHeaders.Accept, "text/html")
+        }.bodyAsText()
+        assertContains(bySolver, "<code>beta</code>")
+        assertFalse(bySolver.contains("<code>alpha</code>"))
     }
 
     @Test
@@ -478,7 +513,7 @@ class PagesTest {
         val unplanned = work(2, Experiments.LAB_HOST, 0)
         val history = { job: Job -> CaseHistory(6659, 977, 9_600.0).takeIf { job.id == 2L } }
 
-        val page = indexPage(config.status, host, listOf(measured, unplanned), emptyList(), emptyList(), 50, null, null, listOf(2L), history)
+        val page = indexPage(config.status, host, listOf(measured, unplanned), emptyList(), emptyList(), 50, null, null, history)
 
         // 80 cases of a minute, four at once.
         assertContains(page, "≈1.3 core-h · ~20 min locally <span class=\"muted\">(measured)</span></div>")
@@ -488,19 +523,59 @@ class PagesTest {
     }
 
     @Test
-    fun `active jobs list by priority before status and id`() {
+    fun `active jobs list running first, then queued in scheduling order, then paused`() {
         val config = lab(cores = 8, aws = null)
-        val jobs = listOf(
-            work(1, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = -2),
-            work(2, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = 0),
-            work(3, Experiments.LAB_HOST, 10, priority = 5),
-            work(4, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = 0),
+        val runningLow = work(1, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = -2)
+        val runningMid = work(2, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = 0)
+        val queuedHigh = work(3, Experiments.LAB_HOST, 10, status = Status.QUEUED, priority = 5)
+        val waitingMid = work(4, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = 0)
+        val queuedLow = work(5, Experiments.LAB_HOST, 10, status = Status.QUEUED, priority = -1)
+        val pausedHigh = work(6, Experiments.LAB_HOST, 10, status = Status.QUEUED, priority = 10).copy(paused = true)
+        val nodes = mapOf(
+            1L to listOf(JobNode("n1", "local", null, true, "local-node")),
+            2L to listOf(JobNode("n2", "local", null, true, "local-node")),
         )
 
-        val page = indexPage(config.status, host, jobs, emptyList(), emptyList(), 50, null, null).toString()
+        val page = indexPage(
+            config.status,
+            host,
+            listOf(pausedHigh, queuedLow, runningLow, waitingMid, queuedHigh, runningMid),
+            emptyList(),
+            emptyList(),
+            50,
+            null,
+            null,
+            nodes = nodes,
+        ).toString()
 
-        val rows = listOf(3, 2, 4, 1).map { page.indexOf(">e$it<") }
+        // Running (2, 1) -> Queued (3, 4, 5) -> Paused (6)
+        val rows = listOf(2, 1, 3, 4, 5, 6).map { page.indexOf(">e$it<") }
         assertTrue(rows.all { it >= 0 } && rows == rows.sorted(), "rows at $rows")
+        assertContains(page, "#1 in the queue")
+        assertContains(page, "#2 in the queue")
+        assertContains(page, "#3 in the queue")
+        assertContains(page, "2 running · 3 queued · 1 paused")
+    }
+
+    @Test
+    fun `queue page renders live state immediately without stale cached snapshots`() = testApplication {
+        val config = Config(dataDir = testDir("queue-live"), auth = Auth.Disabled)
+        val store = Store(config.database)
+        application { api(config, store, host) }
+
+        val empty = client.get("/") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
+        assertContains(empty, "Nothing running or queued.")
+        assertFalse(empty.contains("Queue snapshot is"))
+
+        val id = store.create("fresh-job", "main", listOf("true" to 10L), experiment = ExperimentSpec("fresh-job"))
+        val afterCreate = client.get("/") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
+        assertContains(afterCreate, "fresh-job")
+        assertContains(afterCreate, "#1 in the queue")
+
+        store.finish(id, Status.DONE)
+        val afterFinish = client.get("/") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
+        assertContains(afterFinish, "Nothing running or queued.")
+        assertContains(afterFinish, "fresh-job")
     }
 
     @Test

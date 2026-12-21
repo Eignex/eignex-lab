@@ -49,8 +49,9 @@ internal fun trendView(store: Store, cache: TrendCache, requested: String?, allR
     // Only stored rows are read here: every point is computed on the cache's background thread ([Trend.stored]).
     val runs = name?.let { Trend.stored(TrendData.of(store), it, cache, experiment = current.takeUnless { all }, missing = computing, pointless = pointless) }
         .orEmpty()
-    // The problems the latest run of that spec planned: a set redrawn since is another line, as an edit is.
-    val latest = runs.lastOrNull { it.experiment == current }?.spec
+    // The problems the latest finished run of that spec planned: a set redrawn since is another line, as an edit is.
+    val latest = runs.lastOrNull { it.experiment == current && it.finished }?.spec
+        ?: runs.lastOrNull { it.experiment == current }?.spec
     val shown = if (all) runs else runs.filter { it.spec == latest }
     val total = if (all) runs.size else name?.let { Trend.scheduled(TrendData.of(store), it).size } ?: 0
     return TrendView(name, schedules.map { it.name }, shown, maxOf(0, total - shown.size - computing.size - pointless.size), all,

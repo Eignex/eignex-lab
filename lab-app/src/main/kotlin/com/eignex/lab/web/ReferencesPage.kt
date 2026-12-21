@@ -35,21 +35,6 @@ internal fun referencesPage(
                 text(" collections")
             }
         }
-        nav(classes = "queue-sections") {
-            attributes["aria-label"] = "Reference sections"
-            a(href = "#reference-search") {
-                text("Search results")
-            }
-            a(href = "#reference-coverage") {
-                text("Coverage")
-            }
-            if (conflicts.isNotEmpty())
-                a(classes = "FAILED", href = "#reference-conflicts") {
-                    text("Conflicts (")
-                    emit(conflicts.size)
-                    text(")")
-                }
-        }
         if (conflicts.isNotEmpty())
             p(classes = "reference-warning") {
                 b {
@@ -63,17 +48,11 @@ internal fun referencesPage(
             }
         section {
             attributes["id"] = "reference-search"
-            h2 { text("Search reference results") }
-            p(classes = "muted small") {
-                text(
-                    "Find stored verdicts by problem, collection, solver, or verdict.",
-                )
-            }
             form(classes = "reference-form reference-search") {
                 attributes["method"] = "get"
-                attributes["action"] = "/references#reference-search"
+                attributes["action"] = "/references"
 
-                attributes["aria-label"] = "Search reference results"
+                attributes["aria-label"] = "Filter reference results"
                 label(classes = "problem-search") {
                     span { text("Problem or collection") }
                     input {
@@ -87,7 +66,7 @@ internal fun referencesPage(
                     referenceSelect(
                         "Solver",
                         "solver",
-                        "Every solver",
+                        "All solvers",
                         coverage.map { it.solver }.distinct().sorted().map { it to it },
                         filter.solver,
                     ),
@@ -96,7 +75,7 @@ internal fun referencesPage(
                     referenceSelect(
                         "Collection",
                         "collection",
-                        "Every collection",
+                        "All collections",
                         visible.map { it.collection }.distinct().sorted().map { it to it },
                         filter.collection,
                     ),
@@ -105,22 +84,21 @@ internal fun referencesPage(
                     referenceSelect(
                         "Verdict",
                         "verdict",
-                        "Any verdict",
+                        "All verdicts",
                         ReferenceVerdict.entries.map { it.name.lowercase() to it.label },
                         filter.verdict?.name?.lowercase(),
                     ),
                 )
                 button {
                     attributes["type"] = "submit"
-                    text("Search results")
+                    text("Search")
                 }
                 if (!filter.isEmpty)
                     a(
                         classes = "chip",
-                        href =
-                            "/references#reference-search",
+                        href = "/references",
                     ) {
-                        text("Clear search")
+                        text("Clear")
                     }
             }
             if (!filter.isEmpty) {
@@ -134,74 +112,74 @@ internal fun referencesPage(
                 }
                 if (found.isEmpty())
                     p(classes = "empty-state") {
-                        text(
-                            "No reference results match these filters. Try another search or clear the search filters.",
-                        )
+                        text("No reference results match these filters.")
                     }
-                if (total > found.size)
-                    p(classes = "muted small") {
-                        text("Showing the first ")
-                        emit(found.size)
-                        text(" results. Refine the search to see a smaller set.")
-                    }
-                div(classes = "scroll") {
-                    attributes["role"] = "region"
-                    attributes["aria-label"] = "Reference search results"
-                    attributes["tabindex"] = "0"
-                    table(classes = "reference-results") {
-                        thead {
-                            tr {
-                                th {
-                                    attributes["scope"] = "col"
-                                    text("Collection")
-                                }
-                                th {
-                                    attributes["scope"] = "col"
-                                    text("Problem")
-                                }
-                                th {
-                                    attributes["scope"] = "col"
-                                    text("Solver")
-                                }
-                                th {
-                                    attributes["scope"] = "col"
-                                    text("Verdict")
-                                }
-                                th(classes = "num") {
-                                    attributes["scope"] = "col"
+                else {
+                    if (total > found.size)
+                        p(classes = "muted small") {
+                            text("Showing the first ")
+                            emit(found.size)
+                            text(" of ")
+                            emit(total)
+                            text(" matches. Narrow the filters to see more.")
+                        }
+                    div(classes = "scroll") {
+                        attributes["role"] = "region"
+                        attributes["aria-label"] = "Reference search results"
+                        attributes["tabindex"] = "0"
+                        table(classes = "reference-results") {
+                            thead {
+                                tr {
+                                    th {
+                                        attributes["scope"] = "col"
+                                        text("Collection")
+                                    }
+                                    th {
+                                        attributes["scope"] = "col"
+                                        text("Problem")
+                                    }
+                                    th {
+                                        attributes["scope"] = "col"
+                                        text("Solver")
+                                    }
+                                    th {
+                                        attributes["scope"] = "col"
+                                        text("Verdict")
+                                    }
+                                    th(classes = "num") {
+                                        attributes["scope"] = "col"
 
-                                    text("Time")
-                                }
-                                th(classes = "num") {
-                                    attributes["scope"] = "col"
+                                        text("Time")
+                                    }
+                                    th(classes = "num") {
+                                        attributes["scope"] = "col"
 
-                                    text("Budget")
+                                        text("Budget")
+                                    }
                                 }
                             }
-                        }
-                        tbody {
-                            for ((key, r) in found) {
-                                tr {
-                                    td { emit(key.collection) }
-                                    td {
-                                        a(
-                                            classes = "plain",
-                                            href =
-                                                (problemLink(key.collection, key.problem))
-                                                    ,
-                                        ) {
-                                            code { emit(key.problem) }
+                            tbody {
+                                for ((key, r) in found) {
+                                    tr {
+                                        td { emit(key.collection) }
+                                        td {
+                                            a(
+                                                classes = "plain",
+                                                href = (problemLink(key.collection, key.problem)),
+                                            ) {
+                                                code { emit(key.problem) }
+                                            }
                                         }
-                                    }
-                                    td { emit(r.solver) }
-                                    td { emit(referenceVerdict(r)) }
-                                    td(classes = "num") {
-                                        emit("%.2f".format(r.elapsedMs / 1000.0))
-                                        text("s")
-                                    }
-                                    td(classes = "num") {
-                                        emit(r.budgetMs / 1000)
-                                        text("s")
+                                        td { emit(r.solver) }
+                                        td { emit(referenceVerdict(r)) }
+                                        td(classes = "num") {
+                                            emit("%.2f".format(r.elapsedMs / 1000.0))
+                                            text("s")
+                                        }
+                                        td(classes = "num") {
+                                            emit(r.budgetMs / 1000)
+                                            text("s")
+                                        }
                                     }
                                 }
                             }
@@ -256,7 +234,7 @@ internal fun referencesPage(
         section {
             attributes["id"] = "reference-coverage"
             h2 {
-                text("Reference coverage")
+                text("Coverage")
                 emit(
                     if (shown.size < visible.size)
                         buildHtml {
@@ -275,11 +253,10 @@ internal fun referencesPage(
                 p(classes = "muted") {
                     text("No reference results yet.")
                 }
-            p(classes = "muted small") {
-                text(
-                    "One row per collection and solver; counts may include the same problem for different solvers. Coverage follows the solver and collection filters, regardless of search text or verdict.",
-                )
-            }
+            else
+                p(classes = "muted small") {
+                    text("Click a collection to browse its individual results.")
+                }
             div(classes = "scroll") {
                 attributes["role"] = "region"
                 attributes["aria-label"] = "Reference coverage"
@@ -408,8 +385,7 @@ private fun coverageCells(c: ReferenceCoverage, prefix: String): Html = buildHtm
         a(
             href =
                 prefix +
-                    query("collection" to c.collection, "solver" to c.solver).removePrefix("?") +
-                    "#reference-search",
+                    query("collection" to c.collection, "solver" to c.solver).removePrefix("?"),
             classes = "plain",
         ) {
             +c.collection

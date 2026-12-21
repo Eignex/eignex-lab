@@ -570,7 +570,7 @@ tr[data-in] td:first-child {
 
 .queue-overview {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
     margin: 16px 0 12px;
 }
@@ -596,10 +596,6 @@ tr[data-in] td:first-child {
     font-size: 13px;
 }
 
-.queue-stat.capacity-wait {
-    color: var(--warn);
-}
-
 .queue-stat.QUEUED {
     color: var(--muted);
 }
@@ -608,10 +604,6 @@ tr[data-in] td:first-child {
     display: flex;
     flex-wrap: wrap;
     gap: 6px 24px;
-}
-
-#queue-snapshot {
-    margin: 6px 0 12px;
 }
 
 .queue-sections {
@@ -1023,16 +1015,14 @@ tr[data-in] td:first-child {
 }
 
 .reference-form>button {
-    min-height: 38px;
+    min-height: 36px;
     background: var(--link);
     border-color: var(--link);
     color: var(--bg);
 }
 
 .reference-form>a {
-    padding: 8px;
     white-space: nowrap;
-    font-size: 13px;
 }
 
 .reference-warning {

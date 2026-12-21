@@ -1,21 +1,10 @@
 (function () {
-  // A run still going is charted as projected: its shares so far, of the problems the last finished run of the same
-  // problems ran, overall and per theme, so its counts sit beside the others' instead of dropping every line. Without
-  // such a run to scale by, it is charted only once it ends. The table below lists it as it goes.
+  // Charts plot completed runs only so partial in-flight results do not jump up and down.
+  // In-flight runs are linked in the notice above and listed in the runs table below.
   const data = document.getElementById('trend-data');
   if (!data) return;
   const all = JSON.parse(data.textContent);
-  const runs = all.map(function (r, i) {
-    if (r.finished || r.benchmark) return r;
-    const base = all.slice(0, i).reverse().find(function (p) { return p.finished && p.spec === r.spec; });
-    if (!base) return null;
-    const themes = {};
-    for (const t of Object.keys(base.themes || {})) {
-      const own = (r.themes || {})[t];
-      if (own) themes[t] = {problems: base.themes[t].problems, solved: own.solved, proven: own.proven};
-    }
-    return Object.assign({}, r, {problems: base.problems, themes: themes, projectedFrom: r.problems});
-  }).filter(Boolean);
+  const runs = all.filter(function (r) { return r.finished; });
   const tip = document.getElementById('tip');
   const NS = 'http://www.w3.org/2000/svg';
   let xMode = 'commit';
@@ -47,6 +36,10 @@
   // series: [{name, color, value(run), band(run)?, label?}]; y: {max, ticks, fmt}
   function draw(host, series, y, opts) {
     host.innerHTML = '';
+    if (!runs.length) {
+      host.innerHTML = '<p class="muted small">Charts appear once a run finishes.</p>';
+      return;
+    }
     const W = Math.max(host.clientWidth, benchmarkMode ? 160 : 240), H = opts.height;
     const endLabels = opts.endLabels && W >= 420;
     const labelWidth = Math.max(46, ...y.ticks.map(function (tick) { return y.fmt(tick).length * 6.5 + 10; }));
@@ -167,32 +160,35 @@
     hit.style.cursor = 'pointer';
   }
 
-  // A comparison series names hashes of 64 hex digits; their first 8 tell series apart, the label part reads as is.
-  function shortSeries(series) {
-    return String(series).split(':').map(function (part) { return /^[0-9a-f]{64}$/.test(part) ? part.slice(0, 8) : part; }).join(':');
-  }
-
   // Problems lost and gained against another run, or a dash when there was nothing to compare.
   function flips(lost, gained) { return lost == null ? '–' : '−' + lost + ' +' + gained; }
 
+  function solverRows(r) {
+    const rows = [
+      ['commit', r.sha.slice(0, 9)],
+      ['when', when(r.at)],
+      ['job', '#' + r.job],
+      ['solved', (r.solved.value * r.problems).toFixed(1) + ' of ' + r.problems + ' (' + pct(r.solved.value) + ')'],
+      ['fully decided', (r.proven * r.problems).toFixed(1) + ' (' + pct(r.proven) + ')'],
+      ['PAR-2', r.par2.value.toFixed(2) + ' s'],
+    ];
+    if (r.unsupported) rows.push(['unsupported', r.unsupported]);
+    if (r.errors) rows.push(['errors', r.errors]);
+    if (r.disagreements) rows.push(['disagreements', r.disagreements]);
+    if (r.worse) rows.push(['worse incumbent', r.worse]);
+    if (r.contradictedOptima) rows.push(['contradicted optima', r.contradictedOptima]);
+    if (r.lost != null) rows.push(['vs previous', flips(r.lost, r.gained) + (r.flipP != null ? ' (p=' + r.flipP.toFixed(3) + ')' : '')]);
+    if (r.proofLost || r.proofGained) rows.push(['proof vs previous', flips(r.proofLost, r.proofGained)]);
+    if (r.objectiveLost || r.objectiveGained) rows.push(['objective vs previous', flips(r.objectiveLost, r.objectiveGained)]);
+    if (r.confirmJob != null) {
+      rows.push(['confirmed', r.confirmedLost == null ? 'running' : flips(r.confirmedLost, r.confirmedGained)]);
+    }
+    return rows;
+  }
+
   function show(r, evt, opts) {
     const suite = opts.suite;
-    const rows = opts.rows ? opts.rows(r) : [
-      ['commit', r.sha.slice(0, 9)], ['when', when(r.at) + (r.finished ? '' : ' (running)')], ['job', '#' + r.job],
-      ['checked points', r.checkedPoints], ['native proof claims', r.nativeProofClaims],
-      ['contradicted optima', r.contradictedOptima], ['native only', r.unverifiedOptima],
-      ['comparison series', (r.comparisonSeries || ['historical-unqualified']).map(shortSeries).join(', ')],
-      ['solved', (r.solved.value * r.problems).toFixed(1) + ' of ' + r.problems + ' (' + pct(r.solved.value) + ')' +
-        (r.projectedFrom != null ? ', projected from the ' + r.projectedFrom + ' done so far' : '')],
-      ['fully decided', (r.proven * r.problems).toFixed(1) + ' (' + pct(r.proven) + ')'], ['PAR-2', r.par2.value.toFixed(2) + ' s'],
-      ['unsupported', r.unsupported], ['errors', r.errors], ['disagreements', r.disagreements], ['worse incumbent', r.worse], ['problems', r.problems],
-      ['vs previous', flips(r.lost, r.gained) + (r.lost != null && r.flipP != null ? ' (p=' + r.flipP.toFixed(3) + ')' : '')],
-      ['proof vs previous', flips(r.proofLost, r.proofGained)],
-      ['objective vs previous', flips(r.objectiveLost, r.objectiveGained)],
-      ['confirmed proof', flips(r.confirmedProofLost, r.confirmedProofGained)],
-      ['confirmed objective', flips(r.confirmedObjectiveLost, r.confirmedObjectiveGained)],
-      ['confirmed', r.confirmJob == null ? '–' : r.confirmedLost == null ? 'running' : flips(r.confirmedLost, r.confirmedGained)],
-    ];
+    const rows = opts.rows ? opts.rows(r) : solverRows(r);
     const group = suite && (r.themes || {})[suite];
     if (group) {
       if (group.proven != null) rows.unshift([suite + ' fully decided', Math.round(group.proven * group.problems) + ' of ' + group.problems + ' (' + pct(group.proven) + ')']);
@@ -221,7 +217,7 @@
     }
     if (!runs.length) {
       for (const id of ['chart-solved', 'chart-par2', 'suites']) {
-        document.getElementById(id).innerHTML = '<p class="muted small">Charts appear once a completed run provides a baseline.</p>';
+        document.getElementById(id).innerHTML = '<p class="muted small">Charts appear once a run finishes.</p>';
       }
       return;
     }

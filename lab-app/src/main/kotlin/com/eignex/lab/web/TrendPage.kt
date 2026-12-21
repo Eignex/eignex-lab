@@ -116,6 +116,7 @@ internal fun trendPage(
             return@page
         }
         if (runs.any { it.benchmark != null }) {
+            inProgressBanner(runs)
             emit(benchmarkTrendContent(runs, repoUrl))
             script(type = "application/json") {
                 id = "trend-data"
@@ -124,6 +125,7 @@ internal fun trendPage(
             emit(trendPoll(runs.size, computing))
             return@page
         }
+        inProgressBanner(runs)
         div(classes = "trend-toolbar") {
             nav(classes = "queue-sections") {
                 attributes["aria-label"] = "Regression sections"
@@ -185,10 +187,6 @@ internal fun trendPage(
                             attributes["style"] = "background:var(--series-2)"
                         }
                         text("fully decided")
-                    }
-                    span {
-                        i(classes = "hollow") {}
-                        text("run still going")
                     }
                     span {
                         i(classes = "flag") {}
@@ -382,6 +380,39 @@ internal fun trendPage(
         emit(trendPoll(runs.size, computing))
     }
 
+/** Notice shown above regression charts while one or more runs are still in flight. */
+internal fun FlowContent.inProgressBanner(runs: List<TrendRun>) {
+    val active = runs.filter { !it.finished }
+    if (active.isEmpty()) return
+    p(classes = "note") {
+        b { text("In progress: ") }
+        emit(
+            active.joinHtml(buildHtml { text(", ") }) { run ->
+                buildHtml {
+                    a(href = "/jobs/${run.job}") {
+                        text("#${run.job}")
+                    }
+                    text(" (")
+                    code { emit(run.sha.take(7)) }
+                    text(" · ")
+                    val benchmark = run.benchmark
+                    if (benchmark != null) {
+                        emit(benchmark.succeeded + benchmark.failed + benchmark.skipped)
+                        text("/")
+                        emit(run.cases)
+                        text(" cases")
+                    } else {
+                        emit(run.problems)
+                        text(" problems so far")
+                    }
+                    text(")")
+                }
+            },
+        )
+        text(" — charts show completed runs only.")
+    }
+}
+
 /**
  * Whether a trend run's solution claims were checked against their sources, as a small word with
  * its meaning on hover.
@@ -393,7 +424,8 @@ private fun trendWitness(run: TrendRun): Html = buildHtml {
             if (run.sourceChecked)
                 "asked for source-witness validation: its solutions in checked formats are source-checked"
             else
-                "no source-witness validation asked for: its solutions are the solver's own reports${if (run.sourceChecked) "checked" else "unchecked"}"
+                "no source-witness validation asked for: its solutions are the solver's own reports"
+        +(if (run.sourceChecked) "checked" else "unchecked")
     }
     text(" ")
     small(classes = "muted") {
