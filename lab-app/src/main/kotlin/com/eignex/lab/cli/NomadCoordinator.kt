@@ -190,7 +190,8 @@ internal class NomadCoordinator(
             nativeBuildCores = config.buildCores,
             admit = { manifest, template -> Placement.admit(cluster, manifest, template, config.cores, config.maxParallel) },
             nativeNodeTags = config.localNodeTags, nativeHeadroomCores = queueSettings.nativeHeadroomCores,
-            confirmationHeadroomCores = queueSettings.confirmationHeadroomCores)
+            confirmationHeadroomCores = queueSettings.confirmationHeadroomCores,
+            cloudPriority = CloudPriority(store, queueSettings.targets, cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass })::allows)
     }
 
     /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */

@@ -26,6 +26,12 @@ internal const val BUILD_WAIT_MS = 10 * 60_000L
 /** Why a pending solve left a Spot pool its provider could not fill; queue admission places its successor. */
 internal const val SPOT_ALTERNATIVE = "placement-spot-alternative"
 
+/** Why a pending cloud session left a full pool for another compatible cloud pool that already has free room. */
+internal const val WARM_CLOUD_ALTERNATIVE = "placement-warm-capacity"
+
+/** Cooldown between warm-cloud placement moves per job, preventing thrashing on cached node samples. */
+internal const val WARM_CLOUD_COOLDOWN_MS = 60_000L
+
 /** Admission is repeatable from accepted preparation and persisted sessions, without a second queue database. */
 class NomadQueue(
     private val config: Config, private val store: Store, private val backend: NomadBackend,
@@ -57,6 +63,8 @@ class NomadQueue(
         }
         val schedules = store.schedules.all()
         val active = store.active()
+        val backlog = active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested && it.preparedAdmissionHold == null }
+        val boundJobs = store.execution.boundJobs()
         publishedSources.retain(active)
         active.map { it.id }.toSet().let { ids -> recordedBuilds.retainAll(ids); waitingForBuild.keys.retainAll(ids) }
         for (listed in active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
@@ -74,11 +82,21 @@ class NomadQueue(
                 Experiments.requireExecutable(spec)
                 val acceptedPreparation = store.execution.acceptedPreparation(job.id)
                 var sessions = store.execution.sessions(job.id)
-                val retry = if (sessions.isNotEmpty() && spec.host == HostPlacement.AUTO && acceptedPreparation == null)
+                val runtime = NomadWorkerRuntime(this.settings)
+                if (acceptedPreparation == null && spec.host != Experiments.LAB_HOST) {
+                    val pendingCloudPrepare = sessions.singleOrNull {
+                        it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN &&
+                            it.allocation == null && !store.execution.placement(it.id).native
+                    }
+                    if (pendingCloudPrepare != null) {
+                        handoffPendingPreparation(job, spec, schedules, queueRecipe, runtime, pendingCloudPrepare, active)
+                        sessions = store.execution.sessions(job.id)
+                    }
+                }
+                val retry = if (sessions.isNotEmpty() && spec.host != Experiments.LAB_HOST && acceptedPreparation == null)
                     store.execution.pendingPreparationRetry(job.id) else null
                 val frozen = retry?.let { store.execution.manifest(it.session) }
                 val acceptedRecipe = if (acceptedPreparation != null) store.execution.acceptedPreparationManifest(job.id) else null
-                val runtime = NomadWorkerRuntime(this.settings)
                 val preparationQueue = (frozen ?: acceptedRecipe)?.let { runtime.preparationQueue(queueRecipe, it.release) }
                 if (retry != null && preparationQueue == null) {
                     backend.retryPreparationOnPriorTarget(retry)
@@ -97,28 +115,14 @@ class NomadQueue(
                 // A cloud preparation also takes what a running node of its target leaves idle, so a small job compiles
                 // with more than its own vCPUs on a node that would otherwise wait for it ([idlePreparationBudget]).
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
-                fun preparationBudget(target: NomadQueueTarget): ResourceBudget {
-                    if (target.native && config.buildCores > 0)
-                        return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000)
-                    if (target.native) {
-                        // A native preparation waits for its whole budget, except beside a measured run ranked above it:
-                        // then it takes the room the headroom leaves (at least the least preparation), rather than wait
-                        // for that run to end.
-                        val cores = config.cores * 1000L
-                        val room = nativeCeiling(job.id, target)?.takeIf { it < cores }
-                            ?.let { maxOf(it - store.execution.nativeReservation().first, settings.preparationBudget.cpuMillis.toLong()) }
-                        return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt())
-                    }
-                    val floor = settings.preparationBudget(target, job, Int.MAX_VALUE)
-                    return settings.idlePreparationBudget(target, floor, idle.getOrPut(target.template.nodeClass) { idleCapacity(target) },
-                        this.settings.maxConcurrentBuildsPerNode)
-                }
+                fun preparationBudget(target: NomadQueueTarget): ResourceBudget =
+                    preparationBudgetFor(settings, job, target, idle)
                 fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean): Boolean {
                     val budget = preparationBudget(target)
-                    return cloudMayRun(target, job, budget, localCandidate) && backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) &&
-                        (!target.native || preparationCeiling(job.id, target)?.let { ceiling -> store.execution.nativeReservation(nativeCpu(ExecutionClass.PREPARE)).let { held ->
-                            held.first + budget.cpuMillis <= ceiling && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
-                        } } == true)
+                    val canPrepare = backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
+                        (!target.native && preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
+                    return cloudMayRun(target, job, budget, settings, backlog, boundJobs, localCandidate) && canPrepare &&
+                        (!target.native || nativePreparationFits(job.id, target, budget))
                 }
                 // Retain the configured targets until a prepared simultaneous row can diagnose a static mismatch.
                 val preparedSimultaneous = acceptedPreparation != null && spec.simultaneousArms
@@ -176,6 +180,11 @@ class NomadQueue(
                     if (committed.isNotEmpty()) admissionSelection(job.id, spec, arms, settings.release, committed)
                     val session = UUID.randomUUID().toString()
                     val budget = preparationBudget(target)
+                    if (!target.native && !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) {
+                        val victim = preemptibleCloudPreparation(job, active, target.template.nodeClass) ?: continue
+                        if (!store.execution.loseUnallocatedSession(victim.id, "priority") ||
+                            !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) continue
+                    }
                     val manifest = frozen?.copy(session = session, release = settings.release, budget = budget, reusableBuilds = reusable)
                         ?: WorkManifest(session, settings.release, spec, arms, emptyList(), bundles, budget,
                             preparationTimeoutSec = settings.preparationTimeoutSec,
@@ -299,7 +308,8 @@ class NomadQueue(
                     }
                     sessions = store.execution.sessions(job.id)
                 }
-                leaveShortage(current, targets, sessions) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
+                leaveShortage(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
+                moveToWarmCloud(current, targets, sessions, settings) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
                 val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                 var keptCpu = 0
                 var keptWorkers = 0
@@ -333,7 +343,7 @@ class NomadQueue(
                             else ceilings[target] != null
                         }
                     val (target, budget) = available.firstOrNull { (target, budget) ->
-                        if (!target.native) cloudMayRun(target, current, budget, targets.any { it.native }) else {
+                        if (!target.native) cloudMayRun(target, current, budget, settings, backlog, boundJobs, targets.any { it.native }) else {
                             reserved.first + budget.cpuMillis <= checkNotNull(ceilings[target]) &&
                                 reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                         }
@@ -429,18 +439,130 @@ class NomadQueue(
         } catch (failure: Exception) { println("nomad selection at admission: job=$job not read: ${failure.message?.take(200)}") }
     }
 
+    private fun cloudPriority(settings: NomadQueueSettings): CloudPriority =
+        CloudPriority(store, settings.targets, capacitySettings?.pools?.mapTo(hashSetOf()) { it.nodeClass })
+
+    private fun preparationBudgetFor(settings: NomadQueueSettings, job: Job, target: NomadQueueTarget,
+                                     idle: MutableMap<String, List<Pair<Long, Long>>>): ResourceBudget {
+        if (target.native && config.buildCores > 0)
+            return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000)
+        if (target.native) {
+            // A native preparation waits for its whole budget, except beside a measured run ranked above it:
+            // then it takes the room the headroom leaves (at least the least preparation), rather than wait
+            // for that run to end.
+            val cores = config.cores * 1000L
+            val room = nativeCeiling(job.id, target)?.takeIf { it < cores }
+                ?.let { maxOf(it - store.execution.nativeReservation().first, settings.preparationBudget.cpuMillis.toLong()) }
+            return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt())
+        }
+        val floor = settings.preparationBudget(target, job, Int.MAX_VALUE)
+        return settings.idlePreparationBudget(target, floor, idle.getOrPut(target.template.nodeClass) { idleCapacity(target) },
+            this.settings.maxConcurrentBuildsPerNode)
+    }
+
+    private fun nativePreparationFits(jobId: Long, target: NomadQueueTarget, budget: ResourceBudget): Boolean =
+        preparationCeiling(jobId, target)?.let { ceiling ->
+            store.execution.nativeReservation(nativeCpu(ExecutionClass.PREPARE)).let { held ->
+                held.first + budget.cpuMillis <= ceiling && held.second + budget.memoryMiB <= target.template.budget.memoryMiB
+            }
+        } == true
+
+    /** Lowest-priority unbound cloud preparation holding a compiler slot on [nodeClass] that [job] may preempt. */
+    private fun preemptibleCloudPreparation(job: Job, active: List<Job>, nodeClass: String): ExecutionStore.PendingCloudSession? {
+        val byId = active.associateBy { it.id }
+        return store.execution.pendingCloudSessions()
+            .filter { it.executionClass != ExecutionClass.SOLVE && it.nodeClass == nodeClass && it.node == null }
+            .mapNotNull { session -> byId[session.jobId]?.takeIf { it.id != job.id && it.priority < job.priority }?.let { session to it } }
+            .minWithOrNull(compareBy<Pair<ExecutionStore.PendingCloudSession, Job>> { it.second.priority }.thenByDescending { it.second.id })
+            ?.first
+    }
+
     /**
-     * Match the pool's growth eligibility; lower-priority local work may still reuse compatible warm nodes. A job the
-     * local machine is among the candidates for ([localCandidate]) waits for that machine first: no cloud node is
-     * started for it until it is [NomadQueueSettings.localFirstMs] old, so the cloud works through a queue that has
-     * piled up rather than taking each job the local machine is momentarily too busy for.
+     * Hand off an unallocated cloud preparation when the local machine has room, or move it off a full cloud pool to
+     * another compatible cloud target that already has ready capacity. The frozen manifest is kept without re-running
+     * source publication ([ExecutionStore.pendingPreparationRetry]).
      */
-    private fun cloudMayRun(target: NomadQueueTarget, job: Job, budget: ResourceBudget, localCandidate: Boolean = false): Boolean {
-        if (target.native || backend.hasCapacity(target.template, budget)) return true
+    private fun handoffPendingPreparation(job: Job, spec: ExperimentSpec, schedules: List<Schedule>,
+                                          queueRecipe: NomadQueueSettings, runtime: NomadWorkerRuntime,
+                                          pending: ExecutionSession, active: List<Job>) {
+        val frozen = store.execution.manifest(pending.id)
+        val prepQueue = runtime.preparationQueue(queueRecipe, frozen.release) ?: return
+        val candidates = prepQueue.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules),
+            WorkerPreparation.capabilities(spec.nodeTags))
+            .filter { if (it.native) spec.host != Experiments.AWS_HOST else spec.host != Experiments.LAB_HOST }
+            .filter { it.template.budget.cpuMillis >= prepQueue.preparationBudget.cpuMillis &&
+                it.template.budget.memoryMiB >= prepQueue.preparationBudget.memoryMiB }
+        val contract = frozen.bundles.map { it.build?.preparation }.distinct().singleOrNull()
+        val selector = contract?.selector(spec.nodeTags) ?: spec.nodeTags
+        val required = frozen.bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
+        val compatible = candidates.filter { target ->
+            NodeTags.matches(selector, target.capabilities) &&
+                NodeTags.matches(NodeSelector(require = required), target.capabilities) &&
+                frozen.arms.all { arm -> frozen.bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } }
+        }
+        val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
+        val nativeTarget = compatible.firstOrNull { it.native }
+        if (nativeTarget != null) {
+            val budget = preparationBudgetFor(prepQueue, job, nativeTarget, idle)
+            if (backend.canPrepare(nativeTarget.template, this.settings.maxConcurrentBuildsPerNode) &&
+                nativePreparationFits(job.id, nativeTarget, budget)) {
+                store.execution.moveUnallocatedPreparation(job.id, pending.id, "placement-native-capacity", 0L, clock.now())
+                return
+            }
+        }
+        val sourcePlacement = store.execution.placement(pending.id)
+        val sourceClass = sourcePlacement.nodeClass
+        val sourceExcluded = (sourcePlacement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
+        val source = compatible.firstOrNull { !it.native && it.template.nodeClass == sourceClass }
+        if (source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), pending.budget)) return
+        val priority = cloudPriority(prepQueue)
+        val warm = compatible.any { target ->
+            !target.native && target.template.nodeClass != sourceClass &&
+                priority.allows(job.id, target.template.nodeClass) &&
+                backend.hasCapacity(target.template, preparationBudgetFor(prepQueue, job, target, idle)) &&
+                (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
+                    preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
+        }
+        if (warm) store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())
+    }
+
+    /**
+     * Match priority and the pool's growth eligibility; lower-priority local work may still reuse compatible warm nodes
+     * once no higher-priority job has an unallocated cloud session competing for them. A job the local machine is among
+     * the candidates for ([localCandidate]) waits for that machine first: no cloud node is started for it until it (or
+     * an equal-or-lower-priority waiting local-eligible job in the backlog) is [NomadQueueSettings.localFirstMs] old,
+     * so the cloud works through a piled-up queue in priority order.
+     */
+    private fun cloudMayRun(target: NomadQueueTarget, job: Job, budget: ResourceBudget,
+                            settings: NomadQueueSettings = this.settings,
+                            active: List<Job> = emptyList(), boundJobs: Set<Long> = emptySet(),
+                            localCandidate: Boolean = false): Boolean {
+        if (target.native) return true
+        if (!cloudPriority(settings).allows(job.id, target.template.nodeClass)) return false
+        if (backend.hasCapacity(target.template, budget)) return true
+        val pool = capacitySettings?.pools?.singleOrNull { it.nodeClass == target.template.nodeClass }
+        if (pool == null && capacitySettings != null) return false
+        val eligible = pool == null || job.priority >= pool.minPriority || !Placement.localEligible(job.experiment, config.localNodeTags)
+        if (!eligible) return false
         // A job the clock places in the future has waited for nothing yet.
-        if (localCandidate && (clock.now() - job.createdAt).coerceAtLeast(0) < this.settings.localFirstMs) return false
-        val pool = capacitySettings?.pools?.singleOrNull { it.nodeClass == target.template.nodeClass } ?: return capacitySettings == null
-        return job.priority >= pool.minPriority || !Placement.localEligible(job.experiment, config.localNodeTags)
+        if (localCandidate && !localFirstElapsed(job, target, pool, active, boundJobs)) return false
+        return true
+    }
+
+    private fun localFirstElapsed(job: Job, target: NomadQueueTarget, pool: CapacityPool?,
+                                  active: List<Job>, boundJobs: Set<Long>): Boolean {
+        val now = clock.now()
+        if ((now - job.createdAt).coerceAtLeast(0) >= this.settings.localFirstMs) return true
+        return active.any { other ->
+            other.id != job.id && other.priority <= job.priority && other.id !in boundJobs &&
+                other.experiment.host == HostPlacement.AUTO &&
+                Placement.localEligible(other.experiment, config.localNodeTags) &&
+                (now - other.createdAt).coerceAtLeast(0) >= this.settings.localFirstMs &&
+                (pool == null || other.priority >= pool.minPriority) &&
+                NodeTags.market(other.experiment.nodeTags) == target.market &&
+                NodeTags.matches(other.experiment.nodeTags, target.capabilities) &&
+                (!other.setupDone || store.unclaimed(other.id) > 0)
+        }
     }
 
     /**
@@ -497,9 +619,10 @@ class NomadQueue(
      * most once per job in [SpotFallback.RETRY_SPOT_MS], so two short pools never trade a session back and forth.
      */
     private fun leaveShortage(job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
+                              settings: NomadQueueSettings, active: List<Job>, boundJobs: Set<Long>,
                               budget: (NomadQueueTarget) -> ResourceBudget): List<ExecutionSession>? {
         val short = shortClasses().ifEmpty { return null }
-        if (targets.none { !it.native && it.template.nodeClass !in short && cloudMayRun(it, job, budget(it)) }) return null
+        if (targets.none { !it.native && it.template.nodeClass !in short && cloudMayRun(it, job, budget(it), settings, active, boundJobs) }) return null
         val waitingSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null }
         val moves = waitingSolves.mapNotNull { waiting ->
             val placement = store.execution.placement(waiting.id)
@@ -508,6 +631,42 @@ class NomadQueue(
             waiting.id.takeUnless { backend.hasCapacity(source.template, waiting.budget) }
         }
         if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, SPOT_ALTERNATIVE, SpotFallback.RETRY_SPOT_MS, clock.now())) return null
+        return store.execution.sessions(job.id)
+    }
+
+    /**
+     * Solves of [job] still waiting on a cloud pool with no free room move to another compatible cloud target that
+     * already has ready capacity and allows [job]'s priority, at most once per [WARM_CLOUD_COOLDOWN_MS].
+     */
+    private fun moveToWarmCloud(job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
+                                settings: NomadQueueSettings, budget: (NomadQueueTarget) -> ResourceBudget): List<ExecutionSession>? {
+        val priority = cloudPriority(settings)
+        val cloudSolves = sessions.filter {
+            it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP &&
+                store.execution.placement(it.id).enforcement == CpuEnforcement.HARD_QUOTA
+        }
+        val warm = targets.filter { target ->
+            if (target.native || !priority.allows(job.id, target.template.nodeClass)) return@filter false
+            val targetBudget = budget(target)
+            val excluded = if (this.settings.perHostParallel == null) emptySet() else cloudSolves.filter { it.node != null }
+                .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
+                    hosted.sumOf { it.budget.parallel.toLong() } + targetBudget.parallel > this.settings.perHostParallel
+                }.keys
+            backend.hasCapacity(target.template.copy(excludedNodes = target.template.excludedNodes + excluded), targetBudget)
+        }
+        if (warm.isEmpty()) return null
+        val warmClasses = warm.mapTo(hashSetOf()) { it.template.nodeClass }
+        val waitingSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null }
+        val moves = waitingSolves.mapNotNull { waiting ->
+            val placement = store.execution.placement(waiting.id)
+            if (placement.native || placement.nodeClass in warmClasses) return@mapNotNull null
+            val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass }
+            val sourceExcluded = (placement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
+            waiting.id.takeUnless {
+                source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), waiting.budget)
+            }
+        }
+        if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())) return null
         return store.execution.sessions(job.id)
     }
 

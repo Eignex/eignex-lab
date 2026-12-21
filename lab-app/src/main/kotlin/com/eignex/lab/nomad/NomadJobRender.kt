@@ -13,11 +13,25 @@ import kotlinx.serialization.json.putJsonObject
 
 /* How a [NomadBatchJob] is registered: Nomad's own job JSON. */
 
+/**
+ * Map a lab job priority (arbitrary [Int], default 0) monotonically into Nomad's `1..100` Priority range (default 50):
+ * `0 -> 50` aligns with older submissions, `-49..40` maps 1-to-1 into `1..90`, and sweeps (`100`) and their
+ * confirmations (`101`) remain distinct at the top (`98` and `99`).
+ */
+internal fun nomadPriority(priority: Int): Int = when {
+    priority <= 40 -> (50 + priority).coerceIn(1, 90)
+    priority < 100 -> 91 + (priority - 41) * 6 / 58
+    priority == 100 -> 98
+    priority == 101 -> 99
+    else -> 100
+}
+
 /** Nomad's native Job JSON, accepted by `nomad job run -json`; the registration API wraps this in `Job`. */
-internal fun NomadBatchJob.render(): JsonObject = buildJsonObject {
+internal fun NomadBatchJob.render(priority: Int = 0): JsonObject = buildJsonObject {
     put("ID", id)
     put("Name", id)
     put("Type", "batch")
+    put("Priority", nomadPriority(priority))
     putJsonArray("Datacenters") { add(JsonPrimitive(datacenter)) }
     putJsonObject("Meta") {
         put("lab_session_schema", schemaVersion.toString())
