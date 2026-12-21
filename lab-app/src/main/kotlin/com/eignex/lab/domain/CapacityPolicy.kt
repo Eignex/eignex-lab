@@ -236,10 +236,11 @@ object CapacityPolicy {
                 (d.perHostParallel == null || b.allocations.filter { it.job == d.job }.sumOf { it.caseParallel.toLong() } + d.caseParallel <= d.perHostParallel) &&
                 (d.maxConcurrentBuildsPerNode == null || b.allocations.count { it.work == CapacityWork.BUILD } < d.maxConcurrentBuildsPerNode)
         }
-        // Best fit: ready nodes before booting ones, then the one [d] leaves the least CPU free on (filling partial
-        // nodes across experiments), then among equally-free nodes the one with more paid billing time remaining so
-        // nodes nearing rollover stay empty and retire cleanly.
+        // Best fit: ready nodes before booting ones, then nodes outside their billing retirement window before nodes
+        // nearing rollover (matching NomadBillingAffinity), then least CPU free (filling partial nodes across
+        // experiments), then more paid billing time remaining.
         fun bestFit(d: CapacityDemand): Bin? = bins.filter { fits(d, it) }.minWithOrNull(compareBy<Bin> { it.node.state != CapacityNodeState.READY }
+            .thenBy { pools.getValue(it.node.pool).inBillingRetirementWindow(it.node.launchedAt, at) }
             .thenBy { pools.getValue(it.node.pool).cpuMillis.toLong() - it.allocations.sumOf { a -> a.budget.cpuMillis.toLong() } }
             .thenByDescending { pools.getValue(it.node.pool).billingRemainingMs(it.node.launchedAt, at) ?: Long.MIN_VALUE }
             .thenBy { it.node.id })
