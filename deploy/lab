@@ -604,9 +604,26 @@ publish)
     { echo 'usage: lab publish <collection> <dir>' >&2; exit 2; }
   collection="$1"
   source_dir="$(cd "$2" && pwd -P)" || { echo "lab publish: cannot open directory $2" >&2; exit 2; }
-  if [[ -n "$(find "$source_dir" ! -type f ! -type d | head -n 1)" ]]; then
+  special_file=$(mktemp)
+  scan_file=$(mktemp)
+  response=$(mktemp)
+  entries_file=$(mktemp)
+  index_file=$(mktemp)
+  cleanup_publish() { rm -f "$special_file" "$scan_file" "$response" "$entries_file" "$index_file"; }
+  trap cleanup_publish EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! find "$source_dir" ! -type f ! -type d -print > "$special_file"; then
+    echo "lab publish: failed to scan $2" >&2
+    exit 1
+  fi
+  if [[ -s "$special_file" ]]; then
     echo "lab publish: symlinks and special files are not allowed under $2" >&2
     exit 2
+  fi
+  if ! find "$source_dir" -type f -print0 > "$scan_file"; then
+    echo "lab publish: failed to scan $2" >&2
+    exit 1
   fi
   files=()
   while IFS= read -r -d '' found; do
@@ -620,7 +637,7 @@ publish)
       exit 2
     fi
     files+=("$rel")
-  done < <(find "$source_dir" -type f -print0)
+  done < "$scan_file"
   if (( ${#files[@]} == 0 )); then
     echo "lab publish: no files found under $2" >&2
     exit 2
@@ -630,13 +647,6 @@ publish)
     [[ -n "$rel" ]] || continue
     sorted_files+=("$rel")
   done < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
-  response=$(mktemp)
-  entries_file=$(mktemp)
-  index_file=$(mktemp)
-  cleanup_publish() { rm -f "$response" "$entries_file" "$index_file"; }
-  trap cleanup_publish EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
   uploaded_shas="|"
   for rel in "${sorted_files[@]}"; do
     full="$source_dir/$rel"

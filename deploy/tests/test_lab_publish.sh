@@ -121,4 +121,18 @@ test_propagates_blob_and_index_server_errors() {
   equal "" "$(cat "$root/out")" "no stdout on index conflict"
 }
 
+test_fails_when_source_tree_scan_encounters_unreadable_subdir() {
+  setup
+  if [[ "$(id -u)" -eq 0 ]]; then return 0; fi
+  printf 'fake-zst-a' > "$root/stage/a.opb.zst"
+  mkdir "$root/stage/locked"
+  printf 'fake-zst-b' > "$root/stage/locked/b.opb.zst"
+  chmod 000 "$root/stage/locked"
+  run_publish cohort-1 "$root/stage"
+  local status=$?
+  chmod 700 "$root/stage/locked"
+  equal 1 "$status" "unreadable subdir fails scan"
+  check "no HTTP calls on failed scan" test ! -e "$root/calls"
+}
+
 run_tests "$@"

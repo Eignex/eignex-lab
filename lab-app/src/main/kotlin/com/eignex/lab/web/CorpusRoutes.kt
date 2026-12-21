@@ -98,7 +98,7 @@ internal class CorpusIndexes(
     private val download: (SignedInput) -> ByteArray? = ::downloadIndex,
     private val exists: (SignedInput) -> Boolean = ::headRemote,
     private val upload: (SignedInput, Path) -> Boolean = ::uploadRemote,
-    private val downloadFile: (SignedInput, Path, Long) -> Boolean = ::downloadRemoteFile,
+    private val downloadFile: (SignedInput, Path, Long) -> Boolean = { address, dest, limit -> downloadRemoteFile(address, dest, limit) },
 ) {
     fun get(collection: String): CorpusIndex? {
         requireCollection(collection)
@@ -468,7 +468,7 @@ private fun verifyZstd(file: Path, storedBytes: Long): ByteDigest {
     val buffer = ByteArray(64 * 1024)
     var decodedBytes = 0L
     try {
-        ZstdInputStreamNoFinalizer(Files.newInputStream(file)).setContinuous(true).use { stream ->
+        ZstdInputStreamNoFinalizer(Files.newInputStream(file)).use { stream ->
             while (true) {
                 val count = stream.read(buffer)
                 if (count < 0) break
@@ -581,29 +581,56 @@ private fun uploadRemote(address: SignedInput, file: Path): Boolean {
     }
 }
 
-private fun downloadRemoteFile(address: SignedInput, destination: Path, limit: Long): Boolean {
-    val request = HttpRequest.newBuilder(signedUri(address)).timeout(Duration.ofMinutes(5)).GET().also { builder ->
+/** A complete, bounded blob response: the deadline covers the entire body transfer as well as headers. */
+internal fun downloadRemoteFile(address: SignedInput, destination: Path, limit: Long,
+                                timeout: Duration = Duration.ofMinutes(5),
+                                allowHttp: Boolean = false): Boolean {
+    val uri = if (allowHttp) URI(address.url) else signedUri(address)
+    val request = HttpRequest.newBuilder(uri).timeout(timeout).GET().also { builder ->
         address.headers.forEach { (name, value) -> builder.header(name, value) }
     }.build()
-    val response = indexClient.send(request, HttpResponse.BodyHandlers.ofInputStream())
-    return response.body().use { stream ->
-        when (response.statusCode()) {
-            404 -> false
-            200 -> {
-                var total = 0L
-                val buffer = ByteArray(64 * 1024)
-                Files.newOutputStream(destination).use { output ->
-                    while (true) {
-                        val count = stream.read(buffer)
-                        if (count < 0) break
-                        total += count
-                        check(total <= limit) { "corpus store object exceeds limit" }
-                        output.write(buffer, 0, count)
-                    }
-                }
-                true
-            }
-            else -> error("corpus store GET unavailable")
+    val active = java.util.concurrent.atomic.AtomicReference<Flow.Subscription?>()
+    val future = indexClient.sendAsync(request, HttpResponse.BodyHandler { info ->
+        if (info.statusCode() != 200) {
+            return@BodyHandler HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.discarding()) { null }
         }
+        val delegate = HttpResponse.BodySubscribers.ofFile(destination)
+        object : HttpResponse.BodySubscriber<Path?> {
+            private lateinit var subscription: Flow.Subscription
+            private var received = 0L
+            override fun getBody() = delegate.body.thenApply<Path?> { it }
+            override fun onSubscribe(value: Flow.Subscription) {
+                subscription = value
+                active.set(value)
+                delegate.onSubscribe(value)
+            }
+            override fun onNext(items: List<ByteBuffer>) {
+                received += items.sumOf { it.remaining().toLong() }
+                if (received > limit) {
+                    subscription.cancel()
+                    delegate.onError(IOException("corpus store object exceeds limit"))
+                } else delegate.onNext(items)
+            }
+            override fun onError(error: Throwable) = delegate.onError(error)
+            override fun onComplete() = delegate.onComplete()
+        }
+    })
+    val response = try {
+        future.get(timeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS)
+    } catch (_: java.util.concurrent.TimeoutException) {
+        active.getAndSet(null)?.cancel()
+        future.cancel(true)
+        throw java.net.http.HttpTimeoutException("corpus store GET timed out")
+    } catch (failure: java.util.concurrent.ExecutionException) {
+        throw failure.cause ?: failure
+    } catch (failure: InterruptedException) {
+        active.getAndSet(null)?.cancel()
+        future.cancel(true)
+        throw failure
+    }
+    return when (response.statusCode()) {
+        404 -> false
+        200 -> true
+        else -> error("corpus store GET unavailable")
     }
 }

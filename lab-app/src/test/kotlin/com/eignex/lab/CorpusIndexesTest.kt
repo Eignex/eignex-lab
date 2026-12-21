@@ -191,9 +191,11 @@ class CorpusIndexesTest {
         assertTrue("checksum mismatch" in wrongHash.bodyAsText())
         assertTrue(stored.isEmpty())
 
-        // Non-zstd and trailing-garbage blobs are rejected even when their sha256 matches the URL.
+        // Non-zstd, truncated-frame, and trailing-garbage blobs are rejected even when their sha256 matches the URL.
         val plainSha = sha256Hex(plainA)
         assertEquals(HttpStatusCode.BadRequest, client.put("/corpus/blobs/$plainSha") { setBody(plainA) }.status)
+        val truncated = blobA.copyOf(blobA.size - 2)
+        assertEquals(HttpStatusCode.BadRequest, client.put("/corpus/blobs/${sha256Hex(truncated)}") { setBody(truncated) }.status)
         val trailing = blobA + "garbage".toByteArray()
         assertEquals(HttpStatusCode.BadRequest, client.put("/corpus/blobs/${sha256Hex(trailing)}") { setBody(trailing) }.status)
         assertTrue(stored.isEmpty())
@@ -307,5 +309,38 @@ class CorpusIndexesTest {
         // Unsigned remote mirror cannot publish.
         val unsigned = CorpusIndexes(localRoot, mapOf("LAB_CORPUS_MIRROR" to "https://mirror.invalid/packs"))
         assertFailsWith<ApiError.Unavailable> { unsigned.publishBlob(blobSha, blob.inputStream()) }
+    }
+
+    @Test
+    fun `remote blob readback enforces its timeout across stalled response bodies`() {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.createContext("/stall") { exchange ->
+            exchange.sendResponseHeaders(200, 1024)
+            exchange.responseBody.write("partial".toByteArray())
+            exchange.responseBody.flush()
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            exchange.close()
+        }
+        server.executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        server.start()
+        val dest = testFile("stalled-blob", ".partial")
+        val started = System.nanoTime()
+        try {
+            assertFailsWith<java.net.http.HttpTimeoutException> {
+                downloadRemoteFile(
+                    SignedInput("http://127.0.0.1:${server.address.port}/stall"),
+                    dest,
+                    limit = 1024 * 1024,
+                    timeout = java.time.Duration.ofMillis(300),
+                    allowHttp = true,
+                )
+            }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertTrue(elapsedMs < 2500, "expected stalled body timeout well before 5s server release, took ${elapsedMs}ms")
+        } finally {
+            release.countDown()
+            server.stop(0)
+        }
     }
 }
