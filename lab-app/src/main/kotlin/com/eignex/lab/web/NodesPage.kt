@@ -407,7 +407,15 @@ internal fun nodesPage(
                                     tr {
                                         attributes["id"] = "node-${node.id}"
                                         td {
-                                            emit(node.id)
+                                            val label = compactNodeName(node.id, node.pool)
+                                            if (label != node.id) {
+                                                span {
+                                                    attributes["title"] = node.id
+                                                    emit(label)
+                                                }
+                                            } else {
+                                                emit(label)
+                                            }
                                             br {}
                                             small(classes = "muted") {
                                                 emit(node.pool)

@@ -41,7 +41,8 @@ internal fun select(
         this.name = name
         if (submitOnChange) attributes["onchange"] = "this.form.submit()"
         option {
-            value = "${any}"
+            value = ""
+            +any
         }
         for ((value, label) in options) option {
             this.value = value
@@ -81,6 +82,14 @@ internal fun shortError(error: String): String =
         "unknown ref: ${it.groupValues[1]}"
     } ?: error.lineSequence().first().let { if (it.length > 120) it.take(120) + "…" else it }
 
+/** Whether an active job is actively running (including preparing/checking) for display. */
+internal fun isRunningForDisplay(job: Job, nodes: List<JobNode>): Boolean =
+    job.status == Status.RUNNING && !job.paused && !job.cancelRequested && jobActivity(job, nodes) != "WAITING"
+
+/** Whether an active job is waiting in the queue for a worker (whether never started or awaiting a node). */
+internal fun isQueuedForDisplay(job: Job, nodes: List<JobNode>): Boolean =
+    !job.paused && !job.cancelRequested && (job.status == Status.QUEUED || jobActivity(job, nodes) == "WAITING")
+
 internal fun summary(
     status: StatusSettings,
     host: HostReport,
@@ -93,11 +102,10 @@ internal fun summary(
     free: Long?,
     held: String?,
 ): Html {
-    val activities = active.associate { it.id to jobActivity(it, nodes[it.id].orEmpty()) }
-    val waiting = activities.values.count { it == "WAITING" }
-    val checking = activities.values.count { it == "CHECKING" }
-    val running = active.count { it.status == Status.RUNNING } - waiting - checking
-    val queued = active.count { it.status == Status.QUEUED }
+    val running = active.count { isRunningForDisplay(it, nodes[it.id].orEmpty()) }
+    val queued = active.count { isQueuedForDisplay(it, nodes[it.id].orEmpty()) }
+    val checking = active.count { jobActivity(it, nodes[it.id].orEmpty()) == "CHECKING" }
+    val paused = active.count { it.paused && it.status.isActive }
     // A low disk on any volume the lab writes to, or a missing one, holds the queue
     // ([Volumes.hold]).
     val disk =
@@ -119,7 +127,9 @@ internal fun summary(
                 text(")")
             }
     val counts =
-        "${running} running · ${queued} queued${if (waiting > 0) " · ${waiting} waiting for capacity" else ""}${if (checking > 0) " · ${checking} checking results" else ""}"
+        "${running} running · ${queued} queued" +
+            (if (checking > 0) " · ${checking} checking results" else "") +
+            (if (paused > 0) " · ${paused} paused" else "")
     return buildHtml {
         div(classes = "queue-overview") {
             attributes["role"] = "group"
@@ -128,8 +138,6 @@ internal fun summary(
                 listOf(
                     Triple(running, "Running", "RUNNING"),
                     Triple(queued, "Queued", "QUEUED"),
-                    Triple(waiting, "Waiting for capacity", "capacity-wait"),
-                    Triple(checking, "Checking results", "QUEUED"),
                 )) {
                 div(classes = "queue-stat ${cls}") {
                     strong { emit(count) }
@@ -138,6 +146,17 @@ internal fun summary(
             }
         }
         div(classes = "queue-capacity muted small") {
+            if (checking > 0 || paused > 0) {
+                span {
+                    emit(
+                        listOfNotNull(
+                                "$checking checking results".takeIf { checking > 0 },
+                                "$paused paused".takeIf { paused > 0 },
+                            )
+                            .joinToString(" · "),
+                    )
+                }
+            }
             span { emit(disk) }
             span {
                 text("Local host: ")
@@ -179,7 +198,9 @@ internal fun hostCell(
                         } ?: "/jobs/${job.id}/execution"
                     buildHtml {
                         a(href = (href)) {
-                            attributes["title"] = "Nomad node ${node.id}"
+                            attributes["title"] =
+                                node.fullName?.let { "$it (Nomad node ${node.id})" }
+                                    ?: "Nomad node ${node.id}"
                             emit(node.name)
                         }
                         emit(
@@ -300,7 +321,10 @@ internal fun statusCell(job: Job, position: Int?, nodes: List<JobNode>? = null):
                 }
             }
         } else {
-            activity ?: job.status.name
+            when (activity) {
+                "WAITING" -> "QUEUED"
+                else -> activity ?: job.status.name
+            }
         }
     val notes =
         listOfNotNull(
@@ -313,7 +337,7 @@ internal fun statusCell(job: Job, position: Int?, nodes: List<JobNode>? = null):
                 .takeIf { job.paused && job.status.isActive },
             "#${position} in the queue".takeIf { position != null },
             "priority ${job.priority}".takeIf { job.priority != 0 },
-            "waiting for compatible capacity".takeIf { activity == "WAITING" },
+            "waiting for a node".takeIf { activity == "WAITING" && position == null },
             "ingesting results and checking outputs".takeIf { activity == "CHECKING" },
             job.error?.let {
                 buildHtml {

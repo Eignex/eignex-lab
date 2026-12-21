@@ -17,7 +17,7 @@
     const {all, runs, draw, niceMax, when} = context, H = window.BenchmarkHistory;
     const table = document.querySelector('.benchmark-cases'), koblas = table.dataset.koblas === 'true';
     const names = new Set();
-    for (const r of runs) for (const m of r.benchmark?.metrics || []) names.add(H.engine(m));
+    for (const r of all) for (const m of r.benchmark?.metrics || []) names.add(H.engine(m));
     const tableEngines = [...names].sort((a, b) => {
       const rank = v => priority.includes(v) ? priority.indexOf(v) : priority.length;
       return rank(a) - rank(b) || a.localeCompare(b);
@@ -32,8 +32,10 @@
     }) : runs);
     const colors = new Map(engines.map((e, i) => [e, 'var(--series-' + (i % 5 + 1) + ')']));
     const dashes = ['', '6 3', '2 3', '8 3 2 3', '3 2'];
-    const latest = [...runs].reverse().find(r => r.finished && r.benchmark) || runs[runs.length - 1];
-    const selected = runs.find(r => r.job === selectedJob) || latest;
+    const latest = [...runs].reverse().find(r => r.finished && r.benchmark) ||
+      [...all].reverse().find(r => r.benchmark);
+    const selected = runs.find(r => r.job === selectedJob) ||
+      all.find(r => r.job === selectedJob) || latest;
     if (!selected) return;
     selectedJob = selected.job;
     const render = () => window.renderBenchmarkTrend(context);
@@ -187,7 +189,7 @@
     const statusLabels = {measured: 'Measured', failed: 'Capture failed', pending: 'Pending', skipped: 'Skipped',
       unsupported: 'Unsupported', instrumented: 'Instrumented', unavailable: 'Not measured'};
     const fragment = document.createDocumentFragment();
-    for (const row of H.caseTable(runs, selected, columns, targetMethod, tableSort)) {
+    for (const row of H.caseTable(all, selected, columns, targetMethod, tableSort)) {
       const tr = document.createElement('tr'), caseCell = document.createElement('th'); caseCell.scope = 'row';
       const title = document.createElement('code'); title.textContent = row.workload.workload || row.workload.caseId;
       caseCell.append(title);

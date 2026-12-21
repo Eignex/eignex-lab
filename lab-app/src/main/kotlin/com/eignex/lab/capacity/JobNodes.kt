@@ -8,7 +8,38 @@ import com.eignex.lab.reference.*
 import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
-internal data class JobNode(val id: String, val name: String, val profile: String?, val local: Boolean, val anchor: String?)
+internal data class JobNode(
+    val id: String,
+    val name: String,
+    val profile: String?,
+    val local: Boolean,
+    val anchor: String?,
+    val fullName: String? = null,
+)
+
+/** Shortens verbose cloud instance identifiers (such as GCP resource paths) for UI display. */
+internal fun compactNodeName(id: String, pool: String? = null): String {
+    val colon = id.indexOf(':')
+    val prefix = if (colon > 0) id.substring(0, colon) else pool
+    val raw = if (colon > 0) id.substring(colon + 1) else id
+    if ("/instances/" in raw) {
+        val instance = raw.substringAfterLast("/instances/")
+        val stripped =
+            prefix?.let {
+                instance.removePrefix("lab-$it-").removePrefix("$it-")
+            } ?: instance
+        val suffix = MIG_INSTANCE_SUFFIX.matchEntire(stripped)?.groupValues?.get(1) ?: stripped
+        return if (!prefix.isNullOrBlank()) "$prefix · $suffix" else suffix
+    }
+    if (AWS_INSTANCE_ID.matches(raw)) {
+        val short = raw.take(10)
+        return if (!prefix.isNullOrBlank()) "$prefix · $short" else short
+    }
+    return id
+}
+
+private val MIG_INSTANCE_SUFFIX = Regex("[0-9a-f]{8}-([a-z0-9]{4,8})")
+private val AWS_INSTANCE_ID = Regex("i-[0-9a-f]{17}")
 
 /** Durable RUNNING means the experiment has started; it need not currently have a worker. */
 internal fun jobActivity(job: Job, nodes: List<JobNode>): String? = when {
@@ -35,12 +66,14 @@ internal fun jobNodes(
         nodes.map { node ->
             val capacity = node.allocation?.let(allocations::get)
             val pool = pools.singleOrNull { it.id == capacity?.pool || it.nodeClass == node.nodeClass }
-            JobNode(node.id, when {
+            val display = when {
                 node.local -> "native · ${node.id.take(8)}"
-                capacity != null -> capacity.id
+                capacity != null -> compactNodeName(capacity.id, capacity.pool)
                 else -> "${node.nodeClass ?: "node"} · ${node.id.take(8)}"
-            }, if (node.local) NodeTags.hardwareProfile(status.local.tags) else pool?.let { NodeTags.hardwareProfile(it.tags) },
-                node.local, if (node.local) "local-node" else capacity?.let { "node-${it.id}" })
+            }
+            val full = capacity?.id?.takeIf { !node.local && it != display }
+            JobNode(node.id, display, if (node.local) NodeTags.hardwareProfile(status.local.tags) else pool?.let { NodeTags.hardwareProfile(it.tags) },
+                node.local, if (node.local) "local-node" else capacity?.let { "node-${it.id}" }, full)
         }.distinctBy { it.id }.sortedWith(compareBy<JobNode> { !it.local }.thenBy { it.name })
     }
 }

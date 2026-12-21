@@ -410,4 +410,21 @@ class TrendTest {
         assertEquals(listOf(point), Trend.stored(TrendData.of(store), "sweep", cache, missing = mutableListOf()))
     }
 
+    @Test
+    fun `trend page calls out in-flight runs cleanly and renders checked witness text`() {
+        val store = Store(testDir("trend-inflight").resolve("lab.db"))
+        val done = run(store, "sweep@aaa", listOf(true, false))
+        val going = run(store, "sweep@bbb", listOf(true), finish = false)
+        val runs = Trend.runs(TrendData.of(store), "sweep")
+
+        val html = trendPage("sweep", runs, "https://example.com/repo").toString()
+
+        assertTrue("In progress:" in html)
+        assertTrue("/jobs/$going" in html)
+        assertTrue("charts show completed runs only." in html)
+        assertFalse("run still going" in html)
+        assertTrue(">unchecked</small>" in html)
+        assertTrue("/jobs/$done" in html)
+    }
+
 }

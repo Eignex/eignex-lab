@@ -62,19 +62,21 @@ class JobNodesTest {
         assertContains(client.get("/nodes").bodyAsText(), "id=\"node-avx2:i-worker\"")
     }
 
-    @Test fun `a started job without a worker waits for capacity in both pages and placement diagnostics`() = testApplication {
+    @Test fun `a started job without a worker shows as queued in both pages while placement diagnostics explain why`() = testApplication {
         val id = job()
         bind(id, "lost", "lost-allocation", "lost-node")
         store.execution.loseSession("lost", "infrastructure:spot")
         application { api(config, store, host) }
-        for (path in listOf("/", "/jobs/$id")) {
-            val page = if (path == "/") client.queuePage() else client.get(path) { accept(ContentType.Text.Html) }.bodyAsText()
-            assertContains(page, "class=\"QUEUED\">WAITING</span>")
-            assertContains(page, "waiting for compatible capacity")
-            assertFalse(page.contains("lost-node"))
-        }
         val queue = client.queuePage()
-        assertContains(queue, "0 running · 0 queued · 1 waiting for capacity")
+        assertContains(queue, "class=\"QUEUED\">QUEUED</span>")
+        assertContains(queue, "#1 in the queue")
+        assertContains(queue, "0 running · 1 queued")
+        assertFalse(queue.contains("Waiting for capacity"))
+        assertFalse(queue.contains("lost-node"))
+        val jobPage = client.get("/jobs/$id") { accept(ContentType.Text.Html) }.bodyAsText()
+        assertContains(jobPage, "class=\"QUEUED\">QUEUED</span>")
+        assertContains(jobPage, "waiting for a node")
+        assertFalse(jobPage.contains("lost-node"))
         val report = Waiting.report(config.status, store, { null })
         assertFalse(report.nodesUp)
         assertNotNull(report.jobs.single().waiting)
@@ -115,5 +117,30 @@ class JobNodesTest {
         assertContains(page, "title=\"Nomad node cloud-node-uuid\"")
         assertContains(page, "waiting for a node")
         assertFalse(page.contains("old-node"))
+    }
+
+    @Test fun `verbose GCP and AWS node IDs are compacted in queue, job, and nodes pages with full ID on hover`() = testApplication {
+        val gcpPool = CapacityPool("gcp-general-spot", "linux-gcp-spot", 16, 32768, 8, setOf("arch:x86_64", "simd:avx512"))
+        val fullId = "gcp-general-spot:projects/eignex-lab-gcp/zones/europe-north1-b/instances/lab-gcp-general-spot-1edb8671-9jzn"
+        val id = job()
+        bind(id, "prep", "gcp-alloc", "nomad-node-uuid")
+        val report = CapacitySnapshot(now(), 0, CapacityDecision(mapOf(gcpPool.id to 1), emptyList(), emptyList(), emptyMap()),
+            listOf(CapacityNode(fullId, gcpPool.id, CapacityNodeState.READY, listOf(CapacityReservation("gcp-alloc", id, budget)))), emptyMap(), listOf(gcpPool))
+        Files.createDirectories(config.nomadCapacityReport.parent)
+        Files.writeString(config.nomadCapacityReport, Json.encodeToString(report))
+        application { api(config, store, host) }
+
+        assertEquals("gcp-general-spot · 9jzn", compactNodeName(fullId, gcpPool.id))
+        assertEquals("gcp-sve2-spot · custom-vm", compactNodeName("gcp-sve2-spot:projects/p/zones/z/instances/custom-vm", "gcp-sve2-spot"))
+        assertEquals("aws-avx2 · i-0a1b2c3d", compactNodeName("aws-avx2:i-0a1b2c3d4e5f67890", "aws-avx2"))
+        assertEquals("avx2:i-worker", compactNodeName("avx2:i-worker", "avx2"))
+
+        val queue = client.queuePage()
+        assertContains(queue, ">gcp-general-spot · 9jzn</a>")
+        assertContains(queue, "title=\"$fullId (Nomad node nomad-node-uuid)\"")
+
+        val nodes = client.get("/nodes").bodyAsText()
+        assertContains(nodes, "id=\"node-$fullId\"")
+        assertContains(nodes, "title=\"$fullId\">gcp-general-spot · 9jzn</span>")
     }
 }

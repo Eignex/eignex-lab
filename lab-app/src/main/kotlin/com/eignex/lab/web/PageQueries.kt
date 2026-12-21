@@ -24,7 +24,6 @@ internal class IndexView(
     val history: List<Job>,
     val before: Long?,
     val name: String?,
-    val queue: List<Long>,
     val hosts: Map<Long, List<HostProgress>>,
     val nodes: Map<Long, List<JobNode>>,
     val free: Long?,
@@ -59,7 +58,7 @@ internal class PageQueries(
         val history = store.jobs(PAGE_SIZE, before, name, withCommands = false)
         val storage = pageStorage.latest
         return IndexView(
-            active, store.schedules.all(), history, before, name, store.queue(),
+            active, store.schedules.all(), history, before, name,
             store.hostProgress(active.filter { it.status == Status.RUNNING }.map { it.id }),
             jobNodes(config.status, store, active.filter { it.backend == Backend.NOMAD }.map { it.id }, capacitySettings.get()),
             storage.free, storage.held,
