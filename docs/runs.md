@@ -14,6 +14,7 @@ For example, `pair.json` selects one Klause case:
 ```json
 {
   "name": "php4-ab",
+  "vcpus": 1,
   "description": "Measure the candidate revision on php4",
   "repository": "Eignex/klause",
   "bench": {
@@ -63,9 +64,14 @@ The examples below use `7` as the job ID. Use `deploy/lab show 7` for job-level 
 for the recorded artifacts. `base` supplies shared arm values, `configs` overrides them and `grid` crosses sets
 of values for experiments with several configurations.
 
-`vcpus` is the width of each of the job's worker sessions. Each session reserves that many and runs
-`max(1, vcpus - 1)` cases at once, divided by a case's CPUs when it needs more than one (at least one case), leaving
-one vCPU for the worker JVM and its helpers. A session claims whole rows until they fill those case slots.
+For ordinary single-threaded jobs, submit **`"vcpus": 1`**. Each cloud solve session gets one case slot and
+reserves 1.25 vCPUs, including 0.25 for the worker JVM and helpers. The lab trims that allowance if needed
+to fit the target or the job's remaining CPU budget. Native sessions use one core. Paired arms run sequentially
+in the same attempt at this width. For simultaneous timing comparisons, use the larger width described below.
+
+`vcpus` is a positive integer that sizes each worker session. A session runs `max(1, vcpus - 1)` cases at once,
+divided by a case's CPUs when it needs more than one (at least one case). A session claims whole rows until
+they fill those case slots.
 While rows wait, the lab adds sessions of that width, on other nodes when one is full, until the job's sessions
 together reach the queue's `maxVcpusPerJob`; a session wider than a worker can hold is narrowed to fit. On the local
 machine a job's sessions together hold at most its `vcpus`.

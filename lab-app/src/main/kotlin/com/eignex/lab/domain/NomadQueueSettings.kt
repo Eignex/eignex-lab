@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 import com.eignex.lab.domain.NomadBatchJob
 import com.eignex.lab.domain.NomadPlatform
 
+private const val SINGLE_CPU_CLOUD_OVERHEAD_MILLIS = 250
+
 @Serializable
 data class NomadQueueTarget(val template: NomadBatchJob, val tags: Set<String>, val market: CapacityMarket = CapacityMarket.SPOT) {
     init {
@@ -103,8 +105,8 @@ data class NomadQueueSettings(
     fun matching(spec: ExperimentSpec, name: String, cloudSchedule: Boolean = false): List<NomadQueueTarget> =
         matching(spec, JobOrigin.of(name), cloudSchedule)
     /**
-     * What a solve session of [job] reserves on [target]: the job's vCPUs ([ExperimentSpec.vcpus], at least its largest
-     * case's CPUs), within the target's CPU ceiling, running [Experiments.caseConcurrency] cases, each with its memory,
+     * What a solve session of [job] reserves on [target]: the job's vCPUs (at least its largest case's CPUs) plus
+     * fractional worker overhead for a one-CPU cloud job, within both CPU ceilings. It runs [Experiments.caseConcurrency] cases,
      * at most [maxCases] and as many as the target's memory holds; [cpuCeiling] is the local cores for the native worker.
      * [memoryCeiling] can fit a new native session into unreserved memory without reducing any case's requirements.
      * [minMemoryMiB] raises the session's memory floor (for example when it must run a source build, [solveBuildMemoryMiB])
@@ -129,14 +131,20 @@ data class NomadQueueSettings(
         val maximum = target.template.budget
         val availableMemory = minOf(maximum.memoryMiB, memoryCeiling)
         if (minMemoryMiB > availableMemory) return null
-        val vcpus = maxOf(jobVcpus, caseCpus).coerceAtMost(minOf(maximum.cpuMillis, cpuCeiling) / 1000)
+        val availableCpu = minOf(maximum.cpuMillis, cpuCeiling)
+        val vcpus = maxOf(jobVcpus, caseCpus).coerceAtMost(availableCpu / 1000)
         if (vcpus < caseCpus) return null
         val concurrency = Experiments.caseConcurrency(vcpus, caseCpus)
         val cases = minOf(concurrency, maxCases, (availableMemory - sessionMemoryMiB) / memory)
         if (cases < maxOf(1, minCases)) return null
         // Memory may hold fewer cases than the vCPUs would run: then reserve only their CPUs and the worker's one.
         val cpus = if (cases == concurrency) vcpus else minOf(vcpus, Math.addExact(Math.multiplyExact(cases, caseCpus), 1))
-        return ResourceBudget(Math.multiplyExact(cpus, 1000), maxOf(sessionMemoryMiB + cases * memory, minMemoryMiB), cases)
+        // A single-threaded cloud solve otherwise shares its entire hard quota with the worker JVM.
+        // Keep one-CPU targets and the last whole CPU under the job cap usable.
+        val cpuMillis = if (!target.native && jobVcpus == 1 && caseCpus == 1)
+            minOf(1000 + SINGLE_CPU_CLOUD_OVERHEAD_MILLIS, availableCpu)
+        else Math.multiplyExact(cpus, 1000)
+        return ResourceBudget(cpuMillis, maxOf(sessionMemoryMiB + cases * memory, minMemoryMiB), cases)
     }
 
     /**

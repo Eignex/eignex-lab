@@ -1971,20 +1971,20 @@ class NomadQueueTest {
         assertEquals(ResourceBudget(3000, 33280, 2), solve.budget)
     }
 
-    @Test fun `one vCPU is the width of each session, not the job's total, and no session reserves a node`() {
+    @ParameterizedTest @ValueSource(ints = [1, 4, 8])
+    fun `one vCPU cloud jobs reserve worker overhead per session and share nodes`(cap: Int) {
+        val admission = queue(policy = settings.copy(maxVcpusPerJob = cap))
         val id = job(ExperimentSpec("one-vcpu", problems = listOf(mapOf("suite" to "s")), vcpus = 1, host = Experiments.AWS_HOST))
-        queue().reconcile(); prepare(id, 8); backend.reconcile()
-        repeat(3) { queue().reconcile() }
-        val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        assertEquals(settings.maxSessionsPerJob, solves.size, "eight waiting rows spread over the most sessions a job may have")
-        assertTrue(solves.all { it.budget == ResourceBudget(1000, 768, 1) })
+        admission.reconcile(); prepare(id, 8); backend.reconcile()
+        repeat(3) { admission.reconcile() }
+        val solves = liveSolves(id)
+        val expected = when (cap) {
+            1 -> listOf(1000) // The worker shares a CPU with its case.
+            4 -> listOf(1250, 1250, 1250) // The last 250 mCPU cannot run a fourth case.
+            else -> List(settings.maxSessionsPerJob) { 1250 }
+        }
+        assertEquals(expected.map { ResourceBudget(it, 768, 1) }, solves.map { it.budget })
         assertTrue(solves.none { store.execution.submission(it.id).contains("node.unique.id") })
-        val single = job(ExperimentSpec("one-vcpu-capped", problems = listOf(mapOf("suite" to "s")), vcpus = 1, host = Experiments.AWS_HOST))
-        val capped = settings.copy(maxVcpusPerJob = 1)
-        queue(policy = capped).reconcile(); prepare(single, 8); backend.reconcile()
-        repeat(3) { queue(policy = capped).reconcile() }
-        assertEquals(1, store.execution.sessions(single).count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP },
-            "the live total cap still holds a job to one worker")
     }
 
     @ParameterizedTest @ValueSource(ints = [8, 16])

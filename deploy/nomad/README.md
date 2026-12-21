@@ -658,8 +658,8 @@ an explicit node selector; profiles do not imply it. Nomad also permits exact pr
 limits on cloud workers. Reference solvers and schedules that remain local still respect those placement rules.
 `caseMemoryMiB` is the default per-case memory allowance when a job has no bench plan (such as a profile) or before
 preparation publishes one; bench plans supply their own per-case `resources.memoryMiB`, and `sessionMemoryMiB` covers
-worker/helpers. Reservations are bounded by the job's vCPUs, the job's
-per-host parallel cap, and each target's CPU/memory ceiling; a session claims whole paired rows to fill its case slots.
+worker/helpers. Reservations respect the aggregate job CPU limit, the per-host parallel cap and each target's
+CPU and memory ceilings. A session claims whole paired rows to fill its case slots.
 The existing global provider vCPU limit bounds capacity growth, independent of provider and Spot pool count.
 
 Queue settings are snapshotted per admitted experiment, and source SHAs, inputs, release and templates remain pinned
@@ -685,8 +685,10 @@ Runtime pruning is documented in [setup](../SETUP.md#runtime-pruning). Keep acti
 immutable and retain frozen retry recipes. Reconciliation delivers cancellation and stop intents before allocation
 state is considered disposable; historical job results and provenance are never runtime-pruning candidates.
 
-Job `vcpus` is the width of each of its solve sessions. Each worker session reserves the job's
-vCPUs, or the most its target offers, and runs `max(1, vcpus - 1)` cases at once divided by the largest case's CPUs,
+Job `vcpus` sets the width of each solve session. For `vcpus: 1` with single-CPU cases, each cloud session
+requests 1,250 mCPU, including 250 mCPU for the worker. The target and remaining job budget can trim the
+allowance down to zero. The full reservation counts toward `maxVcpusPerJob`. Native solves and preparations
+receive no fractional allowance. Each session runs `max(1, vcpus - 1)` cases at once divided by the largest case's CPUs,
 claiming whole paired rows to fill them; a target template's `parallel` does not limit that. While rows wait, the
 queue adds sessions of that width until all of the job's solve sessions together reach the operator's `maxVcpusPerJob`
 (default 16), so a job spreads over several nodes; `maxSessionsPerJob` and the pending rows bound the count too. On the
@@ -704,7 +706,7 @@ before retiring.
 
 A session holds only as many cases as its target's memory fits at each case's planned `resources.memoryMiB` (or
 `caseMemoryMiB` without a bench plan), and reserves only their CPUs
-and the worker's one. The coordinator logs at startup each cloud target whose memory holds fewer cases than a session
+and worker overhead. The coordinator logs at startup each cloud target whose memory holds fewer cases than a session
 as wide as the target runs at `caseMemoryMiB`, with what its pool could hold: give such a target its pool's memory, or a pool with at
 least `caseMemoryMiB` per vCPU, or the rest of each of its nodes idles.
 

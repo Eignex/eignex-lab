@@ -3,6 +3,8 @@
 # Consuming-repository agents use this HTTP client; server access belongs to eignex-lab operations.
 # Auto placement is preferred and is the default for ordinary jobs: omit tags.
 # The lab uses idle local capacity and adds cloud capacity with demand, respecting job priority.
+# Use "vcpus": 1 for ordinary single-threaded jobs. Cloud solves get up to 0.25 extra vCPU for the worker.
+# For simultaneous comparisons set "simultaneousArms": true and request arms × CPUs per case + 1 vCPUs.
 # Each workload/seed/repetition row runs all arms on the same machine in one attempt.
 # Different rows and preparation can use different machines; ordinary A/B jobs need no machine pin.
 # Experiment JSON may set repeats=3 and repeatOrder="pass" to separate repeated workload rows across
@@ -56,9 +58,8 @@
 #                                                            comparisons and coverage, missing to "reference": "missing"
 #                                                            selections, and replaced by the solver's next row on each
 #                                                            problem whatever its budget. Prints how many rows it retired
-#   lab vcpus <id> <n>                                       dedicate n vCPUs to a job, also while it runs: each worker
-#                                                            runs n-1 cases at once (one if n is 1) and its preparation
-#                                                            builds with them
+#   lab vcpus <id> <n>                                       set the integer width of each new worker session, even
+#                                                            while a job runs. The lab adds any fractional overhead.
 #   lab priority <id> <n>                                    reorder a queued job; a running one yields to a higher one
 #   lab pause <id> | lab resume <id> [--confirm]             hold or resume a job; --confirm accepts prepared hours
 #   lab wait <id>...                                         wait for each job to end; report any prepared admission hold
