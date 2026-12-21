@@ -65,12 +65,13 @@ internal class PreparedAdmissionRequired(val hold: PreparedAdmissionHold, messag
 internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, targets: List<NomadQueueTarget>,
                                   vcpus: Int, resources: BenchResources?, caseCpus: Int, rowWidth: Int, cpuLimit: Int,
                                   perHostParallel: Int?, buildTarget: WorkerBuildTarget? = null, prepared: Boolean = false,
-                                  resizeLimit: Int = 0) {
+                                  resizeLimit: Int = 0, minMemoryMiB: (NomadQueueTarget) -> Int = { 0 }) {
     val perHost = perHostParallel ?: Int.MAX_VALUE
     fun parallelLimit(target: NomadQueueTarget) = if (target.native) minOf(config.maxParallel, perHost) else perHost
     fun cpuCeiling(target: NomadQueueTarget) = if (target.native) minOf(config.cores * 1000, cpuLimit) else cpuLimit
     fun fits(width: Int) = targets.any {
-        policy.solveBudget(it, width, resources, caseCpus, parallelLimit(it), cpuCeiling(it), minCases = rowWidth) != null
+        policy.solveBudget(it, width, resources, caseCpus, parallelLimit(it), cpuCeiling(it), minCases = rowWidth,
+            minMemoryMiB = minMemoryMiB(it)) != null
     }
     if (fits(vcpus)) return
 
@@ -81,13 +82,14 @@ internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, ta
         "$source's required capabilities (${capabilities.sorted().joinToString()})"
     val compatible = targets.filter { NodeTags.matches(NodeSelector(require = requiredTags), it.capabilities) }
     val neededMemory = rowWidth * (resources?.memoryMiB ?: policy.caseMemoryMiB.toLong()) + policy.sessionMemoryMiB
-    val memoryFits = compatible.filter { it.template.budget.memoryMiB >= neededMemory }
+    fun requiredMemory(target: NomadQueueTarget) = maxOf(neededMemory, minMemoryMiB(target).toLong())
+    val memoryFits = compatible.filter { it.template.budget.memoryMiB >= requiredMemory(it) }
     val parallelFits = memoryFits.filter { parallelLimit(it) >= rowWidth }
     val neededVcpus = rowWidth.toLong() * caseCpus + 1
     val compatibleWorker = "Use a compatible worker that fits the whole row, or submit a fresh recipe whose output and runtime match such a worker."
     val reason = when {
         compatible.isEmpty() -> "no configured worker matches $placement. $compatibleWorker"
-        memoryFits.isEmpty() -> "the row requires $neededMemory MiB including session overhead, but workers matching $placement " +
+        memoryFits.isEmpty() -> "the row requires ${compatible.minOf(::requiredMemory)} MiB including session overhead, but workers matching $placement " +
             "offer at most ${compatible.maxOf { it.template.budget.memoryMiB }} MiB. $compatibleWorker"
         parallelFits.isEmpty() -> "workers matching $placement with enough memory have a per-host case limit of " +
             "${memoryFits.maxOf(::parallelLimit)}. Use a worker and per-host limit that allow all $rowWidth arms."

@@ -47,13 +47,11 @@ class CapacityWireTest {
     }
 
     @Test
-    fun `cloud hosts arm their lifetime protection before secret retrieval on both providers`() {
-        for (provider in listOf("aws", "gcp")) {
-            val text = Files.readString(repositoryFile("deploy/infra/$provider/user-data.sh.tftpl"))
-            val armed = text.indexOf("systemctl enable --now lab-lifetime.timer")
-            assertTrue(armed >= 0, provider)
-            assertTrue(armed < text.indexOf("mkdir -p"), provider)
-            assertTrue(armed < text.indexOf("exec "), provider)
-        }
+    fun `cloud hosts arm their lifetime protection before secret retrieval`() {
+        val text = Files.readString(repositoryFile("deploy/infra/gcp/user-data.sh.tftpl"))
+        val armed = text.indexOf("systemctl enable --now lab-lifetime.timer")
+        assertTrue(armed >= 0)
+        assertTrue(armed < text.indexOf("mkdir -p"))
+        assertTrue(armed < text.indexOf("exec "))
     }
 }

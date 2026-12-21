@@ -31,15 +31,10 @@ internal fun compactNodeName(id: String, pool: String? = null): String {
         val suffix = MIG_INSTANCE_SUFFIX.matchEntire(stripped)?.groupValues?.get(1) ?: stripped
         return if (!prefix.isNullOrBlank()) "$prefix · $suffix" else suffix
     }
-    if (AWS_INSTANCE_ID.matches(raw)) {
-        val short = raw.take(10)
-        return if (!prefix.isNullOrBlank()) "$prefix · $short" else short
-    }
     return id
 }
 
 private val MIG_INSTANCE_SUFFIX = Regex("[0-9a-f]{8}-([a-z0-9]{4,8})")
-private val AWS_INSTANCE_ID = Regex("i-[0-9a-f]{17}")
 
 /** Durable RUNNING means the experiment has started; it need not currently have a worker. */
 internal fun jobActivity(job: Job, nodes: List<JobNode>): String? = when {

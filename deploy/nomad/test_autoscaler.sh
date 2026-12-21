@@ -12,8 +12,8 @@ setup() {
   root="$(cd "$root" && pwd -P)"
   printf 'private-token-private-token-private-token-private-token-' > "$root/key"
   jq -n --arg key "$root/key" '{capacityTokenFile: $key, nomadTokenFile: $key, coordinator: "http://127.0.0.1:8091",
-    nomad: {address: "https://nomad:4646"}, targets: [{pool: "general", driver: "aws-asg",
-    options: {aws_asg_name: "group", node_selector_strategy: "least_busy"}}]}' > "$root/settings.json"
+    nomad: {address: "https://nomad:4646"}, targets: [{pool: "general", driver: "gce-mig",
+    options: {project: "lab-gcp", zone: "europe-north1-a", mig_name: "group", node_selector_strategy: "least_busy"}}]}' > "$root/settings.json"
   printf '{"pools": [{"id": "general", "nodeClass": "general", "maxNodes": 4}]}' > "$root/capacity.json"
 }
 
@@ -62,21 +62,26 @@ test_queries_the_desired_metric_of_the_shared_wire_format() {
     "$(jq -r '.scaling.general.policy.check["fresh-demand"].query' "$root/out/policies/general.json")" "metric"
 }
 
-test_renders_mixed_aws_and_gcp_targets_together() {
+test_renders_multiple_gcp_targets_and_refuses_unsupported_drivers() {
   setup
   jq -n --arg key "$root/key" '{capacityTokenFile: $key, nomadTokenFile: $key, coordinator: "http://127.0.0.1:8091",
     nomad: {address: "https://nomad:4646"}, targets: [
-      {pool: "aws-spot", driver: "aws-asg", options: {aws_asg_name: "asg-1"}},
+      {pool: "gcp-general", driver: "gce-mig", config: {credentials: "/private/gcp-general-adc.json"},
+       options: {project: "lab-gcp", zone: "europe-north1-a", mig_name: "mig-1"}},
       {pool: "gcp-spot", driver: "gce-mig", config: {credentials: "/private/gcp-scaler-adc.json"},
-       options: {project: "lab-gcp", zone: "europe-north1-a", mig_name: "mig-1"}}
+       options: {project: "lab-gcp", zone: "europe-north1-b", mig_name: "mig-2"}}
     ]}' > "$root/settings.json"
-  printf '{"pools": [{"id": "aws-spot", "nodeClass": "aws-spot", "maxNodes": 4}, {"id": "gcp-spot", "nodeClass": "gcp-spot", "maxNodes": 6}]}' \
+  printf '{"pools": [{"id": "gcp-general", "nodeClass": "gcp-general", "maxNodes": 4}, {"id": "gcp-spot", "nodeClass": "gcp-spot", "maxNodes": 6}]}' \
     > "$root/capacity.json"
-  check "renders mixed providers" bash "$script" "$root/settings.json" "$root/capacity.json" "$root/out"
-  equal aws-asg "$(jq -r '.target["pool-aws-spot"].driver' "$root/out/agent.json")" "aws target driver"
-  equal gce-mig "$(jq -r '.target["pool-gcp-spot"].driver' "$root/out/agent.json")" "gcp target driver"
+  check "renders multiple GCP pools" bash "$script" "$root/settings.json" "$root/capacity.json" "$root/out"
+  equal gce-mig "$(jq -r '.target["pool-gcp-general"].driver' "$root/out/agent.json")" "first target driver"
+  equal gce-mig "$(jq -r '.target["pool-gcp-spot"].driver' "$root/out/agent.json")" "second target driver"
   equal /private/gcp-scaler-adc.json "$(jq -r '.target["pool-gcp-spot"].config.credentials' "$root/out/agent.json")" "gcp target credentials"
   equal 6 "$(jq '.scaling["gcp-spot"].max' "$root/out/policies/gcp-spot.json")" "gcp pool max"
+  jq '.targets[0].driver = "aws-asg"' "$root/settings.json" > "$root/unsupported.json"
+  bash "$script" "$root/unsupported.json" "$root/capacity.json" "$root/refused" 2> "$root/reason" &&
+    { echo "  failed: accepted unsupported target driver" >&2; exit 1; }
+  check "explains unsupported driver" grep -q "unsupported reference target" "$root/reason"
 }
 
 run_tests "$@"
