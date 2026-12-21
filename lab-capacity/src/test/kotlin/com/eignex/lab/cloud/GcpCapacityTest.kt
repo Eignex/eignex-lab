@@ -72,9 +72,37 @@ class GcpCapacityTest {
             add(Json.parseToJsonElement("""{"role":"custom/resize","members":["serviceAccount:scaler","user:x"],"condition":{"title":"lease"}}"""))
         }))
         assertFailsWith<CapacityRejected> { GcpCapacity.renewBinding(shared, "custom/resize", "serviceAccount:scaler", "lease", 2800) }
+        val otherTitle = JsonObject(original + ("bindings" to JsonArray(original.getValue("bindings").jsonArray +
+            Json.parseToJsonElement("""{"role":"custom/resize","members":["serviceAccount:scaler"],"condition":{"title":"other","expression":"true"}}"""))))
+        assertFailsWith<CapacityRejected> { GcpCapacity.renewBinding(otherTitle, "custom/resize", "serviceAccount:scaler", "lease", 2800) }
         assertEquals("IAM policy concurrency token required", assertFailsWith<CapacityRejected> {
             GcpCapacity.renewBinding(JsonObject(original - "etag"), "custom/resize", "serviceAccount:scaler", "lease", 2800)
         }.message)
+    }
+
+    @Test fun `renewal creates absent lease binding and collapses duplicate dedicated lease bindings`() {
+        val owner = Json.parseToJsonElement("""{"role":"roles/owner","members":["user:owner@example.com"]}""")
+        val absent = buildJsonObject { put("version", 3); put("etag", "e1"); put("bindings", JsonArray(listOf(owner))) }
+        val created = GcpCapacity.renewBinding(absent, "custom/resize", "serviceAccount:scaler", "lease", 2800)
+        val createdBindings = created.getValue("bindings").jsonArray
+        assertEquals(2, createdBindings.size)
+        assertEquals(owner, createdBindings[0])
+        assertEquals("custom/resize", createdBindings[1].jsonObject.getValue("role").jsonPrimitive.content)
+        assertEquals(listOf("serviceAccount:scaler"), createdBindings[1].jsonObject.getValue("members").jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("lease", createdBindings[1].jsonObject.getValue("condition").jsonObject.getValue("title").jsonPrimitive.content)
+        assertEquals("request.time < timestamp('1970-01-01T00:46:40Z')",
+            createdBindings[1].jsonObject.getValue("condition").jsonObject.getValue("expression").jsonPrimitive.content)
+
+        val seed = Json.parseToJsonElement("""{"role":"custom/resize","members":["serviceAccount:scaler"],"condition":{"title":"lease","expression":"request.time < timestamp('1970-01-01T00:00:00Z')"}}""")
+        val active = Json.parseToJsonElement("""{"role":"custom/resize","members":["serviceAccount:scaler"],"condition":{"title":"lease","expression":"request.time < timestamp('2026-12-20T22:53:03Z')","description":"keep"}}""")
+        val duplicated = buildJsonObject { put("version", 3); put("etag", "e2"); put("bindings", JsonArray(listOf(owner, seed, active))) }
+        val collapsed = GcpCapacity.renewBinding(duplicated, "custom/resize", "serviceAccount:scaler", "lease", 2800)
+        val collapsedBindings = collapsed.getValue("bindings").jsonArray
+        assertEquals(2, collapsedBindings.size)
+        assertEquals(owner, collapsedBindings[0])
+        val collapsedCondition = collapsedBindings[1].jsonObject.getValue("condition").jsonObject
+        assertEquals("request.time < timestamp('1970-01-01T00:46:40Z')", collapsedCondition.getValue("expression").jsonPrimitive.content)
+        assertEquals("keep", collapsedCondition.getValue("description").jsonPrimitive.content)
     }
 
     @Test fun `a fresh signed renewal persists expiry before advancing IAM and rejects replay`() {
@@ -175,6 +203,50 @@ class GcpCapacityTest {
         assertEquals(listOf(50L), pauses)
         val secondWrite = Json.parseToJsonElement(http.requests[3].third).jsonObject.getValue("policy").jsonObject
         assertEquals("e2", secondWrite.getValue("etag").jsonPrimitive.content)
+    }
+
+    @Test fun `REST renewal rejects widened IAM without extending the lease and writes lease once across etag conflicts`() {
+        val fullConfig = config + mapOf(
+            "MAX_NODES" to "4", "SCALER_ROLE" to "custom/resize", "SCALER_MEMBER" to "serviceAccount:scaler", "LEASE_TITLE" to "lease",
+        )
+        val widenedPolicy = """{"version":3,"etag":"e","bindings":[{"role":"custom/resize","members":["serviceAccount:scaler"]}]}"""
+        val rejectedHttp = RecordingHttp { _, uri, _ ->
+            when {
+                uri.path.endsWith("/instanceGroupManagers/group") -> ok("""{"description":"lab:pool"}""")
+                uri.path.endsWith(":getIamPolicy") -> ok(widenedPolicy)
+                else -> error("unexpected request: $uri")
+            }
+        }
+        assertFailsWith<CapacityRejected> {
+            GcpCapacity.renew(grant(key, payload()), GcpRestCloud(fullConfig, { "token" }, rejectedHttp), key) { 1_000_000 }
+        }
+        assertFalse(rejectedHttp.requests.any { it.second.host == "storage.googleapis.com" })
+        assertFalse(rejectedHttp.requests.any { it.second.path.endsWith(":setIamPolicy") })
+
+        var reads = 0
+        var setCalls = 0
+        val conflictHttp = RecordingHttp { _, uri, _ ->
+            when {
+                uri.path.endsWith("/instanceGroupManagers/group") -> ok("""{"description":"lab:pool"}""")
+                uri.path.endsWith(":getIamPolicy") -> {
+                    reads++
+                    ok("""{"version":3,"etag":"e$reads","bindings":[{"role":"custom/resize","members":["serviceAccount:scaler"],"condition":{"title":"lease","expression":"x"}}]}""")
+                }
+                uri.host == "storage.googleapis.com" -> ok("")
+                uri.path.endsWith(":setIamPolicy") -> {
+                    setCalls++
+                    if (setCalls == 1) ok("""{"error":{"status":"ABORTED"}}""", 409) else ok("{}")
+                }
+                else -> error("unexpected request: $uri")
+            }
+        }
+        assertEquals("""{"leaseUntil":2800}""",
+            GcpCapacity.renew(grant(key, payload()), GcpRestCloud(fullConfig, { "token" }, conflictHttp, pause = {}), key) { 1_000_000 }.toString())
+        val paths = conflictHttp.requests.map { it.second.host + it.second.path }
+        assertEquals(1, paths.count { it.startsWith("storage.googleapis.com") })
+        assertTrue(paths.indexOfFirst { it.endsWith(":getIamPolicy") } < paths.indexOfFirst { it.startsWith("storage.googleapis.com") })
+        assertTrue(paths.indexOfFirst { it.startsWith("storage.googleapis.com") } < paths.indexOfFirst { it.endsWith(":setIamPolicy") })
+        assertEquals(2, setCalls)
     }
 
     @Test fun `the signing key is the secret's latest version`() {

@@ -264,10 +264,11 @@ no ASG-style hard maximum. Verify the actual project quotas and denial of an ove
 A dedicated project also bounds the project-level Compute/IAM permissions needed by this reference adapter;
 managed groups do not support the resource-name IAM restriction that would scope these operations like AWS ASGs.
 
-The scaler's custom resize role is conditional on `request.time`. Its initial deadline is 1970 and only the
-cloud renewal function advances it to cloud time plus 30 minutes after verifying a fresh signed coordinator grant.
-The function reads IAM policy version 3, changes only the exact dedicated scaler binding, and preserves its etag
-and all unrelated bindings. The Mac adapter can invoke the function and read inventory; it cannot edit IAM, read
+The scaler's custom resize role is conditional on `request.time`. It starts with no resize binding, and only the
+cloud renewal function creates and advances its dedicated conditional binding to cloud time plus 30 minutes after
+verifying a fresh signed coordinator grant.
+The function reads IAM policy version 3, validates the binding before extending the GCS lease, changes only the exact
+dedicated scaler binding, and preserves its etag and all unrelated bindings. The Mac adapter can invoke the function and read inventory; it cannot edit IAM, read
 the signing key, or renew a lease directly. The scaler cannot alter its own binding. The independent expiry
 function resizes the managed group to zero after the lease expires; natural IAM deadline expiry also prevents a
 stale scaler reopening it. Detection is within 35 minutes plus IAM propagation, scheduler and termination latency.
