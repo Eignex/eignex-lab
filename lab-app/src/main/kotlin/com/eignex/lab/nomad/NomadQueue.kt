@@ -278,8 +278,9 @@ class NomadQueue(
                     val arms = recipe.arms.withIndex().associate { (index, arm) -> arm.arm.label to index }
                     val timeouts = current.commands.associate { it.index to it.timeoutSec }
                     val executions = sourcePrep.armPlans.mapValues { (_, plan) -> plan.cases.groupBy { BenchCases.key(it) } }
+                    val fallbackExecutions = if (sourcePrep.armPlans.isEmpty()) sourcePrep.benchPlan?.cases?.groupBy { BenchCases.key(it) } else null
                     store.plans.casePlan(job.id).map { row ->
-                        val execution = executions[row.arm]?.getValue(BenchCases.key(requireNotNull(row.problem.benchCase)))?.single()
+                        val execution = (executions[row.arm] ?: fallbackExecutions)?.getValue(BenchCases.key(requireNotNull(row.problem.benchCase)))?.single()
                         WorkCase(row.index, arms[row.arm] ?: -1, row.problem, row.problem.benchCase?.attributes?.get("seed")?.toLongOrNull() ?: row.seed, row.repeat,
                             requireNotNull(timeouts[row.index]) { "case ${row.index} has no command" }, execution)
                     }

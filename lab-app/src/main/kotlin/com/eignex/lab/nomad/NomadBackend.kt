@@ -298,16 +298,6 @@ class NomadBackend(
                 // Supplemental platform preparations also skip overwriting the shared selection cache.
                 if (arm.values["backend"] != REFERENCE_BACKEND && owner.iteration == ExecutionStore.PREPARATION) reusableSelections += entry
             }
-            if (ExecutionStore.isSupplementalPreparation(owner.iteration)) {
-                val executions = preparation.armPlans.mapValues { (_, plan) -> plan.cases.groupBy { BenchCases.key(it) } }
-                val rows = store.plans.casePlan(session.jobId)
-                require(rows.isNotEmpty()) { "supplemental preparation requires a planned job" }
-                for (row in rows) {
-                    val benchCase = requireNotNull(row.problem.benchCase) { "supplemental preparation requires bench cases" }
-                    val matched = executions[row.arm]?.get(BenchCases.key(benchCase))
-                    require(matched != null && matched.size == 1) { "supplemental preparation is missing planned case ${row.index}" }
-                }
-            }
             require(preparation.corpus == null || preparation.sharedInputs.isEmpty())
             require(preparation.sharedInputs.map { it.file.path }.distinct().size == preparation.sharedInputs.size)
             require(preparation.sharedInputs.fold(0L) { total, input -> Math.addExact(total, input.file.bytes) } in 0..32L * 1024 * 1024 * 1024)
@@ -315,6 +305,11 @@ class NomadBackend(
             require(preparation.sharedSourceInputs.map { it.file.path }.distinct().size == preparation.sharedSourceInputs.size)
             require(preparation.sharedSourceInputs.fold(0L) { total, input -> Math.addExact(total, input.file.bytes) } in 0..32L * 1024 * 1024 * 1024)
             preparation.selections.flatten().forEach { p -> (listOfNotNull(p.model, p.data) + p.includeDirs).forEach(::safeRelative) }
+            if (ExecutionStore.isSupplementalPreparation(owner.iteration)) {
+                val primary = store.execution.acceptedPreparation(session.jobId)
+                    ?: throw ExecutionFenced("missing primary preparation")
+                validateSupplementalPreparation(primary, preparation, store.plans.casePlan(session.jobId))
+            }
         }
         if (result.regionalBlobs.isNotEmpty()) {
             require(session.executionClass == ExecutionClass.SOLVE && result.preparation == null)
@@ -514,13 +509,122 @@ class NomadBackend(
 
     private fun alignSupplementalSelection(requested: List<List<Problem>>, primary: List<List<Problem>>): List<List<Problem>> {
         require(requested.size == primary.size) { "supplemental preparation selection group count differs from primary" }
+        fun selectionKey(problem: Problem): String =
+            problem.benchCase?.let(BenchCases::key) ?: "${problem.suite}\u0000${problem.problem}\u0000${problem.collection}"
         return requested.zip(primary).map { (offered, expected) ->
-            val byKey = offered.associateBy { Triple(it.suite, it.problem, it.collection) }
-            expected.map { want ->
-                requireNotNull(byKey[Triple(want.suite, want.problem, want.collection)]) {
-                    "supplemental preparation omitted planned problem ${want.suite}/${want.problem}"
+            val expectedKeys = expected.map(::selectionKey).toSet()
+            require(expectedKeys.size == expected.size) { "primary preparation selection has ambiguous identities" }
+            // Preserve offered planner order: PreparationExecutor filters its planned cases by key set without reordering.
+            val selected = offered.filter { selectionKey(it) in expectedKeys }
+            val selectedKeys = selected.map(::selectionKey)
+            require(selected.size == expected.size && selectedKeys.toSet() == expectedKeys) {
+                val missing = expectedKeys - selectedKeys.toSet()
+                "supplemental preparation selection mismatch (missing=${missing.size}, matched=${selected.size}, expected=${expected.size})"
+            }
+            selected
+        }
+    }
+
+    /**
+     * Validate a supplemental platform preparation against the frozen primary preparation: every planned case and arm
+     * must resolve the exact same workload inputs, seed/repeat controls, parameters, and resources; only staged native
+     * compiler source inputs (`root == SOURCE`, `role == "compiler"`) and platform `requiredTags` may differ across OS/arch.
+     */
+    private fun validateSupplementalPreparation(primary: PreparationResult, supplemental: PreparationResult, rows: List<CaseResult>) {
+        require(rows.isNotEmpty()) { "supplemental preparation requires a planned job" }
+        val primaryPlans = primary.armPlans.ifEmpty { primary.benchPlan?.let { mapOf("" to it) }.orEmpty() }
+        val suppPlans = supplemental.armPlans.ifEmpty { supplemental.benchPlan?.let { mapOf("" to it) }.orEmpty() }
+        require(suppPlans.keys == primaryPlans.keys) { "supplemental preparation arms differ from primary" }
+        fun corpusHashes(prep: PreparationResult): Map<String, String> =
+            (prep.sharedInputs.map { it.file.path to it.file.sha256 } +
+                prep.corpus?.files.orEmpty().map { it.path to it.sha256 }).toMap()
+        fun sourceHashes(prep: PreparationResult): Map<String, String> =
+            (prep.sharedSourceInputs.map { it.file.path to it.file.sha256 } +
+                prep.sourceInputs?.files.orEmpty().map { it.path to it.sha256 }).toMap()
+        fun entriesUnder(hashes: Map<String, String>, path: String): Map<String, String> =
+            hashes.filterKeys { it == path || it.startsWith("$path/") }
+        fun isPlatformCompiler(input: com.eignex.lab.bench.BenchInput): Boolean =
+            input.root == com.eignex.lab.bench.BenchInputRoot.SOURCE && input.role == "compiler"
+        val primaryCorpus = corpusHashes(primary)
+        val suppCorpus = corpusHashes(supplemental)
+        val primarySources = sourceHashes(primary)
+        val suppSources = sourceHashes(supplemental)
+        for ((arm, frozenPlan) in primaryPlans) {
+            val candidatePlan = requireNotNull(suppPlans[arm])
+            val byKey = candidatePlan.cases.groupBy(BenchCases::key)
+            require(byKey.values.all { it.size == 1 }) { "supplemental preparation has ambiguous bench comparison identities" }
+            require(candidatePlan.cases.size == frozenPlan.cases.size) { "supplemental preparation case count differs from primary" }
+            for (frozen in frozenPlan.cases) {
+                val key = BenchCases.key(frozen)
+                val candidate = requireNotNull(byKey[key]?.singleOrNull()) { "supplemental preparation omitted workload $key" }
+                require(candidate.inputs.size == frozen.inputs.size) {
+                    "supplemental preparation resolved different inputs for $key: ${BenchRuns.inputDifference(frozen, candidate)}"
+                }
+                val hasPlatformCompiler = frozen.inputs.any(::isPlatformCompiler)
+                for ((frozenInput, candidateInput) in frozen.inputs.zip(candidate.inputs)) {
+                    if (isPlatformCompiler(frozenInput)) {
+                        require(candidateInput.root == frozenInput.root &&
+                            candidateInput.role == frozenInput.role &&
+                            candidateInput.path == frozenInput.path) {
+                            "supplemental preparation resolved different compiler input for $key: ${BenchRuns.inputDifference(frozen, candidate)}"
+                        }
+                    } else {
+                        require(candidateInput == frozenInput) {
+                            "supplemental preparation resolved different inputs for $key: ${BenchRuns.inputDifference(frozen, candidate)}"
+                        }
+                    }
+                }
+                val digestMatches = candidate.attributes["labInputDigest"] == frozen.attributes["labInputDigest"]
+                if (!hasPlatformCompiler) {
+                    require(digestMatches) {
+                        "supplemental preparation resolved different input bytes for $key: ${BenchRuns.inputDifference(frozen, candidate)}"
+                    }
+                } else if (!digestMatches) {
+                    for (input in frozen.inputs) {
+                        if (isPlatformCompiler(input)) continue
+                        when (input.root) {
+                            com.eignex.lab.bench.BenchInputRoot.CORPUS -> {
+                                val expected = entriesUnder(primaryCorpus, input.path)
+                                val actual = entriesUnder(suppCorpus, input.path)
+                                if (input.sha256 == null) {
+                                    require(expected.isNotEmpty() && actual == expected) {
+                                        "supplemental preparation resolved different corpus bytes for $key (${input.path})"
+                                    }
+                                } else if (expected.isNotEmpty() || actual.isNotEmpty()) {
+                                    require(actual == expected) {
+                                        "supplemental preparation resolved different corpus bytes for $key (${input.path})"
+                                    }
+                                }
+                            }
+                            com.eignex.lab.bench.BenchInputRoot.SOURCE -> {
+                                val expected = entriesUnder(primarySources, input.path)
+                                val actual = entriesUnder(suppSources, input.path)
+                                require(actual == expected) {
+                                    "supplemental preparation resolved different source bytes for $key (${input.path})"
+                                }
+                            }
+                        }
+                    }
+                }
+                require(candidate.attributes["seed"] == frozen.attributes["seed"] &&
+                    candidate.attributes["repeat"] == frozen.attributes["repeat"]) {
+                    "supplemental preparation changed seed or repeat for $key"
+                }
+                require(candidate.parameters == frozen.parameters) {
+                    "supplemental preparation changed case parameters for $key"
+                }
+                require(candidate.resources.cpus == frozen.resources.cpus &&
+                    candidate.resources.timeoutSeconds == frozen.resources.timeoutSeconds) {
+                    "supplemental preparation changed case resources for $key"
                 }
             }
+        }
+        val executions = supplemental.armPlans.mapValues { (_, plan) -> plan.cases.groupBy(BenchCases::key) }
+        val fallback = if (supplemental.armPlans.isEmpty()) supplemental.benchPlan?.cases?.groupBy(BenchCases::key) else null
+        for (row in rows) {
+            val benchCase = requireNotNull(row.problem.benchCase) { "supplemental preparation requires bench cases" }
+            val matched = (executions[row.arm] ?: fallback)?.get(BenchCases.key(benchCase))
+            require(matched != null && matched.size == 1) { "supplemental preparation is missing planned case ${row.index}" }
         }
     }
 

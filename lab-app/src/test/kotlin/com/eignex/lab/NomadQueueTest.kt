@@ -3287,18 +3287,32 @@ class NomadQueueTest {
         assertEquals("hetzner-x86-spot", store.execution.placement(suppPrep.id).nodeClass)
         assertEquals("preparation:linux:amd64", store.execution.placement(suppPrep.id).preparationIteration)
 
-        // Commit supplemental linux/amd64 preparation, then run hourly manifest cleanup to verify supplemental bundles are retained.
+        // Commit supplemental linux/amd64 preparation (deliberately returned in reversed planner order to verify
+        // offered order is preserved), then run hourly manifest cleanup to verify supplemental bundles are retained.
         val token = solveToken(suppPrep)
         store.execution.bind(suppPrep.id, token, "alloc-x86-prep", "hetzner-1", policy1.release)
         val claim = store.execution.claim(suppPrep.id, token, "alloc-x86-prep")!!
         store.execution.phase(claim.owner, "preparing")
         val x86Bundle = input(id, "linux", "amd64").copy(build = null)
-        val x86Plan = com.eignex.lab.bench.BenchPlan((0 until 2).map { idx ->
+        val x86Plan = com.eignex.lab.bench.BenchPlan((1 downTo 0).map { idx ->
             com.eignex.lab.bench.BenchCase("p$idx",
                 resources = com.eignex.lab.bench.BenchResources(1, 512, 1, setOf("platform:linux", "arch:x86_64")))
         })
-        val selected = freshBackend.selectPreparation(claim.owner, listOf(x86Plan.cases.map(BenchRuns::problem)))
+        val offered = listOf(x86Plan.cases.map(BenchRuns::problem))
+        val selected = freshBackend.selectPreparation(claim.owner, offered)
+        assertEquals(offered, selected, "supplemental selection must preserve offered planner order")
         store.execution.phase(claim.owner, "uploading")
+        // An arm plan with tampered workload input bytes must be rejected against the frozen primary preparation.
+        val tamperedArmPlan = com.eignex.lab.bench.BenchPlan(x86Plan.cases.map {
+            it.copy(attributes = it.attributes + ("labInputDigest" to "tampered"))
+        })
+        val tamperedResult = PreparationResult(selected, listOf(x86Bundle),
+            artifacts = mapOf("preparation/$sha.zip" to x86Bundle.sha256),
+            benchPlan = x86Plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to tamperedArmPlan })
+        assertFailsWith<IllegalArgumentException> {
+            freshBackend.commit(claim.owner, IterationResult(emptyList(), tamperedResult.artifacts, preparation = tamperedResult))
+        }
         val prepResult = PreparationResult(selected, listOf(x86Bundle),
             artifacts = mapOf("preparation/$sha.zip" to x86Bundle.sha256),
             benchPlan = x86Plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
@@ -3316,5 +3330,112 @@ class NomadQueueTest {
         val x86Solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
         assertTrue(x86Solves.isNotEmpty() && x86Solves.all { store.execution.placement(it.id).nodeClass == "hetzner-x86-spot" })
         assertTrue(store.execution.manifest(x86Solves.single().id).bundles.any { it.os == "linux" && it.arch == "amd64" && it.build == null })
+    }
+
+    @Test fun `supplemental preparation validates corpus inputs against frozen primary while allowing platform compiler bytes`() {
+        val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, hetzner), maxSessionsPerJob = 2, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))), 16)
+        val split = config.copy(cores = 4, buildCores = 4)
+        val sha = "a".repeat(40)
+        val spec = ExperimentSpec("supp-input-validation", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val id = job(spec)
+        val q = NomadQueue(split, store, backend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap,
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, sha) } to
+                    targets.distinctBy { it.os to it.arch }.map {
+                        input(job.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
+                    }
+            })
+        q.reconcile()
+        val macPrep = store.execution.sessions(id).single()
+        val (macClaim, macRecipe) = preparing(id, macPrep)
+        val macBundle = macRecipe.bundles.first { it.os == "mac" }.copy(build = null)
+        fun corpusZip(path: String, content: String): WorkerBundle {
+            val bytes = ByteArrayOutputStream().also { out ->
+                ZipOutputStream(out).use { zip ->
+                    zip.putNextEntry(ZipEntry(path).apply { time = 0 }); zip.write(content.toByteArray()); zip.closeEntry()
+                }
+            }.toByteArray()
+            val zipSha = sha256Hex(bytes)
+            artifacts.put(id, zipSha, bytes.size.toLong(), 0, ByteArrayInputStream(bytes))
+            return WorkerBundle(zipSha, listOf(InputFile(path, ExecutionStore.digest(content), content.length.toLong())),
+                Repositories.DEFAULT, sha, "mac", "arm64", "corpus-v1")
+        }
+        val corpusBundle = corpusZip("mzn/model.mzn", "var 1..3: x; solve satisfy;")
+        val modelSha = corpusBundle.files.single().sha256
+        val corpusInputs = listOf(
+            com.eignex.lab.bench.BenchInput("mzn/model.mzn", com.eignex.lab.bench.BenchInputRoot.CORPUS, "model", modelSha),
+            com.eignex.lab.bench.BenchInput("klause-bench/build/lab-runtime/minizinc", com.eignex.lab.bench.BenchInputRoot.SOURCE, "compiler", null),
+        )
+        val macCompilerFile = SharedInput(InputFile("klause-bench/build/lab-runtime/minizinc", "2".repeat(64), 100), "input-blobs/${"2".repeat(64)}")
+        val linuxCompilerFile = SharedInput(InputFile("klause-bench/build/lab-runtime/minizinc", "3".repeat(64), 100), "input-blobs/${"3".repeat(64)}")
+        val macCase0 = com.eignex.lab.bench.BenchCase("p0", inputs = corpusInputs,
+            resources = com.eignex.lab.bench.BenchResources(1, 512, 1, setOf("platform:mac", "arch:arm64")),
+            attributes = mapOf("labInputDigest" to "mac-digest", "seed" to "7"))
+        val macCase1 = macCase0.copy(id = "p1")
+        val macPlan = com.eignex.lab.bench.BenchPlan(listOf(macCase0, macCase1))
+        store.execution.phase(macClaim.owner, "preparing")
+        val macSelected = backend.selectPreparation(macClaim.owner, listOf(macPlan.cases.map(BenchRuns::problem)))
+        store.execution.phase(macClaim.owner, "uploading")
+        val macResult = PreparationResult(macSelected, listOf(macBundle), corpus = corpusBundle,
+            artifacts = mapOf("preparation/$sha.zip" to macBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256),
+            benchPlan = macPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = macRecipe.arms.associate { it.arm.label to macPlan },
+            sharedSourceInputs = listOf(macCompilerFile))
+        assertTrue(backend.commit(macClaim.owner, IterationResult(emptyList(), macResult.artifacts, preparation = macResult)))
+        backend.reconcile()
+
+        // Fill Mac solve cores so supplemental prep starts on Hetzner.
+        val blocker = job(ExperimentSpec("local-blocker", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        store.setPriority(blocker, 10)
+        q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
+        val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        val token = solveToken(suppPrep)
+        store.execution.bind(suppPrep.id, token, "alloc-supp-val", "hetzner-1", policy.release)
+        val claim = store.execution.claim(suppPrep.id, token, "alloc-supp-val")!!
+        store.execution.phase(claim.owner, "preparing")
+        val linuxBundle = input(id, "linux", "amd64").copy(build = null)
+
+        val okCase0 = macCase0.copy(
+            resources = com.eignex.lab.bench.BenchResources(1, 512, 1, setOf("platform:linux", "arch:x86_64")),
+            attributes = mapOf("labInputDigest" to "linux-digest", "seed" to "7"))
+        val okCase1 = okCase0.copy(id = "p1")
+        val okPlan = com.eignex.lab.bench.BenchPlan(listOf(okCase0, okCase1))
+        val okSelected = backend.selectPreparation(claim.owner, listOf(okPlan.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+
+        // Changing corpus file bytes must be rejected, even when approved in selection.
+        val tamperedCorpus = corpusZip("mzn/model.mzn", "var 1..9: x; solve satisfy;")
+        val badResult = PreparationResult(okSelected, listOf(linuxBundle), corpus = tamperedCorpus,
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to tamperedCorpus.sha256),
+            benchPlan = okPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to okPlan },
+            sharedSourceInputs = listOf(linuxCompilerFile))
+        val failure = assertFailsWith<IllegalArgumentException> {
+            backend.commit(claim.owner, IterationResult(emptyList(), badResult.artifacts, preparation = badResult))
+        }
+        assertContains(failure.message!!, "supplemental preparation resolved different corpus bytes")
+
+        // Changing seed control must also be rejected.
+        val badSeedPlan = com.eignex.lab.bench.BenchPlan(listOf(okCase0.copy(attributes = okCase0.attributes + ("seed" to "99")), okCase1))
+        val badSeedResult = PreparationResult(okSelected, listOf(linuxBundle), corpus = corpusBundle,
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256),
+            benchPlan = okPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to badSeedPlan },
+            sharedSourceInputs = listOf(linuxCompilerFile))
+        assertFailsWith<IllegalArgumentException> {
+            backend.commit(claim.owner, IterationResult(emptyList(), badSeedResult.artifacts, preparation = badSeedResult))
+        }
+
+        // Keeping corpus bytes identical while changing only staged compiler bytes and labInputDigest succeeds.
+        val okResult = PreparationResult(okSelected, listOf(linuxBundle), corpus = corpusBundle,
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256),
+            benchPlan = okPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to okPlan },
+            sharedSourceInputs = listOf(linuxCompilerFile))
+        assertTrue(backend.commit(claim.owner, IterationResult(emptyList(), okResult.artifacts, preparation = okResult)))
     }
 }
