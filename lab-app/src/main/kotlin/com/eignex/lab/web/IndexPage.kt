@@ -33,6 +33,8 @@ internal fun indexPage(
      */
     free: Long? = runCatching { freeBytes(status.paths.dataDir) }.getOrNull(),
     held: String? = runCatching { Volumes.hold(status.paths, status.minFreeBytes) }.getOrNull(),
+    /** Whether the local host is draining native workers for a pending lab self-update ([DataPaths.nativeYield]). */
+    nativeUpdatePending: Boolean = java.nio.file.Files.exists(status.paths.nativeYield),
 ): Html =
     page("eignex lab", live = true, script = PageScripts.queue) {
         val front = before == null && name == null
@@ -41,7 +43,7 @@ internal fun indexPage(
             div {
                 attributes["id"] = "summary"
                 attributes["data-live"] = ""
-                emit(summary(status, host, active, nodes, free, held))
+                emit(summary(status, host, active, nodes, free, held, nativeUpdatePending))
             }
         }
         nav(classes = "queue-sections") {
@@ -95,9 +97,11 @@ internal fun indexPage(
                         activeTable(
                             status,
                             active,
+                            schedules,
                             estimates,
                             hosts,
                             nodes,
+                            nativeUpdatePending,
                         ),
                     )
                 }
@@ -364,9 +368,11 @@ private fun estimateText(status: StatusSettings, job: Job, estimate: WorkEstimat
 private fun activeTable(
     status: StatusSettings,
     active: List<Job>,
+    schedules: List<Schedule>,
     estimates: Map<Long, WorkEstimate>,
     hosts: Map<Long, List<HostProgress>> = emptyMap(),
     nodes: Map<Long, List<JobNode>> = emptyMap(),
+    nativeUpdatePending: Boolean = false,
 ): Html {
     if (active.isEmpty())
         return buildHtml {
@@ -374,8 +380,8 @@ private fun activeTable(
                 text("Nothing running or queued.")
             }
         }
-    // Running jobs first, then queued jobs in exact scheduling order (priority DESC, id ASC),
-    // then paused or cancelling jobs at the bottom.
+    // Active jobs in priority order (priority DESC, running before queued within the same priority,
+    // id ASC), then paused or cancelling jobs at the bottom.
     fun bucket(job: Job): Int {
         val jobNodes = nodes[job.id].orEmpty()
         return when {
@@ -386,8 +392,9 @@ private fun activeTable(
     }
     val ordered =
         active.sortedWith(
-            compareBy<Job> { bucket(it) }
+            compareBy<Job> { bucket(it) == 2 }
                 .thenByDescending { it.priority }
+                .thenBy { bucket(it) }
                 .thenBy { it.id },
         )
     val positions =
@@ -403,6 +410,8 @@ private fun activeTable(
         estimates = estimates,
         hosts = hosts,
         nodes = nodes,
+        schedules = schedules,
+        nativeUpdatePending = nativeUpdatePending,
     )
 }
 
@@ -414,6 +423,8 @@ private fun jobTable(
     estimates: Map<Long, WorkEstimate>? = null,
     hosts: Map<Long, List<HostProgress>> = emptyMap(),
     nodes: Map<Long, List<JobNode>> = emptyMap(),
+    schedules: List<Schedule> = emptyList(),
+    nativeUpdatePending: Boolean = false,
 ): Html = buildHtml {
     if (jobs.isEmpty())
         return buildHtml {
@@ -521,13 +532,20 @@ private fun jobTable(
                         td(classes = "job-ref") {
                             emit(refText(status.repoUrl, job))
                         }
+                        val drainingForUpdate =
+                            nativeUpdatePending &&
+                                Placement.restrictedToLocal(
+                                    job.experiment,
+                                    job.origin,
+                                    Placement.cloudSchedule(job.origin, schedules),
+                                )
                         td(classes = "job-location") {
                             emit(
-                                hostCell(job, hosts[job.id].orEmpty(), nodes[job.id].orEmpty()),
+                                hostCell(job, hosts[job.id].orEmpty(), nodes[job.id].orEmpty(), drainingForUpdate),
                             )
                         }
                         td(classes = "job-status") {
-                            emit(statusCell(job, positions[job.id], nodes[job.id].orEmpty()))
+                            emit(statusCell(job, positions[job.id], nodes[job.id].orEmpty(), drainingForUpdate))
                         }
                         td {
                             emit(progress(job))

@@ -523,7 +523,7 @@ class PagesTest {
     }
 
     @Test
-    fun `active jobs list running first, then queued in scheduling order, then paused`() {
+    fun `active jobs list by priority before running state, with paused at the bottom`() {
         val config = lab(cores = 8, cloud = null)
         val runningLow = work(1, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = -2)
         val runningMid = work(2, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = 0)
@@ -548,13 +548,33 @@ class PagesTest {
             nodes = nodes,
         ).toString()
 
-        // Running (2, 1) -> Queued (3, 4, 5) -> Paused (6)
-        val rows = listOf(2, 1, 3, 4, 5, 6).map { page.indexOf(">e$it<") }
+        // Priority DESC (running before queued within same priority): 3 (p5) -> 2 (p0 running) -> 4 (p0 waiting) -> 5 (p-1) -> 1 (p-2 running) -> 6 (paused)
+        val rows = listOf(3, 2, 4, 5, 1, 6).map { page.indexOf(">e$it<") }
         assertTrue(rows.all { it >= 0 } && rows == rows.sorted(), "rows at $rows")
         assertContains(page, "#1 in the queue")
         assertContains(page, "#2 in the queue")
         assertContains(page, "#3 in the queue")
         assertContains(page, "2 running · 3 queued · 1 paused")
+    }
+
+    @Test
+    fun `queue and job pages surface local host update drain for local-only jobs`() {
+        val config = lab(cores = 8, cloud = null)
+        Files.createDirectories(config.nativeYield.parent)
+        Files.writeString(config.nativeYield, "update pending\n")
+        val localWaiting = work(1, Experiments.LAB_HOST, 10, status = Status.RUNNING, priority = 101)
+        val autoWaiting = work(2, Experiments.AUTO_HOST, 10, status = Status.QUEUED, priority = 0)
+
+        val queueHtml = indexPage(config.status, host, listOf(localWaiting, autoWaiting), emptyList(), emptyList(), 50, null, null).toString()
+        assertContains(queueHtml, "draining for lab update")
+        assertContains(queueHtml, "waiting for a node")
+        val localRow = queueHtml.substringAfter(">e1<").substringBefore(">e2<")
+        assertContains(localRow, "draining for lab update")
+        assertFalse(localRow.contains("waiting for a node"))
+
+        val jobHtml = jobPage(config.status, localWaiting, false).toString()
+        assertContains(jobHtml, "draining for lab update")
+        assertFalse(jobHtml.contains("waiting for a node"))
     }
 
     @Test

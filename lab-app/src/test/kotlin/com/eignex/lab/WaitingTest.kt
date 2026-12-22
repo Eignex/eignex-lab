@@ -34,4 +34,35 @@ class WaitingTest {
         assertTrue(store.localBusy())
         assertEquals(id, store.nextAnalysis()!!.id)
     }
+
+    @Test fun `placement lists active jobs by priority before status and reports update-pending local drain`() {
+        val config = Config(dataDir = testDir("waiting-priority"), minFreeBytes = 0)
+        val store = Store(config.database)
+        val lowRunning = store.create("low", "main", emptyList(), priority = -2, experiment = ExperimentSpec("low", host = Experiments.LAB_HOST, priority = -2))
+        val midRunning = store.create("mid-run", "main", emptyList(), priority = 0, experiment = ExperimentSpec("mid-run", host = Experiments.AUTO_HOST))
+        val midQueued = store.create("mid-queued", "main", emptyList(), priority = 0, experiment = ExperimentSpec("mid-queued", host = Experiments.AUTO_HOST))
+        val highWaiting = store.create("high-local", "main", emptyList(), priority = 101, experiment = ExperimentSpec("high-local", host = Experiments.LAB_HOST, priority = 101))
+        val pausedHigh = store.create("paused-high", "main", emptyList(), priority = 200, experiment = ExperimentSpec("paused-high", host = Experiments.LAB_HOST, priority = 200))
+        store.setPaused(pausedHigh, true)
+
+        fun bind(job: Long, session: String, node: String) {
+            val token = ExecutionStore.token()
+            val payload = """{"Meta":{"lab_native_cpu_limit":"8000","lab_native_memory_limit":"16384"},"Constraints":[{"LTarget":"${'$'}{node.class}","RTarget":"lab-native"},{"LTarget":"${'$'}{attr.kernel.name}","RTarget":"darwin"}]}"""
+            store.execution.createSession(session, job, ExecutionClass.SOLVE, "release", ResourceBudget(1000, 1024), token, payload)
+            store.execution.bind(session, token, "alloc-$session", node, "release")
+        }
+        bind(lowRunning, "s-low", "native-1")
+        bind(midRunning, "s-mid", "native-1")
+        bind(highWaiting, "s-high", "native-1")
+        store.execution.loseSession("s-high", "drained")
+
+        java.nio.file.Files.createDirectories(config.nativeYield.parent)
+        java.nio.file.Files.writeString(config.nativeYield, "update pending\n")
+
+        val report = Waiting.report(config.status, store, { null })
+        assertTrue(report.nativeUpdatePending)
+        assertEquals(listOf(highWaiting, midRunning, midQueued, lowRunning, pausedHigh), report.jobs.map { it.id })
+        assertContains(report.jobs.first().waiting!!, "draining for a lab update")
+        assertContains(report.jobs.single { it.id == midQueued }.waiting!!, "Nomad")
+    }
 }

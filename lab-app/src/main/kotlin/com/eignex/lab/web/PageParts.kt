@@ -101,6 +101,7 @@ internal fun summary(
      */
     free: Long?,
     held: String?,
+    nativeUpdatePending: Boolean = false,
 ): Html {
     val running = active.count { isRunningForDisplay(it, nodes[it.id].orEmpty()) }
     val queued = active.count { isQueuedForDisplay(it, nodes[it.id].orEmpty()) }
@@ -165,6 +166,12 @@ internal fun summary(
                 emit(host.cores)
                 text(" cores · ")
                 emit(NodeTags.hardwareProfile(host.cpu.tags))
+                if (nativeUpdatePending) {
+                    text(" · ")
+                    span(classes = "QUEUED") {
+                        text("draining for lab update")
+                    }
+                }
             }
         }
     }
@@ -179,6 +186,7 @@ internal fun hostCell(
     job: Job,
     hosts: List<HostProgress> = emptyList(),
     nodes: List<JobNode> = emptyList(),
+    drainingForUpdate: Boolean = false,
 ): Html {
     val spec = job.experiment
     if (job.backend == Backend.NOMAD && job.status.isActive) {
@@ -218,7 +226,8 @@ internal fun hostCell(
                 .ifEmpty {
                     when {
                         jobActivity(job, nodes) == "CHECKING" -> "checking results"
-                        !job.paused && !job.cancelRequested -> "waiting for a node"
+                        !job.paused && !job.cancelRequested ->
+                            if (drainingForUpdate) "draining for lab update" else "waiting for a node"
                         else -> ""
                     }
                 }
@@ -308,7 +317,12 @@ internal fun hostCell(
  * A job's status with its notes: cancelling, paused, its place in the queue, its priority and its
  * error. Why a queued one waits is left to `lab placement`.
  */
-internal fun statusCell(job: Job, position: Int?, nodes: List<JobNode>? = null): Html {
+internal fun statusCell(
+    job: Job,
+    position: Int?,
+    nodes: List<JobNode>? = null,
+    drainingForUpdate: Boolean = false,
+): Html {
     val activity = nodes?.let { jobActivity(job, it) }
     val partial = job.status == Status.DONE && job.failed > 0
     val label =
@@ -337,7 +351,8 @@ internal fun statusCell(job: Job, position: Int?, nodes: List<JobNode>? = null):
                 .takeIf { job.paused && job.status.isActive },
             "#${position} in the queue".takeIf { position != null },
             "priority ${job.priority}".takeIf { job.priority != 0 },
-            "waiting for a node".takeIf { activity == "WAITING" && position == null },
+            (if (drainingForUpdate) "draining for lab update" else "waiting for a node")
+                .takeIf { activity == "WAITING" && position == null },
             "ingesting results and checking outputs".takeIf { activity == "CHECKING" },
             job.error?.let {
                 buildHtml {

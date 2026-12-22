@@ -31,6 +31,13 @@ object Placement {
      */
     fun localOnly(spec: ExperimentSpec, origin: JobOrigin, cloudSchedule: Boolean = false): Boolean = localOnlyReason(spec, origin, cloudSchedule) != null
 
+    /** Whether [spec] cannot run on cloud nodes, whether pinned locally or kept local by [localOnly]. */
+    fun restrictedToLocal(spec: ExperimentSpec, origin: JobOrigin, cloudSchedule: Boolean = false): Boolean =
+        spec.host == Experiments.LAB_HOST ||
+            "local" in spec.nodeTags?.require.orEmpty() ||
+            "cloud" in spec.nodeTags?.exclude.orEmpty() ||
+            localOnly(spec, origin, cloudSchedule)
+
     /** [localOnly] for a job known only by its [name] ([JobOrigin.of]). */
     fun localOnly(spec: ExperimentSpec, name: String, cloudSchedule: Boolean = false): Boolean = localOnly(spec, JobOrigin.of(name), cloudSchedule)
 
