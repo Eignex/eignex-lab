@@ -16,15 +16,21 @@ import kotlinx.serialization.json.*
 internal class NomadCpuPlacement(private val nomad: NomadControl, private val nanoTime: () -> Long = System::nanoTime) {
     /** A Nomad node as calibration sees it: its class, CPU, and the CPU (MHz) and memory (MiB) still free on it. */
     internal data class Node(val id: String, val nodeClass: String, val capacity: NomadCpuCapacity,
-                             val freeCpu: Long, val freeMemory: Long)
+                             val freeCpu: Long, val freeMemory: Long, val capacityId: String? = null)
     private var sampledAt = Long.MIN_VALUE
     private var nodes = emptyList<Node>()
 
     @Synchronized
-    fun hasCapacity(template: NomadBatchJob, budget: ResourceBudget): Boolean {
+    fun hasCapacity(template: NomadBatchJob, budget: ResourceBudget): Boolean =
+        fittingCapacityIds(template, budget).isNotEmpty()
+
+    /** Capacity IDs (`meta.lab_capacity_id`, or null when unset) of ready nodes with enough free CPU and memory for [budget]. */
+    @Synchronized
+    fun fittingCapacityIds(template: NomadBatchJob, budget: ResourceBudget): List<String?> {
         refresh()
-        return nodes.any { it.nodeClass == template.nodeClass && it.capacity.logicalCpus == template.cpuCapacity.logicalCpus &&
+        return nodes.filter { it.nodeClass == template.nodeClass && it.capacity.logicalCpus == template.cpuCapacity.logicalCpus &&
             it.id !in template.excludedNodes && it.freeCpu >= budget.nomadCpuMHz(it.capacity) && it.freeMemory >= budget.memoryMiB }
+            .map { it.capacityId }
     }
 
     /**
@@ -108,6 +114,7 @@ internal class NomadCpuPlacement(private val nomad: NomadControl, private val na
         fun memory(resources: JsonObject?) = ((resources?.get("Memory") as? JsonObject)?.get("MemoryMB") as? JsonPrimitive)?.longOrNull ?: 0
         val cpu = tasks.sumOf { ((it["Cpu"] as? JsonObject)?.get("CpuShares") as? JsonPrimitive)?.longOrNull ?: mhz.toLong() }
         val freeMemory = memory(node["NodeResources"] as? JsonObject) - memory(node["ReservedResources"] as? JsonObject) - tasks.sumOf(::memory)
-        Node(id, node.getValue("NodeClass").jsonPrimitive.content, NomadCpuCapacity(mhz, cores), mhz.toLong() - cpu, freeMemory)
+        val capacityId = (node["Meta"] as? JsonObject)?.get(CapacityWire.CAPACITY_ID_META)?.jsonPrimitive?.content
+        Node(id, node.getValue("NodeClass").jsonPrimitive.content, NomadCpuCapacity(mhz, cores), mhz.toLong() - cpu, freeMemory, capacityId)
     }
 }

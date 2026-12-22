@@ -58,6 +58,9 @@ class NomadBackend(
 
     internal fun hasCapacity(template: NomadBatchJob, budget: ResourceBudget): Boolean = cpuPlacement.hasCapacity(template, budget)
 
+    internal fun fittingCapacityIds(template: NomadBatchJob, budget: ResourceBudget): List<String?> =
+        cpuPlacement.fittingCapacityIds(template, budget)
+
     /** Each ready node of [template]'s class and shape: its free thousandths of a vCPU and MiB ([NomadCpuPlacement.idle]). */
     internal fun idle(template: NomadBatchJob): List<Pair<Long, Long>> = cpuPlacement.idle(template)
 
