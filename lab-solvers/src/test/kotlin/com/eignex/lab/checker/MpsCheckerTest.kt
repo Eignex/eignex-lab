@@ -97,6 +97,24 @@ class MpsCheckerTest {
     }
 
     @Test
+    fun `a rejection caused by solchecker's finite infinity withdraws nothing`() {
+        val unbounded = model(bounds = " LO BND       X         0.0")
+        assertState(LabCheck.UNKNOWN, check("v X=1000000000000000000000 Y=0", "1e21", unbounded))
+        assertState(LabCheck.INVALID, check("v X=1000000000000000000000 Y=0", "5", unbounded))
+        val marker = model(rhs = "1e30")
+        assertState(LabCheck.UNKNOWN, check("v X=1 Y=0", "1", marker))
+        val negligible = model(columns = columns.replace("LIM       1.0", "LIM       1e-17"))
+        assertState(LabCheck.UNKNOWN, check("v X=1 Y=0", "1", negligible))
+    }
+
+    @Test
+    fun `a violation that only prints as the tolerance is not within it`() {
+        val source = model(rhs = "2.0")
+        assertState(LabCheck.UNKNOWN, check("v X=0 Y=1.999999899999999999999999999999", "3.999999799999999999999999999998", source))
+        assertState(LabCheck.VALID, check("v X=0 Y=1.999999900000001", "3.999999800000002", source))
+    }
+
+    @Test
     fun `an upper bound of one survives a later lower bound`() {
         for (lower in listOf(" LO BND       X         0.0", " LI BND       X         0", " MI BND       X")) {
             val source = model(bounds = " UP BND       X         1.0\n UP BND       Y         2.5\n$lower")

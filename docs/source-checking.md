@@ -107,6 +107,10 @@ the tolerance it is given by each row's magnitude but also prints the largest un
 - `unknown`: accepted, but only under the scaled tolerance. A solver that reads the source's decimals as binary64 can
   differ from their exact values by rounding that grows with the row, so this withdraws nothing.
 
+Rejected constraints are also `unknown` when they may only reflect solchecker's reading of magnitudes: it takes an absent
+bound to be 1e20, takes sides written as 1e20 or more literally, and keeps coefficients of 1e-16 or less, which solvers
+read as zero.
+
 The witness is the record's final `v name=value` line. It must name exactly the variables solchecker read, or the check
 is `unknown`. A value without an exact decimal, such as `1/3`, is `unsupported`, as are records without numerical
 semantics, with a relative tolerance or with default bounds other than solchecker's.
