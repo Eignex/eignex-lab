@@ -233,7 +233,6 @@ object Confirm {
             measurement = if (spec.measurement == Measurement.RESOURCES) Measurement.RESOURCES else Measurement.NONE,
             // One above its run's schedule, so it settles the run before that schedule's next run starts.
             priority = spec.priority + 1,
-            confirm = true,
         ))
     }
 

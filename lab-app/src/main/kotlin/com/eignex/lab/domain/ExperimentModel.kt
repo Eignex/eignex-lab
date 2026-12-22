@@ -43,8 +43,6 @@ data class ExperimentSpec(
      */
     val simultaneousArms: Boolean = false,
     val priority: Int = 0,
-    /** Run even when the estimate is over [Config.maxExperimentHours]. */
-    val confirm: Boolean = false,
     /**
      * Recorded placement, resolved by [Placement]; this is not a submission field. Auto placement
      * is preferred and is the default for ordinary submissions: omit tags. `auto` lets local and

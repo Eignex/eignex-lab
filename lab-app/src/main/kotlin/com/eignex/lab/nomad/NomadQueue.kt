@@ -267,17 +267,6 @@ class NomadQueue(
                 }
                 targets = targets.filter { solveBudget(it, current, buildMemory(it)) != null }
                 require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
-                // Recheck the accepted plan at the current width until a first solve is admitted. Width can change
-                // between plan publication and admission, including while the result journal holds new solves.
-                if (firstSolve && !current.experiment.confirm) {
-                    val concurrency = Experiments.caseConcurrency(current.sessionVcpus, recipe.arms.maxOf { it.arm.cores })
-                    val hours = if (preparation.benchPlan != null) {
-                        val work = BenchWork(current.commands.sumOf { it.timeoutSec.toDouble() },
-                            current.commands.sumOf { it.timeoutSec.toDouble() * it.cores })
-                        work.hours(concurrency, config.cores)
-                    } else Experiments.estimateHours(cases.map { recipe.arms[it.arm].arm }, concurrency, config.cores)
-                    requireExperimentHours(config, current.total.toLong(), hours, prepared = true)
-                }
                 if (!mayStartSolve) continue
                 // Existing sessions may have shrunk to fit prior capacity. Admit by actual remaining resources below,
                 // not an assumed ideal session width; every useful session still needs a whole pending paired row.
@@ -388,10 +377,8 @@ class NomadQueue(
             } catch (failure: Exception) {
                 if (failure is InterruptedException) throw failure
                 if (failure is PreparedAdmissionRequired) {
-                    val resume = "lab resume ${job.id}"
                     val instruction = when (val hold = failure.hold) {
-                        PreparedAdmissionHold.Hours -> "run $resume --confirm"
-                        is PreparedAdmissionHold.Width -> "run lab session-vcpus ${job.id} ${hold.minSessionVcpus}, then $resume"
+                        is PreparedAdmissionHold.Width -> "run lab session-vcpus ${job.id} ${hold.minSessionVcpus}, then lab resume ${job.id}"
                     }
                     store.execution.holdPreparedAdmission(job.id, failure.hold,
                         "Nomad admission: ${failure.message}; $instruction", expectedSessionVcpus = evaluatedSessionVcpus)

@@ -53,10 +53,6 @@ data class CommandCounts(val total: Int, val done: Int, val failed: Int, val run
 @Serializable
 sealed interface PreparedAdmissionHold {
     @Serializable
-    @SerialName("hours")
-    data object Hours : PreparedAdmissionHold
-
-    @Serializable
     @SerialName("width")
     data class Width(val minSessionVcpus: Int) : PreparedAdmissionHold
 }
