@@ -1,7 +1,7 @@
 {
   "release": "RELEASE",
   "workerApi": "http://lab.private:8091",
-  "preparationBudget": {"cpuMillis": 2000, "memoryMiB": 4096, "parallel": 1},
+  "preparationBudget": {"cpuMillis": 3000, "memoryMiB": 6144, "parallel": 1},
   "preparationTimeoutSec": 3600,
   "caseMemoryMiB": 4096,
   "sessionMemoryMiB": 512,

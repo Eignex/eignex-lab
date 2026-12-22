@@ -94,7 +94,7 @@ class VcpusTest {
         fun budget(vcpus: Int, target: NomadQueueTarget = wide, maxCases: Int = Int.MAX_VALUE) =
             NomadQueueSettings("release", "http://localhost:8091", listOf(target), caseMemoryMiB = 1024, sessionMemoryMiB = 512)
                 .solveBudget(target, job(vcpus), maxCases = maxCases)
-        assertEquals(ResourceBudget(1250, 1536, 1), budget(1))
+        assertEquals(ResourceBudget(1500, 1536, 1), budget(1))
         assertEquals(ResourceBudget(4000, 512 + 3 * 1024, 3), budget(4))
         assertEquals(ResourceBudget(16000, 512 + 15 * 1024, 15), budget(16))
         // Capped by the target's CPUs, the session keeps one of them for the worker.
@@ -114,12 +114,12 @@ class VcpusTest {
         assertNull(settings.solveBudget(target(3000, 65536), job(16, wideCase), plan))
     }
 
-    @Test fun `one CPU cloud worker overhead respects both ceilings and buys no extra slots`() {
-        assertEquals(ResourceBudget(1100, 1536), settings.solveBudget(target(1100, 4096), job(1)))
-        assertEquals(ResourceBudget(1050, 1536), settings.solveBudget(wide, job(1), cpuCeiling = 1050))
-        assertEquals(ResourceBudget(1250, 4096), settings.solveBudget(wide, job(1), minMemoryMiB = 4096))
-        assertEquals(ResourceBudget(1000, 1536), settings.solveBudget(wide, job(1), cpuCeiling = 1000))
-        assertNull(settings.solveBudget(wide, job(1), cpuCeiling = 999))
+    @Test fun `one CPU sessions reserve half a core for the worker even under contention`() {
+        assertNull(settings.solveBudget(target(1499, 4096), job(1)))
+        assertNull(settings.solveBudget(wide, job(1), cpuCeiling = 1499))
+        assertNull(settings.solveBudget(wide, job(8), cpuCeiling = 1000))
+        assertEquals(ResourceBudget(1500, 1536), settings.solveBudget(target(1500, 4096), job(1)))
+        assertEquals(ResourceBudget(1500, 4096), settings.solveBudget(wide, job(8), cpuCeiling = 1500, minMemoryMiB = 4096))
         assertNull(settings.solveBudget(wide, job(1), minCases = 2))
         assertEquals(ResourceBudget(2000, 1536), settings.solveBudget(wide, job(2)))
     }
@@ -142,22 +142,18 @@ class VcpusTest {
         assertFalse(Json.encodeToString(ExperimentSpec.serializer(), spec).contains("simultaneousArms"))
     }
 
-    @Test fun `a preparation grows with the job's vcpus from the configured floor within its target`() {
-        val floor = settings.copy(preparationBudget = ResourceBudget(2000, 4096, 1), maxVcpusPerJob = 32)
-        assertEquals(ResourceBudget(2000, 4096), floor.preparationBudget(wide, job(1)))
-        assertEquals(ResourceBudget(2000, 4096), floor.preparationBudget(wide, job(2)))
-        assertEquals(ResourceBudget(4000, 8192), floor.preparationBudget(wide, job(4)))
-        assertEquals(ResourceBudget(16000, 32768), floor.preparationBudget(wide, job(16)))
-        // The target's CPUs, its memory, the local cores and the queue's per-job ceiling each cap it.
-        assertEquals(ResourceBudget(8000, 16384), floor.preparationBudget(target(8000, 65536), job(16)))
-        assertEquals(ResourceBudget(16000, 12288), floor.preparationBudget(target(16000, 12288), job(16)))
-        assertEquals(ResourceBudget(6000, 12288), floor.preparationBudget(wide, job(16), cpuCeiling = 6000))
-        assertEquals(ResourceBudget(8000, 16384), floor.copy(maxVcpusPerJob = 8).preparationBudget(wide, job(16)))
+    @Test fun `preparation enforces three vcpus for legacy budgets and preserves larger reservations`() {
+        val legacy = settings.copy(preparationBudget = ResourceBudget(2000, 4096))
+        assertEquals(ResourceBudget(3000, 6144), legacy.preparationBudget(wide))
+        assertFalse(legacy.fitsPreparation(target(2999, 65536)))
+        assertFalse(legacy.fitsPreparation(wide, cpuCeiling = 2999))
+        assertTrue(legacy.fitsPreparation(wide, cpuCeiling = 3000))
+        assertEquals(ResourceBudget(4000, 8192), settings.copy(preparationBudget = ResourceBudget(4000, 8192)).preparationBudget(wide))
     }
 
     @Test fun `a cloud preparation grows into one running node's idle share within its target`() {
         val floor = settings.copy(preparationBudget = ResourceBudget(2000, 4096, 1), maxVcpusPerJob = 32)
-        val one = floor.preparationBudget(wide, job(1))
+        val one = floor.preparationBudget(wide)
         fun grown(vararg idle: Pair<Long, Long>, target: NomadQueueTarget = wide, slots: Int = 2, of: ResourceBudget = one) =
             floor.idlePreparationBudget(target, of, idle.toList(), slots)
         // No running node, or none with more than the job's own budget idle: the job's budget.
@@ -169,18 +165,18 @@ class VcpusTest {
         // What is free on the best node, in whole vCPUs; its free memory bounds the vCPUs that memory would scale to.
         assertEquals(ResourceBudget(5000, 10240), grown(5500L to 65536L, 3000L to 65536L))
         assertEquals(ResourceBudget(3000, 6144), grown(16000L to 6144L))
-        // The target's ceilings and the per-job vCPU cap still hold, and a wider job keeps its larger budget.
+        // The target's ceilings and the per-job vCPU cap still hold, and a larger preparation floor still holds.
         assertEquals(ResourceBudget(6000, 12288), grown(16000L to 65536L, target = target(6000, 65536)))
         assertEquals(ResourceBudget(4000, 8192), floor.copy(maxVcpusPerJob = 4).idlePreparationBudget(wide, one, listOf(16000L to 65536L)))
-        val sixteen = floor.preparationBudget(wide, job(16))
+        val sixteen = ResourceBudget(16000, 32768)
         assertEquals(sixteen, grown(16000L to 65536L, of = sixteen))
     }
 
     @Test fun `the operator queue example still validates with its one-case preparation budget`() {
         val example = Json.decodeFromString<NomadQueueSettings>(Files.readString(repositoryFile("deploy/nomad/queue.example.json")))
-        assertEquals(ResourceBudget(2000, 4096, 1), example.preparationBudget)
+        assertEquals(ResourceBudget(3000, 6144, 1), example.preparationBudget)
         val cloud = example.targets.single { !it.native }
-        assertEquals(ResourceBudget(6000, 12288), example.preparationBudget(cloud, job(16)))
+        assertEquals(ResourceBudget(3000, 6144), example.preparationBudget(cloud))
         assertEquals(ResourceBudget(6000, 512 + 5 * 4096, 5), example.solveBudget(cloud, job(16)))
     }
 
@@ -193,14 +189,10 @@ class VcpusTest {
         assertEquals(8192, floor.preparationMemoryFloorMiB(listOf(linkBundle)))
         assertEquals(4096, floor.preparationMemoryFloorMiB(listOf(jvmBundle)))
 
-        // At 1-2 vCPUs the link floor still reserves 8,192 MiB; at 8 vCPUs proportional scaling (16,384 MiB) wins.
-        val twoVcpuLink = floor.preparationBudget(wide, job(2), minMemoryMiB = floor.preparationMemoryFloorMiB(listOf(linkBundle)))
-        assertEquals(ResourceBudget(2000, 8192), twoVcpuLink)
-        assertEquals(ResourceBudget(8000, 16384),
-            floor.preparationBudget(wide, job(8), minMemoryMiB = floor.preparationMemoryFloorMiB(listOf(linkBundle))))
-        // Idle growth preserves the 8,192 MiB floor even when a node has only 3 vCPUs (6,144 MiB proportional) idle.
-        assertEquals(ResourceBudget(3000, 8192), floor.idlePreparationBudget(wide, twoVcpuLink, listOf(3000L to 16384L)))
-        assertEquals(twoVcpuLink, floor.idlePreparationBudget(wide, twoVcpuLink, listOf(8000L to 6144L)))
+        val link = floor.preparationBudget(wide, minMemoryMiB = floor.preparationMemoryFloorMiB(listOf(linkBundle)))
+        assertEquals(ResourceBudget(3000, 8192), link)
+        assertEquals(ResourceBudget(8000, 16384), floor.idlePreparationBudget(wide, link, listOf(8000L to 16384L)))
+        assertEquals(link, floor.idlePreparationBudget(wide, link, listOf(8000L to 6144L)))
         assertEquals(8192, floor.solveBuildMemoryMiB(wide, job(2), listOf(linkBundle)))
     }
 }

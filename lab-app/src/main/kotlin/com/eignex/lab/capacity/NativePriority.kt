@@ -59,8 +59,7 @@ internal class NativePriority(private val store: Store, private val headroomCore
             if (sessionIds.isEmpty()) return false
             val recipe = store.execution.storedQueueRecipe(jobId)
             if (recipe != null && recipe.targets.none {
-                it.native && it.template.budget.cpuMillis >= recipe.preparationBudget.cpuMillis &&
-                    it.template.budget.memoryMiB >= recipe.preparationBudget.memoryMiB
+                it.native && recipe.fitsPreparation(it)
             }) return true
             return sessionIds.all { sessionId ->
                 val manifest = runCatching { store.execution.manifest(sessionId) }.getOrNull() ?: return@all false
@@ -77,7 +76,7 @@ internal class NativePriority(private val store: Store, private val headroomCore
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
                 it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
                 // Running at its full width natively, it has no use for more of the machine.
-                else -> (native[it.id] ?: 0L) < it.sessionVcpus * 1000L
+                else -> (native[it.id] ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
             }
         }
         if (needed) return null

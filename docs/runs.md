@@ -63,23 +63,21 @@ The examples below use `7` as the job ID. Use `deploy/lab show 7` for job-level 
 for the recorded artifacts. `base` supplies shared arm values, `configs` overrides them and `grid` crosses sets
 of values for experiments with several configurations.
 
-For ordinary single-threaded jobs, omit **`"sessionVcpus"`** (or submit **`"sessionVcpus": 1`**). Each cloud solve
-session gets one case slot and reserves 1.25 vCPUs, including 0.25 for the worker JVM and helpers. The lab trims that
-allowance if needed to fit the target or the job's remaining CPU budget. Native sessions use one core. Paired arms run
-sequentially in the same attempt at this width. For simultaneous timing comparisons, use `simultaneousArms` below.
+For ordinary single-threaded jobs, omit **`"sessionVcpus"`** (or submit **`"sessionVcpus": 1`**). Each native or cloud
+solve session gets one case slot and reserves 1.5 vCPUs, including 0.5 for the worker JVM and helpers. A worker
+needs the full reservation to start. Paired arms run sequentially in the same attempt at this width. For
+simultaneous timing comparisons, use `simultaneousArms` below.
 
 `sessionVcpus` is a positive integer that sizes each worker session (not the job's total vCPUs). A session runs
 `max(1, sessionVcpus - 1)` cases at once, divided by a case's CPUs when it needs more than one (at least one case). A
 session claims whole rows until they fill those case slots.
 While rows wait, the lab adds sessions of that width, on other nodes when one is full, until the job's sessions
 together reach the queue's `maxVcpusPerJob`; a session wider than a worker can hold is narrowed to fit. On the local
-machine a job's sessions together hold at most its `sessionVcpus`.
-The job's preparation gets the same vCPUs, at least the queue's `preparationBudget`, with memory scaled in proportion,
-both within what the chosen worker offers, so a larger `sessionVcpus` also builds faster. A cloud preparation also takes
-what a running node leaves idle, up to that node's share per compiler slot, so a small job's build need not crawl on
-two vCPUs of an otherwise idle node; solves placed there, and work still waiting for a node, keep theirs. Jobs only the
-local machine may run have `sessionVcpus` capped at its `LAB_CORES`, a Mac's performance cores; other jobs keep up to the
-widest worker's, and their local sessions are narrowed. Without `sessionVcpus`, the lab's default
+machine the job's total solve reservation is limited to its session width, with room for at least one worker.
+Preparation reserves at least 3 vCPUs independently of solve width. A cloud preparation can use additional idle
+capacity on a running node up to its share per compiler slot, leaving capacity for placed and pending solves.
+Local-only jobs have `sessionVcpus` capped at `LAB_CORES`, the Mac's performance cores. Other jobs keep up to
+the widest worker's capacity, and their local sessions are narrowed. Without `sessionVcpus`, the lab's default
 (`LAB_DEFAULT_PARALLEL`, 1) applies — or `arms × case CPUs + 1` when `simultaneousArms` is true with multiple arms;
 recording modes always default to 1.
 `lab session-vcpus <id> <n>` changes it for a running job. Pending solve requests are issued again at the new width.

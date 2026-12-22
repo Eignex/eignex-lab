@@ -117,11 +117,10 @@ class NomadQueue(
                 fun solveBudget(target: NomadQueueTarget, of: Job, minMemoryMiB: Int = 0) = if (target.native)
                     settings.solveBudget(target, of, preparedBench, config.maxParallel, config.cores * 1000, minMemoryMiB = minMemoryMiB)
                 else settings.solveBudget(target, of, preparedBench, minMemoryMiB = minMemoryMiB)
-                // A cloud preparation also takes what a running node of its target leaves idle, so a small job compiles
-                // with more than its own vCPUs on a node that would otherwise wait for it ([idlePreparationBudget]).
+                // Count still-pending reservations before growing a cloud preparation into idle capacity.
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
                 fun preparationBudget(target: NomadQueueTarget, minMemoryMiB: Int = 0): ResourceBudget =
-                    preparationBudgetFor(settings, job, target, idle, minMemoryMiB)
+                    preparationBudgetFor(settings, target, idle, minMemoryMiB)
                 fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean, minMemoryMiB: Int = 0): Boolean {
                     val budget = preparationBudget(target, minMemoryMiB)
                     val canPrepare = backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
@@ -143,10 +142,8 @@ class NomadQueue(
                     val candidates = settings.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules),
                         WorkerPreparation.capabilities(spec.nodeTags))
                         .filter { if (it.native) spec.host != Experiments.AWS_HOST else spec.host != Experiments.LAB_HOST }
-                    val fitting = candidates.filter {
-                        it.template.budget.cpuMillis >= settings.preparationBudget.cpuMillis && it.template.budget.memoryMiB >= settings.preparationBudget.memoryMiB
-                    }
-                    require(fitting.isNotEmpty()) { "no target fits the preparation budget" }
+                    val fitting = candidates.filter { fitsPreparation(settings, it) }
+                    require(fitting.isNotEmpty()) { "no target fits the preparation budget of ${settings.preparationCpuMillis} mCPU and ${settings.preparationBudget.memoryMiB} MiB" }
                     // Which machines suit the job is known only once its sources are read, so the wait for the local machine comes later.
                     val available = fitting.filter { preparationAvailable(it, localCandidate = false) }
                     if (available.isEmpty()) continue
@@ -174,7 +171,7 @@ class NomadQueue(
                         arms.all { arm -> bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } } }
                     require(compatible.isNotEmpty()) { "no preparation worker satisfies the committed runtime requirements" }
                     val prepMemoryFloor = settings.preparationMemoryFloorMiB(bundles)
-                    val sized = settings.sizedPreparationTargets(job, compatible, prepMemoryFloor)
+                    val sized = settings.sizedPreparationTargets(compatible, prepMemoryFloor)
                     require(sized.isNotEmpty()) { "no preparation worker satisfies the required $prepMemoryFloor MiB build memory floor" }
                     val target = sized.any { it.native }.let { local ->
                         ordered(sized) { preparationBudget(it, prepMemoryFloor) }.firstOrNull { preparationAvailable(it, local, prepMemoryFloor) }
@@ -241,10 +238,11 @@ class NomadQueue(
                 }
                 val pending = store.plans.casePlan(job.id).filter { it.status.isActive }
                     .map { Triple(it.problem, it.seed, it.repeat) }.distinct().size
-                val minimumCpu = Math.multiplyExact(cases.maxOf { it.executionCase?.resources?.cpus ?: recipe.arms[it.arm].arm.cores }, 1000)
+                val caseCpus = cases.maxOf { it.executionCase?.resources?.cpus ?: recipe.arms[it.arm].arm.cores }
+                val minimumCpu = maxOf(MIN_SOLVE_CPU_MILLIS, Math.multiplyExact(caseCpus, 1000))
                 // The job's vCPUs are the width of each of its sessions ([NomadQueueSettings.solveBudget]); the live
                 // maxVcpusPerJob caps all of them together, so a job wider than one worker spreads over several nodes.
-                // Both hold at least its largest single case.
+                // Both hold at least its largest single case and the minimum worker reservation.
                 val cpuLimit = maxOf(Math.multiplyExact(this.settings.maxVcpusPerJob, 1000), minimumCpu)
                 // The native worker is one node: there the job's sessions together hold at most its sessionVcpus.
                 val nativeLimit = maxOf(Math.multiplyExact(current.sessionVcpus, 1000), minimumCpu)
@@ -458,20 +456,15 @@ class NomadQueue(
     private fun cloudPriority(settings: NomadQueueSettings): CloudPriority =
         CloudPriority(store, settings.targets, capacitySettings?.pools?.mapTo(hashSetOf()) { it.nodeClass })
 
-    private fun preparationBudgetFor(settings: NomadQueueSettings, job: Job, target: NomadQueueTarget,
+    private fun fitsPreparation(settings: NomadQueueSettings, target: NomadQueueTarget): Boolean {
+        val cores = if (config.buildCores > 0) minOf(config.buildCores, config.cores) else config.cores
+        return settings.fitsPreparation(target, if (target.native) cores * 1000 else Int.MAX_VALUE)
+    }
+
+    private fun preparationBudgetFor(settings: NomadQueueSettings, target: NomadQueueTarget,
                                      idle: MutableMap<String, List<Pair<Long, Long>>>, minMemoryMiB: Int = 0): ResourceBudget {
-        if (target.native && config.buildCores > 0)
-            return settings.preparationBudget(target, job, minOf(config.buildCores, config.cores) * 1000, minMemoryMiB)
-        if (target.native) {
-            // A native preparation waits for its whole budget, except beside a measured run ranked above it:
-            // then it takes the room the headroom leaves (at least the least preparation), rather than wait
-            // for that run to end.
-            val cores = config.cores * 1000L
-            val room = nativeCeiling(job.id, target)?.takeIf { it < cores }
-                ?.let { maxOf(it - store.execution.nativeReservation().first, settings.preparationBudget.cpuMillis.toLong()) }
-            return settings.preparationBudget(target, job, minOf(room ?: cores, cores).toInt(), minMemoryMiB)
-        }
-        val floor = settings.preparationBudget(target, job, Int.MAX_VALUE, minMemoryMiB)
+        val floor = settings.preparationBudget(target, minMemoryMiB)
+        if (target.native) return floor
         return settings.idlePreparationBudget(target, floor, idle.getOrPut(target.template.nodeClass) { idleCapacity(target) },
             this.settings.maxConcurrentBuildsPerNode)
     }
@@ -507,8 +500,7 @@ class NomadQueue(
         val candidates = prepQueue.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules),
             WorkerPreparation.capabilities(spec.nodeTags))
             .filter { if (it.native) spec.host != Experiments.AWS_HOST else spec.host != Experiments.LAB_HOST }
-            .filter { it.template.budget.cpuMillis >= prepQueue.preparationBudget.cpuMillis &&
-                it.template.budget.memoryMiB >= prepQueue.preparationBudget.memoryMiB }
+            .filter { fitsPreparation(prepQueue, it) }
         val contract = frozen.bundles.map { it.build?.preparation }.distinct().singleOrNull()
         val selector = contract?.selector(spec.nodeTags) ?: spec.nodeTags
         val required = frozen.bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
@@ -518,12 +510,12 @@ class NomadQueue(
                 frozen.arms.all { arm -> frozen.bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch } }
         }
         val prepMemoryFloor = prepQueue.preparationMemoryFloorMiB(frozen.bundles)
-        val sized = prepQueue.sizedPreparationTargets(job, compatible, prepMemoryFloor)
+        val sized = prepQueue.sizedPreparationTargets(compatible, prepMemoryFloor)
         if (sized.isEmpty()) return
         val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
         val nativeTarget = sized.firstOrNull { it.native }
         if (nativeTarget != null) {
-            val budget = preparationBudgetFor(prepQueue, job, nativeTarget, idle, prepMemoryFloor)
+            val budget = preparationBudgetFor(prepQueue, nativeTarget, idle, prepMemoryFloor)
             if (backend.canPrepare(nativeTarget.template, this.settings.maxConcurrentBuildsPerNode) &&
                 nativePreparationFits(job.id, nativeTarget, budget)) {
                 store.execution.moveUnallocatedPreparation(job.id, pending.id, "placement-native-capacity", 0L, clock.now())
@@ -539,7 +531,7 @@ class NomadQueue(
         val warm = sized.any { target ->
             !target.native && target.template.nodeClass != sourceClass &&
                 priority.allows(job.id, target.template.nodeClass) &&
-                backend.hasCapacity(target.template, preparationBudgetFor(prepQueue, job, target, idle, prepMemoryFloor)) &&
+                backend.hasCapacity(target.template, preparationBudgetFor(prepQueue, target, idle, prepMemoryFloor)) &&
                 (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
                     preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
         }
@@ -556,7 +548,7 @@ class NomadQueue(
                 val alternative = sized.any { target ->
                     !target.native && target.template.nodeClass != sourceClass &&
                         target.template.nodeClass !in short && target.template.nodeClass !in limited &&
-                        cloudMayRun(target, job, preparationBudgetFor(prepQueue, job, target, idle, prepMemoryFloor),
+                        cloudMayRun(target, job, preparationBudgetFor(prepQueue, target, idle, prepMemoryFloor),
                             prepQueue, backlog, boundJobs, localCandidate = false) &&
                         (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
                             preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)

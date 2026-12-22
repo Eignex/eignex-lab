@@ -3,7 +3,7 @@
 # Consuming-repository agents use this HTTP client; server access belongs to eignex-lab operations.
 # Auto placement is preferred and is the default for ordinary jobs: omit tags.
 # The lab uses idle local capacity and adds cloud capacity with demand, respecting job priority.
-# Omit "sessionVcpus" (default 1) for ordinary single-threaded jobs. Cloud solves get up to 0.25 extra vCPU for the worker.
+# Omit "sessionVcpus" (default 1) for ordinary single-threaded jobs. Solves reserve at least 1.5 vCPUs and preparation at least 3.
 # For simultaneous comparisons set "simultaneousArms": true (omitting "sessionVcpus" defaults to arms × CPUs per case + 1).
 # Each workload/seed/repetition row runs all arms on the same machine in one attempt.
 # Different rows and preparation can use different machines; ordinary A/B jobs need no machine pin.

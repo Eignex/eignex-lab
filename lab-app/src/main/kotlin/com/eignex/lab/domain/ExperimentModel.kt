@@ -29,8 +29,8 @@ data class ExperimentSpec(
     val repeatOrder: RepeatOrder = RepeatOrder.PROBLEM,
     /**
      * vCPUs per worker session: each solve session runs `max(1, sessionVcpus - 1)` cases at once (divided by a case's
-     * CPUs, at least one), leaving one for the worker JVM (or 0.25 extra on cloud for `sessionVcpus = 1`), and its
-     * preparation builds with at least as many. Unset, the lab defaults to `LAB_DEFAULT_PARALLEL` (1), or
+     * CPUs, at least one), reserving at least 1.5 vCPUs including worker overhead.
+     * Preparation has a separate minimum of 3 vCPUs. Unset, the lab defaults to `LAB_DEFAULT_PARALLEL` (1), or
      * `arms × caseCpus + 1` when [simultaneousArms] is enabled with multiple arms.
      */
     val sessionVcpus: Int? = null,
