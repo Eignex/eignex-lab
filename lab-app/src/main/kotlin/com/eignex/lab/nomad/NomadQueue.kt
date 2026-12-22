@@ -660,8 +660,8 @@ class NomadQueue(
      */
     private fun nativeCeiling(id: Long, target: NomadQueueTarget): Long? =
         if (!nativeAllowed(id)) null
-        else NativePriority(store, this.settings.nativeHeadroomCores, this.settings.confirmationHeadroomCores)
-            .headroom(id, target.capabilities)?.let { config.cores * 1000L - it }
+        else NativePriority(store, settings.nativeHeadroomCores, settings.confirmationHeadroomCores,
+            config.nativePreparationCores * 1000).headroom(id, target.capabilities)?.let { config.cores * 1000L - it }
 
     private fun freshSnapshot(): CapacitySnapshot? =
         capacitySnapshot()?.takeIf { it.healthy && it.ageMs in 0..CapacityCollector.FRESH_MS }

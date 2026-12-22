@@ -2038,6 +2038,26 @@ class NomadQueueTest {
         assertEquals(3000, session.budget.cpuMillis)
     }
 
+    @Test fun `a pending cloud build that cannot fit the native build pool leaves native solves runnable`() {
+        val low = job(ExperimentSpec("native-solve", sessionVcpus = 1, host = Experiments.LAB_HOST))
+        queue().reconcile(); prepare(low, 4); backend.reconcile()
+        val high = job(ExperimentSpec("cloud-build", sessionVcpus = 1, host = HostPlacement.AUTO))
+        store.setPriority(high, 20)
+        val split = config.copy(buildCores = 2)
+        val scheduler = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            nativeCapacity = nativeCapacity(split, settings), nativeBuildCores = split.buildCores, nativeNodeTags = split.localNodeTags)
+        queue(of = split, admitting = scheduler).reconcile()
+        val pending = store.execution.sessions(high).single()
+        assertFalse(store.execution.placement(pending.id).native)
+        assertNull(pending.allocation)
+        val solve = liveSolves(low).single()
+        scheduler.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(solve.id)!!.desired)
+        val token = solveToken(solve)
+        store.execution.bind(solve.id, token, "backfill", "native", "release")
+        assertNotNull(scheduler.claim(solve.id, token, "backfill"))
+    }
+
     @Test fun `preparations with cores of their own start beside solves that fill the performance cores`() {
         val policy = nativeSolveSettings()
         val split = config.copy(cores = 4, buildCores = 6)

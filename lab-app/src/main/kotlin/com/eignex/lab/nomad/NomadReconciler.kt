@@ -22,7 +22,7 @@ internal class NomadReconciler(
     private val placementPolicy: (JsonObject) -> JsonObject,
     private val projectResult: (Long, String, () -> Unit) -> Boolean,
     private val writeLog: (Long, () -> Unit) -> Boolean,
-    private val nativeNodeTags: Set<String>?,
+    private val nativePriorityAllows: (Long) -> Boolean,
     private val mayStartSolve: () -> Boolean,
     private val placement: (JsonObject, ResourceBudget) -> JsonObject,
     private val project: (Long, IterationResult) -> Unit,
@@ -155,7 +155,7 @@ internal class NomadReconciler(
             // so higher-priority work can be admitted; bound native workers yield on their next claim.
             val sessionPlacement = store.execution.placement(s.id)
             if (s.allocation == null && sessionPlacement.native &&
-                !NativePriority(store).allows(job.id, nativeNodeTags) &&
+                !nativePriorityAllows(job.id) &&
                 store.execution.loseUnallocatedSession(s.id, "priority")) continue
             if (s.allocation == null && !sessionPlacement.native &&
                 !cloudPriority(job.id, sessionPlacement.nodeClass) &&

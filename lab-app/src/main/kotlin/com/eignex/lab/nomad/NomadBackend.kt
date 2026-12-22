@@ -48,8 +48,10 @@ class NomadBackend(
     private val identities = NomadIdentity(nomad::jwks, nomad.namespace)
     private val cpuPlacement = NomadCpuPlacement(nomad)
     private val preparationAdmission = PreparationAdmission(store)
+    private val nativePriority = NativePriority(store, nativeHeadroomCores, confirmationHeadroomCores,
+        if (nativeBuildCores > 0) nativeBuildCores * 1000 else nativeCapacity?.cpuMillis ?: Int.MAX_VALUE)
     private val reconciler = NomadReconciler(
-        store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, nativeNodeTags,
+        store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, { nativePriority.allows(it, nativeNodeTags) },
         ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority,
     )
 
@@ -375,7 +377,7 @@ class NomadBackend(
      * worker holds ([NativePriority.headroom]); null when it may not.
      */
     private fun nativeHeadroom(jobId: Long): Long? =
-        if (store.localBusy() || !nativeMayClaim(jobId)) null else NativePriority(store, nativeHeadroomCores, confirmationHeadroomCores).headroom(jobId, nativeNodeTags)
+        if (store.localBusy() || !nativeMayClaim(jobId)) null else nativePriority.headroom(jobId, nativeNodeTags)
 
     /**
      * Whether a native session of job [jobId] may take a new row: the native worker may take up the job, and all it holds

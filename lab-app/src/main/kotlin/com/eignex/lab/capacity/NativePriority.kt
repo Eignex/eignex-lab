@@ -22,7 +22,7 @@ import com.eignex.lab.util.*
  * confirmation, which decides whether a regression is real.
  */
 internal class NativePriority(private val store: Store, private val headroomCores: Int = 0,
-                              private val confirmationHeadroomCores: Int = 0) {
+                              private val confirmationHeadroomCores: Int = 0, private val preparationCpuCeiling: Int = Int.MAX_VALUE) {
     /** Whether job [id] may start native work now on a worker with [tags] (every native worker when null). */
     fun allows(id: Long, tags: Set<String>? = null): Boolean = headroom(id, tags) != null
 
@@ -52,22 +52,21 @@ internal class NativePriority(private val store: Store, private val headroomCore
         }
         // A job whose pending or retired cloud preparation's committed contract or frozen recipe excludes this native worker cannot hand off here.
         fun cloudOnlyPreparation(jobId: Long): Boolean {
-            if (tags == null) return false
             val sessionIds = pendingCloudPrepare[jobId].orEmpty().map { it.id }.ifEmpty {
                 listOfNotNull(store.execution.pendingPreparationRetry(jobId)?.session)
             }
             if (sessionIds.isEmpty()) return false
             val recipe = store.execution.storedQueueRecipe(jobId)
-            if (recipe != null && recipe.targets.none {
-                it.native && recipe.fitsPreparation(it)
-            }) return true
+            val eligible = recipe?.targets?.filter { it.native && recipe.fitsPreparation(it, preparationCpuCeiling) }
+            if (eligible != null && eligible.isEmpty()) return true
+            if (tags == null) return false
             return sessionIds.all { sessionId ->
                 val manifest = runCatching { store.execution.manifest(sessionId) }.getOrNull() ?: return@all false
                 val required = manifest.bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
                 val memoryFloor = recipe?.preparationMemoryFloorMiB(manifest.bundles) ?: 0
                 !NodeTags.matches(manifest.placementTags, tags) ||
                     (required.isNotEmpty() && !NodeTags.matches(NodeSelector(require = required), tags)) ||
-                    (recipe != null && recipe.targets.none { it.native && it.template.budget.memoryMiB >= memoryFloor })
+                    (eligible != null && eligible.none { it.template.budget.memoryMiB >= memoryFloor })
             }
         }
         val needed = above.any {

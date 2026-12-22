@@ -326,7 +326,10 @@ Every session budget includes its helpers. The policy packs free CPU and memory 
 nodes, preserves per-experiment/per-host parallel caps, and reuses warm capacity for lower-priority eligible work.
 Only old empty nodes contribute to voluntary scale-in: empty for a pool's `idleMs` (default 300000), or for its optional
 `idleUnqueuedMs` (at most `idleMs`) while no active job could use the pool at all: every one is paused, cancelled,
-local-only, or its tags or market rule the pool out. Unset, `idleMs` applies throughout. Terminating machines still consume quota until gone, without
+held on prepared admission, already has no unclaimed rows, is local-only, or its tags, prepared requirements or market
+rule the pool out. Unset, `idleMs` applies to the single warm spare; excess empty nodes beyond one warm spare retire
+after at most 60 seconds (`CapacityPolicy.EXCESS_IDLE_MS`), still respecting billing-increment windows and warm/manual
+floors. Terminating machines still consume quota until gone, without
 restoring an obsolete provider target count. CPU budgets are logical vCPUs, separately from Nomad's MHz conversion.
 
 Set the coordinator's optional `capacity` object to `{"settingsFile":"/private/capacity.json",

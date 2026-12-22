@@ -61,7 +61,7 @@ render() {
     | ($settings.targets | map($pools[.pool] as $pool | {
         key: ("policies/" + $pool.id + ".json"),
         value: {scaling: {($pool.id): {enabled: true, min: 0, max: $pool.maxNodes, policy: {
-          cooldown: "30s", evaluation_interval: "10s", on_check_error: "fail",
+          cooldown: "10s", evaluation_interval: "10s", on_check_error: "fail",
           check: {"fresh-demand": {source: "lab-demand", query: ($metric + "{pool=\"" + $pool.id + "\"}"),
             query_window: "instant", on_error: "fail", strategy: {"pass-through": {}}}},
           target: {("pool-" + $pool.id): (.options + {node_class: $pool.nodeClass, node_selector_strategy: "empty",

@@ -581,4 +581,48 @@ class CapacityCollectorTest {
         collector.collect()
         assertTrue(collector.snapshot().spotShortages.isEmpty(), "startup retirement reported as a Spot shortage")
     }
+
+    @Test fun `idleUnqueuedMs retires empty Linux pool when only active job has Mac-pinned accepted preparation`() {
+        val quick = pool.copy(idleMs = 300_000, idleUnqueuedMs = 60_000)
+        val settings = CapacitySettings(listOf(quick), 16)
+        val spec = ExperimentSpec("mac-prepared", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
+        val jobId = store.create(spec.name, "main", emptyList(), experiment = spec)
+        val sha = "a".repeat(40)
+        val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("f", "c".repeat(64), 1)),
+            Repositories.DEFAULT, sha, "mac", "arm64", "jdk25")
+        val arm = PlannedArm(Arm("base", emptyMap()), sha)
+        val manifest = WorkManifest("prep-1", "release", spec, listOf(arm), emptyList(), listOf(bundle),
+            ResourceBudget(2000, 4096), preparationTimeoutSec = 600)
+        val template = NomadBatchJob("lab-$jobId-prepare-prep-1-1", NomadPlatform.MAC, "native",
+            NomadCpuCapacity(8000, 8), ResourceBudget(2000, 4096), listOf("/releases/r/bin/eignex-lab", "worker"))
+        val token = ExecutionStore.token()
+        store.execution.createSession("prep-1", jobId, ExecutionClass.PREPARE, "release", ResourceBudget(2000, 4096),
+            token, template.render().toString(), manifest = Json.encodeToString(manifest))
+        store.execution.bind("prep-1", token, "alloc-prep-1", "native-node", "release")
+        val claim = store.execution.claim("prep-1", token, "alloc-prep-1")!!
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 1024, 60, setOf("platform:mac", "arch:arm64"))),
+        ))
+        val prepResult = PreparationResult(listOf(listOf(BenchRuns.problem(plan.cases.single()))), listOf(bundle),
+            artifacts = mapOf("preparation/$sha.zip" to bundle.sha256), benchPlan = plan,
+            benchDescriptor = com.eignex.lab.bench.BenchDescriptor("d", "d"), armPlans = mapOf("base" to plan))
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.phase(claim.owner, "uploading")
+        store.execution.commit(claim.owner, IterationResult(emptyList(), prepResult.artifacts, preparation = prepResult))
+
+        control.full = buildJsonObject {
+            put("ID", "ready-linux"); put("NodeClass", quick.nodeClass); put("Status", "ready"); put("ModifyIndex", 1)
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "i-linux") }
+        }
+        val collector = CapacityCollector(settings, listOf(inventory), tokenFile, state, store, control,
+            { true }, setOf("local"), { at }, { nanos })
+        sample(listOf(CapacityInstance("i-linux", quick.id)))
+        collector.collect()
+        assertEquals(1, collector.snapshot().decision.desired[quick.id])
+        // After 60s (idleUnqueuedMs, well below 300s idleMs), the Linux node retires because the only active job requires platform:mac.
+        at += 60_000; nanos += 60_000_000_000
+        sample(listOf(CapacityInstance("i-linux", quick.id)))
+        collector.collect()
+        assertEquals(0, collector.snapshot().decision.desired[quick.id])
+    }
 }
