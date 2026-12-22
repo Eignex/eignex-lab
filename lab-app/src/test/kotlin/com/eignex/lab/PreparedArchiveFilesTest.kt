@@ -260,6 +260,16 @@ class PreparedArchiveFilesTest {
         assertEquals(2, hashes)
     }
 
+    @Test fun `a manual retry does not expose a trimmed preparation download`() {
+        val lab = Lab()
+        assertEquals(CancelOutcome.CANCELLED, lab.store.requestCancel(lab.job))
+        JobTrim(lab.config.jobsDir, lab.store::ended, { Long.MAX_VALUE }, { _, _ -> }, maxAgeMs = 0).run()
+        assertTrue(JobStorage(lab.config.paths, lab.store).retry(lab.job))
+        assertTrue(lab.services.preparedArchives.entries(lab.job).isEmpty())
+        assertNull(lab.services.preparedArchives.resolve(lab.job, lab.names.first().split('/')))
+        assertTrue(lab.archives.gets.isEmpty())
+    }
+
     @Test fun `trimmed jobs do not resurrect regional archives`() = testApplication {
         val lab = Lab()
         application { api(lab.services) }

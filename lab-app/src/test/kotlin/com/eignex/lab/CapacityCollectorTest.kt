@@ -563,4 +563,22 @@ class CapacityCollectorTest {
         assertEquals(1, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = atMidHour).desired[hourly.id])
         assertEquals(0, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = launchedAt + 3_300_000L).desired[hourly.id])
     }
+
+    @Test fun `authorized startup replacement is not a Spot reclaim`() {
+        at = 4_000_000
+        val instance = CapacityInstance("i-overdue", pool.id, launchedAt = at - CapacityStartup.GRACE_MS)
+        store.capacityLeases.request(pool.id, 1, 60_000, at)
+        sample(listOf(instance))
+        val collector = collector()
+        collector.collect()
+        assertEquals(1, collector.snapshot().decision.desired[pool.id])
+        assertEquals(CapacityNodeState.REPLACING, collector.snapshot().nodes.single().state)
+        val grant = collector.grant(pool.id)
+        val payload = Json.parseToJsonElement(java.util.Base64.getUrlDecoder().decode(grant.payload).toString(Charsets.UTF_8)).jsonObject
+        assertEquals(instance.id, payload.getValue("startupRetirements").jsonArray.single().jsonObject.getValue("id").jsonPrimitive.content)
+        at += 10_000
+        sample(listOf(CapacityInstance("replacement", pool.id, launchedAt = at)))
+        collector.collect()
+        assertTrue(collector.snapshot().spotShortages.isEmpty(), "startup retirement reported as a Spot shortage")
+    }
 }

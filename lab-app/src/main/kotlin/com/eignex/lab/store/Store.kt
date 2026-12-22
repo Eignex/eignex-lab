@@ -136,6 +136,10 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         ) { r -> r.getLong(1) to r.getLong(2) }
     }
 
+    internal fun endedAt(id: Long): Long? = reading {
+        rows("SELECT finished_at FROM jobs WHERE id = ? AND finished_at IS NOT NULL", id) { it.getLong(1) }.singleOrNull()
+    }
+
     /** Every queued or running job, oldest first; without [withCommands], with their [Job.counts] instead. */
     fun active(withCommands: Boolean = true): List<Job> = reading {
         jobsWhere("status IN (?, ?) ORDER BY id", Status.QUEUED.name, Status.RUNNING.name, withCommands = withCommands)

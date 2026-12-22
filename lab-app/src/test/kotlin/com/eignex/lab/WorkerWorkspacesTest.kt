@@ -220,7 +220,7 @@ class WorkerWorkspacesTest {
     }
 
     @Test fun `a failed slot retains its source pin until an interrupted sibling actually leaves its copy`() {
-        val entered = CountDownLatch(2); val interrupted = CountDownLatch(1); val release = CountDownLatch(1)
+        val copying = CountDownLatch(1); val interrupted = CountDownLatch(1); val release = CountDownLatch(1)
         val done = CountDownLatch(1); val pinned = AtomicBoolean(); val observed = AtomicReference<Throwable?>()
         val failure = IllegalStateException("copy failed")
         val slots = List(2) { WorkerSlotStaging.Slot("source", "key-$it", it) }
@@ -229,8 +229,12 @@ class WorkerWorkspacesTest {
                 staging.stage(slots, reuse = { _, _ -> null }, source = { _, _, consume ->
                     pinned.set(true); try { consume(Path.of("source")) } finally { pinned.set(false) }
                 }, copy = { slot, source, check ->
-                    entered.countDown(); assertTrue(entered.await(10, TimeUnit.SECONDS))
-                    if (slot.number == 1) throw failure
+                    if (slot.number == 1) {
+                        assertTrue(copying.await(10, TimeUnit.SECONDS))
+                        throw failure
+                    }
+                    // Only the failing sibling waits on the barrier. Cancellation now always reaches the guarded wait.
+                    copying.countDown()
                     while (release.count > 0) try { release.await() }
                     catch (_: InterruptedException) { interrupted.countDown() }
                     check(); source

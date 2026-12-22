@@ -47,6 +47,7 @@ class JobTrim(
     private val targetFreeBytes: Long = TARGET_FREE_BYTES,
     /** How long after its end a job is trimmed whatever the free space: `LAB_TRIM_AGE_DAYS`. */
     private val maxAgeMs: Long = MAX_AGE_MS,
+    private val storage: JobStorage? = null,
     /** The trim's own log: the runner's output. */
     private val report: (String) -> Unit = ::println,
 ) {
@@ -56,25 +57,32 @@ class JobTrim(
         val now = clock()
         val skipped = sortedSetOf<Long>()
         val candidates = ended().filter { (id, _) -> jobDir(id).let { Files.isDirectory(it) && !Files.exists(it.resolve(MARKER)) } }
+        fun trimEnded(id: Long, finished: Long, why: String): Long {
+            if (storage == null) return trim(id, why)
+            return storage.ifEnded(id, finished) {
+                val dir = jobDir(id)
+                if (Files.isDirectory(dir) && !Files.exists(dir.resolve(MARKER))) trim(id, why) else 0L
+            } ?: 0L
+        }
         var freed = candidates.filter { (_, at) -> now - at >= maxAgeMs }
-            .sumOf { (id, _) -> if (id in held()) 0L.also { skipped += id } else trim(id, "it ended over ${maxAgeMs / MS_PER_DAY} days ago") }
+            .sumOf { (id, finished) -> if (id in held()) 0L.also { skipped += id } else trimEnded(id, finished, "it ended over ${maxAgeMs / MS_PER_DAY} days ago") }
         if (freeBytes() < targetFreeBytes) {
             val (past, recent) = candidates.filter { (id, _) -> !Files.exists(jobDir(id).resolve(MARKER)) }
                 .map { (id, at) -> Triple(id, at, removable(jobDir(id)).sumOf { size(it) }) }
                 .filter { it.third > 0 }
                 .sortedByDescending { it.third }
                 .partition { (_, at, _) -> now - at >= graceMs }
-            for ((id, _, _) in past) {
+            for ((id, finished, _) in past) {
                 if (freeBytes() >= targetFreeBytes) break
-                if (id in held()) skipped += id else freed += trim(id, "the disk had under ${targetFreeBytes / BYTES_PER_GB} GB free")
+                if (id in held()) skipped += id else freed += trimEnded(id, finished, "the disk had under ${targetFreeBytes / BYTES_PER_GB} GB free")
             }
             // Jobs that ended within the grace go only when the disk is critically low, and then only until it is not.
-            for ((id, _, _) in recent) {
+            for ((id, finished, _) in recent) {
                 if (freeBytes() >= criticalFreeBytes) break
                 if (id in held()) {
                     skipped += id
                 } else {
-                    freed += trim(id, "the disk had under ${criticalFreeBytes / BYTES_PER_GB} GB free, too little to wait out its grace")
+                    freed += trimEnded(id, finished, "the disk had under ${criticalFreeBytes / BYTES_PER_GB} GB free, too little to wait out its grace")
                 }
             }
         }

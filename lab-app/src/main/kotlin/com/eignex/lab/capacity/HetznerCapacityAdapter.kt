@@ -498,6 +498,10 @@ object HetznerCapacityAdapter {
         val excess = (liveServers.size - desired).coerceAtLeast(0)
         if (excess > 0) {
             val nomadByCapacityId = nomad.nodes(pool.nodeClass).associateBy { it.capacityId }
+            // The grant may have dropped unused launches. Unregistered servers cannot substitute for
+            // the registered workers the policy kept, including those still inside a paid billing block.
+            val registered = liveServers.count { HetznerLabels.capacityId(it.id) in nomadByCapacityId }
+            val removable = (registered - desired).coerceAtLeast(0)
             var removed = 0
             // Prefer servers closest to their hourly billing boundary first, breaking ties by oldest launch then id.
             val candidates = liveServers.sortedWith(
@@ -506,20 +510,21 @@ object HetznerCapacityAdapter {
                     .thenBy { it.id }
             )
             for (server in candidates) {
-                if (removed >= excess) break
+                if (removed >= removable) break
                 val capacityId = HetznerLabels.capacityId(server.id)
                 val node = nomadByCapacityId[capacityId] ?: continue
                 if (nomad.hasActiveAllocations(node.id)) continue
                 // Fence new placements first, then re-verify emptiness before deleting the server.
                 if (node.eligible) nomad.setEligibility(node.id, false)
-                if (nomad.hasActiveAllocations(node.id)) {
-                    // An allocation landed right before eligibility took effect; restore eligibility and keep this node.
-                    nomad.setEligibility(node.id, true)
-                    continue
+                try {
+                    if (nomad.hasActiveAllocations(node.id)) continue
+                    // Commit before drain or delete. Step 0 retries either operation regardless of desired.
+                    drainingNodes[server.id] = node.id
+                    drainingIds += server.id
+                } finally {
+                    // An allocation race or a failed recheck must undo only our own eligibility change.
+                    if (node.eligible && server.id !in drainingIds) nomad.setEligibility(node.id, true)
                 }
-                // Commit retirement: if drain or delete fails, step 0 retries on the next pass regardless of desired.
-                drainingIds += server.id
-                drainingNodes[server.id] = node.id
                 nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
                 cloud.deleteServer(server.id)
                 try { nomad.purge(node.id) } catch (_: Exception) {}

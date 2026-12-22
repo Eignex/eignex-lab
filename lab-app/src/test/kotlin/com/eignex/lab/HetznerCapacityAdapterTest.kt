@@ -8,7 +8,7 @@ import com.eignex.lab.cloud.hetzner.HetznerCloud
 import com.eignex.lab.cloud.hetzner.HetznerCreateSpec
 import com.eignex.lab.cloud.hetzner.HetznerLabels
 import com.eignex.lab.cloud.hetzner.HetznerServer
-import com.eignex.lab.domain.CapacityWire
+import com.eignex.lab.domain.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -408,5 +408,54 @@ class HetznerCapacityAdapterTest {
         assertEquals(listOf(10L, 12L), cloud.servers.map { it.id })
         assertEquals(listOf("n-11"), nomad.drained)
         assertEquals(listOf("n-11"), nomad.purged)
+    }
+
+    @Test fun `dropping an unused launch keeps the paid ready worker`() {
+        val pool = poolDef()
+        val now = 1_766_300_000_000L
+        fun server(id: Long, age: Long) = HetznerServer(id, "lab-$id", "running", "cx43", "hel1", now - age,
+            HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, now / 1000L + 1500))
+        val cloud = FakeHetznerCloud(listOf(server(10L, 300_000), server(11L, 10_000)))
+        val nomad = FakeNomadDrain(mutableListOf(NomadNodeSummary("n-10", "hetzner/10", "ready", true, false)))
+        val p = CapacityPool(pool.pool, pool.nodeClass, 8, 16_384, 4, setOf("arch:x86_64"),
+            billingIncrementMs = 3_600_000, idleMs = 60_000)
+        val nodes = cloud.servers.map {
+            val state = if (it.id == 10L) CapacityNodeState.READY else CapacityNodeState.BOOTING
+            CapacityNode("hetzner/${it.id}", p.id, state, emptySince = it.createdAt, launchedAt = it.createdAt)
+        }
+        val decision = CapacityPolicy.evaluate(CapacitySettings(listOf(p), 32), nodes, emptyList(), at = now)
+        assertEquals(1, decision.desired[p.id])
+        val outcome = HetznerCapacityAdapter.reconcilePool(pool, signedGrant(desired = decision.desired.getValue(p.id), issuedAt = now),
+            key, cloud, nomad, { error("no launch") }, nowMs = { now })
+        assertTrue(outcome.deleted.isEmpty())
+        assertTrue(nomad.eligibilityChanges.isEmpty())
+    }
+
+    @Test fun `failed allocation recheck restores scheduling before demand returns`() {
+        val pool = poolDef()
+        val now = 1_766_300_000_000L
+        val cloud = FakeHetznerCloud(listOf(HetznerServer(20L, "lab-20", "running", "cx43", "hel1", now - 3_500_000,
+            HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, now / 1000L + 1500))))
+        var schedulable = true
+        var checks = 0
+        val nomad = object : HetznerNodeDrain by FakeNomadDrain() {
+            override fun nodes(nodeClass: String) = listOf(NomadNodeSummary("n-20", "hetzner/20", "ready", schedulable, false))
+            override fun hasActiveAllocations(nodeId: String): Boolean {
+                if (++checks == 2) throw java.io.IOException("transient error")
+                return false
+            }
+            override fun setEligibility(nodeId: String, eligible: Boolean) { schedulable = eligible }
+        }
+        val draining = mutableSetOf<Long>()
+        val nodes = mutableMapOf<Long, String>()
+        fun resize(n: Int) = HetznerCapacityAdapter.reconcilePool(pool, signedGrant(desired = n, issuedAt = now), key, cloud, nomad,
+            { error("no launch") }, draining, nodes, nowMs = { now })
+        assertFailsWith<java.io.IOException> { resize(0) }
+        resize(1)
+        assertTrue(schedulable, "worker still counted but cannot receive jobs")
+        schedulable = false
+        checks = 0
+        assertFailsWith<java.io.IOException> { resize(0) }
+        assertFalse(schedulable, "must preserve the operator's eligibility setting")
     }
 }

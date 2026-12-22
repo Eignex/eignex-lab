@@ -1,5 +1,7 @@
 package com.eignex.lab
 
+import com.eignex.lab.bench.BenchCase
+import com.eignex.lab.bench.BenchResources
 import com.eignex.lab.capacity.*
 import com.eignex.lab.domain.*
 import com.eignex.lab.execution.*
@@ -27,11 +29,12 @@ class CloudPriorityTest {
             experiment = ExperimentSpec(name, problems = listOf(mapOf("suite" to "s")), host = host, nodeTags = selector))
 
     private fun pendingSession(jobId: Long, target: NomadQueueTarget, executionClass: ExecutionClass = ExecutionClass.SOLVE,
-                               budget: ResourceBudget = ResourceBudget(4000, 4096, 3)): Pair<ExecutionSession, String> {
+                               budget: ResourceBudget = ResourceBudget(4000, 4096, 3),
+                               solveCases: List<WorkCase> = listOf(WorkCase(0, 0, Problem("s", "p"), 1L, 0, 5L))): Pair<ExecutionSession, String> {
         val id = "sess-${jobId}-${target.template.nodeClass}-${executionClass.stored}"
         val token = ExecutionStore.token()
         val payload = target.template.copy(id = "lab-$jobId-$executionClass-$id-1", budget = budget).render(store.job(jobId)!!.priority).toString()
-        val cases = if (executionClass == ExecutionClass.PREPARE) emptyList() else listOf(WorkCase(0, 0, Problem("s", "p"), 1L, 0, 5L))
+        val cases = if (executionClass == ExecutionClass.PREPARE) emptyList() else solveCases
         val manifest = WorkManifest(id, "release", store.job(jobId)!!.experiment,
             listOf(PlannedArm(Arm("base", emptyMap()), "a".repeat(40))), cases,
             listOf(
@@ -212,5 +215,21 @@ class CloudPriorityTest {
         assertFalse(check.allows(low, "gcp-general-spot"))
         assertTrue(check.allows(low, "gcp-general-small-spot"),
             "an 8-vCPU preparation excludes the 2-vCPU small class, so lower-priority 2-vCPU work may still use it")
+    }
+
+    @Test fun `a repeated bench case still blocks compatible lower priority work`() {
+        val other = cloudTarget("amd-other-spot", setOf("arch:x86_64"))
+        val priorityWithPeer = CloudPriority(store, listOf(amd, other), setOf("amd-spot", "amd-other-spot"))
+        val low = job("low-amd", 0)
+        val high = store.create("high-other", "main", emptyList(), priority = 20,
+            experiment = ExperimentSpec("high-other", problems = emptyList(), bench = BenchSpec("bench.json"), host = Experiments.AUTO_HOST))
+        markPreparedWithUnclaimed(high)
+        val case = BenchCase("p0", resources = BenchResources(timeoutSeconds = 5))
+        pendingSession(high, other, solveCases = List(2) { repeat ->
+            WorkCase(repeat, 0, BenchRuns.problem(case), 1L, repeat, 5L, case)
+        })
+
+        assertFalse(priorityWithPeer.allows(low, "amd-other-spot"))
+        assertFalse(priorityWithPeer.allows(low, "amd-spot"), "compatible amd64 pool should block")
     }
 }

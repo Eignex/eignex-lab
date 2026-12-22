@@ -26,6 +26,7 @@ class ArtifactArchiver(
     private val swap: (Path, Path) -> Unit = MacRenameSwap::swap,
     private val flush: (Path) -> Unit = { if (MacVolumeSync.supported) MacVolumeSync.flush(it) {} },
     private val clock: () -> Long = ::now,
+    private val storage: JobStorage? = null,
     private val log: (String) -> Unit = { System.err.println("artifact archive: $it") },
 ) {
     /** Archives eligible jobs, oldest first, at most [limit] per pass. Returns the jobs archived. */
@@ -33,19 +34,27 @@ class ArtifactArchiver(
         require(Files.isDirectory(archive)) { "artifact archive volume unavailable: $archive" }
         val at = clock()
         val grace = if (urgent()) 0L else graceMs
-        val candidates = ended().filter { (_, finished) -> at - finished >= grace }.sortedBy { it.second }.map { it.first }
-            .filter { job -> hot.resolve(job.toString()).let { Files.isDirectory(it, NOFOLLOW_LINKS) } && !pending(job) }
+        val candidates = ended().filter { (_, finished) -> at - finished >= grace }.sortedBy { it.second }
+            .filter { (job, _) -> (Files.isDirectory(hot.resolve(job.toString()), NOFOLLOW_LINKS) ||
+                Files.isDirectory(hot.resolve(".archive-link-$job"), NOFOLLOW_LINKS)) && !pending(job) }
         val archived = mutableListOf<Long>()
-        for (job in candidates.take(limit)) {
+        for ((job, finished) in candidates.take(limit)) {
             if (Thread.currentThread().isInterrupted) break
-            try { archiveJob(job); archived += job }
-            catch (failure: Exception) { log("job $job kept on the hot store: ${failure.javaClass.simpleName}: ${failure.message}") }
+            try {
+                fun move() { archiveJob(job); archived += job }
+                if (storage == null) move() else storage.ifEnded(job, finished, ::move)
+            } catch (failure: Exception) { log("job $job kept on the hot store: ${failure.javaClass.simpleName}: ${failure.message}") }
         }
         return archived
     }
 
     internal fun archiveJob(job: Long) {
         val source = hot.resolve(job.toString())
+        val retired = hot.resolve(".archive-link-$job")
+        if (Files.isDirectory(retired, NOFOLLOW_LINKS)) {
+            finishRetirement(job)
+            if (!Files.isDirectory(source, NOFOLLOW_LINKS)) return
+        }
         check(Files.isDirectory(source, NOFOLLOW_LINKS)) { "not a hot directory" }
         // The job-scoped store is flat; anything nested is not ours to move, so leave the job alone.
         Files.list(source).use { entries -> check(entries.noneMatch { Files.isDirectory(it, NOFOLLOW_LINKS) }) { "nested directory in job store" } }
@@ -54,13 +63,21 @@ class ArtifactArchiver(
         copyMissing(source, target)
         flush(target)
         // Exchange the directory with a link to the archive copy in one step, then retire the old directory.
-        val link = hot.resolve(".archive-link-$job")
-        Files.deleteIfExists(link)
-        Files.createSymbolicLink(link, target)
-        swap(source, link)
-        val retired = link // After the exchange this name holds the former hot directory.
+        Files.deleteIfExists(retired)
+        Files.createSymbolicLink(retired, target)
+        swap(source, retired)
         check(Files.isSymbolicLink(source) && Files.isDirectory(retired, NOFOLLOW_LINKS)) { "rename swap did not exchange paths" }
-        if (copyMissing(retired, target) > 0) flush(target)
+        finishRetirement(job, recovering = false)
+    }
+
+    /** A crash or copy failure after cutover leaves the original tree here. Always flush on recovery,
+     * even if a prior attempt finished copying and failed only at the volume barrier. */
+    internal fun finishRetirement(job: Long, recovering: Boolean = true) {
+        val retired = hot.resolve(".archive-link-$job")
+        if (!Files.isDirectory(retired, NOFOLLOW_LINKS)) return
+        val target = archive.resolve(job.toString())
+        check(Files.isDirectory(target, NOFOLLOW_LINKS)) { "archive copy missing for $job" }
+        if (copyMissing(retired, target) > 0 || recovering) flush(target)
         deleteTree(retired, ignoreMissing = true)
         log("job $job archived to $target")
     }

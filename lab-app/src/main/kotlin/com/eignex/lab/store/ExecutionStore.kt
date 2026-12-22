@@ -665,6 +665,20 @@ class ExecutionStore internal constructor(private val store: Store) {
             ExecutionIntent(it.getString("id"), it.getLong("job_id"), it.getString("session_id"), IntentOp.of(it.getString("operation")), it.getString("payload"), false)
         }
     }
+    /** Fence a refused submission and acknowledge it together so restart cannot strand an unbound session. */
+    internal fun abandon(intent: ExecutionIntent, reason: String, at: Long = now()) = store.executionTransaction { db ->
+        db.event(intent.jobId, intent.session, "intent-abandoned:${intent.operation}: $reason", at)
+        if (intent.operation == IntentOp.SUBMIT) {
+            val session = db.session(intent.session)
+            if (session?.desired == Desired.RUN && session.allocation == null) {
+                db.failActive(intent.jobId, "Nomad submission refused: $reason", at)
+                // No submission was confirmed. A different job may own the colliding Nomad id.
+                db.sqlUpdate("UPDATE execution_outbox SET acknowledged = 1 WHERE id = ?", "${session.id}:stop")
+            }
+        }
+        db.sqlUpdate("UPDATE execution_outbox SET acknowledged = 1 WHERE id = ?", intent.id)
+    }
+
     fun acknowledge(id: String) = store.executionTransaction { it.sqlUpdate("UPDATE execution_outbox SET acknowledged = 1 WHERE id = ?", id) }
 
     /** Record [detail] in [jobId]'s execution log, for [session] when given. */
@@ -718,16 +732,38 @@ class ExecutionStore internal constructor(private val store: Store) {
         db.sqlRows("SELECT iteration_id, result FROM iteration_attempts WHERE job_id = ? AND state = 'committed' ORDER BY iteration_id", jobId) { it.getString(1) to it.getString(2) }
             .map { (iteration, text) -> iteration to Json.decodeFromString<IterationResult>(db.joinResult(text)) }
     }
-    /** Small invalidation token for file readers; committed attempts retain their immutable artifact maps. */
+    /** All sessions before this boundary have stopped. A retry may add new sessions with fresh outputs.
+     * Event order survives clock changes and distinguishes retries within the same millisecond. */
+    internal fun markTrimmed(job: Long) = note(job, null, "outputs-trimmed")
+
+    private fun Tx.trimmedSessions(job: Long): Set<String> = sqlRows("""
+        SELECT session_id FROM execution_events WHERE job_id = ? AND detail = 'session-created'
+        AND id < (SELECT MAX(id) FROM execution_events WHERE job_id = ? AND detail = 'outputs-trimmed')
+    """, job, job) { it.getString(1) }.toSet()
+
+    internal fun preparationTrimmed(job: Long): Boolean = store.executionRead { db ->
+        val trimmed = db.trimmedSessions(job)
+        trimmed.isNotEmpty() && db.sqlRows("""SELECT session_id FROM iteration_attempts
+            WHERE job_id = ? AND iteration_id = ? AND state = 'committed'""", job, PREPARATION) {
+            it.getString(1) in trimmed
+        }.singleOrNull() == true
+    }
+
+    /** Invalidate cached names on both new commits and retention changes. */
     fun acceptedArtifactVersion(jobId: Long): Int = store.executionRead { db ->
-        db.sqlRows("SELECT COUNT(*) FROM iteration_attempts WHERE job_id = ? AND state = 'committed'", jobId) { it.getInt(1) }.single()
+        db.sqlRows("""SELECT (SELECT COUNT(*) FROM iteration_attempts WHERE job_id = ? AND state = 'committed') +
+            (SELECT COUNT(*) FROM execution_events WHERE job_id = ? AND detail = 'outputs-trimmed')""",
+            jobId, jobId) { it.getInt(1) }.single()
     }
     /** Read accepted logical names without decoding their potentially large case records and preparations. */
-    fun acceptedArtifacts(jobId: Long): Map<String, String> = store.executionRead { db ->
-        db.sqlRows("""SELECT artifact.key, artifact.value FROM iteration_attempts attempt,
+    fun acceptedArtifacts(jobId: Long): Map<String, String> = acceptedArtifacts(jobId) { sha, _ -> sha }
+
+    internal fun <T> acceptedArtifacts(jobId: Long, value: (sha: String, trimmed: Boolean) -> T): Map<String, T> = store.executionRead { db ->
+        val trimmed = db.trimmedSessions(jobId)
+        db.sqlRows("""SELECT artifact.key, artifact.value, attempt.session_id FROM iteration_attempts attempt,
             json_each(CASE WHEN json_valid(attempt.result) THEN attempt.result ELSE '{}' END, '$.artifacts') artifact
             WHERE attempt.job_id = ? AND attempt.state = 'committed' AND artifact.type = 'text'
-            ORDER BY attempt.iteration_id""", jobId) { it.getString(1) to it.getString(2) }.toMap()
+            ORDER BY attempt.iteration_id""", jobId) { it.getString(1) to value(it.getString(2), it.getString(3) in trimmed) }.toMap()
     }
     /** The accepted outputs held in the regional result store, by sha256 to the size each result declared and the coordinator checked. */
     fun acceptedRegionalBlobs(jobId: Long): Map<String, Long> = store.executionRead { db ->

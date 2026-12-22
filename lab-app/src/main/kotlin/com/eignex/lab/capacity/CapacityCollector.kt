@@ -271,7 +271,8 @@ class CapacityCollector(
         check(inventoryAge + (monotonic() - started) / 1_000_000 <= FRESH_MS) { "capacity collection exceeded freshness bound" }
         val blocked = startup.failed.filterValues { it.size >= CapacityStartup.MAX_REPLACEMENTS }.keys
         reclaims = SpotReclaims.observe(reclaims, settings.pools.filter { it.market == CapacityMarket.SPOT }.mapTo(hashSetOf()) { it.id } - stalePools,
-            instances, state.desired, startup.retiring.keys, at)
+            // The fresh inventory already removed departed instances from startup.retiring.
+            instances, state.desired, retainedStartup.retiring.filterValues { it.authorized }.keys, at)
         val reclaimed = SpotReclaims.short(reclaims, at) - stalePools
         val short = SpotFallback.shortages(fresh, at) + reclaimed - stalePools
         // Work already moved to a pool's on-demand fallback still waits on that pool's shortage.

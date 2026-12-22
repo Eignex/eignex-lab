@@ -17,7 +17,8 @@ import java.util.Locale
 internal class AcceptedArtifactFiles(private val config: Config, private val store: Store, private val artifacts: ArtifactStore,
                                      private val maxNames: Int = MAX_NAMES, private val regional: ArtifactStore? = null) {
     data class Artifact(val file: Path, val sha256: String)
-    private data class Entry(val version: Int, val names: Map<String, String>, val complete: Boolean,
+    internal data class Output(val sha: String, val trimmed: Boolean)
+    private data class Entry(val version: Int, val names: Map<String, Output>, val complete: Boolean,
                              val from: String = "", val through: String? = null) {
         fun covers(name: String?) = complete || name != null && name >= from && (through == null || name <= through)
     }
@@ -26,10 +27,10 @@ internal class AcceptedArtifactFiles(private val config: Config, private val sto
     private val sizes = LinkedHashMap<Pair<Long, String>, Long>(16, 0.75f, true)
     init { require(maxNames in 1..MAX_NAMES) }
 
-    private fun accepted(job: Long, wanted: String? = null): Map<String, String> {
+    private fun accepted(job: Long, wanted: String? = null): Map<String, Output> {
         val version = store.execution.acceptedArtifactVersion(job)
         synchronized(cache) { cache[job]?.takeIf { it.version == version && it.covers(wanted) }?.let { return it.names } }
-        val names = store.execution.acceptedArtifacts(job)
+        val names = store.execution.acceptedArtifacts(job, ::Output)
         val complete = names.size <= maxNames
         // An oversized job uses sorted windows instead of defeating the cache on every download.
         val window = if (complete) emptyList() else names.entries.filter { wanted == null || it.key >= wanted }
@@ -58,14 +59,15 @@ internal class AcceptedArtifactFiles(private val config: Config, private val sto
     private fun folded(name: String) = Normalizer.normalize(name, Normalizer.Form.NFC).uppercase(Locale.ROOT).lowercase(Locale.ROOT)
 
     /** One immutable acceptance/trim view is used for both physical size selection and the logical merge. */
-    class Listing internal constructor(internal val job: Long, internal val names: Map<String, String>,
+    class Listing internal constructor(internal val job: Long, internal val names: Map<String, Output>,
                                       internal val visibleNames: Map<String, String>, internal val trimmed: Boolean,
                                       val replaced: Set<String>)
 
     fun listing(job: Long): Listing {
         val names = accepted(job)
         val trimmed = Files.exists(config.jobDir(job).resolve(JobFileNames.TRIMMED))
-        val visibleNames = names.filter { (name, sha) -> visible(name, sha, trimmed) }
+        val visibleNames = names.filter { (name, output) -> visible(name, output.sha, trimmed || output.trimmed) }
+            .mapValues { it.value.sha }
         return Listing(job, names, visibleNames, trimmed, visibleNames.keys.filterNot(::archive).toSet())
     }
 
@@ -119,8 +121,9 @@ internal class AcceptedArtifactFiles(private val config: Config, private val sto
         val name = segments.joinToString("/")
         val trimmed = Files.exists(config.jobDir(job).resolve(JobFileNames.TRIMMED))
         if (trimmed && !JobTrim.keeps(safeRelative(name))) throw ApiError.NotFound("no such file")
-        val sha = accepted(job, name)[name] ?: return null
-        if (!visible(name, sha, trimmed)) throw ApiError.NotFound("no such file")
+        val output = accepted(job, name)[name] ?: return null
+        val sha = output.sha
+        if (!visible(name, sha, trimmed || output.trimmed)) throw ApiError.NotFound("no such file")
         if (archive(name)) return null // Regional archives and native exports have their own resolver.
         val file = try { artifacts.file(job, sha) } catch (_: Exception) {
             // A result may still be draining from the durable journal, or its older CAS may have been collected.
