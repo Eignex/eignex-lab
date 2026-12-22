@@ -34,7 +34,7 @@ jobs:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       # The lab's external checkers, so their tests run against the real tools (LAB_REQUIRE_CHECKERS fails them
       # rather than skipping when a tool cannot be had), and zsh, which holds Gradle's cache lock in host maintenance.
-      - run: if ! command -v zstd >/dev/null || ! command -v zsh >/dev/null; then sudo apt-get update -q && sudo apt-get install -y -q zstd zsh; fi
+      - run: sudo apt-get update -q && sudo apt-get install -y -q zstd zsh libgmp-dev zlib1g-dev
       - name: Run checks, verify bench SDK and build distribution
         run: ./gradlew check :lab-bench:verifyRelease installDist distZip
         env:

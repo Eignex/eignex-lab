@@ -71,4 +71,5 @@ object Policies {
     const val SMTLIB = "lab-smtlib-dolmen-0.10-v2"
     const val OPB = "lab-opb-veripb-3.0.2-point-v1"
     const val WCNF = "lab-wcnf-veripb-3.0.2-point-v2"
+    const val MPS = "lab-mps-solchecker-1.0.4-longnum-point-v2"
 }
