@@ -142,7 +142,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         fun cacheBytes(name: String, default: Long) = System.getenv(name)?.toLongOrNull()?.takeIf { it > 0 }?.let { it shl 30 } ?: default
         val builds = WorkerBuildCache(cacheRoot.resolve("builds"), ProcessSupervisor(supervisorSocket),
             maxBytes = cacheBytes("LAB_WORKER_BUILD_CACHE_GB", 32L shl 30),
-            observeBuild = { stdout, stderr, exit -> preparationRecorder?.build(stdout, stderr, exit) }, remoteCache = { gradleCache.url })
+            observeBuild = { stdout, stderr, exit -> preparationRecorder?.build(stdout, stderr, exit) },
+            remoteCache = { gradleCache.url }, maxLocalBuilds = 1)
         Thread({
             try { builds.maintain() } catch (_: java.io.IOException) { println("worker build cache cleanup deferred") }
         }, "worker-build-cleanup").apply { isDaemon = true; start() }
@@ -804,7 +805,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
 
         private fun printFailure(error: Throwable) {
             val cause = generateSequence(error) { it.cause }.last()
-            System.err.println("worker: ${cause.javaClass.simpleName}: ${when (cause) { is java.nio.file.NoSuchFileException -> "missing file ${cause.file}"; is ExecutionFenced -> "allocation fenced"; is IllegalStateException -> cause.message?.take(160); else -> "session ended" }}")
+            System.err.println("worker: ${cause.javaClass.simpleName}: ${when (cause) { is java.nio.file.NoSuchFileException -> "missing file ${cause.file}"; is ExecutionFenced -> "allocation fenced"; is WorkerInfrastructureFailure -> cause.message?.take(PreparationDiagnostics.ERROR_CHARS); is IllegalStateException -> cause.message?.take(160); else -> "session ended" }}")
             // Frames identify failed runtime checks without logging manifests, environment, or credentials.
             cause.stackTrace.take(12).forEach { frame -> System.err.println("worker: at $frame") }
         }

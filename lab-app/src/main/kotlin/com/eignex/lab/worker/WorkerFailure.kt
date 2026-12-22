@@ -29,12 +29,29 @@ internal fun workerProcessExit(failure: Throwable): Int = when (failure) {
 /** EX_TEMPFAIL is a consumer's explicit dependency/infrastructure failure, before code execution. */
 internal class WorkerInfrastructureFailure(detail: String) : IllegalStateException(detail)
 
-internal fun checkPreparationExit(exit: Int, detail: () -> String) {
+internal fun checkPreparationExit(exit: Int, signal: Int? = null, oomKilled: Boolean = false, detail: () -> String) {
     if (exit == 0) return
     val text = detail()
-    if (exit == WORKER_TEMPORARY_EXIT || upstreamUnavailable(text)) throw WorkerInfrastructureFailure(text)
+    if (exit == WORKER_TEMPORARY_EXIT ||
+        (signal != null && signal > 0) ||
+        oomKilled ||
+        upstreamUnavailable(text) ||
+        buildDaemonDisappeared(text)
+    ) throw WorkerInfrastructureFailure(text)
     throw WorkerBuildFailure(text)
 }
+
+/**
+ * A killed or crashed Gradle build daemon (for example a container/host OOM kill or external signal) leaves
+ * `./gradlew` exiting with code 1 and signal 0 while reporting that the daemon disappeared. That is an infrastructure
+ * loss, not a source compile error, so the attempt must be replaced rather than failing the job.
+ */
+private val BUILD_DAEMON_DISAPPEARED = listOf(
+    Regex("""Gradle build daemon disappeared unexpectedly"""),
+    Regex("""The message received from the daemon indicates that the daemon has disappeared"""),
+)
+
+internal fun buildDaemonDisappeared(output: String): Boolean = BUILD_DAEMON_DISAPPEARED.any { it.containsMatchIn(output) }
 
 /**
  * A download host's own outage (gateway errors, overload, rate limits, dropped connections) says nothing about the
