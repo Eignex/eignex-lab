@@ -9,6 +9,7 @@ import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
 import kotlinx.serialization.Serializable
+import java.nio.file.Files
 import java.nio.file.Path
 
 @Serializable
@@ -64,12 +65,15 @@ data class JobPlacement(
 /** Nomad placement diagnostics plus the maintenance runner's local analysis. */
 @Serializable
 data class PlacementReport(val at: Long, val nodesUp: Boolean, val cloud: String? = null,
-    val local: LocalWork? = null, val jobs: List<JobPlacement>, val held: String? = null)
+    val local: LocalWork? = null, val jobs: List<JobPlacement>, val held: String? = null,
+    val nativeUpdatePending: Boolean = false)
 
 data class QueueView(val localQueue: List<Long>, val localNext: Long?, val local: LocalWork?, val cores: Int,
     val schedules: List<Schedule> = emptyList(), val diskHeld: String? = null, val now: Long = now(),
     /** Why new solve claims wait for the coordinator's result journal to drain, when they do. */
-    val journalHeld: String? = null)
+    val journalHeld: String? = null,
+    /** Whether the local host is draining native workers for a pending lab self-update ([DataPaths.nativeYield]). */
+    val nativeUpdatePending: Boolean = false)
 
 object Waiting {
     const val SETUP = "setup"
@@ -83,6 +87,8 @@ object Waiting {
         view.diskHeld != null -> "queue held: ${view.diskHeld}"
         view.journalHeld != null && job.experiment.isAnalysis != true -> "solve held: ${view.journalHeld}"
         job.experiment.isAnalysis == true -> "waiting for native execution to finish before local analysis"
+        view.nativeUpdatePending && Placement.restrictedToLocal(job.experiment, job.origin, Placement.cloudSchedule(job.origin, view.schedules)) ->
+            "local host draining for a lab update; resumes once running local cases finish"
         else -> "Nomad: waiting for session admission or compatible capacity; lab execution ${job.id} shows allocations"
     }
 
@@ -94,7 +100,8 @@ object Waiting {
         return QueueView(analysis.filter { it.status == Status.QUEUED }.map { it.id }, analysis.firstOrNull()?.id,
             running?.let { localWork(it, null) }, status.local.cores, store.schedules.all(),
             runCatching { Volumes.hold(status.paths, status.minFreeBytes) }.getOrNull(), at,
-            readResultJournalReport(status.paths.dataDir, at)?.let(::journalHold))
+            readResultJournalReport(status.paths.dataDir, at)?.let(::journalHold),
+            nativeUpdatePending = Files.exists(status.paths.nativeYield))
     }
 
     /** Hold text from a fresh journal report; a stale one says nothing rather than guessing. */
@@ -112,13 +119,28 @@ object Waiting {
         val progress = store.hostProgress(active.map { it.id })
         val assignments = jobNodes(status, store, active.filter { it.backend == Backend.NOMAD }.map { it.id })
         val parallelism = store.execution.parallelism(active.map { it.id }, at)
-        val jobs = active.sortedWith(compareBy<Job> { it.status != Status.RUNNING }.thenBy { positions[it.id] ?: Int.MAX_VALUE }.thenBy { it.id })
+        fun bucket(job: Job): Int {
+            val jobNodes = assignments[job.id].orEmpty()
+            return when {
+                job.paused || job.cancelRequested -> 2
+                job.status == Status.RUNNING && jobActivity(job, jobNodes) != "WAITING" -> 0
+                else -> 1
+            }
+        }
+        val jobs = active.sortedWith(
+            compareBy<Job> { bucket(it) == 2 }
+                .thenByDescending { it.priority }
+                .thenBy { bucket(it) }
+                .thenBy { positions[it.id] ?: Int.MAX_VALUE }
+                .thenBy { it.id },
+        )
             .map { placement(status, it, view, positions[it.id], history, progress[it.id].orEmpty(), assignments[it.id].orEmpty(), parallelism[it.id] ?: (0 to 0)) }
         val snapshot = readCapacityReport(status.paths.capacityReport)
         val ready = snapshot?.takeIf { it.healthy && it.ageMs <= CapacityCollector.FRESH_MS }?.nodes.orEmpty().count { it.state == CapacityNodeState.READY }
         val failing = snapshot?.takeIf { it.ageMs <= CapacityCollector.FRESH_MS }?.failures.orEmpty().keys.sorted()
         val failures = if (failing.isEmpty()) "" else "; capacity failures on ${failing.joinToString()}"
-        return PlacementReport(at, ready > 0, "Nomad: $ready ready cloud nodes$failures; see /nodes", view.local, jobs, view.diskHeld ?: view.journalHeld)
+        return PlacementReport(at, ready > 0, "Nomad: $ready ready cloud nodes$failures; see /nodes", view.local, jobs,
+            view.diskHeld ?: view.journalHeld, view.nativeUpdatePending)
     }
 
     internal fun placement(status: StatusSettings, job: Job, view: QueueView, position: Int?, history: (Job) -> CaseHistory?,

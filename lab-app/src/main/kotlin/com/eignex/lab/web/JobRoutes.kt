@@ -66,10 +66,15 @@ internal fun Route.jobRoutes(services: ApiServices) {
                     if (job.backend == Backend.NOMAD && job.status.isActive)
                         store.execution.parallelism(listOf(job.id))[job.id] ?: (0 to 0) else null
                 }
+                val drainingForUpdate =
+                    job.status.isActive &&
+                        java.nio.file.Files.exists(config.nativeYield) &&
+                        Placement.restrictedToLocal(job.experiment, job.origin, Placement.cloudSchedule(job.origin, store.schedules.all()))
                 timings.measure("render") {
                     jobPage(config.status, job, failedOnly, arms = arms, cases = cases, preparation = preparation,
                         showCommands = showCommands, holds = holds,
-                        hosts = hosts, nodes = nodes, files = files, parallelism = parallelism)
+                        hosts = hosts, nodes = nodes, files = files, parallelism = parallelism,
+                        drainingForUpdate = drainingForUpdate)
                 }
             }
             call.response.header("Server-Timing", timings.header())

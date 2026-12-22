@@ -342,7 +342,7 @@ placement)
     else jq -r "$defs"'
       "cloud: \(.cloud // "no cloud settings")",
       (if .held then "local queue held: \(.held)" else empty end),
-      (if .local == null then "local: free"
+      (if .local == null then (if .nativeUpdatePending then "local: draining for lab update" else "local: free" end)
        else "local: job \(.local.id) \(.local.name): \(.local.doing)"
          + (if .local.stepSince then " (for \((.at - .local.stepSince) / 60000 | floor) min)" else "" end) end),
       (.jobs[] | [.id, .status, .placement, "p\(.priority)", (if .localPosition then "local #\(.localPosition)" else "-" end),

@@ -30,7 +30,7 @@ internal fun FlowContent.jobOverview(model: JobPageModel) {
             span(classes = "eyebrow") {
                 text("Status")
             }
-            emit(statusCell(job, null, model.nodes))
+            emit(statusCell(job, null, model.nodes, model.drainingForUpdate))
         }
         div {
             span(classes = "eyebrow") {
@@ -166,7 +166,7 @@ private fun DL.placement(model: JobPageModel) {
     val job = model.job
     val hosts = model.hosts
     dt { text("where") }
-    dd { emit(hostCell(job, hosts, model.nodes)) }
+    dd { emit(hostCell(job, hosts, model.nodes, model.drainingForUpdate)) }
     job.experiment.nodeTags?.let { selector ->
         dt { text("node tags") }
         dd {

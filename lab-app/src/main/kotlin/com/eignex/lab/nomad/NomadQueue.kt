@@ -321,10 +321,17 @@ class NomadQueue(
                 moveToWarmCloud(current, targets, sessions, settings) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
                 val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                 var keptCpu = 0
+                var keptNativeCpu = 0L
                 var keptWorkers = 0
                 for (session in active.filter { it.desired == Desired.RUN }) {
-                    if (keptWorkers >= limit || keptCpu + session.budget.cpuMillis > cpuLimit) store.execution.drain(session.id)
-                    else { keptWorkers++; keptCpu += session.budget.cpuMillis }
+                    val isNative = store.execution.placement(session.id).native
+                    val exceedsNative = isNative && keptNativeCpu + session.budget.cpuMillis > nativeLimit
+                    if (keptWorkers >= limit || keptCpu + session.budget.cpuMillis > cpuLimit || exceedsNative) store.execution.drain(session.id)
+                    else {
+                        keptWorkers++
+                        keptCpu += session.budget.cpuMillis
+                        if (isNative) keptNativeCpu += session.budget.cpuMillis
+                    }
                 }
                 if (active.size >= limit) continue
                 val ordered = ordered(targets) { checkNotNull(solveBudget(it, current, buildMemory(it))) }

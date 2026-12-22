@@ -2717,4 +2717,18 @@ class NomadQueueTest {
         assertTrue(store.execution.placement(nativePrep.id).native)
         assertEquals(2, publications, "re-admitting the retired preparation reuses its frozen manifest")
     }
+
+    @Test fun `native solve sessions exceeding a lowered job sessionVcpus limit drain to nativeLimit`() {
+        val id = job(ExperimentSpec("shrink-native", sessionVcpus = 4, host = Experiments.LAB_HOST,
+            problems = listOf(mapOf("suite" to "s")), configs = listOf(mapOf("label" to "a"), mapOf("label" to "b"))))
+        val policy = nativeSolveSettings()
+        val q = queue(policy = policy)
+        q.reconcile(); prepare(id, 4); backend.reconcile(); q.reconcile()
+        val solve = liveSolves(id).single()
+        assertEquals(4000, solve.budget.cpuMillis)
+        store.execution.bind(solve.id, solveToken(solve), "alloc-native", "native", "release")
+        assertTrue(store.setSessionVcpus(id, 1))
+        q.reconcile()
+        assertEquals(Desired.DRAIN, store.execution.session(solve.id)!!.desired)
+    }
 }

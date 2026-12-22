@@ -13,6 +13,7 @@ import com.eignex.lab.worker.*
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.nio.file.Files
 
 /** Run [block], which reads the store or the disk, on the IO dispatcher, off the call's own threads. */
 internal suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { block() }
@@ -28,6 +29,7 @@ internal class IndexView(
     val nodes: Map<Long, List<JobNode>>,
     val free: Long?,
     val held: String?,
+    val nativeUpdatePending: Boolean = false,
 )
 
 /** What the disk page shows ([diskPage]). */
@@ -61,7 +63,7 @@ internal class PageQueries(
             active, store.schedules.all(), history, before, name,
             store.hostProgress(active.filter { it.status == Status.RUNNING }.map { it.id }),
             jobNodes(config.status, store, active.filter { it.backend == Backend.NOMAD }.map { it.id }, capacitySettings.get()),
-            storage.free, storage.held,
+            storage.free, storage.held, Files.exists(config.nativeYield),
         )
     }
 

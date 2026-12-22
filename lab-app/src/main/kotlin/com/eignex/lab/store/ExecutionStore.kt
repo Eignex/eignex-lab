@@ -247,6 +247,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         check(job.preparedAdmissionHold == null) { "job is awaiting a prepared admission decision" }
         check(expectedSessionVcpus == null || job.sessionVcpus == expectedSessionVcpus) { "job width changed during admission" }
         check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
+        check(replacingSolve == null || !hasLiveSession(db, jobId, ExecutionClass.SOLVE)) { "a live solve session already exists" }
         if (executionClass == ExecutionClass.PREPARE) {
             check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
             check(expectedPreparationRetry == null || !job.paused) { "job paused during preparation retry" }
@@ -259,6 +260,12 @@ class ExecutionStore internal constructor(private val store: Store) {
             else {
                 val held = nativeReservation(db, NativeCpu.of(executionClass, pool.buildsApart))
                 check(held.first + budget.cpuMillis <= limit.first && held.second + budget.memoryMiB <= limit.second) { "native CPU or memory budget exhausted" }
+            }
+            if (executionClass == ExecutionClass.SOLVE) {
+                val jobNativeCpu = nativeSolveReservation(db, jobId)
+                check(jobNativeCpu == 0L || jobNativeCpu + budget.cpuMillis <= Math.multiplyExact(job.sessionVcpus.toLong(), 1000L)) {
+                    "job native CPU budget exhausted"
+                }
             }
         }
         db.sqlUpdate("INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, 'run', ?, ?)",
@@ -913,6 +920,15 @@ class ExecutionStore internal constructor(private val store: Store) {
     private fun nativeOwnedByAnother(db: Tx, job: Long): Boolean =
         db.sqlRows("SELECT 1 FROM execution_sessions s JOIN jobs j ON j.id = s.job_id WHERE s.job_id != ? AND s.desired != 'stop' AND s.cpu_enforcement = ? AND j.status IN ('QUEUED', 'RUNNING') LIMIT 1",
             job, CpuEnforcement.ADVISORY_NATIVE.stored) { true }.isNotEmpty()
+
+    private fun hasLiveSession(db: Tx, job: Long, executionClass: ExecutionClass): Boolean =
+        db.sqlRows("SELECT 1 FROM execution_sessions WHERE job_id = ? AND execution_class = ? AND desired != 'stop' LIMIT 1",
+            job, executionClass.stored) { true }.isNotEmpty()
+
+    private fun nativeSolveReservation(db: Tx, job: Long): Long =
+        db.sqlRows("""SELECT COALESCE(SUM(json_extract(budget, '$.cpuMillis')), 0)
+            FROM execution_sessions WHERE job_id = ? AND execution_class = ? AND desired != 'stop' AND cpu_enforcement = ?""",
+            job, ExecutionClass.SOLVE.stored, CpuEnforcement.ADVISORY_NATIVE.stored) { it.getLong(1) }.single()
 
     internal fun storedQueueRecipe(job: Long): NomadQueueSettings? = store.executionRead { db ->
         db.sqlRows("SELECT settings FROM execution_queue_recipes WHERE job_id = ?", job) { it.getString(1) }

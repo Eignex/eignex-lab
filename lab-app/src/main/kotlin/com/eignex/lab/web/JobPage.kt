@@ -29,9 +29,11 @@ internal fun jobPage(
      */
     files: JobDirView = JobDirView.read(status.paths, job, showCommands, failedOnly),
     parallelism: Pair<Int, Int>? = null,
+    drainingForUpdate: Boolean =
+        java.nio.file.Files.exists(status.paths.nativeYield) && Placement.restrictedToLocal(job.experiment, job.origin),
 ): Html {
     val model = JobPageModel(status, job, failedOnly, arms, cases, showCommands, holds, hosts,
-        nodes, preparation, files, parallelism)
+        nodes, preparation, files, parallelism, drainingForUpdate)
     return page("${job.id} ${job.name} · eignex lab", live = model.active) {
         jobHeader(job)
         div {
@@ -76,6 +78,8 @@ internal class JobPageModel(
     val files: JobDirView,
     /** Cases executing and slots awaiting allocation, for an active Nomad job. */
     val parallelism: Pair<Int, Int>?,
+    /** Whether this local-only job is waiting because the local host is draining for a lab self-update. */
+    val drainingForUpdate: Boolean = false,
 ) {
     val spec: ExperimentSpec get() = job.experiment
 

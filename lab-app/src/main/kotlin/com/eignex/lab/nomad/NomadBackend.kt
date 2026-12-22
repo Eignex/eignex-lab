@@ -395,6 +395,10 @@ class NomadBackend(
         val replacingSolve = previous.id.takeIf { previous.executionClass == ExecutionClass.SOLVE }
         // Queue admission recalculates the grant from the accepted plan and the new job width.
         if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
+        // Admission and reconciliation run on separate loops: if admission already opened a live session
+        // after our snapshot saw every previous session stopped, do not create a duplicate replacement.
+        if ((replacingSolve != null || (previous.executionClass == ExecutionClass.PREPARE && expectedPreparationRetry == null)) &&
+            store.execution.sessions(previous.jobId).any { it.executionClass == previous.executionClass && it.desired != Desired.STOP }) return
         val previousPool = store.execution.placement(previous.id).pool
         if (previousPool is WorkerPool.Native) {
             val cpu = nativeCpu(previous.executionClass)
