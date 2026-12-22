@@ -285,6 +285,7 @@ object CapacityPolicy {
             val old = previous[p.id] ?: CapacityHistory()
             history[p.id] = old.copy(pressureSince = if (qualified) old.pressureSince ?: at else null)
         }
+        val globalQuotaWaiting = mutableListOf<CapacityDemand>()
         for (d in remaining) {
             // Fit warm and booting bins before considering growth.
             var bin = bestFit(d)
@@ -294,29 +295,74 @@ object CapacityPolicy {
                         .thenByDescending { it.vcpus }.thenByDescending { it.memoryMiB }.thenBy { it.id })
                 // The cooldown runs from the previous decision's growth: one decision adds as many nodes as its
                 // backlog needs (each filled before the next), rather than one per cooldown.
-                fun mayGrow(p: CapacityPool): Boolean {
+                fun mayGrowIgnoringGlobalQuota(p: CapacityPool): Boolean {
                     val h = history.getValue(p.id)
                     val increased = previous[p.id]?.lastIncrease
                     return p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) && h.pressureSince != null && at - h.pressureSince >= p.sustainedMs &&
-                        (increased == null || at - increased >= p.cooldownMs) && counts.getValue(p.id) < p.maxNodes && hasQuota(p) && (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
+                        (increased == null || at - increased >= p.cooldownMs) && counts.getValue(p.id) < p.maxNodes &&
+                        (p.quotaGroup == null || groupQuota.getValue(p.quotaGroup) >= p.vcpus) &&
+                        (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
                 }
+                fun mayGrow(p: CapacityPool): Boolean = mayGrowIgnoringGlobalQuota(p) && quota >= p.vcpus
                 val p = candidates.firstOrNull { mayGrow(it) }
                 if (p != null) {
                     val node = CapacityNode("new:${p.id}:${counts.getValue(p.id)}", p.id, CapacityNodeState.BOOTING)
                     bin = Bin(node, mutableListOf()); bins += bin
                     grow(p)
                     history[p.id] = history.getValue(p.id).copy(lastIncrease = at)
-                } else waiting += CapacityWait(d.id, when {
-                    candidates.isEmpty() -> "no compatible ${d.market.tag} pool"
-                    candidates.all { it.id in growthBlocked } -> "startup replacement circuit open"
-                    candidates.all { counts.getValue(it.id) >= it.maxNodes || !hasQuota(it) } -> "capacity or vCPU limit"
-                    else -> "sustained pressure or cooldown"
-                })
+                } else {
+                    if (candidates.any { mayGrowIgnoringGlobalQuota(it) && quota < it.vcpus }) {
+                        globalQuotaWaiting += d
+                    }
+                    waiting += CapacityWait(d.id, when {
+                        candidates.isEmpty() -> "no compatible ${d.market.tag} pool"
+                        candidates.all { it.id in growthBlocked } -> "startup replacement circuit open"
+                        candidates.all { counts.getValue(it.id) >= it.maxNodes || !hasQuota(it) } -> "capacity or vCPU limit"
+                        else -> "sustained pressure or cooldown"
+                    })
+                }
             }
             if (bin != null) place(d, bin)
         }
+        // Estimate global vCPU shortfall for demands blocked solely by global maxVcpus (pool and group quota still have room).
+        var globalQuotaShortfall = 0L
+        if (globalQuotaWaiting.isNotEmpty()) {
+            val simBins = mutableListOf<Bin>()
+            val simCounts = counts.toMutableMap()
+            val simGroupQuota = groupQuota.toMutableMap()
+            var simNeeded = 0L
+            for (d in globalQuotaWaiting) {
+                if (simBins.any { fits(d, it) }) {
+                    simBins.first { fits(d, it) }.allocations += CapacityReservation(d.id, d.job, d.budget, d.work)
+                    continue
+                }
+                val candidate = settings.pools.filter { compatible(d, it) }
+                    .sortedWith(compareBy<CapacityPool, Double?>(nullsLast<Double>()) { it.hourlyCostPerCase(d.budget) }
+                        .thenByDescending { it.vcpus }.thenByDescending { it.memoryMiB }.thenBy { it.id })
+                    .firstOrNull { p ->
+                        val h = history.getValue(p.id)
+                        val increased = previous[p.id]?.lastIncrease
+                        p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) &&
+                            h.pressureSince != null && at - h.pressureSince >= p.sustainedMs &&
+                            (increased == null || at - increased >= p.cooldownMs) &&
+                            simCounts.getValue(p.id) < p.maxNodes &&
+                            (p.quotaGroup == null || simGroupQuota.getValue(p.quotaGroup) >= p.vcpus) &&
+                            (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
+                    } ?: continue
+                simCounts[candidate.id] = simCounts.getValue(candidate.id) + 1
+                candidate.quotaGroup?.let { group -> simGroupQuota[group] = simGroupQuota.getValue(group) - candidate.vcpus }
+                simNeeded += candidate.vcpus
+                simBins += Bin(CapacityNode("sim:${candidate.id}:${simCounts.getValue(candidate.id)}", candidate.id, CapacityNodeState.BOOTING),
+                    mutableListOf(CapacityReservation(d.id, d.job, d.budget, d.work)))
+            }
+            globalQuotaShortfall = (simNeeded - quota.coerceAtLeast(0L)).coerceAtLeast(0L)
+        }
+        val poolFloors = settings.pools.associate { p ->
+            p.id to maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
+        }
+        val retiredNodes = mutableSetOf<String>()
         for (p in settings.pools) {
-            val floor = maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
+            val floor = poolFloors.getValue(p.id)
             // With no active job that could use the pool, an empty node only waits for a job not yet submitted.
             val keep = if (p.id in unqueued) p.idleUnqueuedMs ?: p.idleMs else p.idleMs
             val excessKeep = minOf(keep, EXCESS_IDLE_MS)
@@ -326,16 +372,49 @@ object CapacityPolicy {
                 it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() &&
                     p.inBillingRetirementWindow(it.node.launchedAt, at)
             }.sortedBy { it.node.emptySince ?: Long.MAX_VALUE }
-            val idle = retirableEmpty.withIndex().count { (index, bin) ->
+            val retiring = retirableEmpty.withIndex().filter { (index, bin) ->
                 val required = if (index < retirableEmpty.lastIndex) excessKeep else keep
                 bin.node.emptySince?.let { since -> at - since >= required } == true
-            }
+            }.map { it.value }
             // A launch request with no remaining work must not survive indefinitely when Spot is unavailable.
             val unusedLaunches = bins.count { it.node.pool == p.id && it.node.state in setOf(CapacityNodeState.BOOTING, CapacityNodeState.REPLACING) && it.allocations.isEmpty() }
-            counts[p.id] = maxOf(counts.getValue(p.id) - idle - unusedLaunches, minOf(floor, counts.getValue(p.id)))
+            val current = counts.getValue(p.id)
+            val after = maxOf(current - retiring.size - unusedLaunches, minOf(floor, current))
+            val actualRetired = (current - after).coerceAtLeast(0)
+            retiring.take(actualRetired).forEach { retiredNodes += it.node.id }
+            if (actualRetired > 0) globalQuotaShortfall = (globalQuotaShortfall - actualRetired.toLong() * p.vcpus).coerceAtLeast(0L)
+            counts[p.id] = after
             // Manual capacity is still finite, quota-bounded and expires. It cannot change purchasing market.
             while (p.id !in growthBlocked && counts.getValue(p.id) < floor && counts.getValue(p.id) < p.maxNodes && hasQuota(p)) {
                 grow(p)
+            }
+        }
+        // When another pool is starved solely by global maxVcpus, release idle hourly-billed nodes in unused pools
+        // (least paid time remaining first) so sunk-cost retention never deadlocks cross-provider scaling.
+        if (globalQuotaShortfall > 0L) {
+            val activeDemandPools = settings.pools.filter { p -> (remaining + booting).any { compatible(it, p) } }.mapTo(hashSetOf()) { it.id }
+            val heldHourlyEmpty = bins.filter { bin ->
+                val p = pools.getValue(bin.node.pool)
+                bin.node.id !in retiredNodes &&
+                    bin.node.pool !in activeDemandPools &&
+                    bin.node.state == CapacityNodeState.READY &&
+                    bin.allocations.isEmpty() &&
+                    !p.inBillingRetirementWindow(bin.node.launchedAt, at) &&
+                    bin.node.emptySince?.let { since ->
+                        val keep = if (p.id in unqueued) p.idleUnqueuedMs ?: p.idleMs else p.idleMs
+                        at - since >= minOf(keep, EXCESS_IDLE_MS)
+                    } == true
+            }.sortedWith(compareBy<Bin> { pools.getValue(it.node.pool).billingRemainingMs(it.node.launchedAt, at) ?: Long.MAX_VALUE }
+                .thenBy { it.node.emptySince ?: Long.MAX_VALUE }
+                .thenBy { it.node.id })
+            for (bin in heldHourlyEmpty) {
+                if (globalQuotaShortfall <= 0L) break
+                val p = pools.getValue(bin.node.pool)
+                val floor = poolFloors.getValue(p.id)
+                val current = counts.getValue(p.id)
+                if (current <= floor) continue
+                counts[p.id] = current - 1
+                globalQuotaShortfall = (globalQuotaShortfall - p.vcpus).coerceAtLeast(0L)
             }
         }
         return CapacityDecision(counts, placements, waiting, history)

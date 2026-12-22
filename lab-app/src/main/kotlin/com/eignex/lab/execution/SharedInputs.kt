@@ -98,8 +98,8 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         val stored = wanted.map { (relative, sha) ->
             SharedInput(InputFile(relative, sha, checkNotNull(available[sha])), "input-blobs/$sha")
         }
-        // A declared file can also lie inside an undeclared include directory; its declared entry wins.
-        val local = publishLocal(paths.filterNot { it in declared }, canonical, checkActive).filterNot { it.file.path in declared }
+        // A declared file can also lie inside an undeclared include directory; skip it before hashing or remote checks.
+        val local = publishLocal(paths.filterNot { it in declared }, canonical, checkActive, skip = declared.keys)
         return if (stored.isEmpty()) local else (stored + local).sortedBy { it.file.path }
     }
 
@@ -138,7 +138,8 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         return hashes.withIndex().associate { (index, sha) -> sha to sizes[index] }
     }
 
-    private fun publishLocal(paths: List<String>, canonical: Path, checkActive: () -> Unit): List<SharedInput> {
+    private fun publishLocal(paths: List<String>, canonical: Path, checkActive: () -> Unit,
+                             skip: Set<String> = emptySet()): List<SharedInput> {
         val files = paths.flatMap { relative ->
             val path = root.resolve(safeRelative(relative))
             require(path.toRealPath().startsWith(canonical)) { "input escapes shared root" }
@@ -146,25 +147,85 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
                 !Files.isDirectory(p, NOFOLLOW_LINKS) && root.relativize(p).first().toString() != ".lab-inputs"
             }.toList() }
             else listOf(path)
-        }.distinct().sorted()
-        return files.map { path ->
+        }.distinct().sorted().filter { path ->
+            root.relativize(path).toString().replace('\\', '/') !in skip
+        }
+        if (files.isEmpty()) return emptyList()
+        data class LocalEntry(val file: InputFile, val source: Path, val encoding: String, val stored: InputFile,
+                              val key: String, val needsUpload: Boolean)
+        val blobMatched = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        fun inspect(path: Path): LocalEntry {
             checkActive()
             require(Files.isRegularFile(path, NOFOLLOW_LINKS) && path.toRealPath().startsWith(canonical))
-            val file = InputFile(root.relativize(path).toString().replace('\\', '/'), hashFile(path), Files.size(path))
+            val relative = root.relativize(path).toString().replace('\\', '/')
+            val (sha, rawMd5) = hashFileSha256AndMd5(path)
+            val file = InputFile(relative, sha, Files.size(path))
             val packed = path.resolveSibling(path.fileName.toString() + ".zst")
             val source = if (Files.isRegularFile(packed, NOFOLLOW_LINKS) && matchesPacked(packed, file)) packed else path
-            val stored = if (source == path) file else file.copy(sha256 = hashFile(source), bytes = Files.size(source))
-            val md5 = Files.newInputStream(source).use { stream ->
-                val digest = MessageDigest.getInstance("MD5"); val buffer = ByteArray(64 * 1024)
-                while (true) { val count = stream.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
-                digest.digest().hex()
+            val (stored, md5) = if (source == path) file to rawMd5 else {
+                val (packedSha, packedMd5) = hashFileSha256AndMd5(source)
+                file.copy(sha256 = packedSha, bytes = Files.size(source)) to packedMd5
             }
             val original = if (existingPrefix.isNotEmpty()) "$existingPrefix/${file.path}" + if (source == path) "" else ".zst" else null
             fun matches(key: String) = requests.run("metadata", checkActive) { transport.matches(key, stored, md5) }
-            val key = if (original != null && matches(original)) original else "input-blobs/${stored.sha256}"
-            if (key != original && !matches(key)) requests.run("upload", checkActive) { transport.put(key, source, stored.sha256) }
-            SharedInput(file, key, if (source == path) "identity" else "zstd", stored.sha256, stored.bytes)
+            val matchedOriginal = original != null && matches(original)
+            val key = if (matchedOriginal) original else "input-blobs/${stored.sha256}"
+            val needsUpload = !matchedOriginal &&
+                blobMatched[stored.sha256] != true &&
+                !matches(key).also { if (it) blobMatched[stored.sha256] = true }
+            return LocalEntry(file, source, if (source == path) "identity" else "zstd", stored, key, needsUpload)
         }
+        val entries: List<LocalEntry> = if (files.size < 2) listOf(inspect(files.single())) else {
+            val out = arrayOfNulls<LocalEntry>(files.size)
+            val next = AtomicInteger()
+            val pool = Executors.newFixedThreadPool(minOf(8, files.size)) { task ->
+                Thread(task, "shared-input-local").apply { isDaemon = true }
+            }
+            val completed = ExecutorCompletionService<Unit>(pool)
+            val tasks = List(minOf(8, files.size)) { completed.submit(Callable {
+                while (true) {
+                    val index = next.getAndIncrement()
+                    if (index >= files.size) break
+                    out[index] = inspect(files[index])
+                }
+            }) }
+            try {
+                repeat(tasks.size) {
+                    while (true) {
+                        checkActive()
+                        val task = completed.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                        try { task.get() } catch (failure: ExecutionException) { throw failure.cause ?: failure }
+                        break
+                    }
+                }
+            } finally {
+                tasks.forEach { it.cancel(true) }; pool.shutdownNow()
+            }
+            out.map { checkNotNull(it) }
+        }
+        val uploaded = HashSet<String>()
+        return entries.map { entry ->
+            checkActive()
+            if (entry.needsUpload && uploaded.add(entry.key)) {
+                requests.run("upload", checkActive) { transport.put(entry.key, entry.source, entry.stored.sha256) }
+            }
+            SharedInput(entry.file, entry.key, entry.encoding, entry.stored.sha256, entry.stored.bytes)
+        }
+    }
+
+    private fun hashFileSha256AndMd5(path: Path): Pair<String, String> {
+        val sha = MessageDigest.getInstance("SHA-256")
+        val md5 = MessageDigest.getInstance("MD5")
+        Files.newInputStream(path).use { stream ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                sha.update(buffer, 0, count)
+                md5.update(buffer, 0, count)
+            }
+        }
+        return sha.digest().hex() to md5.digest().hex()
     }
 
     fun view(inputs: List<SharedInput>): Path {
