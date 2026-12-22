@@ -129,4 +129,59 @@ class NativePriorityTest {
         assertTrue(NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 2, maxSessionsPerJob = 4).allows(low, tags),
             "remaining maxVcpusPerJob budget (500 mCPU) cannot fit another 1.5-vCPU session")
     }
+
+    @Test fun `submitted simultaneous-arms job releases native priority when remaining CPU cannot fit a whole row`() {
+        val low = job("low")
+        val spec = ExperimentSpec("sim-pair", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 3,
+            simultaneousArms = true, configs = listOf(mapOf("label" to "a"), mapOf("label" to "b")))
+        val high = store.create("sim-pair", "main", emptyList(), sessionVcpus = 3, priority = 10, experiment = spec)
+        val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
+        val problems = listOf(Problem("s", "p1"), Problem("s", "p2"), Problem("s", "p3"))
+        val cases = Experiments.cases(3, arms.size, spec.seeds)
+        store.plan(high, arms, problems, cases, List(cases.size) { "true" to 5L })
+        store.setup(high, "a".repeat(40))
+        val budget = ResourceBudget(3000, 2048, 2)
+        val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), budget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+        store.execution.createSession("sim-1", high, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
+        val priority = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 8, maxSessionsPerJob = 4)
+        assertFalse(priority.allows(low, tags), "5 vCPUs remain under maxVcpusPerJob=8, enough for another 3-vCPU two-arm session")
+
+        store.execution.createSession("sim-2", high, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
+        assertTrue(priority.allows(low, tags), "only 2 vCPUs remain under maxVcpusPerJob=8, too small for a complete two-arm row")
+    }
+
+    @Test fun `submitted bench job uses accepted plan case CPUs when checking remaining native CPU headroom`() {
+        val low = job("low")
+        val spec = ExperimentSpec("planned-4cpu", bench = BenchSpec("bench.json"), sessionVcpus = 1)
+        val high = store.create("planned-4cpu", "main", emptyList(), sessionVcpus = 1, priority = 10, experiment = spec)
+        val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
+        val planCase1 = com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(4, 1024, 60))
+        val planCase2 = com.eignex.lab.bench.BenchCase("c2", resources = com.eignex.lab.bench.BenchResources(4, 1024, 60))
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(planCase1, planCase2))
+        val prepBudget = ResourceBudget(3000, 6144, 1)
+        val prepPayload = NomadBatchJob("prep", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), prepBudget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+        val prepToken = ExecutionStore.token()
+        store.execution.createSession("prep-1", high, ExecutionClass.PREPARE, "release", prepBudget, prepToken, prepPayload)
+        store.execution.bind("prep-1", prepToken, "alloc-prep", "native", "release")
+        val claim = store.execution.claim("prep-1", prepToken, "alloc-prep")!!
+        val selected = listOf(plan.cases.map(BenchRuns::problem))
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.phase(claim.owner, "uploading")
+        store.execution.commit(claim.owner, IterationResult(emptyList(),
+            preparation = PreparationResult(selected, emptyList(), benchPlan = plan,
+                benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+                armPlans = arms.associate { it.arm.label to plan })))
+        store.execution.loseSession("prep-1", "done")
+        store.plan(high, arms, selected.single(), Experiments.cases(2, arms.size, spec.seeds), List(2) { "true" to 5L })
+        store.setup(high, "a".repeat(40))
+        val solveBudget = ResourceBudget(4000, 2048, 1)
+        val solvePayload = NomadBatchJob("solve", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), solveBudget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+        store.execution.createSession("solve-1", high, ExecutionClass.SOLVE, "release", solveBudget, ExecutionStore.token(), solvePayload)
+
+        val priority = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 6, maxSessionsPerJob = 4)
+        assertTrue(priority.allows(low, tags), "only 2 vCPUs remain under maxVcpusPerJob=6, below the accepted plan's 4-CPU case requirement")
+    }
 }

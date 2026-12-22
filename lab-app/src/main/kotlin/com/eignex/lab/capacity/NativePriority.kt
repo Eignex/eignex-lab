@@ -92,15 +92,24 @@ internal class NativePriority(
                         val recipe by lazy { store.execution.storedQueueRecipe(it.id) }
                         val sessionsCap = maxSessionsPerJob ?: recipe?.maxSessionsPerJob
                         val parallelCap = listOfNotNull(nativeMaxParallel, perHostParallel ?: recipe?.perHostParallel).minOrNull()
-                        val minCases = if (it.experiment.simultaneousArms)
-                            runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
-                        else 1
+                        val minCases = if (it.experiment.simultaneousArms) {
+                            store.plans.casePlan(it.id).groupingBy { row -> Triple(row.problem, row.seed, row.repeat) }
+                                .eachCount().values.maxOrNull()
+                                ?: runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
+                        } else 1
                         val cpuCap = maxVcpusPerJob ?: recipe?.maxVcpusPerJob
-                        val minSessionCpu = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(),
-                            runCatching { Experiments.caseCpus(it.experiment) }.getOrDefault(1) * 1000L)
+                        val plannedCaseCpus = store.execution.acceptedPreparation(it.id)?.let { prep ->
+                            prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }
+                                .flatMap { plan -> plan.cases }.maxOfOrNull { case -> case.resources.cpus }
+                        }
+                        val caseCpus = (plannedCaseCpus ?: runCatching { Experiments.caseCpus(it.experiment) }.getOrDefault(1)).coerceAtLeast(1)
+                        val minCaseCpu = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), caseCpus * 1000L)
+                        val minSessionCpu = if (minCases > 1)
+                            maxOf(minCaseCpu, Math.addExact(Math.multiplyExact(minCases.toLong(), caseCpus.toLong()), 1L) * 1000L)
+                        else minCaseCpu
                         (sessionsCap == null || held.solveSessions < sessionsCap) &&
                             (parallelCap == null || held.solveParallel + minCases <= parallelCap) &&
-                            (cpuCap == null || held.solveCpuMillis + minSessionCpu <= maxOf(minSessionCpu, cpuCap * 1000L))
+                            (cpuCap == null || held.solveCpuMillis + minSessionCpu <= maxOf(minCaseCpu, cpuCap * 1000L))
                     }
                 }
             }
