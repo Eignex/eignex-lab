@@ -2956,7 +2956,7 @@ class NomadQueueTest {
         val priorPrep = PreparationResult(
             listOf(listOf(Problem("s", "p"))), listOf(builtBundle),
             artifacts = mapOf("preparation/$sha.zip" to builtSha),
-            builds = listOf(AcceptedBuild(sha, "linux", "amd64", "id-1", "commit:$sha")),
+            builds = listOf(PreparedBuild(sha, "linux", "amd64", "c".repeat(64), "commit:$sha")),
         )
         AcceptedBuilds(config.dataDir.resolve("nomad/accepted-builds")).remember(1L, priorRecipe, priorPrep, { true }, 1_000L)
 
