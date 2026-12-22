@@ -79,6 +79,8 @@ data class SessionPlacement(
     private val nativeMemoryLimit: Long? = null,
     /** Whether that CPU limit is of its own class's cores: preparations' or solves' ([NativeCpu]). */
     private val nativeBuildsApart: Boolean = false,
+    /** Supplemental preparation iteration id (`preparation:<os>:<arch>`), or null for primary preparation/solve. */
+    val preparationIteration: String? = null,
 ) {
     init {
         require(preparationSlots == null || preparationSlots in 1..64)
@@ -133,6 +135,7 @@ data class SessionPlacement(
                 nativeCpuLimit = if (native) meta?.get("lab_native_cpu_limit")?.jsonPrimitive?.longOrNull else null,
                 nativeMemoryLimit = if (native) meta?.get("lab_native_memory_limit")?.jsonPrimitive?.longOrNull else null,
                 nativeBuildsApart = native && meta?.get("lab_native_builds_apart")?.jsonPrimitive?.content == "true",
+                preparationIteration = meta?.get("lab_preparation_iteration")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
             )
         }
 

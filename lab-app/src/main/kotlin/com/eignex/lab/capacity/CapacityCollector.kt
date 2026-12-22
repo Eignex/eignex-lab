@@ -130,6 +130,7 @@ internal object CapacityObservation {
         schedules: List<Schedule>,
         unclaimed: (Long) -> Int = { 1 },
         requiredTags: (Long) -> Set<String> = { emptySet() },
+        poolCompatible: ((Long, CapacityPool) -> Boolean)? = null,
     ): Set<String> {
         val candidates = active.filter { job ->
             val spec = job.experiment
@@ -144,6 +145,7 @@ internal object CapacityObservation {
                 it.onDemandFallback == pool.id && !NodeTags.spotOnly(job.experiment.nodeTags)
             }
             if (!marketMatches || !NodeTags.matches(job.experiment.nodeTags, pool.capabilities)) return@none false
+            if (poolCompatible != null) return@none poolCompatible(job.id, pool)
             val required = preparedTags.getOrPut(job.id) { requiredTags(job.id) }
             required.isEmpty() || NodeTags.matches(NodeSelector(require = required), pool.capabilities)
         } }.mapTo(hashSetOf()) { it.id }
@@ -300,7 +302,7 @@ class CapacityCollector(
         val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince, reclaimed).filterValues { it !in stalePools }
         val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
             else CapacityObservation.unqueued(settings, store.active(withCommands = false), store.schedules.all(),
-                unclaimed = store::unclaimed, requiredTags = ::preparedRequiredTags)
+                unclaimed = store::unclaimed, poolCompatible = ::preparedMatchesPool)
         fun ready(pool: String) = observations.count { it.pool == pool && it.state == CapacityNodeState.READY }
         val effective = settings.copy(pools = settings.pools.map { pool -> when {
             pool.id in fallbacks -> pool.copy(warmNodes = minOf(pool.warmNodes, ready(pool.id)))
@@ -382,13 +384,31 @@ class CapacityCollector(
         System.err.println("nomad capacity: the scaler is not applying the desired size of ${pools.sorted().joinToString()}; $outcome")
     }
 
-    private fun preparedRequiredTags(jobId: Long): Set<String> {
-        val preparation = store.execution.acceptedPreparation(jobId) ?: return emptySet()
-        val plans = preparation.armPlans.values.ifEmpty { listOfNotNull(preparation.benchPlan) }
-        val planTags = plans.flatMap { plan -> plan.cases.flatMap { it.resources.requiredTags } }.toSet()
-        val targetTags = store.execution.acceptedPreparationManifest(jobId)
-            ?.bundles?.firstOrNull()?.build?.preparation?.target?.tags.orEmpty()
-        return planTags + targetTags
+    private fun preparedMatchesPool(jobId: Long, pool: CapacityPool): Boolean {
+        val preparations = store.execution.acceptedPreparations(jobId)
+        if (preparations.isEmpty()) return true
+        val manifest = store.execution.acceptedPreparationManifest(jobId)
+        val buildTarget = manifest.bundles.firstOrNull()?.build?.preparation?.target
+        if (buildTarget != null && !NodeTags.matches(NodeSelector(require = buildTarget.tags), pool.capabilities)) return false
+        val matchesExisting = preparations.any { (_, prep) ->
+            val plans = prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }
+            val planTags = plans.flatMap { plan -> plan.cases.flatMap { it.resources.requiredTags } }.toSet()
+            planTags.isEmpty() || NodeTags.matches(NodeSelector(require = planTags), pool.capabilities)
+        }
+        if (matchesExisting) return true
+        if (buildTarget != null || !manifest.experiment.isBench || manifest.benchReplay != null) return false
+        val poolArch = when (pool.tags.singleOrNull { it.startsWith("arch:") }) {
+            "arch:arm64" -> "arm64"
+            "arch:x86_64" -> "amd64"
+            else -> return false
+        }
+        val prepIter = ExecutionStore.platformPreparation("linux", poolArch)
+        if (prepIter in store.execution.rejectedSupplementalPreparations(jobId)) return false
+        val committedRequired = manifest.bundles.flatMap { it.build?.requiredTags.orEmpty() }.toSet()
+        if (committedRequired.isNotEmpty() && !NodeTags.matches(NodeSelector(require = committedRequired), pool.capabilities)) return false
+        return manifest.arms.all { arm ->
+            manifest.bundles.any { it.commit == arm.sha && it.os == "linux" && it.arch == poolArch && it.build != null }
+        }
     }
 
     /** Keep rare destructive-action history durable without adding a barrier to every capacity refresh. */

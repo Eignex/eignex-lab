@@ -395,4 +395,37 @@ class NativePriorityTest {
 
         assertTrue(priority.allows(low, tags), "a job whose planned cases require platform:linux cannot run on Mac")
     }
+
+    @Test fun `higher-priority Mac-pinned job still preempts lower Mac work when localNodeTags omits platform mac`() {
+        val low = job("low-ref", value = 1, host = Experiments.LAB_HOST)
+        val highSpec = ExperimentSpec("klause-sweep@abc", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = Experiments.LAB_HOST)
+        val high = store.create("klause-sweep@abc", "main", emptyList(), sessionVcpus = 1, priority = 100, experiment = highSpec)
+        val sha = "a".repeat(40)
+        val arms = Experiments.arms(highSpec).map { PlannedArm(it, sha) }
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 1024, 60, setOf("platform:mac", "arch:arm64"))),
+        ))
+        val prepBudget = ResourceBudget(3000, 6144, 1)
+        val prepPayload = NomadBatchJob("prep", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4), prepBudget,
+            listOf("/release/bin/eignex-lab", "worker")).render().toString()
+        val prepToken = ExecutionStore.token()
+        store.execution.createSession("mac-prep", high, ExecutionClass.PREPARE, "release", prepBudget, prepToken, prepPayload)
+        store.execution.bind("mac-prep", prepToken, "alloc-prep", "native", "release")
+        val claim = store.execution.claim("mac-prep", prepToken, "alloc-prep")!!
+        val selected = listOf(plan.cases.map(BenchRuns::problem))
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.phase(claim.owner, "uploading")
+        store.execution.commit(claim.owner, IterationResult(emptyList(),
+            preparation = PreparationResult(selected, emptyList(), benchPlan = plan,
+                benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+                armPlans = arms.associate { it.arm.label to plan })))
+        store.execution.loseSession("mac-prep", "done")
+        store.plan(high, arms, selected.single(), Experiments.cases(1, arms.size, highSpec.seeds), listOf("true" to 5L))
+        store.setup(high, sha)
+
+        // Matches Config.localNodeTags in production (arch:arm64 + local, without platform:mac).
+        val observedLocalTags = setOf("local", "arch:arm64", "cpu:apple-m4")
+        assertFalse(priority.allows(low, observedLocalTags),
+            "higher-priority Mac-pinned job must preempt lower-priority Mac work even when localNodeTags omits platform:mac")
+    }
 }

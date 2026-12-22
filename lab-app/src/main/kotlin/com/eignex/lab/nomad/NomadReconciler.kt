@@ -25,7 +25,7 @@ internal class NomadReconciler(
     private val nativePriorityAllows: (Long) -> Boolean,
     private val mayStartSolve: () -> Boolean,
     private val placement: (JsonObject, ResourceBudget) -> JsonObject,
-    private val project: (Long, IterationResult) -> Unit,
+    private val project: (Long, String, IterationResult) -> Unit,
     private val replace: (ExecutionSession) -> Unit,
     private val cloudPriority: (Long, String?) -> Boolean = { _, _ -> true },
 ) {
@@ -117,7 +117,7 @@ internal class NomadReconciler(
             if (iteration in ingested && indices.all { it in checked }) continue
             val result = store.execution.accepted(job.id, iteration) ?: continue
             if (iteration !in ingested) {
-                if (!projectResult(job.id, iteration) { project(job.id, result) }) continue
+                if (!projectResult(job.id, iteration) { project(job.id, iteration, result) }) continue
                 store.execution.markIngested(job.id, iteration)
             }
             for (case in result.cases) if (case.index !in checked) {
@@ -137,9 +137,16 @@ internal class NomadReconciler(
             return
         }
         for (s in store.execution.sessions(job.id).filter { it.desired != Desired.STOP }) {
-            if (s.executionClass == ExecutionClass.PREPARE && prepared) {
-                store.execution.loseSession(s.id, "prepared")
-                continue
+            if (s.executionClass == ExecutionClass.PREPARE) {
+                val prepIter = store.execution.placement(s.id).preparationIteration ?: ExecutionStore.PREPARATION
+                if (store.execution.isPreparationCommitted(job.id, prepIter)) {
+                    store.execution.loseSession(s.id, "prepared")
+                    continue
+                }
+                if (prepIter != ExecutionStore.PREPARATION && s.allocation == null && store.unclaimed(job.id) == 0) {
+                    store.execution.loseUnallocatedSession(s.id, "no-unclaimed-work")
+                    continue
+                }
             }
             if (s.executionClass == ExecutionClass.SOLVE && s.allocation == null && store.unclaimed(job.id) == 0) {
                 // This worker may itself have bound and claimed the last row since the session snapshot.
@@ -239,7 +246,7 @@ internal class NomadReconciler(
             if (previous.executionClass == ExecutionClass.SOLVE &&
                 observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return
             if (previous.executionClass == ExecutionClass.PREPARE &&
-                observation in setOf("placement-native-capacity", WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE)) return
+                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE)) return
             // pauseClock above has retained all accrued allowance once every real session stopped.
             if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
             // Worker/node loss revokes ownership, never the experiment. Keep its frozen inputs and
