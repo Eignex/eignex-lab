@@ -29,19 +29,24 @@ import kotlin.io.path.writeText
 
 /**
  * Resolve staged GitHub Release assets from a clean, unauthenticated Gradle consumer:
- * `VerifyRelease ASSETS VERSION GRADLE`, as `:lab-bench:verifyRelease` runs it. It checks every staged checksum, the
- * SDK's dependency boundary and Java 17 bytecode, then serves the assets in the release URL layout to an independent
- * consumer build and drives that consumer through the process contract.
+ * `VerifyRelease ASSETS VERSION GRADLE [INIT_SCRIPT]`, as `:lab-bench:verifyRelease` runs it. It checks every staged
+ * checksum, the SDK's dependency boundary and Java 17 bytecode, then serves the assets in the release URL layout to an
+ * independent consumer build and drives that consumer through the process contract.
  */
 public fun main(args: Array<String>) {
-    require(args.size == 3) { "usage: VerifyRelease ASSETS VERSION GRADLE" }
-    verify(Path.of(args[0]).toAbsolutePath().normalize(), args[1], Path.of(args[2]).toAbsolutePath().normalize())
+    require(args.size in 3..4) { "usage: VerifyRelease ASSETS VERSION GRADLE [INIT_SCRIPT]" }
+    verify(
+        Path.of(args[0]).toAbsolutePath().normalize(),
+        args[1],
+        Path.of(args[2]).toAbsolutePath().normalize(),
+        args.getOrNull(3)?.let { Path.of(it).toAbsolutePath().normalize() }?.takeIf(Files::isRegularFile),
+    )
 }
 
 private val CREDENTIAL_WORDS = listOf("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL", "GITHUB", "ORG_GRADLE_PROJECT")
 private val JVM_OPTION_VARIABLES = listOf("GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS")
 
-private fun verify(assets: Path, version: String, gradle: Path) {
+private fun verify(assets: Path, version: String, gradle: Path, initScript: Path?) {
     val checksums = (assets.resolve("SHA256SUMS")).readText().lines().filter { it.isNotEmpty() }.associate { line ->
         val parts = line.split("  ", limit = 2)
         check(parts.size == 2) { "Malformed SHA256SUMS line: $line" }
@@ -74,13 +79,13 @@ private fun verify(assets: Path, version: String, gradle: Path) {
 
     val root = Files.createTempDirectory("lab-bench-consumer-")
     try {
-        consume(root, assets, version, gradle)
+        consume(root, assets, version, gradle, initScript)
     } finally {
         root.toFile().deleteRecursively()
     }
 }
 
-private fun consume(root: Path, assets: Path, version: String, gradle: Path) {
+private fun consume(root: Path, assets: Path, version: String, gradle: Path, initScript: Path?) {
     val release = root.resolve("http/releases/download/lab-bench-v$version").createDirectories()
     for (artifact in assets.listDirectoryEntries()) {
         Files.copy(artifact, release.resolve(artifact.name), StandardCopyOption.COPY_ATTRIBUTES)
@@ -103,11 +108,14 @@ private fun consume(root: Path, assets: Path, version: String, gradle: Path) {
         val environment = System.getenv().filterKeys { key ->
             CREDENTIAL_WORDS.none { it in key.uppercase() } && key !in JVM_OPTION_VARIABLES
         }
+        val initScriptArgs = initScript?.let { listOf("--init-script", it.toString()) }.orEmpty()
         run(
             listOf(
                 gradle.toString(), "--no-daemon", "--console=plain", "--stacktrace",
-                "--gradle-user-home", root.resolve("gradle-home").toString(), "-p", consumer.toString(), "run", "installDist",
-            ),
+                "--gradle-user-home", root.resolve("gradle-home").toString(),
+                "-Dorg.gradle.internal.network.retry.max.attempts=6",
+                "-Dorg.gradle.internal.network.retry.initial.backOff=2000",
+            ) + initScriptArgs + listOf("-p", consumer.toString(), "run", "installDist"),
             environment, timeoutSeconds = 240,
         )
         val launcher = consumer.resolve("build/install/sdk-consumer/bin/sdk-consumer").toString()

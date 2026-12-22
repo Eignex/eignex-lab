@@ -15,6 +15,7 @@ import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WorkerFailureTest {
@@ -53,6 +54,11 @@ class WorkerFailureTest {
             "> Could not GET 'https://repo.maven.apache.org/maven2/a/b/1/b-1.pom'. Received status code 429 from server: Too Many Requests",
             "> Could not GET 'https://repo.maven.apache.org/maven2/a/b/1/b-1.pom'. Connect to repo.maven.apache.org:443 failed: Connect timed out",
             "Exception in thread \"main\" java.net.UnknownHostException: services.gradle.org\n\tat org.gradle.wrapper.Download.downloadInternal(Download.java:58)",
+            // Verbatim from jobs 20219 and 20244, which hit GitHub's anonymous API rate limit when staging lab-bench.
+            "Lab SDK download returned HTTP 403 from api.github.com; rate remaining 0; reset at epoch second 1797935293; automatic retries stopped",
+            "Lab SDK download returned HTTP 429 from api.github.com; rate remaining 0; reset at epoch second 1797935293; automatic retries stopped",
+            "Lab SDK download returned HTTP 503 from release-assets.githubusercontent.com; rate remaining unknown",
+            "API rate limit exceeded for 203.0.113.10.",
         )
         for (output in outages) {
             assertFailsWith<WorkerInfrastructureFailure>(output) { checkPreparationExit(1) { "exit 1\nFAILURE: Build failed with an exception.\n$output" } }
@@ -63,8 +69,21 @@ class WorkerFailureTest {
         for (output in listOf(
             "> Could not GET 'https://github.com/x/y/releases/download/v1/y.module'. Received status code 404 from server: Not Found",
             "> Could not GET 'https://maven.pkg.github.com/x/y.pom'. Received status code 401 from server: Unauthorized",
+            "> Could not GET 'https://maven.pkg.github.com/x/y.pom'. Received status code 403 from server: Forbidden",
+            "Lab SDK download returned HTTP 403 from api.github.com; rate remaining 59; automatic retries stopped",
+            "Lab SDK download returned HTTP 404 from api.github.com; rate remaining 58",
             "e: file:///src/Main.kt:3:5 Unresolved reference 'connect'.",
         )) assertFailsWith<WorkerBuildFailure>(output) { checkPreparationExit(1) { output } }
+    }
+
+    @Test fun `extracts upstream rate limit reset epoch when rate remaining is zero`() {
+        assertEquals(
+            1797935293_000L,
+            rateLimitResetAtMs("Lab SDK download returned HTTP 403 from api.github.com; rate remaining 0; reset at epoch second 1797935293; automatic retries stopped"),
+        )
+        assertNull(rateLimitResetAtMs("Lab SDK download returned HTTP 403 from api.github.com; rate remaining 59; reset at epoch second 1797935293"))
+        assertNull(rateLimitResetAtMs("Lab SDK download returned HTTP 403 from api.github.com; rate remaining 0"))
+        assertNull(rateLimitResetAtMs("e: file:///src/Main.kt:3:5 Unresolved reference 'connect'."))
     }
 
     @Test fun `only Gradle's cache entry load failure counts as an unusable cache entry`() {

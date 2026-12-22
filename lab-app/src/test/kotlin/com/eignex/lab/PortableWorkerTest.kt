@@ -1238,6 +1238,54 @@ class PortableWorkerTest {
         assertTrue(Files.list(root.resolve("killed-builds")).use { files -> files.noneMatch { Files.isDirectory(it) && it.fileName.toString().matches(SHA256) } })
     }
 
+    @Test fun `rate-limited source build waits for a short reset and retries instead of failing the job`(): Unit = service { socket ->
+        val budget = ResourceBudget(1000, 512)
+        val attempts = root.resolve("rate-limit-attempts.txt")
+        val resetEpochSec = 1_800_000_080L
+        val (limited, limitedBytes) = bundle(mapOf(
+            "gradlew" to """
+                n=0
+                if [ -f "${attempts}" ]; then n=${'$'}(cat "${attempts}"); fi
+                n=${'$'}((n + 1))
+                echo "${'$'}n" > "${attempts}"
+                if [ "${'$'}n" -eq 1 ]; then
+                  echo "Lab SDK download returned HTTP 403 from api.github.com; rate remaining 0; reset at epoch second $resetEpochSec; automatic retries stopped" >&2
+                  exit 1
+                fi
+                echo built > built.txt
+            """.trimIndent(),
+        ))
+        val source = VerifiedCache(root.resolve("rate-limit-sources")).stage(limited) { ByteArrayInputStream(limitedBytes) }
+        var nowMs = (resetEpochSec - 80L) * 1000L
+        var sleptMs = 0L
+        val cache = WorkerBuildCache(
+            root.resolve("rate-limit-builds"), ProcessSupervisor(socket),
+            clock = { nowMs },
+            sleep = { ms -> sleptMs += ms; nowMs += ms },
+        )
+        val tree = cache.prepare(limited.copy(build = WorkerBuild(listOf("installDist"))), source, budget, System.getenv()) { 10_000L }
+        assertEquals("2", Files.readString(attempts).trim())
+        assertEquals("built", Files.readString(tree.resolve("built.txt")).trim())
+        assertEquals(81_000L, sleptMs)
+
+        // When the reset is beyond the in-process wait cap, exit as a temporary infrastructure failure rather than failing the job.
+        val farResetEpochSec = 1_800_003_600L
+        val (farLimited, farBytes) = bundle(mapOf(
+            "gradlew" to "echo 'Lab SDK download returned HTTP 403 from api.github.com; rate remaining 0; reset at epoch second $farResetEpochSec; automatic retries stopped' >&2; exit 1",
+        ))
+        val farSource = VerifiedCache(root.resolve("far-rate-limit-sources")).stage(farLimited) { ByteArrayInputStream(farBytes) }
+        var farSlept = 0L
+        val farFailure = assertFailsWith<WorkerInfrastructureFailure> {
+            WorkerBuildCache(
+                root.resolve("far-rate-limit-builds"), ProcessSupervisor(socket),
+                clock = { (farResetEpochSec - 3_600L) * 1000L },
+                sleep = { ms -> farSlept += ms },
+            ).prepare(farLimited.copy(build = WorkerBuild(listOf("installDist"))), farSource, budget, System.getenv()) { 10_000L }
+        }
+        assertEquals(0L, farSlept)
+        assertEquals(WORKER_TEMPORARY_EXIT, workerProcessExit(farFailure))
+    }
+
     @Test fun `long profile command succeeds and retains the literal invocation as an artifact`(): Unit = service { socket ->
         val argument = "x".repeat(76000)
         val build = "#!/usr/bin/env bash\nset -eu\ngit init -q\ngit config user.email fixture@example.com\ngit config user.name fixture\ngit add profile.sh\ngit commit -qm fixture\n"

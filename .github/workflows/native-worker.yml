@@ -156,6 +156,7 @@ jobs:
           --tests com.eignex.lab.WorkerArchiveCacheTest
           --tests com.eignex.lab.WorkerCacheCleanupTest
           --tests com.eignex.lab.GradleDistributionSeedTest
+          --tests com.eignex.lab.LabSdkSeedTest
           --tests com.eignex.lab.CompilerAdmissionTest
           --tests com.eignex.lab.PreparationAdmissionTest
           --tests com.eignex.lab.DiskUsageTest

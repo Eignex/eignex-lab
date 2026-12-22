@@ -130,7 +130,10 @@ internal class IterationExecutor(
                     else withInput(bundle, check, trace, attemptInput) { source ->
                         fun stageWorkspace(tree: Path) = trace.step("workspace") { consume(tree) }
                         if (bundle.build == null) stageWorkspace(source) else requireNotNull(buildCache) { "source build cache is not configured" }
-                            .withPrepared(bundle, source, manifest.budget, environment(), ::runRemaining, remainingLeaseMs, trace, use = ::stageWorkspace)
+                            .withPreparedSource(bundle, manifest.budget, environment(), ::runRemaining, remainingLeaseMs, trace,
+                                source = { consumeSource -> consumeSource(source) },
+                                distributionStore = SharedInputs.environment(publishSignature = inputSignature)?.asDistributionStore(),
+                                use = ::stageWorkspace)
                     }
                 },
                 copy = { slot, source, check ->
