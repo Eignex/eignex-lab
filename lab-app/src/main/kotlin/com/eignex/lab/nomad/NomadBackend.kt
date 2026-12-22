@@ -59,7 +59,7 @@ class NomadBackend(
         if (nativeBuildCores > 0) nativeBuildCores * 1000 else nativeCapacity?.cpuMillis ?: Int.MAX_VALUE,
         nativeMaxParallel, maxVcpusPerJob, perHostParallel, maxSessionsPerJob,
         nativeCapacity?.cpuMillis?.toLong(), nativeCapacity?.memoryMiB?.toLong(),
-        nativeCaseMemoryMiB, nativeSessionMemoryMiB, queueSettings)
+        nativeCaseMemoryMiB, nativeSessionMemoryMiB, queueSettings, nativeBuildCores > 0)
     private val reconciler = NomadReconciler(
         store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, { nativePriority.allows(it, nativeNodeTags) },
         ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority,

@@ -148,28 +148,41 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
     }
 
-    /** Live native solve footprint of one job: combined CPU, memory, parallel slots, and solve session count. */
+    /** Live native footprint of one job: solve CPU/memory/parallel/sessions plus preparation CPU/memory. */
     internal data class NativeJobWork(
         val solveCpuMillis: Long = 0L,
         val solveMemoryMiB: Long = 0L,
         val solveParallel: Int = 0,
         val solveSessions: Int = 0,
-    )
+        val prepCpuMillis: Long = 0L,
+        val prepMemoryMiB: Long = 0L,
+    ) {
+        val totalMemoryMiB: Long get() = solveMemoryMiB + prepMemoryMiB
+        fun solvePoolCpuMillis(buildsApart: Boolean): Long =
+            if (buildsApart) solveCpuMillis else solveCpuMillis + prepCpuMillis
+    }
 
     /**
-     * The jobs with native (advisory) sessions not yet stopped, each with its live solve CPU, memory, parallel slots,
-     * and solve session count: zeroes for a job that only prepares there. One read through the partial index on live sessions.
+     * The active jobs with native (advisory) sessions not yet stopped, each with its live solve and preparation
+     * footprints. One read through the partial index on live sessions.
      */
     internal fun nativeWork(): Map<Long, NativeJobWork> = store.executionRead { db ->
         val held = HashMap<Long, NativeJobWork>()
-        db.sqlRows("SELECT job_id, execution_class, json_extract(budget, '$.cpuMillis'), COALESCE(json_extract(budget, '$.memoryMiB'), 0), COALESCE(json_extract(budget, '$.parallel'), 1) FROM execution_sessions INDEXED BY session_live WHERE desired != 'stop' AND cpu_enforcement = ?",
+        db.sqlRows("""SELECT s.job_id, s.execution_class, json_extract(s.budget, '$.cpuMillis'), COALESCE(json_extract(s.budget, '$.memoryMiB'), 0), COALESCE(json_extract(s.budget, '$.parallel'), 1)
+            FROM execution_sessions s INDEXED BY session_live
+            JOIN jobs j ON j.id = s.job_id
+            WHERE s.desired != 'stop' AND s.cpu_enforcement = ? AND j.status IN ('QUEUED', 'RUNNING')""".trimIndent(),
             CpuEnforcement.ADVISORY_NATIVE.stored) { row ->
             val jobId = row.getLong(1)
             val prev = held[jobId] ?: NativeJobWork()
             held[jobId] = if (row.getString(2) == ExecutionClass.SOLVE.stored)
-                NativeJobWork(prev.solveCpuMillis + row.getLong(3), prev.solveMemoryMiB + row.getLong(4),
-                    prev.solveParallel + row.getInt(5), prev.solveSessions + 1)
-            else prev
+                prev.copy(solveCpuMillis = prev.solveCpuMillis + row.getLong(3),
+                    solveMemoryMiB = prev.solveMemoryMiB + row.getLong(4),
+                    solveParallel = prev.solveParallel + row.getInt(5),
+                    solveSessions = prev.solveSessions + 1)
+            else
+                prev.copy(prepCpuMillis = prev.prepCpuMillis + row.getLong(3),
+                    prepMemoryMiB = prev.prepMemoryMiB + row.getLong(4))
         }
         held
     }

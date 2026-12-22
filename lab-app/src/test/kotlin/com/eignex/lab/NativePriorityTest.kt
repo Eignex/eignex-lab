@@ -226,9 +226,10 @@ class NativePriorityTest {
         val policy = NomadQueueSettings("release", "http://127.0.0.1:8091", listOf(nativeTarget, cloudTarget),
             preparationBudget = ResourceBudget(3000, 6144), caseMemoryMiB = 1024, sessionMemoryMiB = 512)
         val sha = "a".repeat(40)
-        val macSource = WorkerBundle("1".repeat(64), emptyList(), Repositories.DEFAULT, sha, "mac", "arm64", "jdk25",
+        val files = listOf(InputFile("fixture", "3".repeat(64), 1))
+        val macSource = WorkerBundle("1".repeat(64), files, Repositories.DEFAULT, sha, "mac", "arm64", "jdk25",
             build = WorkerBuild(benchManifest = "bench.json"))
-        val linuxBuilt = WorkerBundle("2".repeat(64), emptyList(), Repositories.DEFAULT, sha, "linux", "amd64", "jdk25", build = null)
+        val linuxBuilt = WorkerBundle("2".repeat(64), files, Repositories.DEFAULT, sha, "linux", "amd64", "jdk25", build = null)
         val manifest = WorkManifest("prep-cloud", "release", spec, arms, emptyList(), listOf(macSource, linuxBuilt),
             ResourceBudget(3000, 6144), preparationTimeoutSec = 600)
         val prepPayload = cloudTarget.template.copy(id = "prep-cloud", budget = ResourceBudget(3000, 6144)).render().toString()
@@ -261,5 +262,42 @@ class NativePriorityTest {
 
         store.execution.createSession("mac-2", high, ExecutionClass.SOLVE, "release", solveBudget, ExecutionStore.token(), solvePayload)
         assertTrue(priority.allows(low, tags), "only 4096 MiB remain, below the 6144 MiB source-build floor for another native session")
+    }
+
+    @Test fun `submitted job accounts for higher-ranked native reservations and headroom before blocking backfill`() {
+        val low = job("low")
+        val sweepSpec = ExperimentSpec("klause-sweep@abc", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 3, host = Experiments.LAB_HOST)
+        val sweep = store.create("klause-sweep@abc", "main", emptyList(), sessionVcpus = 3, priority = 100, experiment = sweepSpec)
+        val midSpec = ExperimentSpec("mid-3cpu", problems = listOf(mapOf("suite" to "s")), base = mapOf("processors" to "3"),
+            sessionVcpus = 3, host = Experiments.LAB_HOST)
+        val mid = store.create("mid-3cpu", "main", emptyList(), sessionVcpus = 3, priority = 10, experiment = midSpec)
+        fun planCases(id: Long, spec: ExperimentSpec) {
+            val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
+            val problems = listOf(Problem("s", "p1"), Problem("s", "p2"), Problem("s", "p3"))
+            store.plan(id, arms, problems, Experiments.cases(3, arms.size, spec.seeds), List(3) { "true" to 5L })
+            store.setup(id, "a".repeat(40))
+        }
+        planCases(sweep, sweepSpec)
+        planCases(mid, midSpec)
+        val threeCpu = ResourceBudget(3000, 4608, 1)
+        val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), threeCpu,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+        store.execution.createSession("sweep-1", sweep, ExecutionClass.SOLVE, "release", threeCpu, ExecutionStore.token(), payload)
+        store.execution.createSession("mid-1", mid, ExecutionClass.SOLVE, "release", threeCpu, ExecutionStore.token(), payload)
+
+        // Sweep (3 cores) + mid (3 cores) leave only 2 cores on an 8-core Mac, so mid cannot add another 3-CPU session.
+        val noHeadroom = NativePriority(store, headroomCores = 0, nativeMaxParallel = 6, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 8000L, nativeMemoryCapacityMiB = 16384L, defaultCaseMemoryMiB = 4096, defaultSessionMemoryMiB = 512)
+        assertTrue(noHeadroom.allows(low, tags), "sweep and mid together leave only 2 cores, so mid cannot fit another 3-CPU session")
+
+        // On a 10-core Mac with 2 cores of sweep headroom, 10 - 2 - 6 = 2 cores remain, still too small for mid's 3-CPU session.
+        val withHeadroom = NativePriority(store, headroomCores = 2, nativeMaxParallel = 6, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 10000L, nativeMemoryCapacityMiB = 16384L, defaultCaseMemoryMiB = 4096, defaultSessionMemoryMiB = 512)
+        assertTrue(withHeadroom.allows(low, tags), "headroom above mid leaves only 2 cores for mid, so low may backfill")
+
+        // Without headroom on a 10-core Mac, 4 cores remain, so mid can still add a second 3-CPU session.
+        val roomy = NativePriority(store, headroomCores = 0, nativeMaxParallel = 6, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 10000L, nativeMemoryCapacityMiB = 16384L, defaultCaseMemoryMiB = 4096, defaultSessionMemoryMiB = 512)
+        assertFalse(roomy.allows(low, tags), "4 cores remain on a 10-core Mac, so mid can still take another 3-CPU session")
     }
 }
