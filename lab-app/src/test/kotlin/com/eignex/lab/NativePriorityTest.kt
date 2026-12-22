@@ -316,17 +316,22 @@ class NativePriorityTest {
             com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(4, 3072, 60, setOf("platform:mac", "arch:arm64"))),
         ))
         val prepBudget = ResourceBudget(3000, 6144, 1)
+        val macBuilt = WorkerBundle("2".repeat(64), listOf(InputFile("fixture", "3".repeat(64), 1)),
+            Repositories.DEFAULT, sha, "mac", "arm64", "jdk25", build = null)
+        val parManifest = WorkManifest("par-prep", "release", parSpec, parArms, emptyList(), listOf(macBuilt),
+            prepBudget, preparationTimeoutSec = 600)
         val prepPayload = NomadBatchJob("prep", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4), prepBudget,
             listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(4000, 16384)).render().toString()
         val prepToken = ExecutionStore.token()
-        store.execution.createSession("par-prep", par, ExecutionClass.PREPARE, "release", prepBudget, prepToken, prepPayload)
+        store.execution.createSession("par-prep", par, ExecutionClass.PREPARE, "release", prepBudget, prepToken, prepPayload,
+            manifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(), parManifest))
         store.execution.bind("par-prep", prepToken, "alloc-prep", "native", "release")
         val claim = store.execution.claim("par-prep", prepToken, "alloc-prep")!!
         val selected = listOf(parPlan.cases.map(BenchRuns::problem))
         store.execution.phase(claim.owner, "preparing")
         store.execution.phase(claim.owner, "uploading")
         store.execution.commit(claim.owner, IterationResult(emptyList(),
-            preparation = PreparationResult(selected, emptyList(), benchPlan = parPlan,
+            preparation = PreparationResult(selected, listOf(macBuilt), benchPlan = parPlan,
                 benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
                 armPlans = parArms.associate { it.arm.label to parPlan })))
         store.execution.loseSession("par-prep", "done")

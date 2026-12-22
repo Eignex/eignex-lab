@@ -2952,7 +2952,8 @@ class NomadQueueTest {
             Repositories.DEFAULT, sha, "linux", "amd64", "jdk25", build = null)
         val spec = ExperimentSpec("reuse-x86", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = Experiments.AWS_HOST)
         val arms = Experiments.arms(spec).map { PlannedArm(it, sha) }
-        val priorRecipe = WorkManifest("prior", policy.release, spec, arms, emptyList(), listOf(x86Source), ResourceBudget(3000, 8192))
+        val priorRecipe = WorkManifest("prior", policy.release, spec, arms, emptyList(), listOf(x86Source), ResourceBudget(3000, 8192),
+            preparationTimeoutSec = 600)
         val priorPrep = PreparationResult(
             listOf(listOf(Problem("s", "p"))), listOf(builtBundle),
             artifacts = mapOf("preparation/$sha.zip" to builtSha),
