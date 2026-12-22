@@ -190,7 +190,10 @@ internal class NomadCoordinator(
             placementPolicy = NomadPlacementPolicy(queueSettings)::apply, workerRuntime = NomadWorkerRuntime(queueSettings)::replace,
             nativeMayClaim = { _ -> !Files.exists(config.nativeYield) }, nativeCapacity = nativeCapacity,
             nativeBuildCores = config.buildCores,
-            admit = { manifest, template -> Placement.admit(cluster, manifest, template, config.cores, config.maxParallel) },
+            admit = { manifest, template ->
+                val cores = if (manifest.preparationTimeoutSec != null) config.nativePreparationCores else config.cores
+                Placement.admit(cluster, manifest, template, cores, config.maxParallel)
+            },
             nativeNodeTags = config.localNodeTags, nativeHeadroomCores = queueSettings.nativeHeadroomCores,
             confirmationHeadroomCores = queueSettings.confirmationHeadroomCores,
             cloudPriority = CloudPriority(store, queueSettings.targets, cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass })::allows)

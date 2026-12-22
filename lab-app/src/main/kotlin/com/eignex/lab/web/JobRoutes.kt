@@ -63,8 +63,8 @@ internal fun Route.jobRoutes(services: ApiServices) {
                 }
                 val files = timings.measure("files") { JobDirView.read(config.paths, job, showCommands, failedOnly) }
                 val parallelism = timings.measure("parallelism") {
-                    if (job.backend == Backend.NOMAD && job.status.isActive)
-                        store.execution.parallelism(listOf(job.id))[job.id] ?: (0 to 0) else null
+                    if (job.runsOnNomad && job.status.isActive)
+                        store.execution.parallelism(listOf(job.id))[job.id] ?: JobParallelism() else null
                 }
                 val drainingForUpdate =
                     job.status.isActive &&
@@ -127,12 +127,7 @@ internal fun Route.jobRoutes(services: ApiServices) {
     }
     // A running job stops starting commands and goes back to the queue once the running ones end.
     post("/jobs/{id}/pause") { call.respondAction(io { jobs.pause(call.longParam()) }) }
-    post("/jobs/{id}/resume") {
-        val confirm = call.parameters["confirm"]?.let {
-            it.toBooleanStrictOrNull() ?: throw ApiError.Invalid("confirm must be true or false")
-        } ?: false
-        call.respondAction(io { jobs.resume(call.longParam(), confirm) })
-    }
+    post("/jobs/{id}/resume") { call.respondAction(io { jobs.resume(call.longParam()) }) }
     // A download's hold on a job's files: the trim leaves the job alone until it is released or lapses ([Hold]).
     // `?ttlSec=` asks for less than the 2 h a hold lasts, never more; a long download renews it instead.
     post("/jobs/{id}/hold") {

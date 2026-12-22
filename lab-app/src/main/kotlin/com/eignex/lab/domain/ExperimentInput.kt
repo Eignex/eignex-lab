@@ -14,8 +14,8 @@ import kotlinx.serialization.json.JsonElement
 
 /** Read historical recording and placement fields without accepting those fields in new submissions. */
 internal fun storedExperiment(text: String): ExperimentSpec {
-    // Placement bookkeeping a historical recipe may carry; the lab no longer reads it.
-    val body = JsonObject(Json.parseToJsonElement(text).jsonObject - setOf("auto", "machines"))
+    // Retired placement and hours-confirmation bookkeeping a historical recipe may carry; the lab no longer reads them.
+    val body = JsonObject(Json.parseToJsonElement(text).jsonObject - setOf("auto", "machines", "confirm"))
     val retired = setOf("profileCli", "measureCliResources", "profileCompilation")
     if (retired.none { it in body }) return Json.decodeFromJsonElement(ExperimentSpec.serializer(), body)
     fun enabled(key: String): Boolean = body[key]?.takeUnless { it == JsonNull }?.let {
@@ -59,6 +59,7 @@ internal fun experimentInput(body: JsonObject): JsonObject {
         "unknown field ${retiredVcpus.sorted().joinToString()}; omit $SESSION_VCPUS for ordinary jobs (default 1), " +
             "or use $SESSION_VCPUS (simultaneousArms defaults to arms × case CPUs + 1 when omitted)"
     }
+    require("confirm" !in body) { "confirm is retired; experiments no longer require hours confirmation" }
     val selector = inputTags(body["tags"])
     var canonical = JsonObject((body - "tags") +
         if (NodeTags.labels(selector).isEmpty()) emptyMap() else mapOf("nodeTags" to Json.encodeToJsonElement(NodeSelector.serializer(), selector)))

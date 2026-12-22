@@ -32,7 +32,7 @@ internal fun Route.statusRoutes(services: ApiServices) {
             val view = services.pageQueries.index(before, name)
             val histories = if (before == null && name == null) view.active.associate { it.id to services.estimates.lookup(it) } else emptyMap()
             indexPage(config.status, services.host, view.active, view.schedules, view.history, PAGE_SIZE, view.before, view.name,
-                { histories[it.id] }, view.hosts, view.nodes, view.free, view.held, view.nativeUpdatePending)
+                { histories[it.id] }, view.hosts, view.nodes, view.free, view.held, view.nativeUpdatePending, view.parallelism)
         }
         call.response.header("Server-Timing", "render;dur=${(System.nanoTime() - started) / 1_000_000.0}")
         call.respondHtml(page)

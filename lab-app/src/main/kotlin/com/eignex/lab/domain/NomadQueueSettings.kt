@@ -9,6 +9,8 @@ import com.eignex.lab.domain.NomadPlatform
 internal const val MIN_SOLVE_CPU_MILLIS = 1500
 private const val MIN_PREPARATION_CPU_MILLIS = 3000
 internal const val NATIVE_LINK_MEMORY_MIB = 8192
+/** Hard-quota Linux Gradle builds (Kotlin in-process compiler plus child JVMs like AOT cache assembly) OOM in 4 GiB. */
+internal const val CLOUD_SOURCE_BUILD_MEMORY_MIB = 6144
 
 /** Whether [task] invokes Kotlin/Native LLVM linking, which exceeds 4 GiB alongside Gradle. */
 internal fun isNativeLinkTask(task: String): Boolean {
@@ -169,10 +171,25 @@ data class NomadQueueSettings(
         minOf(target.template.budget.cpuMillis, cpuCeiling) >= preparationCpuMillis &&
             target.template.budget.memoryMiB >= preparationBudget.memoryMiB
 
-    fun sizedPreparationTargets(compatible: List<NomadQueueTarget>, minMemoryMiB: Int): List<NomadQueueTarget> {
+    /**
+     * Hard-quota cloud Gradle builds (Kotlin in-process compilation plus child JVMs) need more headroom than 4 GiB;
+     * raise the floor to [CLOUD_SOURCE_BUILD_MEMORY_MIB] whenever [target] fits it.
+     */
+    internal fun cloudBuildMemoryFloorMiB(target: NomadQueueTarget, bundles: List<WorkerBundle>): Int =
+        if (!target.native && target.template.budget.memoryMiB >= CLOUD_SOURCE_BUILD_MEMORY_MIB &&
+            bundles.any { it.build != null && (it.build.tasks.isNotEmpty() || it.build.benchManifest != null) })
+            CLOUD_SOURCE_BUILD_MEMORY_MIB
+        else 0
+
+    fun sizedPreparationTargets(compatible: List<NomadQueueTarget>, minMemoryMiB: Int,
+                                bundles: List<WorkerBundle>): List<NomadQueueTarget> {
         val sized = compatible.filter { fitsPreparation(it) && it.template.budget.memoryMiB >= minMemoryMiB }
-        val bestMemory = sized.filterNot { it.native }.maxOfOrNull { preparationBudget(it, minMemoryMiB).memoryMiB }
-        return sized.filter { it.native || preparationBudget(it, minMemoryMiB).memoryMiB == bestMemory }
+        val cloudMemory = sized.filterNot { it.native }.associateWith { target ->
+            val platform = bundles.filter { it.os == target.os && it.arch == target.arch }
+            preparationBudget(target, maxOf(minMemoryMiB, cloudBuildMemoryFloorMiB(target, platform))).memoryMiB
+        }
+        val bestMemory = cloudMemory.values.maxOrNull()
+        return sized.filter { it.native || cloudMemory[it] == bestMemory }
     }
 
     /**
@@ -183,7 +200,7 @@ data class NomadQueueSettings(
     fun solveBuildMemoryMiB(target: NomadQueueTarget, job: Job, bundles: List<WorkerBundle>, cpuCeiling: Int = Int.MAX_VALUE): Int {
         val platform = bundles.filter { it.os == target.os && it.arch == target.arch && it.build != null }
         if (platform.isEmpty()) return 0
-        val floor = preparationMemoryFloorMiB(platform)
+        val floor = maxOf(preparationMemoryFloorMiB(platform), cloudBuildMemoryFloorMiB(target, platform))
         // A solve which has to build locally still needs enough memory for its own worker width.
         val requested = Math.multiplyExact(job.sessionVcpus.coerceAtMost(maxVcpusPerJob), 1000)
         val cpu = minOf(maxOf(preparationCpuMillis, requested), target.template.budget.cpuMillis, cpuCeiling)

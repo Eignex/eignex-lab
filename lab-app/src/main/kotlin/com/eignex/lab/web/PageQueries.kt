@@ -27,6 +27,7 @@ internal class IndexView(
     val name: String?,
     val hosts: Map<Long, List<HostProgress>>,
     val nodes: Map<Long, List<JobNode>>,
+    val parallelism: Map<Long, JobParallelism>,
     val free: Long?,
     val held: String?,
     val nativeUpdatePending: Boolean = false,
@@ -59,10 +60,12 @@ internal class PageQueries(
         val active = store.active(withCommands = false)
         val history = store.jobs(PAGE_SIZE, before, name, withCommands = false)
         val storage = pageStorage.latest
+        val nomadIds = active.filter { it.runsOnNomad }.map { it.id }
         return IndexView(
             active, store.schedules.all(), history, before, name,
             store.hostProgress(active.filter { it.status == Status.RUNNING }.map { it.id }),
-            jobNodes(config.status, store, active.filter { it.backend == Backend.NOMAD }.map { it.id }, capacitySettings.get()),
+            jobNodes(config.status, store, nomadIds, capacitySettings.get()),
+            store.execution.parallelism(nomadIds),
             storage.free, storage.held, Files.exists(config.nativeYield),
         )
     }

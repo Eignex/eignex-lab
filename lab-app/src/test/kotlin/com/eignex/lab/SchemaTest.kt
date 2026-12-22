@@ -18,6 +18,8 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SchemaTest {
@@ -232,6 +234,65 @@ class SchemaTest {
         assertEquals(5, store.execution.manifest("s1").experiment.sessionVcpus)
         assertEquals(5, store.execution.manifest("s2").experiment.sessionVcpus)
         assertTrue(store.trendPoints.load(listOf(1)).isEmpty())
+    }
+
+    @Test
+    fun `step 26 strips retired confirm fields and releases hours admission holds`() {
+        val file = file()
+        Store(file)
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().use { s ->
+                s.execute("""INSERT INTO jobs (id, name, ref, status, created_at, session_vcpus, priority, paused, error, experiment, prepared_admission_hold)
+                    VALUES (1, 'hours-held', 'main', 'RUNNING', 0, 3, 0, 1, 'Nomad admission: 100 cases could take 50 h; run lab resume 1 --confirm',
+                    '{"name":"hours-held","confirm":true,"bench":{"manifest":"bench.json"}}',
+                    '{"type":"hours"}')""")
+                s.execute("""INSERT INTO jobs (id, name, ref, status, created_at, session_vcpus, priority, paused, error, experiment, prepared_admission_hold)
+                    VALUES (2, 'width-held', 'main', 'RUNNING', 0, 3, 0, 1, 'Nomad admission: needs 5 vCPUs',
+                    '{"name":"width-held","confirm":true,"bench":{"manifest":"bench.json"}}',
+                    '{"type":"width","minSessionVcpus":5}')""")
+                s.execute("""INSERT INTO schedules (id, name, ref, session_vcpus, priority, interval_sec, experiment)
+                    VALUES (1, 'sweep', 'main', 1, 100, 3600,
+                    '{"name":"sweep","confirm":true,"bench":{"manifest":"bench.json"}}')""")
+                val sha = "a".repeat(40)
+                val arm = PlannedArm(Arm("base", emptyMap()), sha)
+                val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)),
+                    Repositories.DEFAULT, sha, "linux", "amd64", "test")
+                val spec = ExperimentSpec("hours-held", sessionVcpus = 3, bench = BenchSpec("bench.json"))
+                val m1 = kotlinx.serialization.json.Json.encodeToString(
+                    WorkManifest.serializer(),
+                    WorkManifest("s1", "r1", spec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(2000, 4096, 1), preparationTimeoutSec = 60),
+                ).replace("\"name\":\"hours-held\"", "\"name\":\"hours-held\",\"confirm\":true")
+                val m2 = kotlinx.serialization.json.Json.encodeToString(
+                    WorkManifest.serializer(),
+                    WorkManifest("s2", "r1", spec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(3000, 4096, 2), preparationTimeoutSec = 60),
+                ).replace("\"name\":\"hours-held\"", "\"name\":\"hours-held\",\"confirm\":true")
+                s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at, manifest)
+                    VALUES ('s1', 1, 1, 'prepare', 'r1', '{"cpuMillis":2000,"memoryMiB":4096,"parallel":1}', 'nomad-1', 'stop', 'tok', 0, '$m1')""")
+                s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at)
+                    VALUES ('s2', 1, 1, 'solve', 'r1', '{"cpuMillis":3000,"memoryMiB":4096,"parallel":2}', 'nomad-2', 'stop', 'tok', 0)""")
+                s.execute("""INSERT INTO execution_manifests (session_id, manifest)
+                    VALUES ('s2', '$m2')""")
+                s.execute("PRAGMA user_version = 25")
+            }
+        }
+
+        val store = Store(file)
+        assertEquals(Schema.version, version(file))
+
+        val released = store.job(1)!!
+        assertFalse(released.paused)
+        assertNull(released.preparedAdmissionHold)
+        assertNull(released.error)
+        assertEquals("hours-held", released.experiment.name)
+
+        val kept = store.job(2)!!
+        assertTrue(kept.paused)
+        assertEquals(PreparedAdmissionHold.Width(5), kept.preparedAdmissionHold)
+        assertEquals("Nomad admission: needs 5 vCPUs", kept.error)
+
+        assertEquals("sweep", store.schedules.all().single().experiment.name)
+        assertEquals("hours-held", store.execution.manifest("s1").experiment.name)
+        assertEquals("hours-held", store.execution.manifest("s2").experiment.name)
     }
 
     @Test

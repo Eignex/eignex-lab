@@ -28,7 +28,7 @@ internal fun jobPage(
      * behind the volume probe.
      */
     files: JobDirView = JobDirView.read(status.paths, job, showCommands, failedOnly),
-    parallelism: Pair<Int, Int>? = null,
+    parallelism: JobParallelism? = null,
     drainingForUpdate: Boolean =
         java.nio.file.Files.exists(status.paths.nativeYield) && Placement.restrictedToLocal(job.experiment, job.origin),
 ): Html {
@@ -76,8 +76,8 @@ internal class JobPageModel(
     val nodes: List<JobNode>,
     val preparation: List<ExecutionSessionReport>,
     val files: JobDirView,
-    /** Cases executing and slots awaiting allocation, for an active Nomad job. */
-    val parallelism: Pair<Int, Int>?,
+    /** Live solve concurrency, bound solve slots, and slots awaiting allocation for an active Nomad job. */
+    val parallelism: JobParallelism?,
     /** Whether this local-only job is waiting because the local host is draining for a lab self-update. */
     val drainingForUpdate: Boolean = false,
 ) {

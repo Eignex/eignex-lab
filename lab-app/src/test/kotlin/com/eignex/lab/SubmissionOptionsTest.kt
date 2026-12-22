@@ -211,36 +211,29 @@ class SubmissionOptionsTest {
     }
 
     @Test
-    fun `frozen reference hours count every arm and repeat and only require confirmation above the limit`() = testApplication {
+    fun `long frozen reference jobs are accepted without confirmation while retired confirm is rejected`() = testApplication {
         val root = testDir("frozen hours")
         val queue = writeExampleQueue(root.resolve("queue.json"))
-        val config = Config(dataDir = root, auth = Auth.Disabled, nomadQueueSettings = queue, cores = 4, maxExperimentHours = 1)
+        val config = Config(dataDir = root, auth = Auth.Disabled, nomadQueueSettings = queue, cores = 4)
         val store = Store(config.database)
         application { api(config, store, HostReport("test", 4, "java")) }
 
-        suspend fun submit(timeoutMs: Int, confirm: Boolean = false, frozen: Boolean = true, mixed: Boolean = false) =
+        suspend fun submit(timeoutMs: Int, extra: String = "") =
             client.post("/experiments") {
-                val cases = if (frozen) """[{"id":"one","attributes":{"seed":"5"}},{"id":"two","attributes":{"seed":"9"}}]""" else "[]"
-                val after = if (mixed) """{"label":"after"}""" else
-                    """{"label":"after","backend":"reference","solver":"kissat","timeout":"$timeoutMs"}"""
+                val cases = """[{"id":"one","attributes":{"seed":"5"}},{"id":"two","attributes":{"seed":"9"}}]"""
                 contentType(ContentType.Application.Json)
-                setBody("""{"name":"hours","description":"check hours admission","repeats":2,"repeatOrder":"pass",
-                    "sessionVcpus":3,"confirm":$confirm,"base":{"ref":"0123456789abcdef"},
-                    "configs":[{"label":"before","backend":"reference","solver":"kissat","timeout":"$timeoutMs"},$after],
+                setBody("""{"name":"hours","description":"check long submission","repeats":2,"repeatOrder":"pass",
+                    "sessionVcpus":3,$extra"base":{"ref":"0123456789abcdef"},
+                    "configs":[{"label":"before","backend":"reference","solver":"kissat","timeout":"$timeoutMs"},
+                        {"label":"after","backend":"reference","solver":"kissat","timeout":"$timeoutMs"}],
                     "bench":{"manifest":"bench.json","frozenCases":$cases}}""")
             }
-        // The reference wrapper uses twice the solver time budget and adds 120 seconds.
-        val above = submit(390_500)
-        assertEquals(HttpStatusCode.BadRequest, above.status)
-        assertContains(above.bodyAsText(), "8 cases could take ${(8.0 * 901 / 2) / 3600} h")
-        assertContains(above.bodyAsText(), "resubmit with confirm=true")
-        val mixed = submit(840_000, mixed = true)
-        assertEquals(HttpStatusCode.BadRequest, mixed.status)
-        assertContains(mixed.bodyAsText(), "the estimate for 8 cases is at least")
-        assertTrue(store.active().isEmpty())
-
-        for (accepted in listOf(submit(390_000), submit(390_500, confirm = true), submit(390_500, frozen = false)))
-            assertEquals(HttpStatusCode.Created, accepted.status, accepted.bodyAsText())
+        val accepted = submit(36_000_000)
+        assertEquals(HttpStatusCode.Created, accepted.status, accepted.bodyAsText())
+        val retired = submit(36_000_000, extra = "\"confirm\":true,")
+        assertEquals(HttpStatusCode.BadRequest, retired.status)
+        assertContains(retired.bodyAsText(), "confirm is retired")
+        assertEquals(ExperimentSpec("old"), storedExperiment("""{"name":"old","confirm":true}"""))
     }
 
     @Test

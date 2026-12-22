@@ -612,4 +612,49 @@ class PagesTest {
         assertContains(cancelling, "cancelling")
         assertFalse("waiting for a node" in cancelling)
     }
+
+    @Test
+    fun `active jobs show parallel runs per job while history omits the live column`() {
+        val config = lab(cores = 8, cloud = null)
+        val full = work(1, Experiments.AWS_HOST, 100, done = 20, status = Status.RUNNING)
+        val partial = work(2, Experiments.AWS_HOST, 40, done = 10, status = Status.RUNNING)
+        val starting = work(3, Experiments.AWS_HOST, 40, done = 0, status = Status.RUNNING)
+        val pendingOnly = work(4, Experiments.AWS_HOST, 40, done = 0, status = Status.QUEUED)
+        val queued = work(5, Experiments.LAB_HOST, 40, done = 0, status = Status.QUEUED)
+        val done = work(6, Experiments.LAB_HOST, 40, done = 40, status = Status.DONE)
+        val nodes = mapOf(
+            1L to listOf(JobNode("n1", "node-1", "ARM64 / SVE2", false, null, slots = 4, executing = 4)),
+            2L to listOf(JobNode("n2", "node-2", "ARM64 / SVE2", false, null, slots = 4, executing = 2)),
+            3L to listOf(JobNode("n3", "node-3", "ARM64 / SVE2", false, null, slots = 4, executing = 0)),
+        )
+        val parallelism = mapOf(
+            1L to JobParallelism(executing = 16, allocated = 16, pending = 0),
+            2L to JobParallelism(executing = 12, allocated = 16, pending = 4),
+            3L to JobParallelism(executing = 0, allocated = 8, pending = 0),
+            4L to JobParallelism(executing = 0, allocated = 0, pending = 4),
+        )
+
+        val page = indexPage(
+            config.status,
+            host,
+            listOf(full, partial, starting, pendingOnly, queued),
+            emptyList(),
+            listOf(done),
+            50,
+            null,
+            null,
+            nodes = nodes,
+            parallelism = parallelism,
+        ).toString()
+
+        val activeSection = page.substringAfter("id=\"active\"").substringBefore("id=\"schedules-section\"")
+        val historySection = page.substringAfter("id=\"history\"")
+        assertContains(activeSection, "In parallel</th>")
+        assertContains(activeSection, "href=\"/jobs/1/execution\" title=\"16 of 16 bound worker slots executing in parallel\"><strong class=\"RUNNING\">16</strong></a>")
+        assertContains(activeSection, "<strong class=\"RUNNING\">12</strong><span class=\"parallel-cap\"> / 16</span></a><br><small class=\"muted\">+4 pending</small>")
+        assertContains(activeSection, "<strong class=\"muted\">0</strong><span class=\"parallel-cap\"> / 8</span></a><br><small class=\"muted\">starting</small>")
+        assertContains(activeSection, "<strong class=\"muted\">0</strong></a><br><small class=\"muted\">4 pending</small>")
+        assertContains(activeSection, "<td class=\"job-parallel\"><span class=\"muted\">—</span></td>")
+        assertFalse("In parallel" in historySection)
+    }
 }

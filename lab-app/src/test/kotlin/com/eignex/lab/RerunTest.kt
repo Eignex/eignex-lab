@@ -22,7 +22,6 @@ import io.ktor.server.testing.testApplication
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 
 class RerunTest {
     private val sha = "a".repeat(40)
@@ -67,7 +66,6 @@ class RerunTest {
         assertEquals(listOf(workloads[1]), rerun.experiment.work.bench!!.frozenCases)
         assertEquals(emptyMap(), rerun.experiment.work.bench!!.replayJobs)
         assertEquals(listOf(sha, sha), Experiments.arms(rerun.experiment).map { it.ref })
-        assertFalse(rerun.experiment.confirm)
         assertContains(rerun.experiment.description, "Reruns 1 workload(s) of job $original. fixture census")
         assertEquals(Status.DONE, store.job(original)!!.status)
 

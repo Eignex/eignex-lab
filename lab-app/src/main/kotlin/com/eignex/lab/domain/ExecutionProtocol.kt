@@ -129,11 +129,37 @@ class RegionalResultRefused(message: String) : RuntimeException(message)
 class SolveAdmissionHeld : IllegalStateException("solve admission held for result journal drain")
 
 /** Public placement facts only; a submission's worker credentials never reach a page. */
-internal data class RunningNode(val id: String, val allocation: String?, val nodeClass: String?, val local: Boolean)
+internal data class RunningNode(
+    val id: String,
+    val allocation: String?,
+    val nodeClass: String?,
+    val local: Boolean,
+    val solveSlots: Int = 0,
+    val executing: Int = 0,
+)
 
 /** A running session's node, where its [placement] put it: a node class, or the local machine's native worker. */
-internal fun runningNode(id: String, allocation: String?, placement: SessionPlacement): RunningNode =
-    RunningNode(id, allocation, placement.nodeClass, placement.native)
+internal fun runningNode(
+    id: String,
+    allocation: String?,
+    placement: SessionPlacement,
+    solveSlots: Int = 0,
+    executing: Int = 0,
+): RunningNode =
+    RunningNode(id, allocation, placement.nodeClass, placement.native, solveSlots, executing)
+
+/**
+ * Live solve parallelism of one Nomad job: [executing] is the concurrent case runs currently executing under live
+ * leases, [allocated] is the case slots held by bound solve sessions, and [pending] is the case slots of unallocated
+ * solve sessions awaiting placement.
+ */
+internal data class JobParallelism(
+    val executing: Int = 0,
+    val allocated: Int = 0,
+    val pending: Int = 0,
+) {
+    val active: Boolean get() = executing > 0 || allocated > 0 || pending > 0
+}
 
 @Serializable
 data class PreparationResult(

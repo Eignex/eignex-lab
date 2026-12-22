@@ -134,7 +134,7 @@ object Waiting {
                 .thenBy { positions[it.id] ?: Int.MAX_VALUE }
                 .thenBy { it.id },
         )
-            .map { placement(status, it, view, positions[it.id], history, progress[it.id].orEmpty(), assignments[it.id].orEmpty(), parallelism[it.id] ?: (0 to 0)) }
+            .map { placement(status, it, view, positions[it.id], history, progress[it.id].orEmpty(), assignments[it.id].orEmpty(), parallelism[it.id] ?: JobParallelism()) }
         val snapshot = readCapacityReport(status.paths.capacityReport)
         val ready = snapshot?.takeIf { it.healthy && it.ageMs <= CapacityCollector.FRESH_MS }?.nodes.orEmpty().count { it.state == CapacityNodeState.READY }
         val failing = snapshot?.takeIf { it.ageMs <= CapacityCollector.FRESH_MS }?.failures.orEmpty().keys.sorted()
@@ -144,7 +144,7 @@ object Waiting {
     }
 
     internal fun placement(status: StatusSettings, job: Job, view: QueueView, position: Int?, history: (Job) -> CaseHistory?,
-                  hosts: List<HostProgress> = emptyList(), nodes: List<JobNode>? = null, parallelism: Pair<Int, Int> = 0 to 0): JobPlacement {
+                  hosts: List<HostProgress> = emptyList(), nodes: List<JobNode>? = null, parallelism: JobParallelism = JobParallelism()): JobPlacement {
         val host = job.experiment.host
         val estimate = if (job.status.isActive) Estimates.estimate(job, history, status.local.cores, status.local.maxParallel) else null
         val activity = nodes?.let { jobActivity(job, it) }
@@ -163,10 +163,10 @@ object Waiting {
                 !nodes.isNullOrEmpty() -> "running on ${nodes.joinToString { it.name }}"
                 else -> "Nomad sessions; accepted results and source checks determine completion"
             } else null,
-            hosts, job.sessionVcpus, requested, parallelism.first, parallelism.second,
-            if (!job.status.isActive || job.paused || job.cancelRequested || parallelism.first >= requested) null else when {
+            hosts, job.sessionVcpus, requested, parallelism.executing, parallelism.pending,
+            if (!job.status.isActive || job.paused || job.cancelRequested || parallelism.executing >= requested) null else when {
                 !job.setupDone -> "Worker slots await input preparation"
-                parallelism.second > 0 -> "${parallelism.second} worker slots await a compatible allocation"
+                parallelism.pending > 0 -> "${parallelism.pending} worker slots await a compatible allocation"
                 else -> "Additional slots await worker admission, resource availability or priority"
             })
     }

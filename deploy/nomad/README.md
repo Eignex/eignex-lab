@@ -653,7 +653,7 @@ The coordinator verifies repository ownership and trusted commit ancestry before
 selection, corpus retrieval and archives run in budgeted preparation allocations. Accepted preparation publishes arms,
 problems, cases, commands and its setup marker in one SQLite transaction. Reference filters and per-selection refill/caps are approved durably before the worker resolves files or packages
 its corpus. Identical selection retries keep that approval even if reference rows change, and attempts cannot change
-the approved problem identities. Interleaving, duration confirmation and source checking retain their domain behavior. Reference rows are recorded from accepted results.
+the approved problem identities. Interleaving and source checking retain their domain behavior. Reference rows are recorded from accepted results.
 
 Admission fills native capacity first and spills compatible work into provider-neutral Spot pools. A job with a
 native target among its candidates spills only once it is `localFirstMs` old (queue settings, default 600000; 0

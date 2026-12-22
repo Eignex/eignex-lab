@@ -73,7 +73,7 @@ internal class CloudPriority(
                         (bundles.isEmpty() || bundles.any { it.os == target.os && it.arch == target.arch }) &&
                         policy.fitsPreparation(target)
                 }
-                policy.sizedPreparationTargets(compatibleCloud, prepMemoryFloor).any { it.template.nodeClass == nodeClass }
+                policy.sizedPreparationTargets(compatibleCloud, prepMemoryFloor, bundles).any { it.template.nodeClass == nodeClass }
             } else {
                 val minCases = if (!spec.simultaneousArms) 1 else manifest?.cases.orEmpty()
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1

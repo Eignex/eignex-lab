@@ -52,6 +52,26 @@ internal object Schema {
             // Derived cache of trend points keyed by trendFingerprint; recomputed cleanly against migrated specs.
             s.execute("DELETE FROM trend_points")
         } },
+        // 26: remove retired experiment-hours confirmation fields and release any hours admission holds.
+        { db -> db.createStatement().use { s ->
+            s.execute("""UPDATE jobs
+                SET experiment = json_remove(experiment, '${'$'}.confirm')
+                WHERE experiment IS NOT NULL AND json_valid(experiment) AND json_type(experiment, '${'$'}.confirm') IS NOT NULL""")
+            s.execute("""UPDATE schedules
+                SET experiment = json_remove(experiment, '${'$'}.confirm')
+                WHERE json_valid(experiment) AND json_type(experiment, '${'$'}.confirm') IS NOT NULL""")
+            s.execute("""UPDATE execution_manifests
+                SET manifest = json_remove(manifest, '${'$'}.experiment.confirm')
+                WHERE json_valid(manifest) AND json_type(manifest, '${'$'}.experiment.confirm') IS NOT NULL""")
+            s.execute("""UPDATE execution_sessions
+                SET manifest = json_remove(manifest, '${'$'}.experiment.confirm')
+                WHERE manifest IS NOT NULL AND json_valid(manifest) AND json_type(manifest, '${'$'}.experiment.confirm') IS NOT NULL""")
+            s.execute("""UPDATE jobs
+                SET paused = CASE WHEN status IN ('QUEUED', 'RUNNING') THEN 0 ELSE paused END,
+                    error = CASE WHEN status IN ('QUEUED', 'RUNNING') THEN NULL ELSE error END,
+                    prepared_admission_hold = NULL
+                WHERE prepared_admission_hold IS NOT NULL AND json_valid(prepared_admission_hold) AND json_extract(prepared_admission_hold, '${'$'}.type') = 'hours'""")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */

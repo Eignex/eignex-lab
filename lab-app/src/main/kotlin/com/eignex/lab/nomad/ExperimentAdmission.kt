@@ -12,51 +12,19 @@ internal fun NomadQueueSettings.solveTargets(spec: ExperimentSpec, origin: JobOr
  * follows from the expanded arms, configured workers and the minimum resources a successful plan can declare.
  */
 internal fun requireFrozenAdmission(config: Config, spec: ExperimentSpec, origin: JobOrigin, vcpus: Int, arms: List<Arm>) {
-    val workloads = spec.work.bench?.frozenCases?.size?.takeIf { it > 0 } ?: return
+    if (spec.work.bench?.frozenCases.isNullOrEmpty() || !spec.simultaneousArms || arms.size <= 1) return
     val policy = config.nomadQueue ?: return
-    val referenceOnly = arms.all { it.values["backend"] == REFERENCE_BACKEND }
     val minimumResources = arms.map { arm ->
         // Reference execution replaces the planner's CPU and timeout with the arm's settings.
         val reference = arm.values["backend"] == REFERENCE_BACKEND
         BenchResources(cpus = if (reference) arm.cores else 1, memoryMiB = 1,
             timeoutSeconds = if (reference) Experiments.caseTimeoutSec(arm) else 1)
     }
-    if (!spec.confirm) {
-        val rows = workloads.toLong() * spec.repeats
-        val work = benchWork(minimumResources.asSequence())
-        val concurrency = Experiments.caseConcurrency(vcpus, arms.maxOf { it.cores })
-        val hours = BenchWork(work.seconds * rows, work.coreSeconds * rows).hours(concurrency, config.cores)
-        requireExperimentHours(config, rows * arms.size, hours, minimum = !referenceOnly)
-    }
-    if (spec.simultaneousArms && arms.size > 1) {
-        val resources = minimumResources.maxBy { it.cpus }
-        val cpuLimit = maxOf(policy.maxVcpusPerJob, resources.cpus) * 1000
-        // Build outputs and runtime tags may further narrow this set. Occupancy does not constrain it.
-        requirePairedRowFits(config, policy, policy.solveTargets(spec, origin), vcpus,
-            resources, resources.cpus, arms.size, cpuLimit, policy.perHostParallel)
-    }
-}
-
-internal data class BenchWork(val seconds: Double, val coreSeconds: Double) {
-    fun hours(concurrency: Int, cores: Int): Double = maxOf(seconds / concurrency, coreSeconds / cores) / 3600
-}
-
-internal fun benchWork(resources: Sequence<BenchResources>): BenchWork {
-    var seconds = 0.0
-    var coreSeconds = 0.0
-    for (resource in resources) {
-        seconds += resource.timeoutSeconds
-        coreSeconds += resource.timeoutSeconds.toDouble() * resource.cpus
-    }
-    return BenchWork(seconds, coreSeconds)
-}
-
-internal fun requireExperimentHours(config: Config, caseCount: Long, hours: Double,
-                                    minimum: Boolean = false, prepared: Boolean = false) {
-    if (hours <= config.maxExperimentHours) return
-    val estimate = if (minimum) "the estimate for $caseCount cases is at least $hours h" else "$caseCount cases could take $hours h"
-    if (prepared) throw PreparedAdmissionRequired(PreparedAdmissionHold.Hours, estimate)
-    throw AdmissionRejected("$estimate; resubmit with confirm=true")
+    val resources = minimumResources.maxBy { it.cpus }
+    val cpuLimit = maxOf(policy.maxVcpusPerJob, resources.cpus) * 1000
+    // Build outputs and runtime tags may further narrow this set. Occupancy does not constrain it.
+    requirePairedRowFits(config, policy, policy.solveTargets(spec, origin), vcpus,
+        resources, resources.cpus, arms.size, cpuLimit, policy.perHostParallel)
 }
 
 internal class PreparedAdmissionRequired(val hold: PreparedAdmissionHold, message: String) : IllegalArgumentException(message)

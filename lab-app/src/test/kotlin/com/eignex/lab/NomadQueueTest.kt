@@ -1782,32 +1782,6 @@ class NomadQueueTest {
         assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
     }
 
-    @Test fun `frozen reference hours agree before and after preparation`() {
-        val model = com.eignex.lab.bench.BenchInput("fixture", com.eignex.lab.bench.BenchInputRoot.SOURCE, "model")
-        val frozen = List(2) { com.eignex.lab.bench.BenchCase("p$it", inputs = listOf(model), attributes = mapOf("format" to "cnf")) }
-        val spec = ExperimentSpec("reference-hours", host = HostPlacement.LOCAL, sessionVcpus = 3,
-            bench = BenchSpec("bench.json", frozenCases = frozen),
-            base = mapOf("backend" to "reference", "solver" to "kissat", "timeout" to "840500"),
-            configs = listOf(mapOf("label" to "baseline"), mapOf("label" to "candidate")))
-        val limits = config.copy(maxExperimentHours = 1)
-        val arms = Experiments.arms(spec)
-        val early = assertFailsWith<IllegalArgumentException> {
-            requireFrozenAdmission(limits, spec, JobOrigin.of(spec.name), 3, arms)
-        }
-        val id = job(spec)
-        val admission = queue(of = limits)
-        admission.reconcile(); prepare(id, count = 2, timeoutSeconds = Experiments.caseTimeoutSec(arms.first()))
-        backend.reconcile(); admission.reconcile()
-        val refused = assertNotNull(store.job(id))
-        assertTrue(refused.status.isActive && refused.paused)
-        assertEquals(PreparedAdmissionHold.Hours, refused.preparedAdmissionHold)
-        val message = assertNotNull(refused.error)
-        assertContains(message, assertNotNull(early.message).substringBefore(';'))
-        assertContains(message, "lab resume $id --confirm")
-        assertNotNull(store.execution.acceptedPreparation(id))
-        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
-    }
-
     @Test fun `a planner CPU increase can be corrected on the same auto placed job`() = testApplication {
         val cloud = settings.targets.single { !it.native }
         val policy = settings.copy(targets = settings.targets.map { target ->
@@ -1834,8 +1808,13 @@ class NomadQueueTest {
         assertEquals(listOf(preparation.id), store.execution.sessions(id).map { it.id })
 
         application { api(limits.copy(auth = Auth.Disabled), Store(config.database), HostReport("fixture", 8, "java")) }
-        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume?confirm=true").status)
         assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume").status)
+        val waiting = client.get("/jobs/$id/wait")
+        assertEquals(HttpStatusCode.OK, waiting.status)
+        assertEquals(held.error, Json.parseToJsonElement(waiting.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+        val placement = client.get("/placement/$id")
+        assertEquals(HttpStatusCode.OK, placement.status)
+        assertEquals(held.error, Json.parseToJsonElement(placement.bodyAsText()).jsonObject["waiting"]?.jsonPrimitive?.content)
         suspend fun resize(width: Int) = client.post("/jobs/$id/session-vcpus") {
             contentType(ContentType.Application.Json)
             setBody("""{"sessionVcpus":$width}""")
@@ -1874,78 +1853,20 @@ class NomadQueueTest {
         assertTrue(store.job(id)!!.commands.all { it.host == RecordedHost.of("compatible-cloud") })
     }
 
-    @Test fun `planner hours hold releases waiters and approval reuses the accepted preparation`() = testApplication {
-        val limits = config.copy(maxExperimentHours = 1)
-        val spec = ExperimentSpec("planner-hours", host = HostPlacement.AUTO, sessionVcpus = 3,
+    @Test fun `long prepared plans start solving immediately without hours confirmation`() {
+        val spec = ExperimentSpec("long-plan", host = HostPlacement.AUTO, sessionVcpus = 3,
             bench = BenchSpec("bench.json", runTimeoutSec = 60))
         val id = job(spec)
-        val initial = queue(of = limits)
-        initial.reconcile()
-        val preparation = store.execution.sessions(id).single()
-        val pinned = store.execution.manifest(preparation.id)
-        prepare(id, count = 3, timeoutSeconds = 3600)
+        val admission = queue()
+        admission.reconcile()
+        prepare(id, count = 200, timeoutSeconds = 3600)
         backend.reconcile()
-        initial.reconcile()
-        val held = assertNotNull(store.job(id))
-        val accepted = store.execution.accepted(id)
-        assertTrue(held.paused)
-        assertTrue(held.setupDone)
-        assertEquals(PreparedAdmissionHold.Hours, held.preparedAdmissionHold)
-        assertContains(assertNotNull(held.error), "3 cases could take 1.5 h")
-
-        application { api(limits.copy(auth = Auth.Disabled), Store(config.database), HostReport("fixture", 8, "java")) }
-        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume").status)
-        assertEquals(HttpStatusCode.BadRequest, client.post("/jobs/$id/resume?confirm=yes").status)
-        val waiting = client.get("/jobs/$id/wait")
-        assertEquals(HttpStatusCode.OK, waiting.status)
-        assertEquals(held.error, Json.parseToJsonElement(waiting.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
-        val placement = client.get("/placement/$id")
-        assertEquals(HttpStatusCode.OK, placement.status)
-        assertEquals(held.error, Json.parseToJsonElement(placement.bodyAsText()).jsonObject["waiting"]?.jsonPrimitive?.content)
-        assertTrue(store.job(id)!!.paused)
-        assertEquals(HttpStatusCode.OK, client.post("/jobs/$id/resume?confirm=true").status)
-
-        queue(of = limits).reconcile()
-        val resumed = assertNotNull(store.job(id))
-        assertEquals(spec.copy(confirm = true), resumed.experiment)
-        assertEquals(held.runMs, resumed.runMs)
-        assertEquals(held.deadlineFromMs, resumed.deadlineFromMs)
-        assertTrue(resumed.setupDone)
-        assertFalse(resumed.paused)
-        assertNull(resumed.preparedAdmissionHold)
-        assertNull(resumed.error)
-        assertEquals(pinned, store.execution.manifest(preparation.id))
-        assertEquals(accepted, store.execution.accepted(id))
-        assertEquals(1, publications)
-        assertEquals(preparation.id, store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE }.id)
+        admission.reconcile()
+        val running = assertNotNull(store.job(id))
+        assertTrue(running.setupDone)
+        assertFalse(running.paused)
+        assertNull(running.preparedAdmissionHold)
         assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
-        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume?confirm=true").status)
-    }
-
-    @Test fun `a corrected width is checked against the hours limit before the first solve`() {
-        val spec = ExperimentSpec("reduced-before-solving", host = HostPlacement.AUTO, sessionVcpus = 4, simultaneousArms = true,
-            configs = listOf(mapOf("label" to "baseline"), mapOf("label" to "candidate")))
-        val id = job(spec)
-        val admission = queue(of = config.copy(maxExperimentHours = 1))
-        solveAdmissionAllowed = false
-        admission.reconcile(); prepare(id, count = 3, timeoutSeconds = 1500); backend.reconcile()
-        admission.reconcile()
-        assertTrue(store.job(id)!!.setupDone)
-        assertFalse(store.job(id)!!.paused)
-        assertTrue(store.setSessionVcpus(id, 2))
-        admission.reconcile()
-        assertEquals(PreparedAdmissionHold.Width(3), store.job(id)!!.preparedAdmissionHold)
-        assertTrue(store.setSessionVcpus(id, 3))
-        assertNull(store.resume(id))
-
-        solveAdmissionAllowed = true
-        admission.reconcile()
-        assertEquals(PreparedAdmissionHold.Hours, store.job(id)!!.preparedAdmissionHold)
-        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
-        assertNull(store.resume(id, confirmHours = true))
-        admission.reconcile()
-        assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
-        assertEquals(1, publications)
     }
 
     @ParameterizedTest @ValueSource(strings = ["mac", "linux", "unconfigured"])
@@ -2738,5 +2659,203 @@ class NomadQueueTest {
         assertTrue(store.setSessionVcpus(id, 1))
         q.reconcile()
         assertEquals(Desired.DRAIN, store.execution.session(solve.id)!!.desired)
+    }
+
+    @Test fun `already-paid hourly warm cloud nodes beat cheaper per-second warm nodes while near-rollover nodes yield`() {
+        val gcp = target(NomadPlatform.LINUX, "gcp-spot").copy(tags = setOf("arch:arm64"))
+        val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(gcp, hetzner), maxSessionsPerJob = 1, localFirstMs = 0)
+        val gcpPool = CapacityPool("gcp", "gcp-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10)
+        val hetznerPool = CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
+            billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val cap = CapacitySettings(listOf(gcpPool, hetznerPool), 32)
+        val now = 10_000_000L
+        control.nodeInventory["gcp-1"] = buildJsonObject {
+            put("ID", "gcp-1"); put("NodeClass", "gcp-spot"); put("Status", "ready")
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "g1") }
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        control.nodeInventory["hetzner-1"] = buildJsonObject {
+            put("ID", "hetzner-1"); put("NodeClass", "hetzner-spot"); put("Status", "ready")
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "h1") }
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        fun snapshot(hetznerLaunchedAt: Long) = CapacitySnapshot(
+            generatedAt = now, ageMs = 0L,
+            decision = CapacityDecision(mapOf("gcp" to 1, "hetzner" to 1), emptyList(), emptyList(), emptyMap()),
+            nodes = listOf(
+                CapacityNode("gcp:g1", "gcp", CapacityNodeState.READY, launchedAt = null),
+                CapacityNode("hetzner:h1", "hetzner", CapacityNodeState.READY, launchedAt = hetznerLaunchedAt),
+            ),
+            failures = emptyMap(), pools = cap.pools,
+        )
+
+        // 40 minutes remaining in Hetzner's paid hour: Hetzner wins preparation and solves over cheaper per-second GCP.
+        val paidSnap = snapshot(hetznerLaunchedAt = now - 1_200_000L)
+        val paidJob = job(ExperimentSpec("use-paid-hourly", sessionVcpus = 2, host = Experiments.AWS_HOST))
+        val paidQueue = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now }, snapshot = { paidSnap })
+        paidQueue.reconcile()
+        val paidPrep = store.execution.sessions(paidJob).single()
+        assertEquals("hetzner-spot", store.execution.placement(paidPrep.id).nodeClass)
+        prepare(paidJob, 2, session = paidPrep); backend.reconcile()
+        paidQueue.reconcile()
+        val paidSolve = store.execution.sessions(paidJob).single { it.executionClass == ExecutionClass.SOLVE }
+        assertEquals("hetzner-spot", store.execution.placement(paidSolve.id).nodeClass)
+        store.requestCancel(paidJob); backend.reconcile()
+
+        // 3 minutes remaining (inside the 5-minute retirement window): per-second GCP wins so Hetzner stays empty and retires.
+        val rolloverSnap = snapshot(hetznerLaunchedAt = now - 3_420_000L)
+        val rolloverJob = job(ExperimentSpec("avoid-rollover-hourly", sessionVcpus = 2, host = Experiments.AWS_HOST))
+        val rolloverQueue = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now }, snapshot = { rolloverSnap })
+        rolloverQueue.reconcile()
+        val rolloverPrep = store.execution.sessions(rolloverJob).single()
+        assertEquals("gcp-spot", store.execution.placement(rolloverPrep.id).nodeClass)
+        prepare(rolloverJob, 2, session = rolloverPrep); backend.reconcile()
+        rolloverQueue.reconcile()
+        val rolloverSolve = store.execution.sessions(rolloverJob).single { it.executionClass == ExecutionClass.SOLVE }
+        assertEquals("gcp-spot", store.execution.placement(rolloverSolve.id).nodeClass)
+    }
+
+    @Test fun `auto preparation prefers warm cloud nodes over free Mac and does not hand off back to Mac`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        // Without any warm cloud node, an auto job still prepares on the free Mac.
+        val coldAuto = job(ExperimentSpec("cold-auto-mac", sessionVcpus = 2, host = HostPlacement.AUTO))
+        queue(policy = policy, capacity = pools(), nativeFree = true).reconcile()
+        assertTrue(store.execution.placement(store.execution.sessions(coldAuto).single().id).native)
+        store.requestCancel(coldAuto); backend.reconcile()
+
+        // With a warm cloud node ready, an auto job prepares on warm cloud and stays there while unallocated.
+        control.nodeInventory["warm"] = buildJsonObject {
+            put("ID", "warm"); put("NodeClass", "portable-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val warmAuto = job(ExperimentSpec("warm-auto-cloud", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val q = queue(policy = policy, capacity = pools(), admitting = freshBackend, nativeFree = true)
+        q.reconcile()
+        val cloudPrep = store.execution.sessions(warmAuto).single()
+        assertEquals("portable-spot", store.execution.placement(cloudPrep.id).nodeClass)
+        // Reconciling again before Nomad binds must NOT yank the warm cloud preparation back to Mac.
+        q.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals(listOf(cloudPrep.id), store.execution.sessions(warmAuto).map { it.id })
+
+        // Even once Nomad places the preparation on that node (consuming its free room while pulling the image before
+        // worker registration), handoff must preserve the assigned cloud preparation rather than retiring it to Mac.
+        control.nodeTasks["warm"] = listOf(buildJsonObject {
+            put("ID", "alloc-prep"); put("JobID", cloudPrep.nomadJobId); put("ClientStatus", "pending")
+            putJsonObject("AllocatedResources") { putJsonObject("Tasks") { putJsonObject("worker") {
+                putJsonObject("Cpu") { put("CpuShares", 8000) }; putJsonObject("Memory") { put("MemoryMB", 8192) }
+            } } }
+        })
+        val resampledBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val resampledQueue = queue(policy = policy, capacity = pools(), admitting = resampledBackend, nativeFree = true)
+        assertFalse(resampledBackend.hasCapacity(policy.targets.single { !it.native }.template, cloudPrep.budget))
+        resampledQueue.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals(listOf(cloudPrep.id), store.execution.sessions(warmAuto).map { it.id })
+
+        // Likewise when NomadReconciler has already recorded pending.node before worker registration.
+        control.nodeTasks.remove("warm")
+        control.nodeInventory.remove("warm")
+        store.execution.preparationNode(cloudPrep.id, "warm")
+        val hintBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        queue(policy = policy, capacity = pools(), admitting = hintBackend, nativeFree = true).reconcile()
+        assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals(listOf(cloudPrep.id), store.execution.sessions(warmAuto).map { it.id })
+
+        // Local-only jobs still prepare on the Mac even when cloud nodes are warm.
+        val localOnly = job(ExperimentSpec("local-only-mac", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        q.reconcile()
+        assertTrue(store.execution.placement(store.execution.sessions(localOnly).single().id).native)
+    }
+
+    @Test fun `saturated Mac solve cores send auto preparation to cold cloud once localFirstMs elapses`() {
+        val policy = settings.copy(localFirstMs = 0)
+        val split = config.copy(cores = 2, buildCores = 4)
+        // A local-only job fills both Mac performance cores while all 4 build cores remain free.
+        val filler = job(ExperimentSpec("local-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val q = queue(policy = policy, capacity = pools(), of = split)
+        q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
+        assertEquals(2000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertEquals(0L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
+
+        // An auto job eligible for cold cloud prepares on cloud rather than trapping itself on the saturated Mac.
+        val autoJob = job(ExperimentSpec("auto-spill-prep", sessionVcpus = 2, host = HostPlacement.AUTO))
+        q.reconcile()
+        val cloudPrep = store.execution.sessions(autoJob).single()
+        assertEquals("portable-spot", store.execution.placement(cloudPrep.id).nodeClass)
+        // Still stays on cloud while Mac solve cores remain full (no handoff oscillation).
+        q.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
+
+        // Once the Mac's solve cores free up while cloud is still booting, preparation hands off to Mac.
+        store.requestCancel(filler); backend.reconcile()
+        q.reconcile()
+        assertEquals(Desired.STOP, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals("placement-native-capacity", store.execution.reports(autoJob).single { it.session.id == cloudPrep.id }.observation)
+        assertTrue(store.execution.placement(store.execution.sessions(autoJob).single { it.desired == Desired.RUN }.id).native)
+    }
+
+    @Test fun `prebuilt warm cloud solves outrank source-building Mac and cloud Gradle builds reserve 6144 MiB`() {
+        val cloud = settings.targets.single { !it.native }.let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(24000, 8), budget = ResourceBudget(8000, 28672, 6)))
+        }
+        val native = settings.targets.single { it.native }.let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(32000, 10), budget = ResourceBudget(8000, 24576, 6)))
+        }
+        val policy = settings.copy(targets = listOf(native, cloud),
+            preparationBudget = ResourceBudget(2000, 4096), sessionMemoryMiB = 512, maxSessionsPerJob = 1, maxVcpusPerJob = 4, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(CapacityPool("cloud", cloud.template.nodeClass, 8, 28672, 2, setOf("arch:x86_64"))), 16)
+        control.nodeInventory["warm-cloud"] = buildJsonObject {
+            put("ID", "warm-cloud"); put("NodeClass", cloud.template.nodeClass); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "24000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 28672) } }
+        }
+        val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val spec = ExperimentSpec("prebuilt-cloud-wins", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val jobId = job(spec)
+        val j = store.job(jobId)!!
+        val linuxSource = input(jobId, "linux", "amd64").copy(build = WorkerBuild(benchManifest = "bench.json"))
+        // Single-vCPU Gradle source builds on large hard-quota cloud nodes reserve 6,144 MiB rather than OOMing in 4,096 MiB.
+        assertEquals(6144, policy.cloudBuildMemoryFloorMiB(cloud, listOf(linuxSource)))
+        assertEquals(6144, policy.solveBuildMemoryMiB(cloud, j, listOf(linuxSource)))
+
+        val q = NomadQueue(config.copy(cores = 4), store, freshBackend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap,
+            source = { jobItem, targets, _ ->
+                Experiments.arms(jobItem.experiment!!).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { t -> input(jobItem.id, t.os, t.arch).copy(build = WorkerBuild(benchManifest = "bench.json")) }
+            })
+        // Warm cloud takes preparation for the auto job, producing a prebuilt linux/amd64 archive while mac/arm64 stays source-only.
+        q.reconcile()
+        val prep = store.execution.sessions(jobId).single()
+        assertEquals(cloud.template.nodeClass, store.execution.placement(prep.id).nodeClass)
+        val (claim, recipe) = preparing(jobId, prep)
+        val linuxPrepared = recipe.bundles.single { it.os == "linux" && it.arch == "amd64" }.copy(build = null)
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 3072, 60)),
+        ))
+        store.execution.phase(claim.owner, "preparing")
+        val selected = freshBackend.selectPreparation(claim.owner, listOf(plan.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+        freshBackend.commit(claim.owner, IterationResult(emptyList(),
+            artifacts = mapOf("preparation/${linuxPrepared.commit}.zip" to linuxPrepared.sha256),
+            preparation = PreparationResult(selected, listOf(linuxPrepared),
+                artifacts = mapOf("preparation/${linuxPrepared.commit}.zip" to linuxPrepared.sha256),
+                benchPlan = plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+                armPlans = recipe.arms.associate { it.arm.label to plan })))
+        freshBackend.reconcile()
+
+        // Solve lands on the prebuilt warm cloud node instead of compiling from source on the Mac, and does not churn to Mac.
+        q.reconcile()
+        val solve = store.execution.sessions(jobId).single { it.executionClass == ExecutionClass.SOLVE }
+        assertEquals(cloud.template.nodeClass, store.execution.placement(solve.id).nodeClass)
+        q.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(solve.id)!!.desired)
+        assertEquals(listOf(solve.id), store.execution.sessions(jobId).filter { it.executionClass == ExecutionClass.SOLVE }.map { it.id })
     }
 }

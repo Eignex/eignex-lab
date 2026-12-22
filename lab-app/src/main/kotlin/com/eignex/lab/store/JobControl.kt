@@ -24,27 +24,23 @@ fun Store.setSessionVcpus(jobId: Long, sessionVcpus: Int): Boolean = executionTr
 }
 
 /**
- * Resume a paused job after any outstanding admission decision. Width and confirmation are checked under the same
+ * Resume a paused job after any outstanding admission decision. Width is checked under the same
  * write lock as clearing the pause. The original preparation manifest keeps the submitted recipe.
  * Returns a refusal message, or null on success.
  */
-fun Store.resume(jobId: Long, confirmHours: Boolean = false): String? = executionTransaction { db ->
+fun Store.resume(jobId: Long): String? = executionTransaction { db ->
     val (sessionVcpus, message, hold) = db.sqlRows("""SELECT session_vcpus, error, prepared_admission_hold FROM jobs
         WHERE id = ? AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0""", jobId) { row ->
         Triple(row.getInt(1), row.getString(2), row.getString(3)?.let { Json.decodeFromString<PreparedAdmissionHold>(it) })
     }.singleOrNull() ?: return@executionTransaction "no unfinished job"
-    if (confirmHours && hold != PreparedAdmissionHold.Hours)
-        return@executionTransaction "the job is not awaiting experiment-hours confirmation"
     when (hold) {
-        PreparedAdmissionHold.Hours -> if (!confirmHours) return@executionTransaction checkNotNull(message)
         is PreparedAdmissionHold.Width -> if (sessionVcpus < hold.minSessionVcpus) return@executionTransaction checkNotNull(message)
         null -> Unit
     }
     db.sqlUpdate("""UPDATE jobs SET paused = 0, prepared_admission_hold = NULL,
-        error = CASE WHEN prepared_admission_hold IS NOT NULL THEN NULL ELSE error END,
-        experiment = CASE WHEN ? THEN json_set(experiment, '$.confirm', json('true')) ELSE experiment END WHERE id = ?""",
-        confirmHours, jobId)
-    if (hold != null) execution.note(jobId, null, if (confirmHours) "admission-hours-confirmed" else "admission-width-corrected:$sessionVcpus")
+        error = CASE WHEN prepared_admission_hold IS NOT NULL THEN NULL ELSE error END WHERE id = ?""",
+        jobId)
+    if (hold != null) execution.note(jobId, null, "admission-width-corrected:$sessionVcpus")
     null
 }
 
