@@ -4,23 +4,22 @@ import com.eignex.lab.domain.*
 import kotlinx.html.*
 
 /**
- * An active Nomad job's case slots, under its progress: how many execute of those it asked for, and how many await
- * allocation.
+ * An active Nomad job's case slots, under its progress: how many execute in parallel out of the slots bound on workers,
+ * and how many await allocation.
  */
 internal fun FlowContent.workerSlots(model: JobPageModel) {
-    val (executing, pending) = model.parallelism?.takeIf { model.active } ?: return
+    val (executing, allocated, pending) = model.parallelism?.takeIf { model.active } ?: return
     val job = model.job
     br {}
     small {
         emit(executing)
-        text(" of ")
-        emit(
-            Experiments.caseConcurrency(
-                job.sessionVcpus,
-                Experiments.caseCpus(job.experiment),
-            ),
-        )
-        text(" slots running")
+        if (allocated > 0) {
+            text(" of ")
+            emit(allocated)
+            text(if (allocated == 1) " slot running" else " slots running")
+        } else {
+            text(" slots running")
+        }
         if (pending > 0) {
             text(" · ")
             emit(pending)

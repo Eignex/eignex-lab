@@ -175,18 +175,35 @@ class ExecutionStoreTest {
         assertEquals("node", store.execution.session("pending")!!.node)
     }
 
-    @Test fun `parallelism reports executing live claims separately from unallocated reservations`() {
+    @Test fun `parallelism reports executing live claims separately from bound and unallocated reservations`() {
         val id = job(); bind(id)
         store.execution.createSession("pending", id, ExecutionClass.SOLVE, "release-1", budget, token, "{}", 1000)
         val claim = store.execution.claim("s", token, "alloc-s", 1100)!!
-        assertEquals(0 to 2, store.execution.parallelism(listOf(id), 1101)[id])
+        assertEquals(JobParallelism(0, budget.parallel, 2), store.execution.parallelism(listOf(id), 1101)[id])
         store.execution.phase(claim.owner, "executing", 1102)
-        assertEquals(claim.parallel to 2, store.execution.parallelism(listOf(id), 1103)[id])
-        assertEquals(0 to 2, store.execution.parallelism(listOf(id), 1100 + ExecutionStore.LEASE_MS)[id])
+        assertEquals(JobParallelism(claim.parallel, budget.parallel, 2), store.execution.parallelism(listOf(id), 1103)[id])
+        assertEquals(JobParallelism(0, budget.parallel, 2), store.execution.parallelism(listOf(id), 1100 + ExecutionStore.LEASE_MS)[id])
         store.execution.phase(claim.owner, "uploading", 1104)
-        assertEquals(0 to 2, store.execution.parallelism(listOf(id), 1105)[id])
+        assertEquals(JobParallelism(0, budget.parallel, 2), store.execution.parallelism(listOf(id), 1105)[id])
         assertTrue(store.execution.loseUnallocatedSession("pending", "placement-native-capacity", 1106))
-        assertEquals(0 to 0, store.execution.parallelism(listOf(id), 1107)[id])
+        assertEquals(JobParallelism(0, budget.parallel, 0), store.execution.parallelism(listOf(id), 1107)[id])
+    }
+
+    @Test fun `parallelism and runningNodes deduplicate session slots across concurrent named claims`() {
+        val id = job(problems = 4)
+        wide(id, name = "wide", slots = 5)
+        val first = store.execution.claim("wide", token, "alloc-wide", 1100, claimId = name(1))!!
+        val second = store.execution.claim("wide", token, "alloc-wide", 1101, claimId = name(2))!!
+        store.execution.phase(first.owner, "executing", 1102)
+        store.execution.phase(second.owner, "executing", 1103)
+
+        assertEquals(
+            JobParallelism(first.parallel + second.parallel, 5, 0),
+            store.execution.parallelism(listOf(id), 1104)[id],
+        )
+        val node = store.execution.runningNodes(listOf(id), 1104).getValue(id).single()
+        assertEquals(5, node.solveSlots)
+        assertEquals(first.parallel + second.parallel, node.executing)
     }
 
     @Test fun `a session claims whole rows until they fill its case slots and a loss returns them all`() {

@@ -35,6 +35,8 @@ internal fun indexPage(
     held: String? = runCatching { Volumes.hold(status.paths, status.minFreeBytes) }.getOrNull(),
     /** Whether the local host is draining native workers for a pending lab self-update ([DataPaths.nativeYield]). */
     nativeUpdatePending: Boolean = java.nio.file.Files.exists(status.paths.nativeYield),
+    /** Live solve concurrency of each active Nomad job ([ExecutionStore.parallelism]). */
+    parallelism: Map<Long, JobParallelism> = emptyMap(),
 ): Html =
     page("eignex lab", live = true, script = PageScripts.queue) {
         val front = before == null && name == null
@@ -102,6 +104,7 @@ internal fun indexPage(
                             hosts,
                             nodes,
                             nativeUpdatePending,
+                            parallelism,
                         ),
                     )
                 }
@@ -373,6 +376,7 @@ private fun activeTable(
     hosts: Map<Long, List<HostProgress>> = emptyMap(),
     nodes: Map<Long, List<JobNode>> = emptyMap(),
     nativeUpdatePending: Boolean = false,
+    parallelism: Map<Long, JobParallelism> = emptyMap(),
 ): Html {
     if (active.isEmpty())
         return buildHtml {
@@ -412,6 +416,8 @@ private fun activeTable(
         nodes = nodes,
         schedules = schedules,
         nativeUpdatePending = nativeUpdatePending,
+        parallelism = parallelism,
+        showParallel = true,
     )
 }
 
@@ -425,6 +431,8 @@ private fun jobTable(
     nodes: Map<Long, List<JobNode>> = emptyMap(),
     schedules: List<Schedule> = emptyList(),
     nativeUpdatePending: Boolean = false,
+    parallelism: Map<Long, JobParallelism> = emptyMap(),
+    showParallel: Boolean = false,
 ): Html = buildHtml {
     if (jobs.isEmpty())
         return buildHtml {
@@ -436,7 +444,7 @@ private fun jobTable(
         attributes["role"] = "region"
         attributes["aria-label"] = (if (filterable) "History jobs" else "Active jobs")
         attributes["tabindex"] = "0"
-        table(classes = "jobs-table") {
+        table(classes = if (showParallel) "jobs-table active-jobs-table" else "jobs-table") {
             thead {
                 tr {
                     th {
@@ -458,6 +466,14 @@ private fun jobTable(
                     th {
                         attributes["scope"] = "col"
                         text("Status")
+                    }
+                    if (showParallel) {
+                        th {
+                            attributes["scope"] = "col"
+                            attributes["title"] =
+                                "Case runs executing in parallel now out of bound worker slots"
+                            text("In parallel")
+                        }
                     }
                     th {
                         attributes["scope"] = "col"
@@ -546,6 +562,11 @@ private fun jobTable(
                         }
                         td(classes = "job-status") {
                             emit(statusCell(job, positions[job.id], nodes[job.id].orEmpty(), drainingForUpdate))
+                        }
+                        if (showParallel) {
+                            td(classes = "job-parallel") {
+                                emit(parallelCell(job, parallelism[job.id] ?: JobParallelism()))
+                            }
                         }
                         td {
                             emit(progress(job))

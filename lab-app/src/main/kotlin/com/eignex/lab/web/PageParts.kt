@@ -197,6 +197,7 @@ internal fun hostCell(
                 nodes.isNotEmpty() -> "local + cloud"
                 else -> spec.host.word
             }
+        val showSlots = nodes.any { it.slots > 1 }
         val detail =
             nodes
                 .joinHtml(buildHtml { br {} }) { node ->
@@ -210,6 +211,19 @@ internal fun hostCell(
                                 node.fullName?.let { "$it (Nomad node ${node.id})" }
                                     ?: "Nomad node ${node.id}"
                             emit(node.name)
+                        }
+                        if (node.slots > 0 && showSlots) {
+                            val slotTitle =
+                                if (node.executing == node.slots)
+                                    "${node.slots} ${if (node.slots == 1) "run" else "runs"} executing in parallel on this node"
+                                else
+                                    "${node.executing} of ${node.slots} worker ${if (node.slots == 1) "slot" else "slots"} executing on this node"
+                            text(" ")
+                            span(classes = "node-slots") {
+                                attributes["title"] = slotTitle
+                                text("×")
+                                emit(node.slots)
+                            }
                         }
                         emit(
                             node.profile
@@ -407,6 +421,56 @@ internal fun refText(repoUrl: String, job: Job): Html {
     }
 }
 
+/**
+ * How many runs [job] is executing in parallel now, out of its bound solve slots, plus any slots awaiting allocation.
+ * Links to the job's execution page so an operator can inspect individual worker sessions.
+ */
+internal fun parallelCell(job: Job, parallelism: JobParallelism): Html = buildHtml {
+    if (!job.runsOnNomad || !parallelism.active) {
+        span(classes = "muted") { text("—") }
+        return@buildHtml
+    }
+    val (executing, allocated, pending) = parallelism
+    val title = buildString {
+        if (allocated > 0) {
+            append("$executing of $allocated bound worker ")
+            append(if (allocated == 1) "slot" else "slots")
+            append(" executing in parallel")
+        } else {
+            append("0 worker slots bound")
+        }
+        if (pending > 0) {
+            append("; $pending ")
+            append(if (pending == 1) "slot" else "slots")
+            append(" awaiting allocation")
+        }
+    }
+    a(href = "/jobs/${job.id}/execution") {
+        attributes["title"] = title
+        strong(classes = if (executing > 0) "RUNNING" else "muted") {
+            emit(executing)
+        }
+        if (allocated > 0 && executing != allocated) {
+            span(classes = "parallel-cap") {
+                text(" / ")
+                emit(allocated)
+            }
+        }
+    }
+    if (allocated > 0 && executing == 0) {
+        br {}
+        small(classes = "muted") { text("starting") }
+    }
+    if (pending > 0) {
+        br {}
+        small(classes = "muted") {
+            if (allocated > 0 || executing > 0) text("+")
+            emit(pending)
+            text(" pending")
+        }
+    }
+}
+
 internal fun progress(job: Job): Html = buildHtml {
     val total = job.total.coerceAtLeast(1)
     val running = job.running
@@ -431,7 +495,7 @@ internal fun progress(job: Job): Html = buildHtml {
         text("/")
         emit(job.total)
         if (job.sessionVcpus > 1) {
-            text(" ")
+            text(" · ")
             emit(job.sessionVcpus)
             text(" vCPU/session")
         }

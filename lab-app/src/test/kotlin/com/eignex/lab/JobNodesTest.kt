@@ -142,4 +142,62 @@ class JobNodesTest {
         assertContains(nodes, "id=\"node-$fullId\"")
         assertContains(nodes, "title=\"$fullId\">gcp-general-spot · 9jzn</span>")
     }
+
+    @Test fun `queue, job, and execution pages show parallel runs across multi-session cloud nodes`() = testApplication {
+        val spec = ExperimentSpec("multi-session", host = Experiments.AUTO_HOST, sessionVcpus = 1)
+        val id = store.create(spec.name, "main", emptyList(), sessionVcpus = 1, experiment = spec)
+        val arms = listOf(PlannedArm(Arm("a", emptyMap()), "abc"))
+        val problems = (1..6).map { Problem("s", "p$it") }
+        val plan = Experiments.cases(problems.size, arms.size, emptyList())
+        store.prepareNomad(id, arms, problems, plan, plan.map { CaseCommand("true", 60) })
+
+        val oneSlot = ResourceBudget(1250, 4608, 1)
+        val payload = """{"Constraints":[{"LTarget":"${'$'}{node.class}","RTarget":"${pool.nodeClass}"},{"LTarget":"${'$'}{attr.kernel.name}","RTarget":"linux"}]}"""
+        fun bindSolve(session: String, allocation: String, node: String, startExecuting: Boolean) {
+            val token = ExecutionStore.token()
+            store.execution.createSession(session, id, ExecutionClass.SOLVE, "release", oneSlot, token, payload)
+            store.execution.bind(session, token, allocation, node, "release")
+            if (startExecuting) {
+                val claim = store.execution.claim(session, token, allocation)!!
+                store.execution.phase(claim.owner, "executing")
+            }
+        }
+        // Three 1-slot solve sessions on node-a (2 executing, 1 starting), one executing on node-b, and one pending.
+        bindSolve("s1", "a1", "node-a-uuid", startExecuting = true)
+        bindSolve("s2", "a2", "node-a-uuid", startExecuting = true)
+        bindSolve("s3", "a3", "node-a-uuid", startExecuting = false)
+        bindSolve("s4", "a4", "node-b-uuid", startExecuting = true)
+        store.execution.createSession("s5", id, ExecutionClass.SOLVE, "release", oneSlot, ExecutionStore.token(), payload)
+
+        val report = CapacitySnapshot(now(), 0, CapacityDecision(mapOf(pool.id to 2), emptyList(), emptyList(), emptyMap()),
+            listOf(
+                CapacityNode("avx2:node-a", pool.id, CapacityNodeState.READY, listOf(
+                    CapacityReservation("a1", id, oneSlot),
+                    CapacityReservation("a2", id, oneSlot),
+                    CapacityReservation("a3", id, oneSlot),
+                )),
+                CapacityNode("avx2:node-b", pool.id, CapacityNodeState.READY, listOf(
+                    CapacityReservation("a4", id, oneSlot),
+                )),
+            ), emptyMap(), listOf(pool))
+        Files.createDirectories(config.nomadCapacityReport.parent)
+        Files.writeString(config.nomadCapacityReport, Json.encodeToString(report))
+        application { api(config, store, host) }
+
+        val nodes = jobNodes(config.status, store, listOf(id)).getValue(id)
+        assertEquals(listOf("avx2:node-a" to (3 to 2), "avx2:node-b" to (1 to 1)), nodes.map { it.name to (it.slots to it.executing) })
+
+        val queue = client.queuePage()
+        assertContains(queue, "In parallel</th>")
+        assertContains(queue, ">3</strong><span class=\"parallel-cap\"> / 4</span>")
+        assertContains(queue, "+1 pending</small>")
+        assertContains(queue, "title=\"2 of 3 worker slots executing on this node\">×3</span>")
+        assertContains(queue, "title=\"1 run executing in parallel on this node\">×1</span>")
+
+        val job = client.get("/jobs/$id") { accept(ContentType.Text.Html) }.bodyAsText()
+        assertContains(job, "3 of 4 slots running · 1 awaiting allocation · ")
+
+        val execution = client.get("/jobs/$id/execution") { accept(ContentType.Text.Html) }.bodyAsText()
+        assertContains(execution, "1.25 vCPU / 4608 MiB · 1 slot")
+    }
 }
