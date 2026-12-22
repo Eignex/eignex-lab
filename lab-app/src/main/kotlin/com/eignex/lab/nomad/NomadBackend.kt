@@ -630,15 +630,10 @@ class NomadBackend(
 
     private fun project(job: Long, iteration: String, result: IterationResult) {
         val directory = jobDirectory(job).toAbsolutePath().normalize(); Files.createDirectories(directory)
-        val supplementalPrefix = if (ExecutionStore.isSupplementalPreparation(iteration)) {
-            "preparation/${iteration.removePrefix("${ExecutionStore.PREPARATION}:").replace(':', '-')}/"
-        } else null
         for ((name, sha) in result.artifacts) {
             // A build archive kept in the regional store stays there: copying it here is what it avoids.
             if (name.startsWith("preparation/") && name.endsWith(".zip") && artifacts.regional(job, sha)) continue
-            val projectedName = if (supplementalPrefix != null && name.startsWith("preparation/")) {
-                supplementalPrefix + name.removePrefix("preparation/")
-            } else name
+            val projectedName = ExecutionStore.preparationArtifactName(iteration, name)
             val target = directory.resolve(safeRelative(projectedName)); Files.createDirectories(target.parent)
             // Directory symlinks are never supplied by workers and cannot redirect ingestion.
             var parent = target.parent

@@ -3380,8 +3380,12 @@ class NomadQueueTest {
         store.execution.phase(macClaim.owner, "preparing")
         val macSelected = backend.selectPreparation(macClaim.owner, listOf(macPlan.cases.map(BenchRuns::problem)))
         store.execution.phase(macClaim.owner, "uploading")
+        val macLogBytes = "mac setup log\n".toByteArray()
+        val macLogSha = sha256Hex(macLogBytes)
+        artifacts.put(id, macLogSha, macLogBytes.size.toLong(), 0, ByteArrayInputStream(macLogBytes))
         val macResult = PreparationResult(macSelected, listOf(macBundle), corpus = corpusBundle,
-            artifacts = mapOf("preparation/$sha.zip" to macBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256),
+            artifacts = mapOf("preparation/$sha.zip" to macBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256,
+                "preparation/setup.log" to macLogSha),
             benchPlan = macPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
             armPlans = macRecipe.arms.associate { it.arm.label to macPlan },
             sharedSourceInputs = listOf(macCompilerFile))
@@ -3431,11 +3435,25 @@ class NomadQueueTest {
         }
 
         // Keeping corpus bytes identical while changing only staged compiler bytes and labInputDigest succeeds.
+        val linuxLogBytes = "linux setup log\n".toByteArray()
+        val linuxLogSha = sha256Hex(linuxLogBytes)
+        artifacts.put(id, linuxLogSha, linuxLogBytes.size.toLong(), 0, ByteArrayInputStream(linuxLogBytes))
         val okResult = PreparationResult(okSelected, listOf(linuxBundle), corpus = corpusBundle,
-            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256),
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256,
+                "preparation/setup.log" to linuxLogSha),
             benchPlan = okPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
             armPlans = store.plans.arms(id).associate { it.arm.label to okPlan },
             sharedSourceInputs = listOf(linuxCompilerFile))
         assertTrue(backend.commit(claim.owner, IterationResult(emptyList(), okResult.artifacts, preparation = okResult)))
+
+        // Both primary and supplemental preparation artifacts and archives stay independently accessible.
+        val accepted = store.execution.acceptedArtifacts(id)
+        assertEquals(macLogSha, accepted["preparation/setup.log"], "primary preparation/setup.log must not be overwritten")
+        assertEquals(linuxLogSha, accepted["preparation/linux-amd64/setup.log"], "supplemental setup.log must be namespaced")
+        val archives = com.eignex.lab.web.PreparedArchiveFiles(config, store, artifacts)
+        val listed = archives.entries(id).associate { it.path to it.sha256 }
+        assertEquals(macBundle.sha256, listed["preparation/$sha.zip"])
+        assertEquals(linuxBundle.sha256, listed["preparation/linux-amd64/$sha.zip"])
+        assertEquals(linuxBundle.sha256, archives.resolve(id, listOf("preparation", "linux-amd64", "$sha.zip"))?.sha256)
     }
 }

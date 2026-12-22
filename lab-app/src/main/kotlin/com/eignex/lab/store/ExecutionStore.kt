@@ -836,10 +836,10 @@ class ExecutionStore internal constructor(private val store: Store) {
         AND id < (SELECT MAX(id) FROM execution_events WHERE job_id = ? AND detail = 'outputs-trimmed')
     """, job, job) { it.getString(1) }.toSet()
 
-    internal fun preparationTrimmed(job: Long): Boolean = store.executionRead { db ->
+    internal fun preparationTrimmed(job: Long, iteration: String = PREPARATION): Boolean = store.executionRead { db ->
         val trimmed = db.trimmedSessions(job)
         trimmed.isNotEmpty() && db.sqlRows("""SELECT session_id FROM iteration_attempts
-            WHERE job_id = ? AND iteration_id = ? AND state = 'committed'""", job, PREPARATION) {
+            WHERE job_id = ? AND iteration_id = ? AND state = 'committed'""", job, iteration) {
             it.getString(1) in trimmed
         }.singleOrNull() == true
     }
@@ -855,10 +855,12 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     internal fun <T> acceptedArtifacts(jobId: Long, value: (sha: String, trimmed: Boolean) -> T): Map<String, T> = store.executionRead { db ->
         val trimmed = db.trimmedSessions(jobId)
-        db.sqlRows("""SELECT artifact.key, artifact.value, attempt.session_id FROM iteration_attempts attempt,
+        db.sqlRows("""SELECT attempt.iteration_id, artifact.key, artifact.value, attempt.session_id FROM iteration_attempts attempt,
             json_each(CASE WHEN json_valid(attempt.result) THEN attempt.result ELSE '{}' END, '$.artifacts') artifact
             WHERE attempt.job_id = ? AND attempt.state = 'committed' AND artifact.type = 'text'
-            ORDER BY attempt.iteration_id""", jobId) { it.getString(1) to value(it.getString(2), it.getString(3) in trimmed) }.toMap()
+            ORDER BY attempt.iteration_id""", jobId) {
+            preparationArtifactName(it.getString(1), it.getString(2)) to value(it.getString(3), it.getString(4) in trimmed)
+        }.toMap()
     }
     /** The accepted outputs held in the regional result store, by sha256 to the size each result declared and the coordinator checked. */
     fun acceptedRegionalBlobs(jobId: Long): Map<String, Long> = store.executionRead { db ->
@@ -1182,6 +1184,11 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
         internal fun isSupplementalPreparation(iteration: String): Boolean = SUPPLEMENTAL_PREPARATION.matches(iteration)
         internal fun isPreparationIteration(iteration: String): Boolean = iteration == PREPARATION || isSupplementalPreparation(iteration)
+        /** Logical and projected path for an artifact of [iteration]; supplemental preparations namespace `preparation/`. */
+        internal fun preparationArtifactName(iteration: String, name: String): String =
+            if (isSupplementalPreparation(iteration) && name.startsWith("preparation/")) {
+                "preparation/${iteration.removePrefix("$PREPARATION:").replace(':', '-')}/${name.removePrefix("preparation/")}"
+            } else name
         private val ACTIVE_ATTEMPTS = AttemptState.ACTIVE_SQL
         /** What a worker may name a claim ([claim]): a random hex string of its choosing. */
         internal val CLAIM_ID = Regex("[0-9a-f]{16,64}")
