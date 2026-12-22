@@ -83,6 +83,7 @@ tasks.register<JavaExec>("verifyRelease") {
     args(
         layout.buildDirectory.dir("release-assets").get().asFile,
         version.toString(), gradle.gradleHomeDir!!.resolve("bin/gradle"),
+        gradle.gradleUserHomeDir.resolve("init.d/maven-central-mirror.init.gradle.kts"),
     )
     environment("JAVA_HOME", jdk.get().metadata.installationPath.asFile.absolutePath)
 }

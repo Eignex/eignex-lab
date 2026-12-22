@@ -63,11 +63,22 @@ private val UPSTREAM_UNAVAILABLE = listOf(
     Regex("""Received status code (5\d\d|408|429) from server"""),
     // Gradle wrapper: "java.io.IOException: Server returned HTTP response code: 504 for URL: https://..."
     Regex("""Server returned HTTP response code: (5\d\d|408|429) for URL"""),
+    // Consumer SDK/release download helpers (GitHub REST API returns HTTP 403 with rate remaining 0 when exhausted):
+    // "Lab SDK download returned HTTP 403 from api.github.com; rate remaining 0; reset at epoch second 1797935293"
+    Regex("""returned HTTP (5\d\d|408|429) from \S+"""),
+    Regex("""returned HTTP 403 from \S+[^\n]*rate remaining 0\b""", RegexOption.IGNORE_CASE),
+    Regex("""(?:API )?rate limit exceeded""", RegexOption.IGNORE_CASE),
     Regex("""Could not (GET|HEAD) '[^']+'\.\s*(Connect to [^ ]+ failed|Read timed out|Connection reset|The target server failed to respond)"""),
     Regex("""java\.net\.(SocketTimeoutException|ConnectException|UnknownHostException)\b[^\n]*\n\s*at org\.gradle\.wrapper\."""),
 )
 
 internal fun upstreamUnavailable(output: String): Boolean = UPSTREAM_UNAVAILABLE.any { it.containsMatchIn(output) }
+
+private val RATE_LIMIT_RESET = Regex("""rate remaining 0\b[^\n]*reset at epoch second (\d+)""", RegexOption.IGNORE_CASE)
+
+/** Epoch milliseconds when an upstream rate limit resets, when the build failure output states one. */
+internal fun rateLimitResetAtMs(output: String): Long? =
+    RATE_LIMIT_RESET.find(output)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0 }?.times(1000L)
 
 
 /**

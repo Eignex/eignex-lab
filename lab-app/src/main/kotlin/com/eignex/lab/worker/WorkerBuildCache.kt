@@ -27,6 +27,7 @@ class WorkerBuildFailure(val detail: String) : IllegalStateException("trusted so
  */
 internal val GRADLE_NETWORK_RETRY = listOf("-Dorg.gradle.internal.network.retry.max.attempts=6",
     "-Dorg.gradle.internal.network.retry.initial.backOff=2000")
+private const val MAX_RATE_LIMIT_WAIT_MS = 10L * 60_000L
 
 /** Builds are bounded helpers of their session, not another reservation or a whole-node exclusivity rule. */
 class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSupervisor,
@@ -37,7 +38,9 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                        /** The shared Gradle remote build cache's loopback address ([GradleCacheProxy]), when there is one. */
                        private val remoteCache: () -> String? = { null },
                        /** Bounds concurrent compilations inside this one worker container (null leaves node-level slots in charge). */
-                       maxLocalBuilds: Int? = null) {
+                       maxLocalBuilds: Int? = null,
+                       private val clock: () -> Long = ::now,
+                       private val sleep: (Long) -> Unit = Thread::sleep) {
     init { require(maxLocalBuilds == null || maxLocalBuilds in 1..64) }
     private val dependencyScope = ThreadLocal<DependencyPins?>()
     private val localCompiler = maxLocalBuilds?.let { java.util.concurrent.Semaphore(it, true) }
@@ -158,11 +161,27 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
         private val env = environment + mapOf("JAVA_TOOL_OPTIONS" to "-Xmx${heap}m -XX:ActiveProcessorCount=${(budget.cpuMillis / 1000).coerceAtLeast(1)}",
             "LAB_SOURCE_COMMIT" to bundle.commit)
         private var distributionSeed: GradleDistributionSeed.Receipt? = null
+        private var labSdkSeed: LabSdkSeed.Receipt? = null
 
         private fun remaining(): Long {
             disk.check()
             val at = System.nanoTime()
             return minOf(remainingLeaseMs(), (deadline - at) / 1_000_000)
+        }
+
+        private fun waitForRateLimitReset(targetEpochMs: Long) {
+            while (true) {
+                checkRun()
+                disk.check()
+                if (remainingLeaseMs() <= 0) throw LeaseLost("build lease expired while waiting for rate limit reset")
+                if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("rate limit wait cancelled")
+                val left = targetEpochMs - clock()
+                if (left <= 0) return
+                try { sleep(minOf(left, 250L)) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw java.util.concurrent.CancellationException("rate limit wait cancelled")
+                }
+            }
         }
 
         private fun run(argv: List<String>, directory: Path, runEnvironment: Map<String, String> = env, kind: String = "checkout") {
@@ -175,10 +194,17 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                     graceMs = Experiments.STOP_GRACE_SEC * 1000, runRemainingMs = remainingRunMs(),
                     observeTermination = { termination = it }, remainingLeaseMs = ::remaining)
             } finally {
-                if (kind == "compilation") distributionSeed?.let { receipt ->
-                    Files.writeString(log, "\nGradle distribution seed: sha256=" + receipt.sha256 +
-                        " bytes=" + receipt.bytes + " downloaded=" + receipt.downloaded + "\n",
-                        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+                if (kind == "compilation") {
+                    distributionSeed?.let { receipt ->
+                        Files.writeString(log, "\nGradle distribution seed: sha256=" + receipt.sha256 +
+                            " bytes=" + receipt.bytes + " downloaded=" + receipt.downloaded + "\n",
+                            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+                    }
+                    labSdkSeed?.let { receipt ->
+                        Files.writeString(log, "\nLab SDK seed: version=" + receipt.version +
+                            " files=" + receipt.files + " bytes=" + receipt.bytes + " downloaded=" + receipt.downloaded + "\n",
+                            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+                    }
                 }
                 observeBuild(log, errors, child.copy(exitCode = termination?.exitCode,
                 signal = termination?.signal, runTimedOut = termination?.runTimedOut)) }
@@ -243,6 +269,11 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                             } catch (failure: IllegalArgumentException) {
                                 throw WorkerBuildFailure("Gradle distribution seed: " + failure.message)
                             }
+                            labSdkSeed = try {
+                                LabSdkSeed(store = distributionStore).stage(tree, dependencyHome) { checkRun(); remaining() }
+                            } catch (failure: IllegalArgumentException) {
+                                throw WorkerBuildFailure("Lab SDK seed: " + failure.message)
+                            }
                             // Task outputs are reused from earlier preparations on any node; the init script binds the cache.
                             val cache = remoteCache()
                             fun gradle(caching: List<String>, remote: String?) =
@@ -250,11 +281,24 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                                     "-Dorg.gradle.jvmargs=-Xmx${heap}m", "-Pkotlin.compiler.execution.strategy=in-process", "--console=plain") +
                                     initArgs + GRADLE_NETWORK_RETRY + caching, tree,
                                     env + ("GRADLE_USER_HOME" to dependencyHome.toString()) + listOfNotNull(remote?.let { "LAB_GRADLE_CACHE_URL" to it }), kind = "compilation")
-                            try { gradle(listOfNotNull(cache?.let { "--build-cache" }), cache) } catch (failure: WorkerBuildFailure) {
-                                // Gradle fails a task whose cache entry does not unpack instead of rebuilding it: build once more uncached.
-                                if (!buildCacheEntryUnusable(failure.detail)) throw failure
-                                println("worker build: a build cache entry could not be loaded; rebuilding without the build cache")
-                                gradle(listOf("--no-build-cache"), null)
+                            fun compileOnce() {
+                                try { gradle(listOfNotNull(cache?.let { "--build-cache" }), cache) } catch (failure: WorkerBuildFailure) {
+                                    // Gradle fails a task whose cache entry does not unpack instead of rebuilding it: build once more uncached.
+                                    if (!buildCacheEntryUnusable(failure.detail)) throw failure
+                                    println("worker build: a build cache entry could not be loaded; rebuilding without the build cache")
+                                    gradle(listOf("--no-build-cache"), null)
+                                }
+                            }
+                            try { compileOnce() } catch (failure: WorkerInfrastructureFailure) {
+                                val resetAt = rateLimitResetAtMs(failure.message.orEmpty()) ?: throw failure
+                                val targetAt = resetAt + 1_000L
+                                val waitMs = (targetAt - clock()).coerceAtLeast(0L)
+                                val runBudget = remainingRunMs()
+                                if (waitMs > MAX_RATE_LIMIT_WAIT_MS || (runBudget != null && waitMs >= runBudget - 30_000L)) throw failure
+                                println("worker build: upstream rate limit resets in ${waitMs / 1000}s; waiting before retrying")
+                                waitForRateLimitReset(targetAt)
+                                deadline = System.nanoTime() + build.timeoutSec * 1_000_000_000
+                                compileOnce()
                             }
                         }
                         Files.setLastModifiedTime(dependencyHome, java.nio.file.attribute.FileTime.fromMillis(now()))
