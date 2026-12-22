@@ -34,25 +34,3 @@ runs:
       run: |
         mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
         cp .github/scripts/maven-central-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
-    # Later privileged sandbox fixtures contain directories the runner cannot traverse.
-    - name: Fingerprint build configuration
-      id: configuration
-      if: inputs.cache-encryption-key != ''
-      shell: bash
-      env:
-        CONFIGURATION_HASH: ${{ hashFiles('**/*.gradle.kts', '**/gradle.properties', '**/gradle-wrapper.properties', '**/*.versions.toml') }}
-      run: printf 'hash=%s\n' "$CONFIGURATION_HASH" >> "$GITHUB_OUTPUT"
-    - name: Cache encrypted configuration state
-      if: inputs.cache-encryption-key != '' && inputs.cache-read-only != 'true'
-      uses: actions/cache@v6
-      with:
-        path: .gradle/configuration-cache
-        # These entries can retain paths to dependency jars absent from another commit's Gradle home cache.
-        key: ${{ runner.os }}-${{ runner.arch }}-configuration-${{ github.job }}-${{ steps.configuration.outputs.hash }}-${{ github.sha }}
-    - name: Restore encrypted configuration state
-      if: inputs.cache-encryption-key != '' && inputs.cache-read-only == 'true'
-      uses: actions/cache/restore@v6
-      with:
-        path: .gradle/configuration-cache
-        # These entries can retain paths to dependency jars absent from another commit's Gradle home cache.
-        key: ${{ runner.os }}-${{ runner.arch }}-configuration-${{ github.job }}-${{ steps.configuration.outputs.hash }}-${{ github.sha }}

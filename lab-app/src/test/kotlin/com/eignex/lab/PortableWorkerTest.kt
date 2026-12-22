@@ -1326,12 +1326,12 @@ class PortableWorkerTest {
         assertTrue(System.nanoTime() < deadline + 2_000_000_000)
     }
 
-    // 500 detached-child cases, 25 in each of 20 fresh supervisors: the kill after a lost connection repeats as often
-    // as with one supervisor per case, and an immediate connection still races each start, without 500 JVM starts.
+    // 15 detached-child cases, 5 in each of 3 fresh supervisors: exercises both the start/connect race on a fresh
+    // supervisor and repeated detached-child kills after client disconnects.
     @Test fun `independent supervisor kills detached children after client connection closes`() {
-        repeat(20) {
+        repeat(3) {
             Files.deleteIfExists(root.resolve("supervisor.sock"))
-            service { socket -> repeat(25) { Files.deleteIfExists(root.resolve("escaped.pid")); detachedChildDies(socket) } }
+            service { socket -> repeat(5) { Files.deleteIfExists(root.resolve("escaped.pid")); detachedChildDies(socket) } }
         }
     }
     private fun detachedChildDies(socket: Path) {

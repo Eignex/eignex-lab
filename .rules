@@ -46,9 +46,10 @@ Repository map: [README](README.md). Operations: [deploy/SETUP.md](deploy/SETUP.
 
 ## PR validation
 
-- GitHub CI is the full gate: the `build` workflow (check, linux-check, nomad-integration, native-worker), plus
-  `nomad-infrastructure` (validate) and `images` when their paths change. Targeted local suites during development
-  are enough. Check CI before reporting a PR as green and fix failures in follow-up commits.
+- GitHub CI is the full gate: the `build` workflow (`linux-check`, plus `nomad-integration`, `portable-klause-preparation`
+  and `native-worker` on `main`), plus `nomad-integration`, `portable-klause-preparation`, `native-worker`,
+  `nomad-infrastructure` (validate) and `images` on pull requests when their paths change. Targeted local suites during
+  development are enough. Check CI before reporting a PR as green and fix failures in follow-up commits.
 
 ## GitHub PR reviews
 

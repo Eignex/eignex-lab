@@ -13,25 +13,13 @@ on:
 permissions:
   contents: read
 
+# A newer push supersedes any in-flight run for the same ref. Runs on main finish, because only they save the
+# Gradle caches that pull requests restore and publish worker images; the newest push waits.
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Keep the existing required status and fail when any Linux path fails or is cancelled.
-  check:
-    if: always()
-    needs: [linux-check, nomad-integration, portable-klause-preparation]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require all Linux checks
-        env:
-          LINUX_RESULT: ${{ needs.linux-check.result }}
-          NOMAD_RESULT: ${{ needs.nomad-integration.result }}
-          PORTABLE_KLAUSE_RESULT: ${{ needs.portable-klause-preparation.result }}
-        run: test "$LINUX_RESULT" = success && test "$NOMAD_RESULT" = success && test "$PORTABLE_KLAUSE_RESULT" = success
-
   linux-check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -46,8 +34,9 @@ jobs:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       # The lab's external checkers, so their tests run against the real tools (LAB_REQUIRE_CHECKERS fails them
       # rather than skipping when a tool cannot be had), and zsh, which holds Gradle's cache lock in host maintenance.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q zstd zsh
-      - run: ./gradlew check
+      - run: if ! command -v zstd >/dev/null || ! command -v zsh >/dev/null; then sudo apt-get update -q && sudo apt-get install -y -q zstd zsh; fi
+      - name: Run checks, verify bench SDK and build distribution
+        run: ./gradlew check :lab-bench:verifyRelease installDist distZip
         env:
           LAB_REQUIRE_CHECKERS: "1"
       - name: Verify representative warm preparation work
@@ -60,18 +49,14 @@ jobs:
           name: preparation-performance-linux
           path: ${{ runner.temp }}/prepperf/preparation-performance.json
           if-no-files-found: ignore
-      - name: Verify bench SDK release assets
-        run: ./gradlew :lab-bench:verifyRelease
       - name: Test web UI scripts
         run: node --test lab-app/src/test/js/benchmark-history.test.cjs
       - name: Validate service installation
         run: bash deploy/tests/test_install.sh && bash deploy/tests/test_install_proxy.sh && bash deploy/tests/test_lab_corpus_index.sh && bash deploy/tests/test_lab_publish.sh && bash deploy/tests/test_lab_fetch.sh && bash deploy/tests/test_lab_session_vcpus.sh && bash deploy/tests/test_lab_wait.sh
       - name: Verify host maintenance
         run: bash deploy/tests/test_host_maintenance.sh && bash deploy/tests/test_worker_rollout.sh
-      - name: Build distribution for DIMACS controls
-        run: ./gradlew installDist
       - name: Verify staged release preflight
-        run: JAVA_HOME="$(./gradlew -q :lab-app:printJavaHome)" bash deploy/tests/test_release_preflight.sh
+        run: bash deploy/tests/test_release_preflight.sh
       - name: Verify DIMACS ordinary runner and recheck controls
         run: bash checker/verify-dimacs.sh
       - uses: actions/upload-artifact@v7
@@ -82,196 +67,26 @@ jobs:
             build/dimacs-controls/
             */build/test-results/
             */build/reports/tests/
-      - run: ./gradlew distZip
       - uses: actions/upload-artifact@v7
         with:
           name: eignex-lab-distribution
           path: lab-app/build/distributions/*.zip
 
-  portable-klause-preparation:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Set up build
-        uses: ./.github/actions/setup-build
-        with:
-          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
-      - name: Check out the Klause baseline from the failed lab preparation
-        uses: actions/checkout@v7
-        with:
-          repository: Eignex/klause
-          ref: 279d117483c6b0fd59f019be0d8f0ccc985506df
-          path: test-klause-source
-          persist-credentials: false
-      - name: Prepare the historical portable CLI on Linux ARM64
-        working-directory: test-klause-source
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          init_dir=../lab-app/src/main/resources
-          ./gradlew :klause-cli:installJvmDist :klause-bench:installCliHarness :klause-bench:prepareLabRuntime \
-            --no-daemon --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process \
-            --init-script "$init_dir/worker-jvm.init.gradle" --init-script "$init_dir/worker-klause-linux-arm64.init.gradle"
-          runtime=klause-bench/build/lab-runtime/minizinc
-          "$runtime/bin/minizinc" --version
-          test -s "$runtime/share/minizinc/std/alldifferent.mzn"
-
-  # The live Nomad probes do not depend on the ordinary test suite and have their own test reports.
+  # Pull requests that touch Nomad, worker/supervisor protocol or build files trigger this workflow themselves.
   nomad-integration:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Set up build
-        uses: ./.github/actions/setup-build
-        with:
-          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
-          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-      - name: Build controller and connected test classes
-        run: ./gradlew :lab-app:installDist :lab-app:testClasses
-      - name: Install pinned Nomad prototype
-        run: bash deploy/nomad/sandbox.sh install
-      - name: Start isolated Nomad prototype
-        run: bash deploy/nomad/sandbox.sh start
-      - name: Verify shared sessions and hard resource limits
-        # Disk usage decides when a Nomad client collects finished allocations; shown for diagnosing log reads.
-        run: df -h / && bash deploy/nomad/sandbox.sh verify
-      - name: Stop Nomad prototype
-        if: always()
-        run: bash deploy/nomad/sandbox.sh stop
-      - name: Verify connected worker, coordinator restart and allocation loss
-        run: bash deploy/nomad/connected-probe.sh
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: nomad-prototype-verification
-          path: build/nomad-prototype/verification.json
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: nomad-integration-tests
-          path: lab-app/build/test-results/verifyConnectedNomad/
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/nomad-integration.yml
+    secrets:
+      GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
 
+  # Pull requests that touch the worker Gradle init scripts trigger this workflow themselves.
+  portable-klause-preparation:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/portable-klause-preparation.yml
+
+  # Pull requests that touch macOS host scripts, worker/supervisor code or build files trigger this workflow themselves.
   native-worker:
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Set up build
-        uses: ./.github/actions/setup-build
-        with:
-          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
-          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-      - name: Validate service installation
-        run: bash deploy/tests/test_install.sh && bash deploy/tests/test_install_proxy.sh && bash deploy/tests/test_lab_corpus_index.sh && bash deploy/tests/test_lab_publish.sh && bash deploy/tests/test_lab_fetch.sh && bash deploy/tests/test_lab_session_vcpus.sh && bash deploy/tests/test_lab_wait.sh
-      - name: Verify host maintenance
-        run: bash deploy/tests/test_host_maintenance.sh && bash deploy/tests/test_worker_rollout.sh
-      # Also on Linux in nomad-infrastructure; here for macOS's own awk, sort and shasum.
-      - name: Verify native service plists
-        run: bash deploy/nomad/test_native_services.sh
-      - name: Verify Nomad sandbox, autoscaler and runtime pruning scripts
-        run: bash deploy/nomad/test_sandbox.sh && bash deploy/nomad/test_autoscaler.sh && bash deploy/nomad/test_prune_runtime.sh
-      # One invocation runs the union of the former selections without repeating classes or replacing earlier reports.
-      - name: Verify native worker contracts
-        run: >-
-          ./gradlew :lab-app:test
-          --tests com.eignex.lab.CorpusIndexesTest
-          --tests com.eignex.lab.MacDirectoryEntriesTest
-          --tests com.eignex.lab.JobDirViewTest
-          --tests com.eignex.lab.TreeBytesTest
-          --tests com.eignex.lab.TreeVerificationTest
-          --tests com.eignex.lab.BenchSelectionsTest
-          --tests com.eignex.lab.BenchInputDigestsTest
-          --tests com.eignex.lab.ColdBuildVerificationTest
-          --tests com.eignex.lab.WarmBuildSourceTest
-          --tests com.eignex.lab.WorkerInterruptionTest
-          --tests com.eignex.lab.NativeStartupCaptureTest
-          --tests com.eignex.lab.AcceptedArtifactFilesTest
-          --tests com.eignex.lab.PreparedArchiveFilesTest
-          --tests com.eignex.lab.PortableWorkerTest
-          --tests com.eignex.lab.JobFilesTest
-          --tests com.eignex.lab.JobFileInventoryTest
-          --tests com.eignex.lab.ArtifactListingMetadataTest
-          --tests com.eignex.lab.NativePriorityTest
-          --tests com.eignex.lab.RegionalBuildArchivesTest
-          --tests com.eignex.lab.RunnerTest
-          --tests com.eignex.lab.BenchWorkflowTest
-          --tests com.eignex.lab.BenchRunsTest
-          --tests com.eignex.lab.ExecutionStoreTest
-          --tests com.eignex.lab.ExecutionMigrationTest
-          --tests com.eignex.lab.NomadBatchJobTest
-          --tests com.eignex.lab.NomadBackendTest
-          --tests com.eignex.lab.NomadQueueTest
-          --tests com.eignex.lab.JobWaitTest
-          --tests com.eignex.lab.QueueEfficiencyTest
-          --tests com.eignex.lab.CapacityPolicyTest
-          --tests com.eignex.lab.CapacityStartupTest
-          --tests com.eignex.lab.CapacityCollectorTest
-          --tests com.eignex.lab.CapacityWireTest
-          --tests com.eignex.lab.CapacityAdapterTest
-          --tests com.eignex.lab.GcpCapacityAdapterTest
-          --tests com.eignex.lab.SharedInputCacheTest
-          --tests com.eignex.lab.SharedInputsTest
-          --tests com.eignex.lab.WorkerFailureTest
-          --tests com.eignex.lab.WorkerTreesTest
-          --tests com.eignex.lab.ColdStagingTest
-          --tests com.eignex.lab.WorkerBuildStagingTest
-          --tests com.eignex.lab.WorkerBuildAccountingTest
-          --tests com.eignex.lab.NativePreparedTreesTest
-          --tests com.eignex.lab.BuildDiskBudgetTest
-          --tests com.eignex.lab.ProcessSupervisorWriteTest
-          --tests com.eignex.lab.PreparationTraceTest
-          --tests com.eignex.lab.WorkerWorkspacesTest
-          --tests com.eignex.lab.ResultJournalTest
-          --tests com.eignex.lab.JournalCompactionTest
-          --tests com.eignex.lab.JournalDrainLoopTest
-          --tests com.eignex.lab.GroupedJournalTest
-          --tests com.eignex.lab.PackedJournalTest
-          --tests com.eignex.lab.WorkerRetryTest
-          --tests com.eignex.lab.WorkerTransferTest
-          --tests com.eignex.lab.ArtifactReuseTest
-          --tests com.eignex.lab.ArtifactFileVerificationTest
-          --tests com.eignex.lab.SourceBundleCacheTest
-          --tests com.eignex.lab.WorkerArchiveCacheTest
-          --tests com.eignex.lab.WorkerCacheCleanupTest
-          --tests com.eignex.lab.GradleDistributionSeedTest
-          --tests com.eignex.lab.CompilerAdmissionTest
-          --tests com.eignex.lab.PreparationAdmissionTest
-          --tests com.eignex.lab.DiskUsageTest
-          --tests com.eignex.lab.VolumesTest
-          --tests com.eignex.lab.StoreTest
-      - name: Verify native staged release preflight
-        run: |
-          ./gradlew :lab-app:installDist
-          JAVA_HOME="$(./gradlew -q :lab-app:printJavaHome)" bash deploy/tests/test_release_preflight.sh
-      - name: Verify representative native warm preparation work
-        run: ./gradlew :lab-app:verifyPreparationPerformance
-        env:
-          LAB_PREPARATION_PERF_ROOT: ${{ runner.temp }}/prepperf
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: preparation-performance-native
-          path: ${{ runner.temp }}/prepperf/preparation-performance.json
-          if-no-files-found: ignore
-      - name: Package tested controller
-        run: ./gradlew distZip
-      - uses: actions/upload-artifact@v7
-        with:
-          name: eignex-lab-native-distribution
-          path: lab-app/build/distributions/*.zip
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: native-worker-tests
-          path: |
-            lab-app/build/test-results/
-            lab-app/build/native-startup-tests/
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/native-worker.yml
+    secrets:
+      GRADLE_ENCRYPTION_KEY: ${{ secrets.GRADLE_ENCRYPTION_KEY }}

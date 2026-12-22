@@ -83,7 +83,12 @@ tasks.register("printJavaHome") {
 }
 
 // Runs real, already-built consumer adapters through preparation, execution and coordinator ingestion.
-tasks.test { useJUnitPlatform { excludeTags("bench-adapters", "preparation-performance") } }
+tasks.test {
+    useJUnitPlatform { excludeTags("bench-adapters", "preparation-performance") }
+    // Spread independent test classes across cores; leave one core on multi-core runners for the
+    // Gradle daemon and spawned supervisor/worker child processes.
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(1, 4)
+}
 tasks.register<Test>("verifyBenchAdapters") {
     val benchAdapterMatrix = providers.environmentVariable("LAB_BENCH_ADAPTER_MATRIX")
     onlyIf("LAB_BENCH_ADAPTER_MATRIX must name prepared scenarios") { benchAdapterMatrix.isPresent }

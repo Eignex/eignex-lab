@@ -1,0 +1,189 @@
+name: native-worker
+
+# macOS runner time and concurrency are scarce. The build workflow calls this one outside pull requests; a pull
+# request runs it only when it touches macOS host scripts, worker/supervisor code or the build configuration.
+on:
+  pull_request:
+    paths:
+      - '**/*.gradle.kts'
+      - '**/gradle.properties'
+      - 'gradle/**'
+      - 'deploy/*.sh'
+      - 'deploy/lab'
+      - 'deploy/lab.env.example'
+      - 'deploy/proxy/**'
+      - 'deploy/tests/**'
+      - 'deploy/nomad/native-services*'
+      - 'deploy/nomad/sandbox.sh'
+      - 'deploy/nomad/autoscaler.sh'
+      - 'deploy/nomad/prune-runtime.sh'
+      - 'deploy/nomad/hashicorp.sh'
+      - 'deploy/nomad/test_*.sh'
+      - 'deploy/nomad/versions.json'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/NativeStartupCapture.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/ResourceObservation.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/WorkerCacheCleanup.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/WorkerCli.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/WorkerSession.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/Mac*.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/Native*.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/Process*.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/Volume*.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/OwnedCopyProcess.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/PrivateTrees.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/DiskGuard.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/TreeBytes.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/execution/AdapterResources.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/execution/DiskUsage.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/execution/Volumes.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/analysis/CliMeasurements.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/store/BenchInputDigests.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/store/NativePreparedTrees.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/store/TreeVerification.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/capacity/NativePriority.kt'
+      - 'lab-app/src/main/resources/node-capabilities.sh'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/MacDirectoryEntriesTest.kt'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/Native*.kt'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/PortableWorkerTest.kt'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/ProcessSupervisorWriteTest.kt'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/PreparationPerformanceTest.kt'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/DiskUsageTest.kt'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/VolumesTest.kt'
+      - '.github/actions/setup-build/**'
+      - '.github/scripts/maven-central-mirror.init.gradle.kts'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/native-worker.yml'
+  workflow_call:
+    secrets:
+      GRADLE_ENCRYPTION_KEY:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The group differs from the caller's, which would otherwise wait on itself.
+concurrency:
+  group: native-worker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  native-worker:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      # The default key hashes the calling workflow's name, so pull requests would never find the entry main saves.
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: native-worker
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up build
+        uses: ./.github/actions/setup-build
+        with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+      - name: Validate service installation
+        run: bash deploy/tests/test_install.sh && bash deploy/tests/test_install_proxy.sh && bash deploy/tests/test_lab_corpus_index.sh && bash deploy/tests/test_lab_publish.sh && bash deploy/tests/test_lab_fetch.sh && bash deploy/tests/test_lab_session_vcpus.sh && bash deploy/tests/test_lab_wait.sh
+      - name: Verify host maintenance
+        run: bash deploy/tests/test_host_maintenance.sh && bash deploy/tests/test_worker_rollout.sh
+      # Also on Linux in nomad-infrastructure; here for macOS's own awk, sort and shasum.
+      - name: Verify native service plists
+        run: bash deploy/nomad/test_native_services.sh
+      - name: Verify Nomad sandbox, autoscaler and runtime pruning scripts
+        run: bash deploy/nomad/test_sandbox.sh && bash deploy/nomad/test_autoscaler.sh && bash deploy/nomad/test_prune_runtime.sh
+      # One invocation runs the union of the former selections without repeating classes or replacing earlier reports.
+      - name: Verify native worker contracts
+        run: >-
+          ./gradlew :lab-app:test
+          --tests com.eignex.lab.CorpusIndexesTest
+          --tests com.eignex.lab.MacDirectoryEntriesTest
+          --tests com.eignex.lab.JobDirViewTest
+          --tests com.eignex.lab.TreeBytesTest
+          --tests com.eignex.lab.TreeVerificationTest
+          --tests com.eignex.lab.BenchSelectionsTest
+          --tests com.eignex.lab.BenchInputDigestsTest
+          --tests com.eignex.lab.ColdBuildVerificationTest
+          --tests com.eignex.lab.WarmBuildSourceTest
+          --tests com.eignex.lab.WorkerInterruptionTest
+          --tests com.eignex.lab.NativeStartupCaptureTest
+          --tests com.eignex.lab.AcceptedArtifactFilesTest
+          --tests com.eignex.lab.PreparedArchiveFilesTest
+          --tests com.eignex.lab.PortableWorkerTest
+          --tests com.eignex.lab.JobFilesTest
+          --tests com.eignex.lab.JobFileInventoryTest
+          --tests com.eignex.lab.ArtifactListingMetadataTest
+          --tests com.eignex.lab.NativePriorityTest
+          --tests com.eignex.lab.RegionalBuildArchivesTest
+          --tests com.eignex.lab.RunnerTest
+          --tests com.eignex.lab.BenchWorkflowTest
+          --tests com.eignex.lab.BenchRunsTest
+          --tests com.eignex.lab.ExecutionStoreTest
+          --tests com.eignex.lab.ExecutionMigrationTest
+          --tests com.eignex.lab.NomadBatchJobTest
+          --tests com.eignex.lab.NomadBackendTest
+          --tests com.eignex.lab.NomadQueueTest
+          --tests com.eignex.lab.JobWaitTest
+          --tests com.eignex.lab.QueueEfficiencyTest
+          --tests com.eignex.lab.CapacityPolicyTest
+          --tests com.eignex.lab.CapacityStartupTest
+          --tests com.eignex.lab.CapacityCollectorTest
+          --tests com.eignex.lab.CapacityWireTest
+          --tests com.eignex.lab.CapacityAdapterTest
+          --tests com.eignex.lab.GcpCapacityAdapterTest
+          --tests com.eignex.lab.SharedInputCacheTest
+          --tests com.eignex.lab.SharedInputsTest
+          --tests com.eignex.lab.WorkerFailureTest
+          --tests com.eignex.lab.WorkerTreesTest
+          --tests com.eignex.lab.ColdStagingTest
+          --tests com.eignex.lab.WorkerBuildStagingTest
+          --tests com.eignex.lab.WorkerBuildAccountingTest
+          --tests com.eignex.lab.NativePreparedTreesTest
+          --tests com.eignex.lab.BuildDiskBudgetTest
+          --tests com.eignex.lab.ProcessSupervisorWriteTest
+          --tests com.eignex.lab.PreparationTraceTest
+          --tests com.eignex.lab.WorkerWorkspacesTest
+          --tests com.eignex.lab.ResultJournalTest
+          --tests com.eignex.lab.JournalCompactionTest
+          --tests com.eignex.lab.JournalDrainLoopTest
+          --tests com.eignex.lab.GroupedJournalTest
+          --tests com.eignex.lab.PackedJournalTest
+          --tests com.eignex.lab.WorkerRetryTest
+          --tests com.eignex.lab.WorkerTransferTest
+          --tests com.eignex.lab.ArtifactReuseTest
+          --tests com.eignex.lab.ArtifactFileVerificationTest
+          --tests com.eignex.lab.SourceBundleCacheTest
+          --tests com.eignex.lab.WorkerArchiveCacheTest
+          --tests com.eignex.lab.WorkerCacheCleanupTest
+          --tests com.eignex.lab.GradleDistributionSeedTest
+          --tests com.eignex.lab.CompilerAdmissionTest
+          --tests com.eignex.lab.PreparationAdmissionTest
+          --tests com.eignex.lab.DiskUsageTest
+          --tests com.eignex.lab.VolumesTest
+          --tests com.eignex.lab.StoreTest
+      - name: Verify native staged release preflight
+        run: |
+          ./gradlew :lab-app:installDist ${{ github.event_name != 'pull_request' && 'distZip' || '' }}
+          bash deploy/tests/test_release_preflight.sh
+      - name: Verify representative native warm preparation work
+        run: ./gradlew :lab-app:verifyPreparationPerformance
+        env:
+          LAB_PREPARATION_PERF_ROOT: ${{ runner.temp }}/prepperf
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: preparation-performance-native
+          path: ${{ runner.temp }}/prepperf/preparation-performance.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: eignex-lab-native-distribution
+          path: lab-app/build/distributions/*.zip
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: native-worker-tests
+          path: |
+            lab-app/build/test-results/
+            lab-app/build/native-startup-tests/
