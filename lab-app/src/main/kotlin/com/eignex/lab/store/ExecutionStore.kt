@@ -296,9 +296,10 @@ class ExecutionStore internal constructor(private val store: Store) {
                 val held = nativeReservation(db, NativeCpu.of(executionClass, pool.buildsApart))
                 check(held.first + budget.cpuMillis <= limit.first && held.second + budget.memoryMiB <= limit.second) { "native CPU or memory budget exhausted" }
             }
-            if (executionClass == ExecutionClass.SOLVE) {
+            if (executionClass == ExecutionClass.SOLVE && job.nativeWidthCapped) {
                 val jobNativeCpu = nativeSolveReservation(db, jobId)
-                check(jobNativeCpu == 0L || jobNativeCpu + budget.cpuMillis <= Math.multiplyExact(job.sessionVcpus.toLong(), 1000L)) {
+                val jobLimit = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), Math.multiplyExact(job.sessionVcpus.toLong(), 1000L))
+                check(jobNativeCpu == 0L || jobNativeCpu + budget.cpuMillis <= jobLimit) {
                     "job native CPU budget exhausted"
                 }
             }

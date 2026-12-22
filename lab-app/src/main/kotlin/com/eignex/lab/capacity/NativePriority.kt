@@ -74,8 +74,13 @@ internal class NativePriority(private val store: Store, private val headroomCore
                 it.experiment.isAnalysis -> true
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
                 it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
-                // Running at its full width natively, it has no use for more of the machine.
-                else -> (native[it.id] ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
+                // A scheduled run or confirmation capped at its session width has no use for more of the machine once full;
+                // submitted jobs scale across free native cores up to their job CPU limit while unclaimed rows remain.
+                it.nativeWidthCapped -> (native[it.id] ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
+                else -> {
+                    val cap = store.execution.storedQueueRecipe(it.id)?.maxVcpusPerJob
+                    cap == null || (native[it.id] ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), cap * 1000L)
+                }
             }
         }
         if (needed) return null

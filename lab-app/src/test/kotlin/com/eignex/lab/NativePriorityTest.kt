@@ -77,4 +77,31 @@ class NativePriorityTest {
         store.commandFinished(waiting, 0, 0)
         assertTrue(priority.allows(current, tags), "pending result checks must not block native work")
     }
+
+    @Test fun `higher priority submitted job still holds native priority while scaling whereas a scheduled sweep allows backfill`() {
+        val low = job("low")
+        fun prepareTwo(id: Long) {
+            val spec = store.job(id)!!.experiment
+            val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
+            val problems = listOf(Problem("s", "p1"), Problem("s", "p2"))
+            store.plan(id, arms, problems, Experiments.cases(2, arms.size, spec.seeds), listOf("true" to 5L, "true" to 5L))
+            store.setup(id, "a".repeat(40))
+        }
+        fun startNativeSolve(id: Long, sessionId: String) {
+            val budget = ResourceBudget(1500, 1024)
+            val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), budget,
+                listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+            store.execution.createSession(sessionId, id, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
+        }
+        val submitted = job("high-submitted", 10)
+        prepareTwo(submitted)
+        startNativeSolve(submitted, "sub-1")
+        assertFalse(priority.allows(low, tags), "submitted job with unclaimed cases can still add more native sessions")
+
+        store.finish(submitted, Status.DONE)
+        val sweep = job("klause-sweep@abc", 10, host = Experiments.LAB_HOST)
+        prepareTwo(sweep)
+        startNativeSolve(sweep, "sweep-1")
+        assertTrue(priority.allows(low, tags), "scheduled sweep at its 1.5-vCPU session width lets lower-priority work backfill")
+    }
 }

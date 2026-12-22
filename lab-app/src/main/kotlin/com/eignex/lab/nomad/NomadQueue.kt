@@ -250,8 +250,10 @@ class NomadQueue(
                 // maxVcpusPerJob caps all of them together, so a job wider than one worker spreads over several nodes.
                 // Both hold at least its largest single case and the minimum worker reservation.
                 val cpuLimit = maxOf(Math.multiplyExact(this.settings.maxVcpusPerJob, 1000), minimumCpu)
-                // The native worker is one node: there the job's sessions together hold at most its sessionVcpus.
-                val nativeLimit = maxOf(Math.multiplyExact(current.sessionVcpus, 1000), minimumCpu)
+                // Scheduled runs and confirmations stay at their session width on the native worker so timed measurements
+                // keep isolation and let lower-priority work backfill; submitted jobs scale across free local cores up to cpuLimit.
+                val sessionCpuLimit = maxOf(Math.multiplyExact(current.sessionVcpus, 1000), minimumCpu)
+                val nativeLimit = if (current.nativeWidthCapped) sessionCpuLimit else cpuLimit
                 // Simultaneous arms: every session holds a slot per arm of the widest row, or waits for one that does.
                 val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.casePlan(job.id)
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
@@ -278,8 +280,9 @@ class NomadQueue(
                 // [ceiling] is the most the native worker may hold in all with this session ([nativeCeiling]).
                 fun fittingNative(target: NomadQueueTarget, ceiling: Long, remainingCpu: Int, reservedCpu: Long, reservedMemory: Long,
                                   jobNativeCpu: Long, jobNativeParallel: Int): ResourceBudget? {
-                    val remainingParallel = perHostParallel?.let { (it - jobNativeParallel).coerceAtLeast(0) } ?: Int.MAX_VALUE
-                    return settings.solveBudget(target, current, preparedBench, minOf(config.maxParallel, remainingParallel),
+                    val maxNativeParallel = perHostParallel?.let { minOf(config.maxParallel, it) } ?: config.maxParallel
+                    val remainingParallel = (maxNativeParallel - jobNativeParallel).coerceAtLeast(0)
+                    return settings.solveBudget(target, current, preparedBench, remainingParallel,
                         cpuCeiling = minOf(remainingCpu.toLong(), ceiling - reservedCpu, nativeLimit - jobNativeCpu)
                             .coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
                         memoryCeiling = (target.template.budget.memoryMiB - reservedMemory).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
@@ -333,7 +336,7 @@ class NomadQueue(
                 var keptWorkers = 0
                 for (session in active.filter { it.desired == Desired.RUN }) {
                     val isNative = store.execution.placement(session.id).native
-                    val exceedsNative = isNative && keptNativeCpu + session.budget.cpuMillis > nativeLimit
+                    val exceedsNative = isNative && (session.budget.cpuMillis > sessionCpuLimit || keptNativeCpu + session.budget.cpuMillis > nativeLimit)
                     if (keptWorkers >= limit || keptCpu + session.budget.cpuMillis > cpuLimit || exceedsNative) store.execution.drain(session.id)
                     else {
                         keptWorkers++

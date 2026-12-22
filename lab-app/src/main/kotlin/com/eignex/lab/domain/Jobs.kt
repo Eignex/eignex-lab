@@ -263,3 +263,8 @@ enum class Backend(val stored: String) {
 
 /** Whether Nomad workers run [this] job: a Nomad job that is not one of the lab's own analysis jobs, which the runner runs. */
 val Job.runsOnNomad: Boolean get() = backend == Backend.NOMAD && experiment.isAnalysis != true
+
+/** Whether [this] caps all of its native solve sessions combined to [Job.sessionVcpus]: scheduled runs and confirmations
+ *  keep their configured width on the local machine so timed measurements stay isolated and lower-priority work can
+ *  backfill; submitted jobs scale multiple sessions across free local cores up to `maxVcpusPerJob` like cloud jobs. */
+val Job.nativeWidthCapped: Boolean get() = origin is JobOrigin.Scheduled || origin is JobOrigin.Confirmation
