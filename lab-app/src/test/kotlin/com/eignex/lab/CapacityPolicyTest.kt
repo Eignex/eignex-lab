@@ -510,4 +510,41 @@ class CapacityPolicyTest {
             assertEquals(300_000L, loaded.billingRolloverBufferMs)
         } finally { deleteTree(root) }
     }
+
+    @Test fun `idle hourly-billed nodes retire early only when another pool is starved solely by global maxVcpus`() {
+        val arm = pool.copy(id = "gcp-arm", nodeClass = "gcp-arm", vcpus = 8, memoryMiB = 32768, maxNodes = 4,
+            tags = setOf("arch:arm64", "simd:neon"), hourlyUsd = 0.10, quotaGroup = "gcp", sustainedMs = 10_000)
+        val hetzner = pool.copy(id = "hetzner", nodeClass = "hetzner", vcpus = 8, memoryMiB = 32768, maxNodes = 3,
+            tags = setOf("arch:x86_64", "simd:avx2"), hourlyUsd = 0.20, quotaGroup = "hetzner",
+            idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val config = CapacitySettings(listOf(arm, hetzner), maxVcpus = 48, quotaGroups = mapOf("gcp" to 32, "hetzner" to 24))
+        val now = 2_000_000L
+        // 3 full arm nodes (24 vCPU) + 3 idle Hetzner nodes (24 vCPU) = 48/48 global vCPU.
+        // Hetzner nodes have 40m left in their paid hour and have been empty for 90s (>= 60s).
+        val fullArm = (1..3).map { i ->
+            CapacityNode("arm-$i", arm.id, CapacityNodeState.READY,
+                listOf(CapacityReservation("r-$i", 1, ResourceBudget(8000, 8192))))
+        }
+        val idleHetzner = (1..3).map { i ->
+            CapacityNode("h-$i", hetzner.id, CapacityNodeState.READY, emptySince = now - 90_000L, launchedAt = now - 1_200_000L)
+        }
+        val nodes = fullArm + idleHetzner
+        val armDemand = demand("arm-wait", 2000, 4096).copy(selector = NodeSelector(require = setOf("arch:arm64")))
+        val history = mapOf(arm.id to CapacityHistory(pressureSince = now - 20_000L))
+
+        // Arm needs 1 more node (8 vCPU), has both maxNodes (3 < 4) and gcp groupQuota (24 < 32), blocked ONLY by global 48 vCPU.
+        // Exactly 1 idle Hetzner node retires early to free 8 vCPU while the other 2 paid nodes stay warm.
+        val starved = CapacityPolicy.evaluate(config, nodes, listOf(armDemand), previous = history, at = now)
+        assertEquals(mapOf(arm.id to 3, hetzner.id to 2), starved.desired)
+        assertEquals("capacity or vCPU limit", starved.waiting.single().reason)
+
+        // When GCP's own quotaGroup is already full (32/32 across 4 arm nodes), retiring Hetzner cannot help arm: keep Hetzner warm.
+        val gcpFullConfig = config.copy(quotaGroups = mapOf("gcp" to 24, "hetzner" to 24))
+        val groupBlocked = CapacityPolicy.evaluate(gcpFullConfig, nodes, listOf(armDemand), previous = history, at = now)
+        assertEquals(mapOf(arm.id to 3, hetzner.id to 3), groupBlocked.desired)
+
+        // When no demand is starved on global quota, all 3 paid Hetzner nodes stay warm.
+        val quiet = CapacityPolicy.evaluate(config, nodes, emptyList(), at = now)
+        assertEquals(mapOf(arm.id to 3, hetzner.id to 3), quiet.desired)
+    }
 }

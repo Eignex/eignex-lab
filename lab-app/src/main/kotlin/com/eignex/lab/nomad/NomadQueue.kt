@@ -177,14 +177,24 @@ class NomadQueue(
                     val sized = settings.sizedPreparationTargets(compatible, prepMemoryFloor, bundles)
                     require(sized.isNotEmpty()) { "no preparation worker satisfies the required $prepMemoryFloor MiB build memory floor" }
                     fun targetBundles(target: NomadQueueTarget) = bundles.filter { it.os == target.os && it.arch == target.arch }
+                    val replay = if (frozen != null) frozen.benchReplay else spec.work.bench?.let { benchReplay(replaySources(store, spec, arms), it) }
+                    val reuseEnabled = settings.reuseAcceptedBuilds && spec.isBench && replay == null &&
+                        (frozen == null || frozen.schemaVersion >= 9)
+                    val acceptedNow = clock.now()
+                    val acceptedHits = if (!reuseEnabled) emptyMap() else sized.filterNot { it.native }
+                        .map { it.os to it.arch }.distinct().associateWith { (os, arch) ->
+                            arms.map { it.sha }.distinct().count { sha ->
+                                val source = bundles.firstOrNull { it.commit == sha && it.os == os && it.arch == arch && it.build != null }
+                                source != null && acceptedBuilds.find(buildRecipeKey(source), acceptedNow) != null
+                            }
+                        }
                     val nativeSolveReady = config.buildCores == 0 || sized.firstOrNull { it.native }?.let { nativeSolveAvailable(job, it, settings) } == true
                     val target = sized.any { it.native }.let { local ->
-                        orderedForPreparation(sized, nativeSolveReady) { preparationBudget(it, prepMemoryFloor, targetBundles(it)) }
-                            .firstOrNull { preparationAvailable(it, local, prepMemoryFloor, targetBundles(it)) }
+                        orderedForPreparation(sized, nativeSolveReady, { acceptedHits[it.os to it.arch] ?: 0 }) {
+                            preparationBudget(it, prepMemoryFloor, targetBundles(it))
+                        }.firstOrNull { preparationAvailable(it, local, prepMemoryFloor, targetBundles(it)) }
                     } ?: continue
-                    val replay = if (frozen != null) frozen.benchReplay else spec.work.bench?.let { benchReplay(replaySources(store, spec, arms), it) }
-                    val reusable = if (settings.reuseAcceptedBuilds && spec.isBench && !target.native && replay == null &&
-                        (frozen == null || frozen.schemaVersion >= 9))
+                    val reusable = if (reuseEnabled && !target.native)
                         reusableBuilds(job, active, arms, bundles, target) ?: continue else null
                     val committed = frozen?.selectionSources ?:
                         if (settings.committedSelectionKeys && replay == null) selectionSources(spec, arms) else emptyMap()
@@ -815,43 +825,67 @@ class NomadQueue(
         }
     }
 
-    /** Whether the native worker's solve budget currently has room for a solve session of [job] on [target]. */
+    /** Cloud node classes that already have unallocated solve sessions waiting for capacity. */
+    private fun congestedClasses(): Set<String> =
+        store.execution.pendingCloudSessions()
+            .filter { it.executionClass == ExecutionClass.SOLVE && it.node == null }
+            .mapNotNullTo(hashSetOf()) { it.nodeClass }
+
+    /**
+     * Whether the native worker's solve budget currently has room for a solve session of [job] on [target], after
+     * reserving minimum solve capacity for any other job already preparing natively (so concurrent auto jobs do not
+     * pile onto Mac build cores and lock platform-bound plans to macOS).
+     */
     private fun nativeSolveAvailable(job: Job, target: NomadQueueTarget, settings: NomadQueueSettings): Boolean {
         val ceiling = nativeCeiling(job.id, target) ?: return false
         val (reservedCpu, reservedMemory) = store.execution.nativeReservation(nativeCpu(ExecutionClass.SOLVE))
+        val inFlightNativePreps = store.execution.liveSessions().count {
+            it.jobId != job.id && it.executionClass == ExecutionClass.PREPARE && store.execution.placement(it.id).native
+        }
+        val expectedPrepSolveCpu = inFlightNativePreps.toLong() * MIN_SOLVE_CPU_MILLIS
         return settings.solveBudget(target, job, maxCases = config.maxParallel,
-            cpuCeiling = (ceiling - reservedCpu).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
+            cpuCeiling = (ceiling - reservedCpu - expectedPrepSolveCpu).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
             memoryCeiling = (target.template.budget.memoryMiB - reservedMemory).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()) != null
     }
 
     /**
-     * Order preparation targets: prefer non-retiring warm cloud nodes (already-paid hourly blocks first, then per-second
-     * warm nodes) so auto jobs reuse idle cloud capacity, produce Linux builds and avoid pinning platform-bound bench
-     * plans to the Mac; fall back to native when Mac solve cores are free (or before launching cold cloud), then
-     * near-rollover hourly nodes, then cold pools with headroom, then saturated native, quota-limited and Spot-short pools.
+     * Order preparation targets: prefer non-retiring, uncongested warm cloud nodes (already-paid hourly blocks first,
+     * then per-second warm nodes) so auto jobs reuse idle cloud capacity, produce Linux builds and avoid pinning
+     * platform-bound bench plans to the Mac or piling onto a saturated architecture pool; fall back to native when Mac
+     * solve cores are free (or before launching cold cloud), then near-rollover hourly nodes, then uncongested cold
+     * pools with headroom, then congested/saturated targets, quota-limited and Spot-short pools. Within each tier,
+     * prefer cloud architectures that already have accepted builds cached before ranking by lowest cost per case.
      */
     private fun orderedForPreparation(targets: List<NomadQueueTarget>, nativeSolveReady: Boolean,
+                                      acceptedBuildHits: (NomadQueueTarget) -> Int = { 0 },
                                       budget: (NomadQueueTarget) -> ResourceBudget): List<NomadQueueTarget> {
         val short = shortClasses()
         val quotaLimited = quotaLimitedClasses()
+        val congested = congestedClasses()
         val snapshot = freshSnapshot()
         val pools = capacitySettings?.pools.orEmpty().associateBy { it.nodeClass }
         val now = clock.now()
         val budgets = targets.associateWith(budget)
         return targets.sortedWith(compareBy<NomadQueueTarget> { target ->
             if (target.native) {
-                if (nativeSolveReady) 2 else 5
-            } else when (warmBilling(target, budgets.getValue(target), snapshot, pools, now)) {
-                WarmBilling.PAID_BLOCK -> 0
-                WarmBilling.STANDARD -> 1
-                WarmBilling.NEAR_ROLLOVER -> 3
-                WarmBilling.NONE -> when {
-                    target.template.nodeClass !in short && target.template.nodeClass !in quotaLimited -> 4
-                    target.template.nodeClass !in short -> 6
-                    else -> 7
+                if (nativeSolveReady) 2 else 6
+            } else {
+                val cls = target.template.nodeClass
+                val blocked = cls in short || cls in quotaLimited || cls in congested
+                when (warmBilling(target, budgets.getValue(target), snapshot, pools, now)) {
+                    WarmBilling.PAID_BLOCK -> if (!blocked) 0 else 5
+                    WarmBilling.STANDARD -> if (!blocked) 1 else 5
+                    WarmBilling.NEAR_ROLLOVER -> if (!blocked) 3 else 7
+                    WarmBilling.NONE -> when {
+                        !blocked -> 4
+                        cls !in short && cls !in quotaLimited -> 5
+                        cls !in short -> 7
+                        else -> 8
+                    }
                 }
             }
-        }.thenBy(nullsLast<Double>()) { pools[it.template.nodeClass]?.hourlyCostPerCase(budgets.getValue(it)) }
+        }.thenByDescending { target -> if (target.native) 0 else acceptedBuildHits(target) }
+            .thenBy(nullsLast<Double>()) { pools[it.template.nodeClass]?.hourlyCostPerCase(budgets.getValue(it)) }
             .thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })
     }
 

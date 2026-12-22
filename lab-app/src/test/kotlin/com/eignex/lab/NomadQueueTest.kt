@@ -2850,7 +2850,7 @@ class NomadQueueTest {
         assertTrue(store.execution.placement(store.execution.sessions(autoJob).single { it.desired == Desired.RUN }.id).native)
     }
 
-    @Test fun `prebuilt warm cloud solves outrank source-building Mac and cloud Gradle builds reserve 6144 MiB`() {
+    @Test fun `prebuilt warm cloud solves outrank source-building Mac and cloud Gradle builds reserve 8192 MiB`() {
         val cloud = settings.targets.single { !it.native }.let {
             it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(24000, 8), budget = ResourceBudget(8000, 28672, 6)))
         }
@@ -2870,9 +2870,9 @@ class NomadQueueTest {
         val jobId = job(spec)
         val j = store.job(jobId)!!
         val linuxSource = input(jobId, "linux", "amd64").copy(build = WorkerBuild(benchManifest = "bench.json"))
-        // Single-vCPU Gradle source builds on large hard-quota cloud nodes reserve 6,144 MiB rather than OOMing in 4,096 MiB.
-        assertEquals(6144, policy.cloudBuildMemoryFloorMiB(cloud, listOf(linuxSource)))
-        assertEquals(6144, policy.solveBuildMemoryMiB(cloud, j, listOf(linuxSource)))
+        // Hard-quota cloud Gradle builds reserve 8,192 MiB on large nodes rather than thrashing in 6,144 MiB.
+        assertEquals(8192, policy.cloudBuildMemoryFloorMiB(cloud, listOf(linuxSource)))
+        assertEquals(8192, policy.solveBuildMemoryMiB(cloud, j, listOf(linuxSource)))
 
         val q = NomadQueue(config.copy(cores = 4), store, freshBackend, artifacts, policy, { true },
             nativeAllowed = { true }, capacitySettings = cap,
@@ -2907,5 +2907,84 @@ class NomadQueueTest {
         q.reconcile()
         assertEquals(Desired.RUN, store.execution.session(solve.id)!!.desired)
         assertEquals(listOf(solve.id), store.execution.sessions(jobId).filter { it.executionClass == ExecutionClass.SOLVE }.map { it.id })
+    }
+
+    @Test fun `preparation steers away from cloud pool with pending solve backlog onto uncongested pool`() {
+        val arm = target(NomadPlatform.LINUX, "gcp-arm-spot").copy(tags = setOf("arch:arm64"))
+        val x86 = target(NomadPlatform.LINUX, "hetzner-x86-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(arm, x86), maxSessionsPerJob = 4, localFirstMs = 0)
+        val armPool = CapacityPool("arm", "gcp-arm-spot", 8, 32768, 4, setOf("arch:arm64"), hourlyUsd = 0.10)
+        val x86Pool = CapacityPool("x86", "hetzner-x86-spot", 8, 32768, 4, setOf("arch:x86_64"), hourlyUsd = 0.20)
+        val cap = CapacitySettings(listOf(armPool, x86Pool), 64)
+        val q = queue(policy = policy, capacity = cap, nativeFree = false)
+
+        // First job prepares on cheaper arm pool and leaves an unallocated pending solve waiting on arm.
+        val first = job(ExperimentSpec("arm-backlog", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        q.reconcile()
+        val firstPrep = store.execution.sessions(first).single()
+        assertEquals("gcp-arm-spot", store.execution.placement(firstPrep.id).nodeClass)
+        prepare(first, 2, session = firstPrep); backend.reconcile()
+        q.reconcile()
+        assertTrue(store.execution.pendingCloudSessions().any {
+            it.jobId == first && it.executionClass == ExecutionClass.SOLVE && it.nodeClass == "gcp-arm-spot" && it.node == null
+        })
+
+        // Second job avoids piling onto the congested arm pool and prepares on uncongested x86 instead.
+        val second = job(ExperimentSpec("spill-to-x86", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        q.reconcile()
+        val secondPrep = store.execution.sessions(second).single()
+        assertEquals("hetzner-x86-spot", store.execution.placement(secondPrep.id).nodeClass)
+    }
+
+    @Test fun `preparation prefers cloud architecture with cached accepted builds over cheaper cold architecture`() {
+        val arm = target(NomadPlatform.LINUX, "gcp-arm-spot").copy(tags = setOf("arch:arm64"))
+        val x86 = target(NomadPlatform.LINUX, "gcp-x86-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(arm, x86), maxSessionsPerJob = 1, localFirstMs = 0, reuseAcceptedBuilds = true)
+        val armPool = CapacityPool("arm", "gcp-arm-spot", 8, 32768, 4, setOf("arch:arm64"), hourlyUsd = 0.10)
+        val x86Pool = CapacityPool("x86", "gcp-x86-spot", 8, 32768, 4, setOf("arch:x86_64"), hourlyUsd = 0.20)
+        val cap = CapacitySettings(listOf(armPool, x86Pool), 64)
+        val sha = "a".repeat(40)
+        val builtSha = "b".repeat(64)
+        val x86Source = WorkerBundle("1".repeat(64), listOf(InputFile("src.bundle", "1".repeat(64), 10)),
+            Repositories.DEFAULT, sha, "linux", "amd64", "jdk25", build = WorkerBuild(benchManifest = "bench.json"))
+        val armSource = x86Source.copy(os = "linux", arch = "arm64")
+        val builtBundle = WorkerBundle(builtSha, listOf(InputFile("app.jar", "2".repeat(64), 10)),
+            Repositories.DEFAULT, sha, "linux", "amd64", "jdk25", build = null)
+        val spec = ExperimentSpec("reuse-x86", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = Experiments.AWS_HOST)
+        val arms = Experiments.arms(spec).map { PlannedArm(it, sha) }
+        val priorRecipe = WorkManifest("prior", policy.release, spec, arms, emptyList(), listOf(x86Source), ResourceBudget(3000, 8192))
+        val priorPrep = PreparationResult(
+            listOf(listOf(Problem("s", "p"))), listOf(builtBundle),
+            artifacts = mapOf("preparation/$sha.zip" to builtSha),
+            builds = listOf(AcceptedBuild(sha, "linux", "amd64", "id-1", "commit:$sha")),
+        )
+        AcceptedBuilds(config.dataDir.resolve("nomad/accepted-builds")).remember(1L, priorRecipe, priorPrep, { true }, 1_000L)
+
+        val jobId = job(spec)
+        val q = NomadQueue(config, store, backend, artifacts, policy, { true },
+            nativeAllowed = { false }, capacitySettings = cap, clock = Clock { 2_000L },
+            source = { _, _, _ -> arms to listOf(armSource, x86Source) })
+        q.reconcile()
+        val prep = store.execution.sessions(jobId).single()
+        assertEquals("gcp-x86-spot", store.execution.placement(prep.id).nodeClass,
+            "preparation must pick x86_64 with cached accepted build over cheaper arm64 without one")
+    }
+
+    @Test fun `in-flight native preparation spills a second auto job to cloud when Mac solve cores are tight`() {
+        val policy = settings.copy(localFirstMs = 0)
+        val split = config.copy(cores = 2, buildCores = 4)
+        val q = queue(policy = policy, capacity = pools(), of = split)
+
+        val first = job(ExperimentSpec("first-mac-prep", sessionVcpus = 1, host = HostPlacement.AUTO))
+        q.reconcile()
+        val firstPrep = store.execution.sessions(first).single()
+        assertTrue(store.execution.placement(firstPrep.id).native)
+
+        // First job's in-flight native prep reserves expected solve capacity (1.5 cores of 2.0), leaving < 1.5 cores
+        // for a second job's solve — so the second auto job spills preparation to cloud instead of locking onto Mac.
+        val second = job(ExperimentSpec("second-auto-spill", sessionVcpus = 1, host = HostPlacement.AUTO))
+        q.reconcile()
+        val secondPrep = store.execution.sessions(second).single()
+        assertEquals("portable-spot", store.execution.placement(secondPrep.id).nodeClass)
     }
 }

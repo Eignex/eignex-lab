@@ -300,4 +300,94 @@ class NativePriorityTest {
             nativeSolveCpuCapacity = 10000L, nativeMemoryCapacityMiB = 16384L, defaultCaseMemoryMiB = 4096, defaultSessionMemoryMiB = 512)
         assertFalse(roomy.allows(low, tags), "4 cores remain on a 10-core Mac, so mid can still take another 3-CPU session")
     }
+
+    @Test fun `unplaceable 4-CPU scheduled run does not deadlock backfill beside a running peer local-only job`() {
+        val autoWaiter = job("auto-waiter", value = 1, host = Experiments.AUTO_HOST)
+        val btSpec = ExperimentSpec("klause-reference-bt@abc", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST)
+        val bt = store.create("klause-reference-bt@abc", "main", emptyList(), sessionVcpus = 1, priority = 1, experiment = btSpec)
+        val parSpec = ExperimentSpec("klause-reference-parallel@abc", bench = BenchSpec("bench.json"), sessionVcpus = 4, host = Experiments.LAB_HOST)
+        val par = store.create("klause-reference-parallel@abc", "main", emptyList(), sessionVcpus = 4, priority = 1, experiment = parSpec)
+        val sha = "a".repeat(40)
+        val btArms = Experiments.arms(btSpec).map { PlannedArm(it, sha) }
+        store.plan(bt, btArms, listOf(Problem("s", "p1")), Experiments.cases(1, btArms.size, btSpec.seeds), listOf("true" to 5L))
+        store.setup(bt, sha)
+        val parArms = Experiments.arms(parSpec).map { PlannedArm(it, sha) }
+        val parPlan = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(4, 3072, 60, setOf("platform:mac", "arch:arm64"))),
+        ))
+        val prepBudget = ResourceBudget(3000, 6144, 1)
+        val prepPayload = NomadBatchJob("prep", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4), prepBudget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(4000, 16384)).render().toString()
+        val prepToken = ExecutionStore.token()
+        store.execution.createSession("par-prep", par, ExecutionClass.PREPARE, "release", prepBudget, prepToken, prepPayload)
+        store.execution.bind("par-prep", prepToken, "alloc-prep", "native", "release")
+        val claim = store.execution.claim("par-prep", prepToken, "alloc-prep")!!
+        val selected = listOf(parPlan.cases.map(BenchRuns::problem))
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.phase(claim.owner, "uploading")
+        store.execution.commit(claim.owner, IterationResult(emptyList(),
+            preparation = PreparationResult(selected, emptyList(), benchPlan = parPlan,
+                benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+                armPlans = parArms.associate { it.arm.label to parPlan })))
+        store.execution.loseSession("par-prep", "done")
+        store.plan(par, parArms, selected.single(), Experiments.cases(1, parArms.size, parSpec.seeds), listOf("true" to 5L))
+        store.setup(par, sha)
+
+        val btBudget = ResourceBudget(1500, 3584, 1)
+        val btPayload = NomadBatchJob("bt", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4), btBudget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(4000, 16384)).render().toString()
+        store.execution.createSession("bt-solve", bt, ExecutionClass.SOLVE, "release", btBudget, ExecutionStore.token(), btPayload)
+
+        val nativeTarget = NomadQueueTarget(
+            NomadBatchJob("native", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4),
+                ResourceBudget(4000, 16384, 4), listOf("/release/bin/eignex-lab", "worker")),
+            setOf("arch:arm64"))
+        val policy = NomadQueueSettings("release", "http://127.0.0.1:8091", listOf(nativeTarget),
+            preparationBudget = ResourceBudget(3000, 6144), caseMemoryMiB = 3072, sessionMemoryMiB = 512)
+        val withPolicy = NativePriority(store, nativeMaxParallel = 4, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 4000L, nativeMemoryCapacityMiB = 16384L, queueSettings = policy)
+        val withoutPolicy = NativePriority(store, nativeMaxParallel = 4, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 4000L, nativeMemoryCapacityMiB = 16384L, defaultCaseMemoryMiB = 3072, defaultSessionMemoryMiB = 512)
+
+        // While bt holds 1.5 cores on the 4-core Mac, peer par (4-CPU cases) cannot fit in the 2.5 free cores and must
+        // not block auto-waiter from backfilling them.
+        assertTrue(withPolicy.allows(autoWaiter, tags), "unplaceable 4-CPU scheduled run must release idle 2.5 cores for backfill")
+        assertTrue(withoutPolicy.allows(autoWaiter, tags), "fallback path must also release idle 2.5 cores for backfill")
+
+        // Once peer bt finishes, all 4 cores are free and par immediately reclaims priority over auto-waiter.
+        store.execution.loseSession("bt-solve", "done")
+        store.finish(bt, Status.DONE)
+        assertFalse(withPolicy.allows(autoWaiter, tags), "once peer bt finishes, 4-CPU par fits and preempts auto-waiter")
+        assertFalse(withoutPolicy.allows(autoWaiter, tags), "fallback path also lets par reclaim priority once 4 cores are free")
+    }
+
+    @Test fun `higher-priority job whose planned cases require linux does not block native Mac work`() {
+        val low = job("low", value = 0, host = Experiments.LAB_HOST)
+        val highSpec = ExperimentSpec("linux-prepared", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = Experiments.AUTO_HOST)
+        val high = store.create("linux-prepared", "main", emptyList(), sessionVcpus = 1, priority = 10, experiment = highSpec)
+        val sha = "a".repeat(40)
+        val arms = Experiments.arms(highSpec).map { PlannedArm(it, sha) }
+        val plan = com.eignex.lab.bench.BenchPlan(listOf(
+            com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 1024, 60, setOf("platform:linux", "arch:arm64"))),
+        ))
+        val prepBudget = ResourceBudget(3000, 6144, 1)
+        val prepPayload = NomadBatchJob("prep", NomadPlatform.LINUX, "cloud", NomadCpuCapacity(28000, 8), prepBudget,
+            listOf("worker"), image = "registry/worker@sha256:" + "d".repeat(64)).render().toString()
+        val prepToken = ExecutionStore.token()
+        store.execution.createSession("linux-prep", high, ExecutionClass.PREPARE, "release", prepBudget, prepToken, prepPayload)
+        store.execution.bind("linux-prep", prepToken, "alloc-prep", "cloud-node", "release")
+        val claim = store.execution.claim("linux-prep", prepToken, "alloc-prep")!!
+        val selected = listOf(plan.cases.map(BenchRuns::problem))
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.phase(claim.owner, "uploading")
+        store.execution.commit(claim.owner, IterationResult(emptyList(),
+            preparation = PreparationResult(selected, emptyList(), benchPlan = plan,
+                benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+                armPlans = arms.associate { it.arm.label to plan })))
+        store.execution.loseSession("linux-prep", "done")
+        store.plan(high, arms, selected.single(), Experiments.cases(1, arms.size, highSpec.seeds), listOf("true" to 5L))
+        store.setup(high, sha)
+
+        assertTrue(priority.allows(low, tags), "a job whose planned cases require platform:linux cannot run on Mac")
+    }
 }

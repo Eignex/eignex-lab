@@ -512,4 +512,51 @@ class SharedInputsTest {
         assertSame(probe, assertFailsWith<IllegalStateException> { buildSigned.size(sha) })
         assertEquals(listOf(InputSignature("HEAD", "build-blobs/$sha")), seen)
     }
+
+    @Test fun `local directory publication overlaps metadata checks skips declared files and deduplicates uploads`() {
+        val root = testDir("parallel-local-publish")
+        try {
+            val dir = Files.createDirectories(root.resolve("mzn-dir"))
+            val declaredContent = "already-declared"
+            val declaredSha = ExecutionStore.digest(declaredContent)
+            Files.writeString(dir.resolve("model.mzn"), declaredContent)
+            for (i in 0 until 12) Files.writeString(dir.resolve("inc-$i.mzn"), "inc-$i")
+            Files.writeString(dir.resolve("dup-a.mzn"), "shared-bytes")
+            Files.writeString(dir.resolve("dup-b.mzn"), "shared-bytes")
+
+            val active = java.util.concurrent.atomic.AtomicInteger()
+            val peak = java.util.concurrent.atomic.AtomicInteger()
+            val together = java.util.concurrent.CountDownLatch(2)
+            val checkedKeys = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val uploadedKeys = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val transport = object : InputTransport {
+                override fun stored(key: String, sha: String): Long? =
+                    if (sha == declaredSha) declaredContent.length.toLong() else null
+                override fun matches(key: String, file: InputFile, md5: String): Boolean {
+                    checkedKeys += key
+                    val live = active.incrementAndGet()
+                    peak.accumulateAndGet(live) { prev, cur -> maxOf(prev, cur) }
+                    try {
+                        together.countDown()
+                        together.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                        return file.path.endsWith("inc-0.mzn")
+                    } finally { active.decrementAndGet() }
+                }
+                override fun put(key: String, source: Path, sha: String) { uploadedKeys += key }
+                override fun get(key: String, destination: Path, maxBytes: Long) = error("unexpected get")
+            }
+
+            val result = SharedInputs(root, transport).publish(
+                listOf("mzn-dir/model.mzn", "mzn-dir"),
+                declared = mapOf("mzn-dir/model.mzn" to declaredSha),
+            )
+            assertEquals(15, result.size)
+            assertEquals(result.map { it.file.path }.sorted(), result.map { it.file.path })
+            assertTrue(peak.get() in 2..8, "expected 2..8 concurrent metadata checks, saw ${peak.get()}")
+            assertFalse("input-blobs/$declaredSha" in checkedKeys, "declared file inside directory must skip local metadata checks")
+            val dupSha = ExecutionStore.digest("shared-bytes")
+            assertEquals(1, uploadedKeys.count { it == "input-blobs/$dupSha" }, "identical local blobs must upload only once")
+            assertEquals(0, active.get())
+        } finally { deleteTree(root) }
+    }
 }
