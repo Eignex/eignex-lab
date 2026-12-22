@@ -41,7 +41,6 @@ data class Outcome(
      *  `sourceValidation` statistic (`valid`, `invalid`, `unknown`). */
     val sourceValidation: SourceVerdict? = null,
     val sourceValidationReason: String? = null,
-    val floatApproximation: Boolean = false,
     /** The record's `validationPolicy`: how its claims were judged, `reported-result-v1` for the solver's own report. */
     val validationPolicy: String? = null,
     /** How far a solver record's solution claim was checked ([SourceValidation.check]); null for another solver's. */
@@ -51,11 +50,6 @@ data class Outcome(
     /** The solver's own objective and proof claim, kept by a check that withdrew them ([claimedSolution]). */
     val reportedObjective: String? = null,
     val reportedProven: Boolean = false,
-    /**
-     * Whether a checker accepted the witness: the lab's verdict, or the bench's where the lab's decided nothing, so a
-     * lab check that failed never undoes the bench's acceptance. Only a float approximation's claim needs it to count.
-     */
-    val accepted: Boolean = false,
     val optimumAssessment: OptimumAssessment? = null,
     val nativeProven: Boolean = proven,
 ) {
@@ -96,7 +90,6 @@ data class Outcome(
             val bench = SourceVerdict.of(stat(fields, "sourceValidation"))
             val validation = SourceVerdict.of(if (lab != null) labField("state") else bench?.word)
             val reason = if (lab != null) labField("reason") else stat(fields, "sourceValidationReason")
-            val approximation = stat(fields, "floatApproximation") == "true"
             // Only a rejection withdraws a claim ([SourceValidation.rejects]): the solver's own claim, which a bench
             // check moved aside when it could not decide or could not run, is read back whatever the check said, and
             // the verdict in force rejects it or leaves it standing.
@@ -106,11 +99,7 @@ data class Outcome(
             val proven = if (restored) stat(fields, "reportedProven") == "true" else field("proven")?.booleanOrNull ?: false
             val timeToBest = field("timeToBestMs")?.longOrNull ?: if (restored) producerTimeToBestMs(fields) else null
             val policy = (fields["validationPolicy"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
-            val accepted = validation == SourceVerdict.VALID || (!SourceValidation.rejects(validation) && bench == SourceVerdict.VALID)
-            // A float approximation's claim is on a grid, not on the source: it counts only once a checker accepts it,
-            // with or without a failed check beside it.
-            val rejected = SourceValidation.rejects(validation) ||
-                (approximation && (reportedFeasible == false || (reportedFeasible == true && !accepted)))
+            val rejected = SourceValidation.rejects(validation)
             val optimum = OptimumClaims.assessment(fields)
             return Outcome(
                 optimize = field("kind")?.content == "optimize",
@@ -119,7 +108,7 @@ data class Outcome(
                 // A record that says two things at once reads as the one it can mean ([Decision]): an infeasibility has no
                 // objective, and an undecided solve proved nothing.
                 objective = if (rejected || reportedFeasible == false) null else objective,
-                proven = !rejected && !approximation && proven && reportedFeasible != null &&
+                proven = !rejected && proven && reportedFeasible != null &&
                     optimum?.state != OptimumAssessment.CONTRADICTED,
                 timeToBestMs = if (rejected) null else timeToBest,
                 budgetMs = field("budgetMs")?.longOrNull ?: 0,
@@ -128,13 +117,11 @@ data class Outcome(
                 loadError = stat(fields, "loadError"),
                 sourceValidation = validation,
                 sourceValidationReason = reason,
-                floatApproximation = approximation,
                 validationPolicy = policy,
                 witness = if (lab != null) SourceValidation.labCheck(validation) else if (policy != null || fields.containsKey("finalWitness")) SourceValidation.check(validation, policy, reason) else null,
                 claimedSolution = reportedFeasible == true || stat(fields, "reportedFeasible") == "true",
                 reportedObjective = stat(fields, "reportedObjective")?.takeUnless { it == "null" },
                 reportedProven = stat(fields, "reportedProven") == "true",
-                accepted = accepted,
                 solveTimeMs = stat(fields, "solveTime")?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
                     ?.let { (it * MS_PER_S).toLong() },
                 elapsedMs = field("elapsedMs")?.longOrNull?.takeIf { it >= 0 },

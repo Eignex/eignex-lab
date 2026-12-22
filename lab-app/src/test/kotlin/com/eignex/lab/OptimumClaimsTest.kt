@@ -161,12 +161,6 @@ class OptimumClaimsTest {
     }
 
     @Test
-    fun `grid completion does not acquire original source optimum scope`() {
-        val grid = edit(point("7", proven = true)) { put("stats", buildJsonObject { put("floatApproximation", "true") }) }
-        assertEquals(OptimumAssessment.UNVERIFIED, assessed(grid, point("6")).state)
-    }
-
-    @Test
     fun `missing and indeterminate checks stay unverified when no checked scope is available`() {
         for (state in listOf(LabCheck.UNKNOWN, LabCheck.NOT_RUN, LabCheck.UNSUPPORTED, LabCheck.INVALID)) {
             val claim = point("7", proven = true, state = state)
@@ -309,7 +303,6 @@ class OptimumClaimsTest {
             val claim = point("7", proven = true)
             val cases = listOf(
                 claim.copy(problem = problem.copy(format = "MINIZINC")),
-                edit(claim) { put("stats", buildJsonObject { put("floatApproximation", "true") }) },
                 edit(claim) { remove("sourceHashes") },
                 edit(claim) { remove("objective"); remove("exactObjective") },
             )

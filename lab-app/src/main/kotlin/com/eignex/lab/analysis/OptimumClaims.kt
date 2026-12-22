@@ -152,7 +152,6 @@ object OptimumClaims {
 
     private fun scope(case: CaseResult): Scope? {
         val record = case.record as? JsonObject ?: return null
-        if (text(record["stats"] as? JsonObject, "floatApproximation") == "true") return null
         val sources = record["sourceHashes"] as? JsonObject ?: return null
         if (sources.isEmpty() || sources.values.any { (it as? JsonPrimitive)?.content?.matches(HASH) != true }) return null
         val explicit = record["optimalityScope"] as? JsonObject

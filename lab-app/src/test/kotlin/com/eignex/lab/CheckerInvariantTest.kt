@@ -214,22 +214,6 @@ class CheckerInvariantTest {
     }
 
     @Test
-    fun `a float approximation the bench accepted keeps its credit when the lab's check fails`() {
-        val grid = record(claims[1], Bench.VALID).replace("\"solveTime\":\"9.5\"", "\"solveTime\":\"9.5\",\"floatApproximation\":\"true\"")
-        fun outcome(lab: String) = Outcome.of(withLabCheck(Json.parseToJsonElement(grid), labStates.getValue(lab)))!!
-        for (lab in labStates.keys - LabCheck.INVALID) {
-            assertEquals(Reported(true, false, 81.0, TIME_TO_BEST, 1), outcome(lab).reported(), lab)
-            assertContains(verdict(outcome(lab), Status.DONE), "<small class=\"muted\">grid</small>", message = lab)
-        }
-        assertEquals(withdrawnClaim, outcome(LabCheck.INVALID).reported())
-        // Unaccepted, a grid claim never counted, and a failed lab check does not change that either.
-        val unaccepted = grid.replace("\"sourceValidation\":\"valid\"", "\"sourceValidation\":\"unknown\"")
-        for ((lab, check) in labStates) if (lab != LabCheck.VALID) {
-            assertEquals(withdrawnClaim, Outcome.of(withLabCheck(Json.parseToJsonElement(unaccepted), check))!!.reported(), lab)
-        }
-    }
-
-    @Test
     fun `a reference row ignores any check, being the reference solver's own report`() {
         val reference = """{"solver":"highs","kind":"optimize","maximize":false,"feasible":true,"objective":81.0,"proven":true,
             "budgetMs":10000,"stats":{"solveTime":"1.0"}}"""
