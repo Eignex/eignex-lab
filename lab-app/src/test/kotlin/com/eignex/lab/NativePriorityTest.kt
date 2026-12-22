@@ -209,4 +209,57 @@ class NativePriorityTest {
             nativeSolveCpuCapacity = 16000L, nativeMemoryCapacityMiB = 12000L, defaultCaseMemoryMiB = 4096, defaultSessionMemoryMiB = 512)
         assertTrue(memBounded.allows(low, tags), "remaining native memory cannot fit another 4608 MiB session")
     }
+
+    @Test fun `submitted job with source-only Mac bundle includes build memory floor before blocking native backfill`() {
+        val low = job("low")
+        val spec = ExperimentSpec("source-mac", bench = BenchSpec("bench.json"), sessionVcpus = 1)
+        val high = store.create("source-mac", "main", emptyList(), sessionVcpus = 1, priority = 10, experiment = spec)
+        val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
+        val nativeTarget = NomadQueueTarget(
+            NomadBatchJob("native", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8),
+                ResourceBudget(8000, 16384, 6), listOf("/release/bin/eignex-lab", "worker")),
+            setOf("arch:arm64"))
+        val cloudTarget = NomadQueueTarget(
+            NomadBatchJob("cloud", NomadPlatform.LINUX, "cloud", NomadCpuCapacity(28000, 8),
+                ResourceBudget(8000, 16384, 6), listOf("worker"), image = "registry/worker@sha256:" + "d".repeat(64)),
+            setOf("arch:x86_64"))
+        val policy = NomadQueueSettings("release", "http://127.0.0.1:8091", listOf(nativeTarget, cloudTarget),
+            preparationBudget = ResourceBudget(3000, 6144), caseMemoryMiB = 1024, sessionMemoryMiB = 512)
+        val sha = "a".repeat(40)
+        val macSource = WorkerBundle("1".repeat(64), emptyList(), Repositories.DEFAULT, sha, "mac", "arm64", "jdk25",
+            build = WorkerBuild(benchManifest = "bench.json"))
+        val linuxBuilt = WorkerBundle("2".repeat(64), emptyList(), Repositories.DEFAULT, sha, "linux", "amd64", "jdk25", build = null)
+        val manifest = WorkManifest("prep-cloud", "release", spec, arms, emptyList(), listOf(macSource, linuxBuilt),
+            ResourceBudget(3000, 6144), preparationTimeoutSec = 600)
+        val prepPayload = cloudTarget.template.copy(id = "prep-cloud", budget = ResourceBudget(3000, 6144)).render().toString()
+        val prepToken = ExecutionStore.token()
+        store.execution.createSession("prep-cloud", high, ExecutionClass.PREPARE, "release", ResourceBudget(3000, 6144),
+            prepToken, prepPayload, manifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(), manifest))
+        store.execution.bind("prep-cloud", prepToken, "alloc-cloud", "cloud-node", "release")
+        val claim = store.execution.claim("prep-cloud", prepToken, "alloc-cloud")!!
+        val plan = com.eignex.lab.bench.BenchPlan(List(3) {
+            com.eignex.lab.bench.BenchCase("c$it", resources = com.eignex.lab.bench.BenchResources(1, 1024, 60))
+        })
+        val selected = listOf(plan.cases.map(BenchRuns::problem))
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.phase(claim.owner, "uploading")
+        store.execution.commit(claim.owner, IterationResult(emptyList(),
+            preparation = PreparationResult(selected, listOf(linuxBuilt), benchPlan = plan,
+                benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+                armPlans = arms.associate { it.arm.label to plan })))
+        store.execution.loseSession("prep-cloud", "done")
+        store.plan(high, arms, selected.single(), Experiments.cases(3, arms.size, spec.seeds), List(3) { "true" to 5L })
+        store.setup(high, sha)
+
+        val solveBudget = ResourceBudget(1500, 6144, 1)
+        val solvePayload = nativeTarget.template.copy(id = "solve", budget = solveBudget,
+            nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+        store.execution.createSession("mac-1", high, ExecutionClass.SOLVE, "release", solveBudget, ExecutionStore.token(), solvePayload)
+        val priority = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 8000L, nativeMemoryCapacityMiB = 16384L, queueSettings = policy)
+        assertFalse(priority.allows(low, tags), "10240 MiB remain, enough for a second 6144 MiB source-building session")
+
+        store.execution.createSession("mac-2", high, ExecutionClass.SOLVE, "release", solveBudget, ExecutionStore.token(), solvePayload)
+        assertTrue(priority.allows(low, tags), "only 4096 MiB remain, below the 6144 MiB source-build floor for another native session")
+    }
 }

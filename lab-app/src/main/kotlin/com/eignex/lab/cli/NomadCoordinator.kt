@@ -199,7 +199,8 @@ internal class NomadCoordinator(
             cloudPriority = CloudPriority(store, queueSettings.targets, cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass })::allows,
             nativeMaxParallel = config.maxParallel, maxVcpusPerJob = queueSettings.maxVcpusPerJob,
             perHostParallel = queueSettings.perHostParallel, maxSessionsPerJob = queueSettings.maxSessionsPerJob,
-            nativeCaseMemoryMiB = queueSettings.caseMemoryMiB, nativeSessionMemoryMiB = queueSettings.sessionMemoryMiB)
+            nativeCaseMemoryMiB = queueSettings.caseMemoryMiB, nativeSessionMemoryMiB = queueSettings.sessionMemoryMiB,
+            queueSettings = queueSettings)
     }
 
     /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */
