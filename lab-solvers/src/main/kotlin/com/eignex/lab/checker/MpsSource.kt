@@ -14,6 +14,16 @@ internal object MpsSource {
     /** Thrown for a source solchecker would misread. */
     class Unsupported(message: String) : Exception(message)
 
+    /**
+     * What a source says about magnitudes: its largest coefficient, and whether it is [plain], with no constraint side
+     * or bound that is an infinity marker on the wrong side and no coefficient so small that solvers read it as zero.
+     */
+    class Magnitudes(val coefficient: BigDecimal, val plain: Boolean)
+
+    /** The finite bound solchecker gives an unbounded side, and the magnitude at which MPS writers mean no bound. */
+    val INFINITY = BigDecimal("1e20")
+    private val NEGLIGIBLE = BigDecimal("1e-16")
+
     private const val MAX_LINE = 1000
     private const val MAX_NAME = 255
     private const val MAX_EXPONENT = 1000
@@ -26,9 +36,8 @@ internal object MpsSource {
     private val UPPER = setOf("UP", "UI", "PL")
 
     /** Copy [source] to [target]; throws [Unsupported], saying why, on a source solchecker would misread. */
-    fun copy(source: BufferedReader, target: File) {
+    fun copy(source: BufferedReader, target: File): Magnitudes =
         target.bufferedWriter(Charsets.US_ASCII).use { out -> Reader(source) { out.write(it); out.write("\n") }.read() }
-    }
 
     private class Bounds(var lower: Boolean = false, var upper: Boolean = false, var upperOne: String? = null, var negativeUpper: Boolean = false)
 
@@ -41,8 +50,10 @@ internal object MpsSource {
         private val vectors = HashMap<String, String>()
         private val vectorRows = HashMap<String, HashSet<String>>()
         private val bounds = HashMap<String, Bounds>()
+        private var coefficient = BigDecimal.ONE
+        private var plain = true
 
-        fun read() {
+        fun read(): Magnitudes {
             while (section != "ENDATA") {
                 val line = source.readLine() ?: break
                 if (line.length > MAX_LINE) refuse("has a line over $MAX_LINE characters")
@@ -60,6 +71,7 @@ internal object MpsSource {
             bounds.entries.firstOrNull { it.value.negativeUpper && !it.value.lower }?.let {
                 refuse("gives ${it.key} a negative upper bound and no lower bound")
             }
+            return Magnitudes(coefficient, plain)
         }
 
         private fun data(line: String, fields: List<String>) {
@@ -82,7 +94,9 @@ internal object MpsSource {
                 column = fields[0]
             }
             for (i in 1 until fields.size step 2) {
-                number(fields[i + 1])
+                val magnitude = number(fields[i + 1]).abs()
+                coefficient = coefficient.max(magnitude)
+                if (magnitude.signum() != 0 && magnitude <= NEGLIGIBLE) plain = false
                 if (fields[i] == objective && !costed.add(fields[0])) refuse("gives column ${fields[0]} two objective coefficients")
             }
         }
@@ -94,7 +108,7 @@ internal object MpsSource {
             for (i in named until fields.size step 2) {
                 if (fields[i] == objective) refuse("has an objective constant")
                 if (!vectorRows.getOrPut(section) { HashSet() }.add(fields[i])) refuse("gives row ${fields[i]} two $section values")
-                number(fields[i + 1])
+                if (number(fields[i + 1]).abs() >= INFINITY) plain = false
             }
         }
 
@@ -108,6 +122,7 @@ internal object MpsSource {
             oneVector(if (named) fields[1] else "")
             val name = fields[if (named) 2 else 1]
             val value = if (type in VALUED || fields.size == 4) number(fields.last()) else null
+            if (value != null && ((type !in UPPER && value >= INFINITY) || (type !in LOWER && value <= INFINITY.negate()))) plain = false
             val seen = bounds.getOrPut(name) { Bounds() }
             if ((type !in UPPER && seen.lower) || (type !in LOWER && seen.upper)) refuse("bounds column $name twice on one side")
             if (type !in UPPER) seen.lower = true
