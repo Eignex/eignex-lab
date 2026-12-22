@@ -305,9 +305,9 @@ A higher-priority job holds lower-priority native work off only while it needs t
 natively (including while its cloud preparation is still unallocated), or its rows wait and its native solve sessions hold fewer than its vCPUs. Running at its full width (a
 one-vCPU sweep or confirmation, say), it lets lower-priority work backfill the rest. While that job is a scheduled run
 with a native session, backfill keeps the native reservation `nativeHeadroomCores` (queue settings, default 0) below
-`LAB_CORES`; beside a confirmation, `confirmationHeadroomCores` (default 0). The largest headroom of the runs above a job applies. A backfilled job's
-preparation and solve sessions shrink to the room left, and a session admitted before the run started yields between
-rows until the total fits. Set either key only once a release that reads it is live: an older API, runner or
+`LAB_CORES`; beside a confirmation, `confirmationHeadroomCores` (default 0). The largest headroom of the runs above a job applies. Backfilled
+solves can narrow to fit down to 1.5 vCPUs. Preparation waits for its full budget. A session admitted before
+the run started yields between rows until the total fits. Set either key only once a release that reads it is live: an older API, runner or
 coordinator refuses unknown queue settings keys. The runner takes the lock
 before updating or executing local work; remote Linux allocations continue. Ordinary updates restart only the
 API/runner/coordinator. They leave the Nomad agents and supervisor running. Changing those services requires the
@@ -694,16 +694,19 @@ immutable and retain frozen retry recipes. Reconciliation delivers cancellation 
 state is considered disposable; historical job results and provenance are never runtime-pruning candidates.
 
 Job `sessionVcpus` sets the width of each solve session (default `1`, or `arms × case CPUs + 1` with
-`simultaneousArms`). For `sessionVcpus: 1` with single-CPU cases, each cloud session
-requests 1,250 mCPU, including 250 mCPU for the worker. The target and remaining job budget can trim the
-allowance down to zero. The full reservation counts toward `maxVcpusPerJob`. Native solves and preparations
-receive no fractional allowance. Each session runs `max(1, sessionVcpus - 1)` cases at once divided by the largest case's CPUs,
-claiming whole paired rows to fill them; a target template's `parallel` does not limit that. While rows wait, the
+`simultaneousArms`). For `sessionVcpus: 1` with single-CPU cases, each session reserves
+1,500 mCPU, including 500 mCPU for the worker. The full reservation counts toward `maxVcpusPerJob`.
+The scheduler skips smaller targets and waits if the remaining budget is too small. Native reservations
+control admission and cloud quotas also enforce the limit at runtime. Each session runs
+`max(1, sessionVcpus - 1)` cases at once divided by the largest case's CPUs, claiming whole paired rows
+to fill them. A target template's `parallel` does not limit that. While rows wait, the
 queue adds sessions of that width until all of the job's solve sessions together reach the operator's `maxVcpusPerJob`
 (default 16), so a job spreads over several nodes; `maxSessionsPerJob` and the pending rows bound the count too. On the
-native worker, one machine, a job's sessions together hold at most its `sessionVcpus`, and each runs at most `LAB_MAX_PARALLEL`
-cases. Preparation reserves the job's `sessionVcpus` too, at most `maxVcpusPerJob`, at least `preparationBudget`, with memory
-scaled from it, within the target's budget and the local cores. A cloud preparation grows further into what one
+native worker, one machine, a job's sessions together hold at most its `sessionVcpus` or the
+minimum for one worker, whichever is larger. Each runs at most `LAB_MAX_PARALLEL` cases.
+Preparation reserves at least 3 vCPUs independently of solve width. The default `preparationBudget` is
+3 vCPUs and 6,144 MiB. Larger configured CPU budgets apply in full. Smaller ones scale up to 3 vCPUs with
+memory scaled proportionally up to the target's limit. A cloud preparation grows further into what one
 running node of its target leaves idle (the coordinator's ten-second node sample, less every unregistered session of
 that class): at most the node's logical CPUs divided by `maxConcurrentBuildsPerNode`, the target's budget and
 `maxVcpusPerJob`, in whole vCPUs with memory in `preparationBudget`'s proportion. Workers size Gradle workers and heap

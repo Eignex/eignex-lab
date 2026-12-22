@@ -19,8 +19,8 @@ Repository map: [README](README.md). Operations: [deploy/SETUP.md](deploy/SETUP.
 
 ## Planning
 
-- Omit `"sessionVcpus"` (default `1`) for ordinary single-threaded jobs. Each cloud solve session gets one case slot
-  and up to 0.25 extra vCPU for worker overhead, while multiple sessions still scale up to `maxVcpusPerJob`. Paired
+- Omit `"sessionVcpus"` (default `1`) for ordinary single-threaded jobs. Each solve session reserves 1.5 vCPUs
+  for one case slot and worker overhead. Preparation reserves at least 3 vCPUs independently of solve width. Paired
   arms run sequentially on the same worker. When timing requires simultaneous starts, set `"simultaneousArms": true`;
   omitting `"sessionVcpus"` then sizes each session to `arms × CPUs per case + 1` automatically (or set
   `"sessionVcpus"` explicitly when a bench planner declares more CPUs per case than the spec).

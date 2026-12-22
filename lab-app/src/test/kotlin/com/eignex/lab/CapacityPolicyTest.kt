@@ -323,7 +323,7 @@ class CapacityPolicyTest {
         assertEquals(emptySet(), CapacityObservation.unqueued(both, listOf(job(1, auto)), emptyList()))
         assertEquals(setOf("general", "arm"), CapacityObservation.unqueued(both, listOf(job(1, local), job(2, auto, paused = true), job(3, onDemand)), emptyList()))
         // Prepared admission holds, fully claimed prepared jobs, and prepared requiredTags also mark incompatible pools unqueued.
-        val held = job(4, auto).copy(preparedAdmissionHold = PreparedAdmissionHold.Hours)
+        val held = job(4, auto).copy(preparedAdmissionHold = PreparedAdmissionHold.Width(3))
         assertEquals(setOf("general", "arm"), CapacityObservation.unqueued(both, listOf(held), emptyList()))
         val fullyClaimed = job(5, auto).copy(setupDone = true)
         assertEquals(setOf("general", "arm"), CapacityObservation.unqueued(both, listOf(fullyClaimed), emptyList(), unclaimed = { 0 }))

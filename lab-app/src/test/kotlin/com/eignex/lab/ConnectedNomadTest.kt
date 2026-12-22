@@ -66,14 +66,14 @@ class ConnectedNomadTest {
         val spec = ExperimentSpec("automatic-http", bench = BenchSpec("bench.json"), grid = mapOf("param.x" to listOf("a", "b")),
             repeats = 2, host = Experiments.AWS_HOST)
         val job = store.create(spec.name, "main", emptyList(), sessionVcpus = 2, experiment = spec)
-        val budget = ResourceBudget(2000, 2048, 2)
+        val budget = ResourceBudget(3000, 3072, 2)
         val template = NomadBatchJob("template", NomadPlatform.LINUX, "lab-prototype-linux",
             NomadCpuCapacity(System.getenv("LAB_NOMAD_TEST_MHZ").toInt(), System.getenv("LAB_NOMAD_TEST_CPUS").toInt()), budget,
             listOf("worker"), System.getenv("LAB_NOMAD_TEST_IMAGE"), networkMode = "host", statusHostVolume = "lab-status", cacheHostVolume = "lab-cache")
         val port = System.getenv("LAB_NOMAD_TEST_API_PORT").toInt()
         val settings = NomadQueueSettings("connected-probe", "http://127.0.0.1:$port",
             listOf(NomadQueueTarget(template, setOf(if (workerArch() == "arm64") "arch:arm64" else "arch:x86_64"))),
-            preparationBudget = ResourceBudget(1000, 1024), preparationTimeoutSec = 60, caseMemoryMiB = 512, sessionMemoryMiB = 256, maxSessionsPerJob = 2)
+            preparationBudget = ResourceBudget(3000, 3072), preparationTimeoutSec = 60, caseMemoryMiB = 512, sessionMemoryMiB = 256, maxSessionsPerJob = 2)
         val config = Config(dataDir = root, jobsDir = root.resolve("jobs"), minFreeBytes = 0)
         NomadBuildVolumes(client, settings).reconcile()
         assertTrue(client.hostVolumes().any { it["Name"]?.jsonPrimitive?.content == "lab-cache" })

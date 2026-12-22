@@ -111,6 +111,8 @@ data class Config(
     val nomadQueue: NomadQueueSettings? by lazy {
         nomadQueueSettings?.let { kotlinx.serialization.json.Json.decodeFromString<NomadQueueSettings>(Files.readString(it)).withLocalCpu(cpuCapabilities) }
     }
+    internal val nativePreparationCores: Int get() = if (buildCores > 0) buildCores else cores
+
     /** Where the lab keeps its files. */
     val paths: DataPaths get() = DataPaths(dataDir, jobsDir, corpusDir, volumesRoot, volumeAccess, jobsArchive, artifactArchive)
     /** The local machine as the lab schedules work on it. */
