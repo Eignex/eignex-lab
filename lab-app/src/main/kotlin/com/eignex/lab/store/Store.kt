@@ -429,7 +429,7 @@ internal fun withLabCheck(record: JsonElement?, check: String?): JsonElement? {
 
 /** The stats scoring, the trend and the scoreboard read from a case record ([Outcome.of], [Scoreboard.profiles]). */
 internal val SCORING_STATS = listOf(
-    "sourceValidation", "sourceValidationReason", "floatApproximation", "referenceError", "unsupported", "loadError",
+    "sourceValidation", "sourceValidationReason", "referenceError", "unsupported", "loadError",
     "solveTime", "profile", "solvePipeline", "referenceVersion", "validation", "dualBound",
     "reportedFeasible", "reportedObjective", "reportedExactObjective", "reportedProven",
 )

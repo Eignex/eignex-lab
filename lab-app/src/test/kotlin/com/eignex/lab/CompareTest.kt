@@ -86,31 +86,15 @@ class CompareTest {
     }
 
     @Test
-    fun `grid proof claims receive at most checked feasibility credit`() {
-        for (validation in listOf("valid", "unknown")) {
-            val record = Json.parseToJsonElement(
-                """{"kind":"optimize","feasible":true,"objective":1,"proven":true,"budgetMs":1000,
-                    "stats":{"sourceValidation":"$validation","floatApproximation":"true"}}""",
-            )
+    fun `float approximation claims count as the solver reported them`() {
+        for (feasible in listOf(true, false)) {
+            val claim = """"kind":"optimize","feasible":$feasible,"proven":true,"budgetMs":1000"""
+            fun outcome(approximation: Boolean) = Outcome.of(Json.parseToJsonElement(
+                """{$claim,"stats":{"sourceValidation":"unknown","floatApproximation":"$approximation"}}"""))
 
-            val checked = requireNotNull(Outcome.of(record))
-
-            assertEquals(if (validation == "valid") 1 else 0, checked.rank)
-            assertEquals(false, checked.proven)
+            assertEquals(2, outcome(true)?.rank)
+            assertEquals(outcome(false), outcome(true))
         }
-    }
-
-    @Test
-    fun `grid refutations cannot count as source infeasibility`() {
-        val record = Json.parseToJsonElement(
-            """{"feasible":false,"proven":true,"stats":{"floatApproximation":"true"}}""",
-        )
-
-        val checked = requireNotNull(Outcome.of(record))
-
-        assertEquals(0, checked.rank)
-        assertEquals(null, checked.feasible)
-        assertEquals(false, checked.proven)
     }
 
     @Test

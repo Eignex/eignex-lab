@@ -787,24 +787,6 @@ private fun outcomeWord(outcome: Outcome?, status: Status): Html =
                     text("invalid solution")
                 }
             }
-        outcome.floatApproximation && !outcome.accepted ->
-            buildHtml {
-                span(classes = "PARTIAL") {
-                    attributes["title"] = (outcome.sourceValidationReason.orEmpty())
-                    text("unchecked grid")
-                }
-            }
-        outcome.floatApproximation && outcome.feasible == true ->
-            buildHtml {
-                span {
-                    attributes["title"] = "source-checked grid witness; source optimality unproved"
-                    emit(outcome.objective?.let(::number) ?: "sat")
-                    text(" ")
-                    small(classes = "muted") {
-                        text("grid")
-                    }
-                }
-            }
         outcome.feasible == false -> buildHtml { text("infeasible") }
         outcome.feasible == null ->
             buildHtml {
@@ -824,7 +806,7 @@ private fun outcomeWord(outcome: Outcome?, status: Status): Html =
  * for a check that could not decide, the reason and policy on hover. An accepted witness is a valid
  * solution; a proof of optimality beside it (the star) is still the solver's own claim. Nothing for
  * an outcome with no solution claim, for another solver's, or where the verdict already says it (an
- * invalid solution, a float grid). A [compact] mark is a sign, for a table of many: a tick for checked, a question
+ * invalid solution). A [compact] mark is a sign, for a table of many: a tick for checked, a question
  * mark for indeterminate, and nothing for the solver's own report, which is what an unmarked verdict is.
  */
 internal fun witnessMark(outcome: Outcome?, compact: Boolean = false): Html {
@@ -832,7 +814,7 @@ internal fun witnessMark(outcome: Outcome?, compact: Boolean = false): Html {
         outcome == null || outcome.error || outcome.unsupported != null || outcome.loadError != null
     )
         return buildHtml {}
-    if (!outcome.claimedSolution || outcome.floatApproximation) return buildHtml {}
+    if (!outcome.claimedSolution) return buildHtml {}
     val policy = outcome.validationPolicy?.let { " (policy ${it})" }.orEmpty()
     return when (outcome.witness) {
         WitnessCheck.ACCEPTED ->

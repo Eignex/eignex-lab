@@ -112,10 +112,8 @@ class ConfirmTest {
             listOf(optimization("6"))).problems.isEmpty())
         assertTrue(Confirm.flips(listOf(optimization("7", proven = true)),
             listOf(optimization("8", proven = true))).problems.isEmpty())
-        for (stats in listOf("\"sourceValidation\":\"invalid\"", "\"floatApproximation\":true,\"sourceValidation\":\"valid\"")) {
-            val rejected = listOf(optimization("7", proven = true, extra = ",\"stats\":{$stats}"))
-            assertTrue(Confirm.flips(rejected, listOf(optimization("7"))).proofLost.isEmpty())
-        }
+        val rejected = listOf(optimization("7", proven = true, extra = ",\"stats\":{\"sourceValidation\":\"invalid\"}"))
+        assertTrue(Confirm.flips(rejected, listOf(optimization("7"))).proofLost.isEmpty())
     }
 
     @Test

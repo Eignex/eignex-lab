@@ -18,9 +18,9 @@ stored under their original policies, including retired checker receipts; remova
 A satisfaction problem is fully decided by either SAT or UNSAT. Optimization counts an incumbent as solved and a
 native optimum or infeasibility result as fully decided. Missing, unsupported or indeterminate point checks do not
 suppress native completion credit. A checker rejection or a scope-matched checked counterexample withdraws the
-rejected claim. Float approximations require source acceptance and supply no original-source completion claim.
-Case and job summaries retain the `proven` field for the fully decided count or share. Native completion claims
-and independent receipts remain separate evidence: counting completion does not create a checked proof.
+rejected claim. Case and job summaries retain the `proven` field for the fully decided count or share. Native
+completion claims and independent receipts remain separate evidence: counting completion does not create a
+checked proof.
 
 ## Native optimum contradictions
 
