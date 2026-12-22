@@ -2814,6 +2814,30 @@ class NomadQueueTest {
         assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
         assertEquals(listOf(cloudPrep.id), store.execution.sessions(warmAuto).map { it.id })
 
+        // Even once Nomad places the preparation on that node (consuming its free room while pulling the image before
+        // worker registration), handoff must preserve the assigned cloud preparation rather than retiring it to Mac.
+        control.nodeTasks["warm"] = listOf(buildJsonObject {
+            put("ID", "alloc-prep"); put("JobID", cloudPrep.nomadJobId); put("ClientStatus", "pending")
+            putJsonObject("AllocatedResources") { putJsonObject("Tasks") { putJsonObject("worker") {
+                putJsonObject("Cpu") { put("CpuShares", 8000) }; putJsonObject("Memory") { put("MemoryMB", 8192) }
+            } } }
+        })
+        val resampledBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val resampledQueue = queue(policy = policy, capacity = pools(), admitting = resampledBackend, nativeFree = true)
+        assertFalse(resampledBackend.hasCapacity(policy.targets.single { !it.native }.template, cloudPrep.budget))
+        resampledQueue.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals(listOf(cloudPrep.id), store.execution.sessions(warmAuto).map { it.id })
+
+        // Likewise when NomadReconciler has already recorded pending.node before worker registration.
+        control.nodeTasks.remove("warm")
+        control.nodeInventory.remove("warm")
+        store.execution.preparationNode(cloudPrep.id, "warm")
+        val hintBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        queue(policy = policy, capacity = pools(), admitting = hintBackend, nativeFree = true).reconcile()
+        assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals(listOf(cloudPrep.id), store.execution.sessions(warmAuto).map { it.id })
+
         // Local-only jobs still prepare on the Mac even when cloud nodes are warm.
         val localOnly = job(ExperimentSpec("local-only-mac", sessionVcpus = 2, host = Experiments.LAB_HOST))
         q.reconcile()

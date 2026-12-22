@@ -16,13 +16,21 @@ import kotlinx.serialization.json.*
 internal class NomadCpuPlacement(private val nomad: NomadControl, private val nanoTime: () -> Long = System::nanoTime) {
     /** A Nomad node as calibration sees it: its class, CPU, and the CPU (MHz) and memory (MiB) still free on it. */
     internal data class Node(val id: String, val nodeClass: String, val capacity: NomadCpuCapacity,
-                             val freeCpu: Long, val freeMemory: Long, val capacityId: String? = null)
+                             val freeCpu: Long, val freeMemory: Long, val capacityId: String? = null,
+                             val jobs: Set<String> = emptySet())
     private var sampledAt = Long.MIN_VALUE
     private var nodes = emptyList<Node>()
 
     @Synchronized
     fun hasCapacity(template: NomadBatchJob, budget: ResourceBudget): Boolean =
         fittingCapacityIds(template, budget).isNotEmpty()
+
+    /** Whether [nomadJobId] already has a pending/running/unknown allocation on a ready node in the latest sample. */
+    @Synchronized
+    fun isPlacedOnReadyNode(nomadJobId: String): Boolean {
+        refresh()
+        return nodes.any { nomadJobId in it.jobs }
+    }
 
     /** Capacity IDs (`meta.lab_capacity_id`, or null when unset) of ready nodes with enough free CPU and memory for [budget]. */
     @Synchronized
@@ -115,6 +123,7 @@ internal class NomadCpuPlacement(private val nomad: NomadControl, private val na
         val cpu = tasks.sumOf { ((it["Cpu"] as? JsonObject)?.get("CpuShares") as? JsonPrimitive)?.longOrNull ?: mhz.toLong() }
         val freeMemory = memory(node["NodeResources"] as? JsonObject) - memory(node["ReservedResources"] as? JsonObject) - tasks.sumOf(::memory)
         val capacityId = (node["Meta"] as? JsonObject)?.get(CapacityWire.CAPACITY_ID_META)?.jsonPrimitive?.content
-        Node(id, node.getValue("NodeClass").jsonPrimitive.content, NomadCpuCapacity(mhz, cores), mhz.toLong() - cpu, freeMemory, capacityId)
+        val jobs = allocations.mapNotNull { it["JobID"]?.jsonPrimitive?.content }.toSet()
+        Node(id, node.getValue("NodeClass").jsonPrimitive.content, NomadCpuCapacity(mhz, cores), mhz.toLong() - cpu, freeMemory, capacityId, jobs)
     }
 }

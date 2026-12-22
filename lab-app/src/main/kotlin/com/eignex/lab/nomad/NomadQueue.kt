@@ -320,7 +320,8 @@ class NomadQueue(
                             val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass }
                             val sourceExcluded = (placement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
                             if (source != null && buildMemory(source) == 0 &&
-                                warmBilling(source, waiting.budget, snapshot, pools, now, sourceExcluded) in setOf(WarmBilling.PAID_BLOCK, WarmBilling.STANDARD)) {
+                                (waiting.node != null || backend.isPlacedOnReadyNode(waiting.nomadJobId) ||
+                                    warmBilling(source, waiting.budget, snapshot, pools, now, sourceExcluded) in setOf(WarmBilling.PAID_BLOCK, WarmBilling.STANDARD))) {
                                 continue
                             }
                         }
@@ -522,6 +523,8 @@ class NomadQueue(
                                           queueRecipe: NomadQueueSettings, runtime: NomadWorkerRuntime,
                                           pending: ExecutionSession, active: List<Job>,
                                           backlog: List<Job>, boundJobs: Set<Long>) {
+        // Already assigned to a node by Nomad (e.g. pulling image before worker registration): keep it.
+        if (pending.node != null || backend.isPlacedOnReadyNode(pending.nomadJobId)) return
         val frozen = store.execution.manifest(pending.id)
         val prepQueue = runtime.preparationQueue(queueRecipe, frozen.release) ?: return
         val candidates = prepQueue.matching(spec, job.origin, Placement.cloudSchedule(job.origin, schedules),
