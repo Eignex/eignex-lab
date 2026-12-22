@@ -184,4 +184,29 @@ class NativePriorityTest {
         val priority = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 6, maxSessionsPerJob = 4)
         assertTrue(priority.allows(low, tags), "only 2 vCPUs remain under maxVcpusPerJob=6, below the accepted plan's 4-CPU case requirement")
     }
+
+    @Test fun `submitted job releases native priority when another minimum session does not fit native CPU or memory capacity`() {
+        val low = job("low")
+        val spec = ExperimentSpec("three-cpu", problems = listOf(mapOf("suite" to "s")), base = mapOf("processors" to "3"),
+            sessionVcpus = 3, host = Experiments.LAB_HOST)
+        val high = store.create("three-cpu", "main", emptyList(), sessionVcpus = 3, priority = 10, experiment = spec)
+        val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
+        val problems = listOf(Problem("s", "p1"), Problem("s", "p2"), Problem("s", "p3"))
+        store.plan(high, arms, problems, Experiments.cases(3, arms.size, spec.seeds), List(3) { "true" to 5L })
+        store.setup(high, "a".repeat(40))
+        val budget = ResourceBudget(3000, 4608, 1)
+        val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), budget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+        store.execution.createSession("three-1", high, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
+        val cpuBounded = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 8000L, nativeMemoryCapacityMiB = 16384L, defaultCaseMemoryMiB = 4096, defaultSessionMemoryMiB = 512)
+        assertFalse(cpuBounded.allows(low, tags), "5 cores remain on the 8-core native worker, enough for a second 3-CPU session")
+
+        store.execution.createSession("three-2", high, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
+        assertTrue(cpuBounded.allows(low, tags), "only 2 cores remain on the 8-core native worker, so a third 3-CPU session cannot fit")
+
+        val memBounded = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 16, maxSessionsPerJob = 8,
+            nativeSolveCpuCapacity = 16000L, nativeMemoryCapacityMiB = 12000L, defaultCaseMemoryMiB = 4096, defaultSessionMemoryMiB = 512)
+        assertTrue(memBounded.allows(low, tags), "remaining native memory cannot fit another 4608 MiB session")
+    }
 }

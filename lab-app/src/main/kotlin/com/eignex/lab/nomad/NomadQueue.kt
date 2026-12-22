@@ -665,7 +665,9 @@ class NomadQueue(
         if (!nativeAllowed(id)) null
         else NativePriority(store, settings.nativeHeadroomCores, settings.confirmationHeadroomCores,
             config.nativePreparationCores * 1000, config.maxParallel, settings.maxVcpusPerJob,
-            settings.perHostParallel, settings.maxSessionsPerJob)
+            settings.perHostParallel, settings.maxSessionsPerJob,
+            config.cores * 1000L, target.template.budget.memoryMiB.toLong(),
+            settings.caseMemoryMiB, settings.sessionMemoryMiB)
             .headroom(id, target.capabilities)?.let { config.cores * 1000L - it }
 
     private fun freshSnapshot(): CapacitySnapshot? =

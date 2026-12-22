@@ -30,6 +30,10 @@ internal class NativePriority(
     private val maxVcpusPerJob: Int? = null,
     private val perHostParallel: Int? = null,
     private val maxSessionsPerJob: Int? = null,
+    private val nativeSolveCpuCapacity: Long? = null,
+    private val nativeMemoryCapacityMiB: Long? = null,
+    private val defaultCaseMemoryMiB: Int? = null,
+    private val defaultSessionMemoryMiB: Int? = null,
 ) {
     /** Whether job [id] may start native work now on a worker with [tags] (every native worker when null). */
     fun allows(id: Long, tags: Set<String>? = null): Boolean = headroom(id, tags) != null
@@ -83,34 +87,40 @@ internal class NativePriority(
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
                 it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
                 // A scheduled run or confirmation capped at its session width has no use for more of the machine once full;
-                // submitted jobs scale across free native cores until an admission limit prevents another native session.
+                // submitted jobs scale across free native cores until an admission or native capacity limit prevents another session.
                 it.nativeWidthCapped -> (native[it.id]?.solveCpuMillis ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
                 else -> {
                     val held = native[it.id] ?: ExecutionStore.NativeJobWork()
-                    if (held.solveSessions == 0) true
-                    else {
-                        val recipe by lazy { store.execution.storedQueueRecipe(it.id) }
-                        val sessionsCap = maxSessionsPerJob ?: recipe?.maxSessionsPerJob
-                        val parallelCap = listOfNotNull(nativeMaxParallel, perHostParallel ?: recipe?.perHostParallel).minOrNull()
-                        val minCases = if (it.experiment.simultaneousArms) {
-                            store.plans.casePlan(it.id).groupingBy { row -> Triple(row.problem, row.seed, row.repeat) }
-                                .eachCount().values.maxOrNull()
-                                ?: runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
-                        } else 1
-                        val cpuCap = maxVcpusPerJob ?: recipe?.maxVcpusPerJob
-                        val plannedCaseCpus = store.execution.acceptedPreparation(it.id)?.let { prep ->
-                            prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }
-                                .flatMap { plan -> plan.cases }.maxOfOrNull { case -> case.resources.cpus }
-                        }
-                        val caseCpus = (plannedCaseCpus ?: runCatching { Experiments.caseCpus(it.experiment) }.getOrDefault(1)).coerceAtLeast(1)
-                        val minCaseCpu = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), caseCpus * 1000L)
-                        val minSessionCpu = if (minCases > 1)
-                            maxOf(minCaseCpu, Math.addExact(Math.multiplyExact(minCases.toLong(), caseCpus.toLong()), 1L) * 1000L)
-                        else minCaseCpu
-                        (sessionsCap == null || held.solveSessions < sessionsCap) &&
-                            (parallelCap == null || held.solveParallel + minCases <= parallelCap) &&
-                            (cpuCap == null || held.solveCpuMillis + minSessionCpu <= maxOf(minCaseCpu, cpuCap * 1000L))
-                    }
+                    val recipe by lazy { store.execution.storedQueueRecipe(it.id) }
+                    val sessionsCap = maxSessionsPerJob ?: recipe?.maxSessionsPerJob
+                    val parallelCap = listOfNotNull(nativeMaxParallel, perHostParallel ?: recipe?.perHostParallel).minOrNull()
+                    val minCases = if (it.experiment.simultaneousArms) {
+                        store.plans.casePlan(it.id).groupingBy { row -> Triple(row.problem, row.seed, row.repeat) }
+                            .eachCount().values.maxOrNull()
+                            ?: runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
+                    } else 1
+                    val cpuCap = maxVcpusPerJob ?: recipe?.maxVcpusPerJob
+                    val plannedCases = store.execution.acceptedPreparation(it.id)?.let { prep ->
+                        prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }.flatMap { plan -> plan.cases }
+                    }.orEmpty()
+                    val caseCpus = (plannedCases.maxOfOrNull { case -> case.resources.cpus }
+                        ?: runCatching { Experiments.caseCpus(it.experiment) }.getOrDefault(1)).coerceAtLeast(1)
+                    val minCaseCpu = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), caseCpus * 1000L)
+                    val minSessionCpu = if (minCases > 1)
+                        maxOf(minCaseCpu, Math.addExact(Math.multiplyExact(minCases.toLong(), caseCpus.toLong()), 1L) * 1000L)
+                    else minCaseCpu
+                    val caseMemMiB = plannedCases.maxOfOrNull { case -> case.resources.memoryMiB }
+                        ?: (defaultCaseMemoryMiB ?: recipe?.caseMemoryMiB)?.toLong()
+                    val sessionMemMiB = (defaultSessionMemoryMiB ?: recipe?.sessionMemoryMiB)?.toLong()
+                    val minSessionMemoryMiB = if (caseMemMiB != null && sessionMemMiB != null)
+                        sessionMemMiB + minCases.toLong() * caseMemMiB
+                    else null
+                    (sessionsCap == null || held.solveSessions < sessionsCap) &&
+                        (parallelCap == null || held.solveParallel + minCases <= parallelCap) &&
+                        (cpuCap == null || held.solveCpuMillis + minSessionCpu <= maxOf(minCaseCpu, cpuCap * 1000L)) &&
+                        (nativeSolveCpuCapacity == null || held.solveCpuMillis + minSessionCpu <= nativeSolveCpuCapacity) &&
+                        (nativeMemoryCapacityMiB == null || minSessionMemoryMiB == null ||
+                            held.solveMemoryMiB + minSessionMemoryMiB <= nativeMemoryCapacityMiB)
                 }
             }
         }
