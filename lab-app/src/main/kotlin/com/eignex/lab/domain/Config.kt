@@ -114,7 +114,7 @@ data class Config(
         nomadQueueSettings?.let { kotlinx.serialization.json.Json.decodeFromString<NomadQueueSettings>(Files.readString(it)).withLocalCpu(cpuCapabilities) }
     }
     /** Where the lab keeps its files. */
-    val paths: DataPaths get() = DataPaths(dataDir, jobsDir, corpusDir, volumesRoot, volumeAccess, jobsArchive)
+    val paths: DataPaths get() = DataPaths(dataDir, jobsDir, corpusDir, volumesRoot, volumeAccess, jobsArchive, artifactArchive)
     /** The local machine as the lab schedules work on it. */
     val local: LocalNode get() = LocalNode(cores, maxParallel, defaultParallel, localNodeTags)
     /** What the status pages and the queue's read side show of the settings. */
@@ -239,6 +239,7 @@ data class DataPaths(
     val volumeAccess: VolumeAccess = VolumeAccess(),
     /** Ended jobs' directories, moved off [jobsDir] ([Config.jobsArchive]). */
     val jobsArchive: Path? = null,
+    val artifactArchive: Path? = null,
 ) {
     val database: Path get() = dataDir.resolve("lab.db")
     /** Saved-capture archives an analysis job may name by a path under it ([CaptureArchives]). */

@@ -222,6 +222,30 @@ class AcceptedArtifactFilesTest {
         assertEquals(lab.names.toSet(), reader.entries(lab.job, jobFiles(lab.root)).filter { it.sha256 != null }.map { it.path }.toSet())
     }
 
+    @Test fun `outputs accepted after a trimmed retry are listable and downloadable`() {
+        val lab = Lab(initialCommit = false)
+        assertEquals(CancelOutcome.CANCELLED, lab.store.requestCancel(lab.job))
+        JobTrim(lab.config.jobsDir, lab.store::ended, { Long.MAX_VALUE }, { _, _ -> }, maxAgeMs = 0).run()
+        assertTrue(JobStorage(lab.config.paths, lab.store).retry(lab.job))
+        lab.commitAccepted()
+        val reader = AcceptedArtifactFiles(lab.config, lab.store, lab.blobs)
+        assertEquals(lab.names.toSet(), reader.listing(lab.job).replaced)
+        assertEquals(lab.hashes.first(), reader.resolve(lab.job, lab.names.first().split('/'))?.sha256)
+    }
+
+    @Test fun `retry invalidates cached names without bringing back trimmed raw results`() {
+        val lab = Lab()
+        val reader = AcceptedArtifactFiles(lab.config, lab.store, lab.blobs)
+        assertEquals(lab.names.toSet(), reader.listing(lab.job).replaced)
+        assertEquals(CancelOutcome.CANCELLED, lab.store.requestCancel(lab.job))
+        JobTrim(lab.config.jobsDir, lab.store::ended, { Long.MAX_VALUE }, { _, _ -> }, maxAgeMs = 0).run()
+        assertTrue(JobStorage(lab.config.paths, lab.store).retry(lab.job))
+        assertFalse(Files.exists(lab.root.resolve(JobFileNames.TRIMMED)))
+        assertEquals(setOf("cases/0/record.json"), reader.listing(lab.job).replaced)
+        assertFailsWith<ApiError.NotFound> { reader.resolve(lab.job, lab.names.first().split('/')) }
+        assertNotNull(reader.resolve(lab.job, lab.names.last().split('/')))
+    }
+
     @Test fun `trimmed jobs retain records without resurrecting accepted raw artifacts or their aliases`() = testApplication {
         val lab = Lab()
         application { api(lab.services) }

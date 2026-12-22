@@ -38,7 +38,7 @@ data class VolumeReport(
 
 /**
  * The file systems the lab writes to: the data directory (`LAB_DATA`, with the database, worktrees and Gradle), the
- * job files (`LAB_JOBS`) and the corpus cache (`LAB_CORPUS`), which may each live on a volume of their own. A directory
+ * job files (`LAB_JOBS`), the corpus cache (`LAB_CORPUS`) and any configured job or artifact archives. A directory
  * under `/Volumes/<name>` ([Config.volumesRoot]) needs that volume mounted: while it is not, the lab holds its queue and
  * creates nothing there, since `/Volumes/<name>` would otherwise become a plain folder on the internal disk. A mounted
  * volume must also answer: each directory is read and written within a timeout ([VolumeAccess]), since macOS's privacy
@@ -52,20 +52,24 @@ object Volumes {
     const val CORPUS = VolumeProbes.CORPUS
 
     /** The lab's directories, each with its setting and the label a hold names it by. */
-    fun paths(paths: DataPaths): List<VolumePath> = listOf(
-        VolumePath("LAB_DATA", "data", paths.dataDir.toString()),
-        VolumePath("LAB_JOBS", JOB_FILES, paths.jobsDir.toString()),
-        VolumePath("LAB_CORPUS", CORPUS, paths.corpusDir.toString()),
-    )
+    fun paths(paths: DataPaths): List<VolumePath> = buildList {
+        add(VolumePath("LAB_DATA", "data", paths.dataDir.toString()))
+        add(VolumePath("LAB_JOBS", JOB_FILES, paths.jobsDir.toString()))
+        add(VolumePath("LAB_CORPUS", CORPUS, paths.corpusDir.toString()))
+        paths.jobsArchive?.let { add(VolumePath("LAB_JOBS_ARCHIVE", "job archive", it.toString())) }
+        paths.artifactArchive?.let { add(VolumePath("LAB_ARTIFACT_ARCHIVE", "artifact archive", it.toString())) }
+    }
 
     /** Why the job files cannot be used now ([problem]), or null when they can. */
     fun jobFiles(paths: DataPaths, mounted: (Path) -> Boolean = ::isMounted): String? =
         problem(JOB_FILES, paths.jobsDir, paths.volumesRoot, paths.volumeAccess, mounted)
 
-    /** Why the job files or the corpus cannot be used now ([problem]), or null when both can. */
+    /** Why a configured job, corpus or archive directory cannot be used now, or null when all can. */
     fun missing(paths: DataPaths, mounted: (Path) -> Boolean = ::isMounted): String? {
         if (!paths.volumeAccess.watching) probeAll(paths, mounted)
-        return jobFiles(paths, mounted) ?: problem(CORPUS, paths.corpusDir, paths.volumesRoot, paths.volumeAccess, mounted)
+        return paths(paths).filterNot { it.name == "LAB_DATA" }.firstNotNullOfOrNull {
+            problem(it.label, Path.of(it.path), paths.volumesRoot, paths.volumeAccess, mounted)
+        }
     }
 
     /**

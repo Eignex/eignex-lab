@@ -74,7 +74,7 @@ fun Store.requestCancel(jobId: Long): CancelOutcome = executionTransaction { db 
  * and its finished ones kept, and its whole-run limit counts again from now. Its worktree is gone, so the runner sets it up afresh, planning it only if it never
  * was. False when there is no such job or it did not fail or get cancelled.
  */
-fun Store.retry(jobId: Long): Boolean = executionTransaction { db ->
+fun Store.retry(jobId: Long, host: HostPlacement? = null): Boolean = executionTransaction { db ->
     val reopened = db.sqlUpdate(
         // A retry grants the whole-run limit afresh; run_ms itself keeps the job's full cost.
         "UPDATE jobs SET status = ?, error = NULL, finished_at = NULL, cancel_requested = 0, paused = 0, running_since = NULL, deadline_from_ms = run_ms, " +
@@ -82,6 +82,8 @@ fun Store.retry(jobId: Long): Boolean = executionTransaction { db ->
         Status.QUEUED.name, jobId, Status.FAILED.name, Status.CANCELLED.name,
     ) == 1
     if (reopened) {
+        // Publish any new placement in the same transaction that makes this job visible to admission.
+        if (host != null) check(place(jobId, host)) { "retry placement changed before admission" }
         execution.retryIn(db, jobId, now())
         db.sqlUpdate(
             "UPDATE commands SET status = ?, started_at = NULL WHERE job_id = ? AND status IN (?, ?)",

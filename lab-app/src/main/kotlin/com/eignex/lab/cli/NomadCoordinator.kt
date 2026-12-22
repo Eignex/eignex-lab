@@ -153,16 +153,17 @@ internal class NomadCoordinator(
 
     /** Ended jobs' artifacts and directories leave the internal SSD for the archive volumes; active jobs stay hot. */
     private fun archiveEndedJobs() {
+        val storage = JobStorage(config.paths, store)
         config.artifactArchive?.let { archive ->
             val archiver = ArtifactArchiver(config.dataDir.resolve("nomad/artifacts"), archive, store::ended, artifacts::pending, config.artifactArchiveGraceMs,
-                urgent = { freeBytes(config.dataDir) < config.hotTargetFreeBytes })
+                urgent = { freeBytes(config.dataDir) < config.hotTargetFreeBytes }, storage = storage)
             if (MacRenameSwap.supported) loop("nomad-artifact-archive", 300_000) { if (Files.isDirectory(archive)) archiver.pass() }
             else System.err.println("artifact archive: atomic rename swap unsupported on this host; archiving off")
         }
         config.jobsArchive?.let { archive ->
             // The same grace as artifacts.
             val archiver = JobDirArchiver(config.jobsDir, archive, store::ended, config.artifactArchiveGraceMs,
-                urgent = { freeBytes(config.jobsDir) < config.hotTargetFreeBytes })
+                urgent = { freeBytes(config.jobsDir) < config.hotTargetFreeBytes }, storage = storage)
             loop("nomad-job-archive", 300_000) { if (Files.isDirectory(archive) && Files.isDirectory(config.jobsDir)) archiver.pass() }
         }
     }

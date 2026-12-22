@@ -2384,6 +2384,25 @@ class NomadBackendTest {
         repeat(NomadBackend.MAX_INTENT_ATTEMPTS - 1) { backend.reconcile() }
         assertTrue(store.execution.intents().isEmpty())
         assertTrue(store.execution.events(colliding.jobId).any { it.detail.startsWith("intent-abandoned:submit") })
+        backend.reconcile()
+        assertTrue(colliding.nomadJobId in control.jobs)
+        assertEquals(Status.FAILED, store.job(colliding.jobId)!!.status)
+    }
+
+    @Test fun `refused submit fails the job and fences its unbound session across restart`() {
+        val id = setup(preparation = true)
+        control.allocations.clear()
+        val refusing = object : NomadControl by control {
+            override fun submit(job: JsonObject): Unit = error("Nomad refused the job specification")
+        }
+        val controller = NomadBackend(store, refusing, artifacts, { root.resolve("jobs/$it") })
+        repeat(NomadBackend.MAX_INTENT_ATTEMPTS) { controller.reconcile() }
+        val recovered = backend(Store(file))
+        repeat(3) { recovered.reconcile() }
+
+        assertEquals(Status.FAILED, store.job(id)!!.status)
+        assertEquals(Desired.STOP, store.execution.session(session.id)!!.desired)
+        assertTrue(store.execution.intents().isEmpty())
     }
 
     @Test fun `cancelled jobs retain stop intents until a restarted coordinator delivers them`() {

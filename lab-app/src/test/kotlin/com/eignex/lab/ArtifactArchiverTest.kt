@@ -74,6 +74,20 @@ class ArtifactArchiverTest {
         assertEquals("late", Files.readString(archive.resolve("5/$other")))
     }
 
+    @Test fun `a failed post-swap flush is retried before deleting the original blobs`() {
+        job(5, sha to "first")
+        var flushes = 0
+        val archiver = ArtifactArchiver(hot, archive, { listOf(5L to 0L) }, { false },
+            swap = { first, second -> Files.writeString(first.resolve(other), "late"); swap(first, second) },
+            flush = { if (++flushes == 2) error("volume unavailable") })
+        assertTrue(archiver.pass().isEmpty())
+        assertTrue(Files.isDirectory(hot.resolve(".archive-link-5")))
+        assertEquals(listOf(5L), archiver.pass())
+        assertEquals(3, flushes)
+        assertEquals("late", Files.readString(hot.resolve("5/$other")))
+        assertFalse(Files.exists(hot.resolve(".archive-link-5")))
+    }
+
     @Test fun `a failed exchange keeps the hot directory`() {
         job(6, sha to "x")
         assertEquals(emptyList(), archiver(listOf(6L to 0L), swap = { _, _ -> throw java.io.IOException("unsupported") }).pass())

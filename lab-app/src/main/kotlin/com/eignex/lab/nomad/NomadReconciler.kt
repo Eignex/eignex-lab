@@ -61,8 +61,7 @@ internal class NomadReconciler(
                 val attempts = intentFailures.merge(intent.id, 1, Int::plus)!!
                 println("nomad intent ${intent.id} (${intent.operation}) failed, attempt $attempts: $reason")
                 if (attempts >= MAX_INTENT_ATTEMPTS) {
-                    store.execution.note(intent.jobId, intent.session, "intent-abandoned:${intent.operation}: $reason")
-                    store.execution.acknowledge(intent.id)
+                    store.execution.abandon(intent, reason)
                     intentFailures.remove(intent.id)
                 }
             }

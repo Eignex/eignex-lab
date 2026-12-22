@@ -89,4 +89,29 @@ class JobDirArchiverTest {
         assertEquals("complete", Files.readString(archive.resolve("4/a")))
         assertEquals("full body", Files.readString(archive.resolve("4/b")))
     }
+
+    @Test fun `the final copy picks up a same-length rewrite`() {
+        val dir = job(7, "job.log" to "old")
+        val archiver = JobDirArchiver(hot, archive, { listOf(7L to 0L) }, flush = {
+            if (Files.exists(dir)) Files.writeString(dir.resolve("job.log"), "new")
+        })
+        assertEquals(listOf(7L), archiver.pass())
+        assertEquals("new", Files.readString(paths.jobDir(7).resolve("job.log")))
+    }
+
+    @Test fun `a new pass recovers a failed copy after cutover`() {
+        val dir = job(7, "job.log" to "old")
+        var count = 0
+        val archiver = JobDirArchiver(hot, archive, { listOf(7L to 0L) }, flush = {
+            if (++count == 1) {
+                Files.writeString(dir.resolve("late"), "new")
+                Files.createDirectory(it.resolve("late"))
+            }
+        })
+        assertEquals(emptyList(), archiver.pass())
+        Files.delete(archive.resolve("7/late"))
+        assertEquals(listOf(7L), archiver(listOf(7L to 0L)).pass())
+        assertEquals("new", Files.readString(paths.jobDir(7).resolve("late")))
+        assertFalse(Files.exists(hot.resolve(".archived-7")))
+    }
 }

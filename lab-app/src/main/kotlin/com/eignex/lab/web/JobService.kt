@@ -57,8 +57,12 @@ class JobService internal constructor(private val config: Config, private val st
      * each case ([Runner.render]).
      */
     suspend fun retry(id: Long): Action = withContext(Dispatchers.IO) {
-        if (!store.retry(id)) return@withContext Action.Refused("only a failed or cancelled Nomad job can be retried; resubmit historical experiments")
-        store.job(id)?.takeIf { !it.planned }?.let { job -> store.place(id, placement.resolve(job.experiment, job.origin, checked = false)) }
+        val reopened = try {
+            JobStorage(config.paths, store).retry(id) { job -> placement.resolve(job.experiment, job.origin, checked = false) }
+        } catch (failure: java.io.IOException) {
+            throw ApiError.Unavailable("could not restore job files for retry: ${failure.message}")
+        }
+        if (!reopened) return@withContext Action.Refused("only a failed or cancelled Nomad job can be retried; resubmit historical experiments")
         Action.Done("queued again")
     }
 

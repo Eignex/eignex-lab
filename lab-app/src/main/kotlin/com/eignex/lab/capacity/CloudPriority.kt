@@ -79,7 +79,10 @@ internal class CloudPriority(
                 val minCases = if (!spec.simultaneousArms) 1 else manifest?.cases.orEmpty()
                     .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
                 val benchCases = manifest?.cases.orEmpty().mapNotNull { it.executionCase ?: it.problem.benchCase }
-                val plan = benchCases.takeIf { it.isNotEmpty() }?.let(::BenchPlan)
+                // A manifest expands the same case across seeds, repetitions and arms. Keep every resource request.
+                val plan = benchCases.takeIf { it.isNotEmpty() }?.let { cases ->
+                    BenchPlan(cases.mapIndexed { index, case -> case.copy(id = index.toString()) })
+                }
                 val minMemory = manifest?.let { policy.solveBuildMemoryMiB(candidateTarget, other, it.bundles) } ?: 0
                 policy.solveBudget(candidateTarget, other, plan, minCases = minCases, minMemoryMiB = minMemory) != null
             }

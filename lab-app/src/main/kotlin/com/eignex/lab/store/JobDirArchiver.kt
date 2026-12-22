@@ -29,6 +29,7 @@ class JobDirArchiver(
     private val urgent: () -> Boolean = { false },
     private val flush: (Path) -> Unit = { if (MacVolumeSync.supported) MacVolumeSync.flush(it) {} },
     private val clock: () -> Long = ::now,
+    private val storage: JobStorage? = null,
     private val log: (String) -> Unit = { System.err.println("job archive: $it") },
 ) {
     /** Archives eligible jobs, oldest first, at most [limit] per pass. Returns the jobs archived. */
@@ -36,35 +37,52 @@ class JobDirArchiver(
         require(Files.isDirectory(archive)) { "job archive volume unavailable: $archive" }
         val at = clock()
         val grace = if (urgent()) 0L else graceMs
-        val candidates = ended().filter { (_, finished) -> at - finished >= grace }.sortedBy { it.second }.map { it.first }
-            .filter { job -> Files.isDirectory(hot.resolve(job.toString()), NOFOLLOW_LINKS) }
+        val candidates = ended().filter { (_, finished) -> at - finished >= grace }.sortedBy { it.second }
+            .filter { (job, _) -> (Files.isDirectory(hot.resolve(job.toString()), NOFOLLOW_LINKS) ||
+                Files.isDirectory(hot.resolve(".archived-$job"), NOFOLLOW_LINKS)) }
         val archived = mutableListOf<Long>()
-        for (job in candidates.take(limit)) {
+        for ((job, finished) in candidates.take(limit)) {
             if (Thread.currentThread().isInterrupted) break
-            try { archiveJob(job); archived += job }
-            catch (failure: Exception) { log("job $job kept on the hot volume: ${failure.javaClass.simpleName}: ${failure.message}") }
+            try {
+                fun move() { archiveJob(job); archived += job }
+                if (storage == null) move() else storage.ifEnded(job, finished, ::move)
+            } catch (failure: Exception) { log("job $job kept on the hot volume: ${failure.javaClass.simpleName}: ${failure.message}") }
         }
         return archived
     }
 
     internal fun archiveJob(job: Long) {
         val source = hot.resolve(job.toString())
+        val retired = hot.resolve(".archived-$job")
+        if (Files.isDirectory(retired, NOFOLLOW_LINKS)) {
+            finishRetirement(job)
+            if (!Files.isDirectory(source, NOFOLLOW_LINKS)) return
+        }
         check(Files.isDirectory(source, NOFOLLOW_LINKS)) { "not a hot directory" }
         val target = archive.resolve(job.toString())
         Files.createDirectories(target)
         copyMissing(source, target)
+        if (!Files.exists(source.resolve(JobFileNames.TRIMMED))) Files.deleteIfExists(target.resolve(JobFileNames.TRIMMED))
         flush(target)
         // One rename takes the hot directory away: from here on every reader and writer resolves the archive copy.
-        val retired = hot.resolve(".archived-$job")
-        if (Files.exists(retired, NOFOLLOW_LINKS)) deleteTree(retired, ignoreMissing = true)
         Files.move(source, retired, ATOMIC_MOVE)
-        if (copyMissing(retired, target) > 0) flush(target)
+        finishRetirement(job, recovering = false)
+    }
+
+    /** A crash or copy failure after cutover leaves the original tree here. Always flush on recovery,
+     * even if a prior attempt finished copying and failed only at the volume barrier. */
+    internal fun finishRetirement(job: Long, recovering: Boolean = true) {
+        val retired = hot.resolve(".archived-$job")
+        if (!Files.isDirectory(retired, NOFOLLOW_LINKS)) return
+        val target = archive.resolve(job.toString())
+        check(Files.isDirectory(target, NOFOLLOW_LINKS)) { "archive copy missing for $job" }
+        if (copyMissing(retired, target) > 0 || recovering) flush(target)
         deleteTree(retired, ignoreMissing = true)
         log("job $job archived to $target")
     }
 
     /**
-     * Copies regular files absent from [target] (or of a different size), retaining empty directories. Symbolic links
+     * Copies regular files absent from [target] or with different contents, retaining empty directories. Symbolic links
      * are recreated with the same target, so a job keeps the links to its prepared sources and corpus outside its
      * directory (`nomad/prepared-source/<sha>`, `nomad/prepared-corpus`) that later source checks read. An absolute
      * link into the hot volume, which the move retires, is omitted, and one the archive cannot hold is logged. Lab
@@ -98,7 +116,7 @@ class JobDirArchiver(
             val name = entry.fileName.toString()
             val snapshot = relative.startsWith(JobFileNames.PREPARED_TREES) && relative.nameCount > 4 && relative.getName(3).toString() == "tree"
             if (name.endsWith(".lock") && !snapshot) continue
-            if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.size(destination) == Files.size(entry)) continue
+            if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.mismatch(entry, destination) == -1L) continue
             Files.createDirectories(destination.parent)
             val temporary = destination.resolveSibling(".archiving-$name")
             Files.copy(entry, temporary, REPLACE_EXISTING, COPY_ATTRIBUTES)
