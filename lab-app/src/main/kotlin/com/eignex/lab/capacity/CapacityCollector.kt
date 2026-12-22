@@ -120,20 +120,32 @@ internal object CapacityObservation {
     }
 
     /**
-     * The pools of [settings] that none of the [active] jobs could use: each is paused, cancelled or kept on the local
-     * machine, or its tags or market rule the pool out. A pool's empty nodes then wait only for a job not yet submitted
-     * ([CapacityPool.idleUnqueuedMs]).
+     * The pools of [settings] that none of the [active] jobs could use: each is paused, cancelled, held on prepared
+     * admission, already fully claimed, kept on the local machine, or its tags, prepared requirements or market rule
+     * the pool out. A pool's empty nodes then wait only for a job not yet submitted ([CapacityPool.idleUnqueuedMs]).
      */
-    fun unqueued(settings: CapacitySettings, active: List<Job>, schedules: List<Schedule>): Set<String> {
+    fun unqueued(
+        settings: CapacitySettings,
+        active: List<Job>,
+        schedules: List<Schedule>,
+        unclaimed: (Long) -> Int = { 1 },
+        requiredTags: (Long) -> Set<String> = { emptySet() },
+    ): Set<String> {
         val candidates = active.filter { job ->
             val spec = job.experiment
-            !job.paused && !job.cancelRequested && spec.host != Experiments.LAB_HOST &&
+            !job.paused && !job.cancelRequested && job.preparedAdmissionHold == null &&
+                !(job.setupDone && unclaimed(job.id) == 0) &&
+                spec.host != Experiments.LAB_HOST &&
                 !Placement.localOnly(spec, job.origin, Placement.cloudSchedule(job.origin, schedules))
         }
+        val preparedTags = HashMap<Long, Set<String>>()
         return settings.pools.filter { pool -> candidates.none { job ->
-            (NodeTags.market(job.experiment.nodeTags) == pool.market || settings.pools.any {
+            val marketMatches = NodeTags.market(job.experiment.nodeTags) == pool.market || settings.pools.any {
                 it.onDemandFallback == pool.id && !NodeTags.spotOnly(job.experiment.nodeTags)
-            }) && NodeTags.matches(job.experiment.nodeTags, pool.capabilities)
+            }
+            if (!marketMatches || !NodeTags.matches(job.experiment.nodeTags, pool.capabilities)) return@none false
+            val required = preparedTags.getOrPut(job.id) { requiredTags(job.id) }
+            required.isEmpty() || NodeTags.matches(NodeSelector(require = required), pool.capabilities)
         } }.mapTo(hashSetOf()) { it.id }
     }
 
@@ -287,7 +299,8 @@ class CapacityCollector(
             waitingJobs.filterValues { it > 0 }.keys + leases.map { it.pool }, at)
         val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince, reclaimed).filterValues { it !in stalePools }
         val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
-            else CapacityObservation.unqueued(settings, store.active(withCommands = false), store.schedules.all())
+            else CapacityObservation.unqueued(settings, store.active(withCommands = false), store.schedules.all(),
+                unclaimed = store::unclaimed, requiredTags = ::preparedRequiredTags)
         fun ready(pool: String) = observations.count { it.pool == pool && it.state == CapacityNodeState.READY }
         val effective = settings.copy(pools = settings.pools.map { pool -> when {
             pool.id in fallbacks -> pool.copy(warmNodes = minOf(pool.warmNodes, ready(pool.id)))
@@ -367,6 +380,15 @@ class CapacityCollector(
             "cannot ask its service to restart it: ${failure.javaClass.simpleName}"
         }
         System.err.println("nomad capacity: the scaler is not applying the desired size of ${pools.sorted().joinToString()}; $outcome")
+    }
+
+    private fun preparedRequiredTags(jobId: Long): Set<String> {
+        val preparation = store.execution.acceptedPreparation(jobId) ?: return emptySet()
+        val plans = preparation.armPlans.values.ifEmpty { listOfNotNull(preparation.benchPlan) }
+        val planTags = plans.flatMap { plan -> plan.cases.flatMap { it.resources.requiredTags } }.toSet()
+        val targetTags = store.execution.acceptedPreparationManifest(jobId)
+            ?.bundles?.firstOrNull()?.build?.preparation?.target?.tags.orEmpty()
+        return planTags + targetTags
     }
 
     /** Keep rare destructive-action history durable without adding a barrier to every capacity refresh. */

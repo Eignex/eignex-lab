@@ -24,6 +24,7 @@ test_empty_only_scale_in_and_fail_closed_metrics_are_forced() {
   policy="$(jq -c .scaling.general "$root/out/policies/general.json")"
   equal 0 "$(jq .min <<< "$policy")" "min"
   equal 4 "$(jq .max <<< "$policy")" "max"
+  equal 10s "$(jq -r .policy.cooldown <<< "$policy")" "cooldown"
   equal fail "$(jq -r .policy.on_check_error <<< "$policy")" "check errors"
   equal empty "$(jq -r '.policy.target["pool-general"].node_selector_strategy' <<< "$policy")" "node selection"
   equal instant "$(jq -r '.policy.check["fresh-demand"].query_window' <<< "$policy")" "query window"

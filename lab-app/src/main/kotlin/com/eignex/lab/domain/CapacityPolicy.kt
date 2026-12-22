@@ -194,6 +194,9 @@ data class CapacitySettings(
 
 /** Pure packing/admission policy. No provider types, credentials, SDKs, instance names or cloud commands. */
 object CapacityPolicy {
+    /** Empty nodes beyond one warm spare per pool retire after at most this grace period (within billing windows). */
+    const val EXCESS_IDLE_MS = 60_000L
+
     fun evaluate(settings: CapacitySettings, nodes: List<CapacityNode>, demands: List<CapacityDemand>,
                  manual: List<ManualCapacityLease> = emptyList(), previous: Map<String, CapacityHistory> = emptyMap(), at: Long = now(), growthBlocked: Set<String> = emptySet(),
                  /** Each pool's size as the previous decision desired it. */
@@ -316,10 +319,16 @@ object CapacityPolicy {
             val floor = maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
             // With no active job that could use the pool, an empty node only waits for a job not yet submitted.
             val keep = if (p.id in unqueued) p.idleUnqueuedMs ?: p.idleMs else p.idleMs
-            val idle = bins.count {
+            val excessKeep = minOf(keep, EXCESS_IDLE_MS)
+            // Keep at most one warm empty node for the full [keep] grace; excess empty nodes retire after [excessKeep]
+            // (still respecting billing-increment windows and warm/manual floors).
+            val retirableEmpty = bins.filter {
                 it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() &&
-                    it.node.emptySince?.let { since -> at - since >= keep } == true &&
                     p.inBillingRetirementWindow(it.node.launchedAt, at)
+            }.sortedBy { it.node.emptySince ?: Long.MAX_VALUE }
+            val idle = retirableEmpty.withIndex().count { (index, bin) ->
+                val required = if (index < retirableEmpty.lastIndex) excessKeep else keep
+                bin.node.emptySince?.let { since -> at - since >= required } == true
             }
             // A launch request with no remaining work must not survive indefinitely when Spot is unavailable.
             val unusedLaunches = bins.count { it.node.pool == p.id && it.node.state in setOf(CapacityNodeState.BOOTING, CapacityNodeState.REPLACING) && it.allocations.isEmpty() }

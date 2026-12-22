@@ -322,6 +322,44 @@ class CapacityPolicyTest {
         assertEquals(setOf("arm"), CapacityObservation.unqueued(both, listOf(job(1, x86)), emptyList()))
         assertEquals(emptySet(), CapacityObservation.unqueued(both, listOf(job(1, auto)), emptyList()))
         assertEquals(setOf("general", "arm"), CapacityObservation.unqueued(both, listOf(job(1, local), job(2, auto, paused = true), job(3, onDemand)), emptyList()))
+        // Prepared admission holds, fully claimed prepared jobs, and prepared requiredTags also mark incompatible pools unqueued.
+        val held = job(4, auto).copy(preparedAdmissionHold = PreparedAdmissionHold.Hours)
+        assertEquals(setOf("general", "arm"), CapacityObservation.unqueued(both, listOf(held), emptyList()))
+        val fullyClaimed = job(5, auto).copy(setupDone = true)
+        assertEquals(setOf("general", "arm"), CapacityObservation.unqueued(both, listOf(fullyClaimed), emptyList(), unclaimed = { 0 }))
+        // Unprepared jobs have 0 commands/unclaimed rows before planning, so they still keep compatible pools queued.
+        assertEquals(emptySet(), CapacityObservation.unqueued(both, listOf(job(6, auto)), emptyList(), unclaimed = { 0 }))
+        assertEquals(setOf("general", "arm"), CapacityObservation.unqueued(both, listOf(job(7, auto)), emptyList(),
+            requiredTags = { setOf("platform:mac", "arch:arm64") }))
+        assertEquals(setOf("general"), CapacityObservation.unqueued(both, listOf(job(8, auto)), emptyList(),
+            requiredTags = { setOf("platform:linux", "arch:arm64") }))
+    }
+
+    @Test fun `excess empty nodes beyond one warm spare retire after 60s while preserving one spare and billing windows`() {
+        val nodes = listOf(
+            CapacityNode("n1", pool.id, CapacityNodeState.READY, emptySince = 0),
+            CapacityNode("n2", pool.id, CapacityNodeState.READY, emptySince = 15_000),
+            CapacityNode("n3", pool.id, CapacityNodeState.READY, emptySince = 30_000),
+            CapacityNode("n4", pool.id, CapacityNodeState.READY, emptySince = 45_000),
+        )
+        // Before 60s on the oldest node, all 4 stay.
+        assertEquals(4, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = 59_000).desired[pool.id])
+        // At 105s, the 3 oldest empty nodes are all >= 60s empty and retire together, leaving 1 warm spare for idleMs (300s).
+        assertEquals(1, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = 105_000).desired[pool.id])
+        // The single newest empty node retires once it reaches idleMs (45s + 300s = 345s).
+        assertEquals(1, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = 344_000).desired[pool.id])
+        assertEquals(0, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = 345_000).desired[pool.id])
+
+        // Warm floors and billing-increment retention still protect excess nodes.
+        val warmTwo = CapacitySettings(listOf(pool.copy(warmNodes = 2)), 64)
+        assertEquals(2, CapacityPolicy.evaluate(warmTwo, nodes, emptyList(), at = 105_000).desired[pool.id])
+        val hourly = pool.copy(id = "hetzner", nodeClass = "hetzner", idleMs = 300_000,
+            billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val paidNodes = listOf(
+            CapacityNode("h1", hourly.id, CapacityNodeState.READY, emptySince = 10_000, launchedAt = 1_000),
+            CapacityNode("h2", hourly.id, CapacityNodeState.READY, emptySince = 20_000, launchedAt = 1_000),
+        )
+        assertEquals(2, CapacityPolicy.evaluate(CapacitySettings(listOf(hourly), 64), paidNodes, emptyList(), at = 1_000_000).desired[hourly.id])
     }
 
     @Test fun `a terminating instance still consumes quota but cannot restore an old desired count`() {
