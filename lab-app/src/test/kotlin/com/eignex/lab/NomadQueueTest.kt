@@ -3241,8 +3241,9 @@ class NomadQueueTest {
         val spec = ExperimentSpec("arm-node-closed-fzn", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
         val id = job(spec)
 
-        // Job initially prepares on arm64 (cheaper) and gets arm64-pinned requiredTags.
-        val initialQ = NomadQueue(config, store, backend, artifacts, policy, { true },
+        // First reconcile fills maxSessionsPerJob = 1 with a pending arm64 solve while no x86 node is warm yet.
+        val policy1 = policy.copy(maxSessionsPerJob = 1)
+        val initialQ1 = NomadQueue(config, store, backend, artifacts, policy1, { true },
             nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now },
             source = { job, targets, _ ->
                 Experiments.arms(job.experiment).map { PlannedArm(it, sha) } to
@@ -3250,13 +3251,18 @@ class NomadQueueTest {
                         input(job.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
                     }
             })
-        initialQ.reconcile()
+        initialQ1.reconcile()
         val armPrep = store.execution.sessions(id).single()
         assertEquals("gcp-arm-spot", store.execution.placement(armPrep.id).nodeClass)
         prepare(id, count = 2, caseMemoryMiB = 512, requiredTags = setOf("platform:linux", "arch:arm64"), session = armPrep)
         backend.reconcile()
+        // Enqueue the single allowed solve session on arm64 (reaching active.size >= limit) BEFORE x86 becomes warm.
+        initialQ1.reconcile()
+        val armSolves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertEquals(1, armSolves.size)
+        assertEquals("gcp-arm-spot", store.execution.placement(armSolves.single().id).nodeClass)
 
-        // The arm64 node is now gone (closed), leaving pending solves waiting on cold arm64, while a paid x86_64 node is idle.
+        // The arm64 node is now gone (closed) while active.size == limit, and a paid x86_64 node is idle.
         control.nodeInventory["hetzner-1"] = buildJsonObject {
             put("ID", "hetzner-1"); put("NodeClass", "hetzner-x86-spot"); put("Status", "ready")
             putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "h1") }
@@ -3264,7 +3270,7 @@ class NomadQueueTest {
             putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
         }
         val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
-        val freshQ = NomadQueue(config, store, freshBackend, artifacts, policy, { true },
+        val freshQ = NomadQueue(config, store, freshBackend, artifacts, policy1, { true },
             nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now },
             capacitySnapshot = {
                 CapacitySnapshot(
@@ -3276,16 +3282,14 @@ class NomadQueueTest {
             })
         freshQ.reconcile()
 
-        // Pending arm64 solves wait on cold arm64, AND supplemental prep immediately starts on the idle x86_64 node!
-        val armSolves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
-        assertTrue(armSolves.isNotEmpty() && armSolves.all { store.execution.placement(it.id).nodeClass == "gcp-arm-spot" })
+        // Even with active.size == limit (1 pending arm64 solve), supplemental prep starts on the idle x86_64 node!
         val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
         assertEquals("hetzner-x86-spot", store.execution.placement(suppPrep.id).nodeClass)
         assertEquals("preparation:linux:amd64", store.execution.placement(suppPrep.id).preparationIteration)
 
-        // Commit supplemental linux/amd64 preparation.
+        // Commit supplemental linux/amd64 preparation, then run hourly manifest cleanup to verify supplemental bundles are retained.
         val token = solveToken(suppPrep)
-        store.execution.bind(suppPrep.id, token, "alloc-x86-prep", "hetzner-1", policy.release)
+        store.execution.bind(suppPrep.id, token, "alloc-x86-prep", "hetzner-1", policy1.release)
         val claim = store.execution.claim(suppPrep.id, token, "alloc-x86-prep")!!
         store.execution.phase(claim.owner, "preparing")
         val x86Bundle = input(id, "linux", "amd64").copy(build = null)
@@ -3301,11 +3305,16 @@ class NomadQueueTest {
             armPlans = store.plans.arms(id).associate { it.arm.label to x86Plan })
         assertTrue(freshBackend.commit(claim.owner, IterationResult(emptyList(), prepResult.artifacts, preparation = prepResult)))
         freshBackend.reconcile()
+        store.executionMaintenance.dropUnusedManifestParts()
+        val retainedSupp = store.execution.acceptedPreparations(id).single { it.first == "preparation:linux:amd64" }.second
+        assertEquals(listOf(x86Bundle), retainedSupp.bundles,
+            "dropUnusedManifestParts must retain bundle parts referenced by supplemental preparations")
 
-        // Next reconcile immediately moves the pending arm64 solves onto the idle x86_64 node!
+        // Next reconcile immediately moves the pending arm64 solve onto the idle x86_64 node using the prebuilt bundle!
         freshQ.reconcile()
         assertTrue(armSolves.all { store.execution.session(it.id)!!.desired == Desired.STOP })
         val x86Solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
         assertTrue(x86Solves.isNotEmpty() && x86Solves.all { store.execution.placement(it.id).nodeClass == "hetzner-x86-spot" })
+        assertTrue(store.execution.manifest(x86Solves.single().id).bundles.any { it.os == "linux" && it.arch == "amd64" && it.build == null })
     }
 }
