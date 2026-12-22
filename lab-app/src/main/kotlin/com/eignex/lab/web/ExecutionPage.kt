@@ -70,6 +70,11 @@ internal fun executionPage(job: Long, reports: List<ExecutionSessionReport>): Ht
                                     text(" vCPU / ")
                                     emit(session.budget.memoryMiB)
                                     text(" MiB")
+                                    if (session.executionClass == ExecutionClass.SOLVE) {
+                                        text(" · ")
+                                        emit(session.budget.parallel)
+                                        text(if (session.budget.parallel == 1) " slot" else " slots")
+                                    }
                                 }
                                 td { emit(report.committed) }
                             }

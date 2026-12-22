@@ -664,6 +664,85 @@ tr[data-in] td:first-child {
     width: 56px;
 }
 
+.active-jobs-table {
+    min-width: 1080px;
+}
+
+.active-jobs-table th:nth-child(1) {
+    width: 64px;
+}
+
+.active-jobs-table th:nth-child(2) {
+    width: 24%;
+}
+
+.active-jobs-table th:nth-child(3) {
+    width: 100px;
+}
+
+.active-jobs-table th:nth-child(4) {
+    width: 16%;
+}
+
+.active-jobs-table th:nth-child(5) {
+    width: 11%;
+}
+
+.active-jobs-table th:nth-child(6) {
+    width: 92px;
+}
+
+.active-jobs-table th:nth-child(7) {
+    width: 15%;
+}
+
+.active-jobs-table th:nth-child(8) {
+    width: 88px;
+}
+
+.active-jobs-table th:nth-child(9) {
+    width: 84px;
+}
+
+.active-jobs-table th:nth-child(10) {
+    width: 52px;
+}
+
+.job-parallel {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.job-parallel a {
+    text-decoration: none;
+}
+
+.job-parallel a:hover {
+    text-decoration: underline;
+}
+
+.job-parallel strong {
+    font-size: 14px;
+    font-weight: 650;
+}
+
+.job-parallel .parallel-cap {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.job-parallel small {
+    display: inline-block;
+    margin-top: 2px;
+}
+
+.node-slots {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg);
+    font-weight: 600;
+}
+
 .job-name {
     overflow-wrap: anywhere;
 }

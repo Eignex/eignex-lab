@@ -63,8 +63,8 @@ internal fun Route.jobRoutes(services: ApiServices) {
                 }
                 val files = timings.measure("files") { JobDirView.read(config.paths, job, showCommands, failedOnly) }
                 val parallelism = timings.measure("parallelism") {
-                    if (job.backend == Backend.NOMAD && job.status.isActive)
-                        store.execution.parallelism(listOf(job.id))[job.id] ?: (0 to 0) else null
+                    if (job.runsOnNomad && job.status.isActive)
+                        store.execution.parallelism(listOf(job.id))[job.id] ?: JobParallelism() else null
                 }
                 val drainingForUpdate =
                     job.status.isActive &&

@@ -46,18 +46,32 @@ class ExecutionStore internal constructor(private val store: Store) {
             it.getString(1)?.let(SessionPlacement::parse)?.nodeClass
         }.count { it == nodeClass }
     }
-    /** Executing claim concurrency and unallocated solve slots, without treating reserved arms as running CPUs. */
-    internal fun parallelism(jobs: Collection<Long>, at: Long = now()): Map<Long, Pair<Int, Int>> {
+    /** Live solve concurrency: executing claims under live leases, bound solve slots, and unallocated solve slots. */
+    internal fun parallelism(jobs: Collection<Long>, at: Long = now()): Map<Long, JobParallelism> {
         if (jobs.isEmpty()) return emptyMap()
         return store.executionRead { db ->
-            db.sqlRows("""SELECT s.job_id, s.budget, s.allocation_id, a.state, a.parallel_limit, a.lease_until
+            val seen = HashSet<String>()
+            val executing = HashMap<Long, Int>()
+            val allocated = HashMap<Long, Int>()
+            val pending = HashMap<Long, Int>()
+            db.sqlRows("""SELECT s.id, s.job_id, s.budget, s.allocation_id, a.state, a.parallel_limit, a.lease_until
                 FROM execution_sessions s LEFT JOIN iteration_attempts a ON a.session_id = s.id AND a.state IN $ACTIVE_ATTEMPTS
                 WHERE s.execution_class = 'solve' AND s.desired != 'stop' AND s.job_id IN (${jobs.joinToString(",") { "?" }})""",
                 *jobs.toTypedArray()) { row ->
-                val executing = if (row.getString(4) == "executing" && row.getLong(6) > at) row.getInt(5) else 0
-                val pending = if (row.getString(3) == null) Json.decodeFromString<ResourceBudget>(row.getString(2)).parallel else 0
-                row.getLong(1) to (executing to pending)
-            }.groupBy({ it.first }, { it.second }).mapValues { (_, workers) -> workers.sumOf { it.first } to workers.sumOf { it.second } }
+                val sessionId = row.getString(1)
+                val jobId = row.getLong(2)
+                if (seen.add(sessionId)) {
+                    val slots = Json.decodeFromString<ResourceBudget>(row.getString(3)).parallel
+                    if (row.getString(4) == null) pending[jobId] = (pending[jobId] ?: 0) + slots
+                    else allocated[jobId] = (allocated[jobId] ?: 0) + slots
+                }
+                if (row.getString(5) == "executing" && row.getLong(7) > at) {
+                    executing[jobId] = (executing[jobId] ?: 0) + row.getInt(6)
+                }
+            }
+            (executing.keys + allocated.keys + pending.keys).associateWith { jobId ->
+                JobParallelism(executing[jobId] ?: 0, allocated[jobId] ?: 0, pending[jobId] ?: 0)
+            }
         }
     }
 
@@ -216,16 +230,37 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
 
     /** Current assignments, including preparation before any case has started; stopped generations are omitted. */
-    internal fun runningNodes(jobs: Collection<Long>): Map<Long, List<RunningNode>> {
+    internal fun runningNodes(jobs: Collection<Long>, at: Long = now()): Map<Long, List<RunningNode>> {
         if (jobs.isEmpty()) return emptyMap()
         return store.executionRead { db ->
-            db.sqlRows("""SELECT s.job_id, s.node_id, s.allocation_id, s.placement, o.payload
+            val sessions = LinkedHashMap<String, Pair<Long, RunningNode>>()
+            db.sqlRows("""SELECT s.id, s.job_id, s.node_id, s.allocation_id, s.placement, o.payload, s.execution_class, s.budget,
+                a.state, a.parallel_limit, a.lease_until
                 FROM execution_sessions s JOIN execution_outbox o ON o.id = s.id || ':submit'
+                LEFT JOIN iteration_attempts a ON a.session_id = s.id AND a.state IN $ACTIVE_ATTEMPTS
                 WHERE s.job_id IN (${jobs.joinToString(",") { "?" }}) AND s.desired != 'stop' AND s.node_id IS NOT NULL
-                ORDER BY s.job_id, s.node_id""", *jobs.toTypedArray()) { row ->
-                val placement = row.getString("placement")?.let(SessionPlacement::parse) ?: SessionPlacement.of(row.getString("payload"))
-                row.getLong("job_id") to runningNode(row.getString("node_id"), row.getString("allocation_id"), placement)
-            }.groupBy({ it.first }, { it.second })
+                ORDER BY s.job_id, s.node_id, s.id""", *jobs.toTypedArray()) { row ->
+                val sessionId = row.getString("id")
+                val jobId = row.getLong("job_id")
+                val solve = row.getString("execution_class") == ExecutionClass.SOLVE.stored && row.getString("allocation_id") != null
+                val executing = if (solve && row.getString("state") == "executing" && row.getLong("lease_until") > at)
+                    row.getInt("parallel_limit") else 0
+                val existing = sessions[sessionId]
+                if (existing == null) {
+                    val placement = row.getString("placement")?.let(SessionPlacement::parse) ?: SessionPlacement.of(row.getString("payload"))
+                    val solveSlots = if (solve) Json.decodeFromString<ResourceBudget>(row.getString("budget")).parallel else 0
+                    sessions[sessionId] = jobId to runningNode(
+                        row.getString("node_id"),
+                        row.getString("allocation_id"),
+                        placement,
+                        solveSlots,
+                        executing,
+                    )
+                } else if (executing > 0) {
+                    sessions[sessionId] = existing.first to existing.second.copy(executing = existing.second.executing + executing)
+                }
+            }
+            sessions.values.groupBy({ it.first }, { it.second })
         }
     }
 

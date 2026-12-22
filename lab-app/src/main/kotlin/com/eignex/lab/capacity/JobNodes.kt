@@ -15,6 +15,8 @@ internal data class JobNode(
     val local: Boolean,
     val anchor: String?,
     val fullName: String? = null,
+    val slots: Int = 0,
+    val executing: Int = 0,
 )
 
 /** Shortens verbose cloud instance identifiers (such as GCP resource paths) for UI display. */
@@ -58,8 +60,9 @@ internal fun jobNodes(
     val allocations = snapshot?.nodes.orEmpty().flatMap { node -> node.reservations.map { it.id to node } }.toMap()
     val pools = (settings?.pools ?: snapshot?.pools).orEmpty()
     return store.execution.runningNodes(jobs).mapValues { (_, nodes) ->
-        nodes.map { node ->
-            val capacity = node.allocation?.let(allocations::get)
+        nodes.groupBy { it.id }.values.map { sessions ->
+            val node = sessions.first()
+            val capacity = sessions.firstNotNullOfOrNull { it.allocation?.let(allocations::get) }
             val pool = pools.singleOrNull { it.id == capacity?.pool || it.nodeClass == node.nodeClass }
             val display = when {
                 node.local -> "native · ${node.id.take(8)}"
@@ -68,7 +71,8 @@ internal fun jobNodes(
             }
             val full = capacity?.id?.takeIf { !node.local && it != display }
             JobNode(node.id, display, if (node.local) NodeTags.hardwareProfile(status.local.tags) else pool?.let { NodeTags.hardwareProfile(it.tags) },
-                node.local, if (node.local) "local-node" else capacity?.let { "node-${it.id}" }, full)
-        }.distinctBy { it.id }.sortedWith(compareBy<JobNode> { !it.local }.thenBy { it.name })
+                node.local, if (node.local) "local-node" else capacity?.let { "node-${it.id}" }, full,
+                sessions.sumOf { it.solveSlots }, sessions.sumOf { it.executing })
+        }.sortedWith(compareBy<JobNode> { !it.local }.thenBy { it.name })
     }
 }
