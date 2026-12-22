@@ -73,7 +73,9 @@ simultaneous timing comparisons, use `simultaneousArms` below.
 session claims whole rows until they fill those case slots.
 While rows wait, the lab adds sessions of that width, on other nodes when one is full, until the job's sessions
 together reach the queue's `maxVcpusPerJob`; a session wider than a worker can hold is narrowed to fit. On the local
-machine the job's total solve reservation is limited to its session width, with room for at least one worker.
+machine, ordinary submitted jobs also scale multiple sessions across free local cores up to `maxVcpusPerJob` and
+`LAB_MAX_PARALLEL`, while scheduled runs and confirmations stay limited to their session width (with room for at least
+one worker) so timed measurements keep isolation and lower-priority work can backfill.
 Preparation reserves at least 3 vCPUs independently of solve width. A cloud preparation can use additional idle
 capacity on a running node up to its share per compiler slot, leaving capacity for placed and pending solves.
 Local-only jobs have `sessionVcpus` capped at `LAB_CORES`, the Mac's performance cores. Other jobs keep up to

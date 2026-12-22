@@ -1,6 +1,7 @@
 package com.eignex.lab.capacity
 
 import com.eignex.lab.analysis.*
+import com.eignex.lab.bench.BenchPlan
 import com.eignex.lab.checker.*
 import com.eignex.lab.domain.*
 import com.eignex.lab.execution.*
@@ -21,8 +22,22 @@ import com.eignex.lab.util.*
  * CPU and memory bandwidth ([headroom]): [headroomCores] beside a schedule's run, [confirmationHeadroomCores] beside a
  * confirmation, which decides whether a regression is real.
  */
-internal class NativePriority(private val store: Store, private val headroomCores: Int = 0,
-                              private val confirmationHeadroomCores: Int = 0, private val preparationCpuCeiling: Int = Int.MAX_VALUE) {
+internal class NativePriority(
+    private val store: Store,
+    private val headroomCores: Int = 0,
+    private val confirmationHeadroomCores: Int = 0,
+    private val preparationCpuCeiling: Int = Int.MAX_VALUE,
+    private val nativeMaxParallel: Int? = null,
+    private val maxVcpusPerJob: Int? = null,
+    private val perHostParallel: Int? = null,
+    private val maxSessionsPerJob: Int? = null,
+    private val nativeSolveCpuCapacity: Long? = null,
+    private val nativeMemoryCapacityMiB: Long? = null,
+    private val defaultCaseMemoryMiB: Int? = null,
+    private val defaultSessionMemoryMiB: Int? = null,
+    private val queueSettings: NomadQueueSettings? = null,
+    private val nativeBuildsApart: Boolean = false,
+) {
     /** Whether job [id] may start native work now on a worker with [tags] (every native worker when null). */
     fun allows(id: Long, tags: Set<String>? = null): Boolean = headroom(id, tags) != null
 
@@ -37,12 +52,13 @@ internal class NativePriority(private val store: Store, private val headroomCore
         val job = active.firstOrNull { it.id == id } ?: store.jobsByIds(listOf(id)).singleOrNull() ?: return null
         val schedules = store.schedules.all()
         fun reserved(job: Job): Boolean = Placement.localOnly(job.experiment, job.origin, Placement.cloudSchedule(job.origin, schedules))
-        val pinned = reserved(job)
+        fun ranksAbove(higher: Job, lower: Job): Boolean =
+            higher.priority > lower.priority || (higher.priority == lower.priority && !reserved(lower) && reserved(higher))
         val above = active.filter {
             val spec = it.experiment
             it.id != id && !it.paused && !it.cancelRequested &&
                 spec.host != Experiments.AWS_HOST && (tags == null || NodeTags.matches(spec.nodeTags, tags)) &&
-                (it.priority > job.priority || it.priority == job.priority && !pinned && reserved(it))
+                ranksAbove(it, job)
         }
         if (above.isEmpty()) return 0L
         val cloud by lazy { store.execution.cloudWork() }
@@ -74,8 +90,100 @@ internal class NativePriority(private val store: Store, private val headroomCore
                 it.experiment.isAnalysis -> true
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
                 it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
-                // Running at its full width natively, it has no use for more of the machine.
-                else -> (native[it.id] ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
+                // A scheduled run or confirmation capped at its session width has no use for more of the machine once full;
+                // submitted jobs scale across free native cores until an admission or native capacity limit prevents another session.
+                it.nativeWidthCapped -> (native[it.id]?.solveCpuMillis ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
+                else -> {
+                    val held = native[it.id] ?: ExecutionStore.NativeJobWork()
+                    val recipe by lazy { store.execution.storedQueueRecipe(it.id) }
+                    val policy = recipe ?: queueSettings
+                    val sessionsCap = maxSessionsPerJob ?: queueSettings?.maxSessionsPerJob ?: recipe?.maxSessionsPerJob
+                    if (sessionsCap != null && held.solveSessions >= sessionsCap) false
+                    else {
+                        val parallelCap = listOfNotNull(nativeMaxParallel, perHostParallel ?: queueSettings?.perHostParallel ?: recipe?.perHostParallel).minOrNull()
+                        val minCases = if (it.experiment.simultaneousArms) {
+                            store.plans.casePlan(it.id).groupingBy { row -> Triple(row.problem, row.seed, row.repeat) }
+                                .eachCount().values.maxOrNull()
+                                ?: runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
+                        } else 1
+                        val cpuCap = maxVcpusPerJob ?: queueSettings?.maxVcpusPerJob ?: recipe?.maxVcpusPerJob
+                        val prep = store.execution.acceptedPreparation(it.id)
+                        val plannedCases = prep?.let { accepted ->
+                            accepted.armPlans.values.ifEmpty { listOfNotNull(accepted.benchPlan) }.flatMap { plan -> plan.cases }
+                        }.orEmpty()
+                        val preparedBench = plannedCases.takeIf { cases -> cases.isNotEmpty() }?.let { cases ->
+                            BenchPlan(cases.mapIndexed { index, case -> case.copy(id = index.toString()) })
+                        }
+                        val caseCpus = (plannedCases.maxOfOrNull { case -> case.resources.cpus }
+                            ?: runCatching { Experiments.caseCpus(it.experiment) }.getOrDefault(1)).coerceAtLeast(1)
+                        val minCaseCpu = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), caseCpus * 1000L)
+                        val nonPreemptible = active.filter { other ->
+                            other.id in native && (other.id == it.id || !ranksAbove(it, other))
+                        }
+                        val nonPreemptibleCpu = nonPreemptible.sumOf { other ->
+                            native.getValue(other.id).solvePoolCpuMillis(nativeBuildsApart)
+                        }
+                        val nonPreemptibleMem = nonPreemptible.sumOf { other ->
+                            native.getValue(other.id).totalMemoryMiB
+                        }
+                        val headroomAboveIt = active.filter { other ->
+                            other.id != it.id && other.id in native && !other.paused && !other.cancelRequested &&
+                                ranksAbove(other, it)
+                        }.maxOfOrNull { other ->
+                            when (other.origin) {
+                                is JobOrigin.Confirmation -> confirmationHeadroomCores
+                                is JobOrigin.Scheduled -> headroomCores
+                                is JobOrigin.Submitted -> 0
+                            } * 1000L
+                        } ?: 0L
+                        val hostCpuCeiling = nativeSolveCpuCapacity?.let { cap ->
+                            (cap - headroomAboveIt - nonPreemptibleCpu).coerceAtLeast(0L)
+                        } ?: Long.MAX_VALUE
+                        val nativeTarget = (policy?.targets ?: queueSettings?.targets)?.firstOrNull { target ->
+                            target.native && (tags == null || NodeTags.matches(it.experiment.nodeTags, target.capabilities))
+                        }
+                        if (nativeTarget != null && policy != null) {
+                            val prepManifest = prep?.let { _ -> store.execution.acceptedPreparationManifest(it.id) }
+                            val buildTarget = prepManifest?.bundles?.firstOrNull()?.build?.preparation?.target
+                            if (buildTarget != null && prep != null && prepManifest != null &&
+                                !prepManifest.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == nativeTarget.os && b.arch == nativeTarget.arch } }) {
+                                false
+                            } else {
+                                val bundles = if (prep == null || prepManifest == null) emptyList()
+                                else if (buildTarget != null) prep.bundles
+                                else prepManifest.bundles.map { orig ->
+                                    prep.bundles.singleOrNull { b -> b.commit == orig.commit && b.os == orig.os && b.arch == orig.arch } ?: orig
+                                }
+                                val buildMemoryMiB = if (bundles.isEmpty()) 0 else policy.solveBuildMemoryMiB(
+                                    nativeTarget, it, bundles,
+                                    cpuCeiling = nativeSolveCpuCapacity?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: Int.MAX_VALUE)
+                                val remainingParallel = parallelCap?.let { cap -> (cap - held.solveParallel).coerceAtLeast(0) } ?: Int.MAX_VALUE
+                                val jobCpuCeiling = cpuCap?.let { cap -> maxOf(minCaseCpu, cap * 1000L) - held.solveCpuMillis } ?: Long.MAX_VALUE
+                                val remainingCpu = minOf(jobCpuCeiling, hostCpuCeiling).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                                val hostMemCap = nativeMemoryCapacityMiB ?: nativeTarget.template.budget.memoryMiB.toLong()
+                                val remainingMem = (hostMemCap - nonPreemptibleMem).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                                policy.solveBudget(nativeTarget, it, preparedBench, remainingParallel,
+                                    cpuCeiling = remainingCpu, memoryCeiling = remainingMem,
+                                    minCases = minCases, minMemoryMiB = buildMemoryMiB) != null
+                            }
+                        } else {
+                            val minSessionCpu = if (minCases > 1)
+                                maxOf(minCaseCpu, Math.addExact(Math.multiplyExact(minCases.toLong(), caseCpus.toLong()), 1L) * 1000L)
+                            else minCaseCpu
+                            val caseMemMiB = plannedCases.maxOfOrNull { case -> case.resources.memoryMiB }
+                                ?: (defaultCaseMemoryMiB ?: recipe?.caseMemoryMiB)?.toLong()
+                            val sessionMemMiB = (defaultSessionMemoryMiB ?: recipe?.sessionMemoryMiB)?.toLong()
+                            val minSessionMemoryMiB = if (caseMemMiB != null && sessionMemMiB != null)
+                                sessionMemMiB + minCases.toLong() * caseMemMiB
+                            else null
+                            (parallelCap == null || held.solveParallel + minCases <= parallelCap) &&
+                                (cpuCap == null || held.solveCpuMillis + minSessionCpu <= maxOf(minCaseCpu, cpuCap * 1000L)) &&
+                                (nativeSolveCpuCapacity == null || minSessionCpu <= hostCpuCeiling) &&
+                                (nativeMemoryCapacityMiB == null || minSessionMemoryMiB == null ||
+                                    nonPreemptibleMem + minSessionMemoryMiB <= nativeMemoryCapacityMiB)
+                        }
+                    }
+                }
             }
         }
         if (needed) return null

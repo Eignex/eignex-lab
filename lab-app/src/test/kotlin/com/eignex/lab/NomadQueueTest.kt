@@ -693,8 +693,10 @@ class NomadQueueTest {
         val sweep = runningSweep(policy)
         val ordinary = job()
         queue(policy = policy).reconcile(); prepare(ordinary, 6); backend.reconcile(); queue(policy = policy).reconcile()
-        val solve = liveSolves(ordinary).single()
-        assertTrue(store.execution.placement(solve.id).native)
+        val solves = liveSolves(ordinary)
+        assertEquals(3, solves.size, "submitted 2-vCPU job backfills the remaining 6.5 cores with three 2-vCPU native sessions")
+        assertTrue(solves.all { store.execution.placement(it.id).native && it.budget.cpuMillis == 2000 })
+        val solve = solves.first()
         val token = solveToken(solve)
         store.execution.bind(solve.id, token, "backfill", "native", "release")
         val first = "1".repeat(32); val second = "2".repeat(32)
@@ -2009,14 +2011,25 @@ class NomadQueueTest {
         assertTrue(solves.none { store.execution.placement(it.id).native })
     }
 
-    @Test fun `on the native machine a job's sessions together hold no more than its vCPUs`() {
-        val id = job(ExperimentSpec("native-width", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 2, host = Experiments.LAB_HOST))
+    @Test fun `on the native machine a scheduled job's sessions together hold no more than its vCPUs`() {
+        val id = job(ExperimentSpec("native-sweep@abc", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 2, host = Experiments.LAB_HOST))
         queue().reconcile(); prepare(id, 8); backend.reconcile()
         repeat(3) { queue().reconcile() }
         val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        assertEquals(1, solves.size, "eight cores and a total cap of eight do not widen a job on one machine")
+        assertEquals(1, solves.size, "eight cores and a total cap of eight do not widen a scheduled run on one machine")
         assertEquals(2000, solves.single().budget.cpuMillis)
         assertTrue(store.execution.placement(solves.single().id).native)
+    }
+
+    @Test fun `on the native machine an ordinary submitted job scales multiple sessions across free local cores`() {
+        val id = job(ExperimentSpec("submitted-native", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
+        val policy = nativeSolveSettings().copy(maxSessionsPerJob = 8)
+        queue(policy = policy).reconcile(); prepare(id, 8); backend.reconcile()
+        repeat(3) { queue(policy = policy).reconcile() }
+        val solves = liveSolves(id)
+        assertEquals(5, solves.size, "eight cores fit five 1.5-vCPU sessions (7.5 vCPUs total) within maxParallel=6")
+        assertTrue(solves.all { store.execution.placement(it.id).native && it.budget.cpuMillis == 1500 && it.budget.parallel == 1 })
+        assertEquals(7500L, store.execution.nativeReservation().first)
     }
 
     @Test fun `an ended job's unstopped native session no longer holds the native budget`() {
@@ -2050,7 +2063,9 @@ class NomadQueueTest {
         val pending = store.execution.sessions(high).single()
         assertFalse(store.execution.placement(pending.id).native)
         assertNull(pending.allocation)
-        val solve = liveSolves(low).single()
+        val solves = liveSolves(low)
+        assertTrue(solves.isNotEmpty() && solves.all { store.execution.placement(it.id).native })
+        val solve = solves.first()
         scheduler.reconcile()
         assertEquals(Desired.RUN, store.execution.session(solve.id)!!.desired)
         val token = solveToken(solve)
@@ -2668,7 +2683,7 @@ class NomadQueueTest {
     }
 
     @Test fun `native solve sessions exceeding a lowered job sessionVcpus limit drain to nativeLimit`() {
-        val id = job(ExperimentSpec("shrink-native", sessionVcpus = 4, host = Experiments.LAB_HOST,
+        val id = job(ExperimentSpec("shrink-native@abc", sessionVcpus = 4, host = Experiments.LAB_HOST,
             problems = listOf(mapOf("suite" to "s")), configs = listOf(mapOf("label" to "a"), mapOf("label" to "b"))))
         val policy = nativeSolveSettings()
         val q = queue(policy = policy)
@@ -2679,6 +2694,21 @@ class NomadQueueTest {
         assertTrue(store.setSessionVcpus(id, 1))
         q.reconcile()
         assertEquals(Desired.DRAIN, store.execution.session(solve.id)!!.desired)
+    }
+
+    @Test fun `submitted native solve sessions wider than a lowered sessionVcpus drain`() {
+        val id = job(ExperimentSpec("shrink-submitted", sessionVcpus = 4, host = Experiments.LAB_HOST,
+            problems = listOf(mapOf("suite" to "s")), configs = listOf(mapOf("label" to "a"), mapOf("label" to "b"))))
+        val policy = nativeSolveSettings()
+        val q = queue(policy = policy)
+        q.reconcile(); prepare(id, 4); backend.reconcile(); q.reconcile()
+        val solves = liveSolves(id)
+        assertEquals(2, solves.size)
+        assertTrue(solves.all { it.budget.cpuMillis == 4000 })
+        solves.forEachIndexed { i, s -> store.execution.bind(s.id, solveToken(s), "alloc-$i", "native", "release") }
+        assertTrue(store.setSessionVcpus(id, 1))
+        q.reconcile()
+        assertTrue(solves.all { store.execution.session(it.id)!!.desired == Desired.DRAIN })
     }
 
     @Test fun `already-paid hourly warm cloud nodes beat cheaper per-second warm nodes while near-rollover nodes yield`() {

@@ -702,8 +702,9 @@ control admission and cloud quotas also enforce the limit at runtime. Each sessi
 to fill them. A target template's `parallel` does not limit that. While rows wait, the
 queue adds sessions of that width until all of the job's solve sessions together reach the operator's `maxVcpusPerJob`
 (default 16), so a job spreads over several nodes; `maxSessionsPerJob` and the pending rows bound the count too. On the
-native worker, one machine, a job's sessions together hold at most its `sessionVcpus` or the
-minimum for one worker, whichever is larger. Each runs at most `LAB_MAX_PARALLEL` cases.
+native worker, ordinary submitted jobs likewise add sessions across free local cores up to `maxVcpusPerJob` and
+`LAB_MAX_PARALLEL` cases combined, while scheduled runs and confirmations hold at most their `sessionVcpus` (or the
+minimum for one worker, whichever is larger).
 Preparation reserves at least 3 vCPUs independently of solve width. The default `preparationBudget` is
 3 vCPUs and 6,144 MiB. Larger configured CPU budgets apply in full. Smaller ones scale up to 3 vCPUs with
 memory scaled proportionally up to the target's limit. A cloud preparation grows further into what one
