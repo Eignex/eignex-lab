@@ -73,8 +73,8 @@ class MpsChecker(private val solchecker: () -> File, private val timeoutMs: Long
             return verdict(LabCheck.UNKNOWN, "the witness's ${point.variables} names are not the $variables variables solchecker read")
         }
         val (integral, feasible, priced) = checked.destructured
-        // Solchecker prints violations rounded to 16 digits.
-        fun within(printed: String) = printed.toBigDecimal().multiply(PRINTED) <= tolerance
+        val constraints = violated.groupValues[1].toBigDecimal()
+        val cost = violated.groupValues[2].toBigDecimal()
         // No bound or row activity can reach a side solchecker takes to be finite only because it has no infinity.
         val bounded = magnitudes.plain && point.magnitude.multiply(magnitudes.coefficient) < MpsSource.INFINITY
         val violations = "largest violation ${violated.groupValues[1]} in bounds and constraints, ${violated.groupValues[2]} in the objective"
@@ -84,7 +84,7 @@ class MpsChecker(private val solchecker: () -> File, private val timeoutMs: Long
             failed.isNotEmpty() -> verdict(LabCheck.INVALID, "solchecker rejected ${failed.joinToString(" and ")}: $violations")
             feasible != "1" -> verdict(LabCheck.UNKNOWN, "solchecker rejected the bounds or constraints, but the model or point has " +
                 "magnitudes where it and MPS solvers differ: $violations")
-            within(violated.groupValues[1]) && within(violated.groupValues[2]) -> verdict(LabCheck.VALID, "solchecker accepted the point and its objective: $violations")
+            constraints <= tolerance && cost <= tolerance -> verdict(LabCheck.VALID, "solchecker accepted the point and its objective: $violations")
             else -> verdict(LabCheck.UNKNOWN, "solchecker accepted the point only under its scaled tolerance: $violations, " +
                 "over the declared ${tolerance.toPlainString()}")
         }
@@ -176,8 +176,6 @@ class MpsChecker(private val solchecker: () -> File, private val timeoutMs: Long
         /** The least relative tolerance solchecker is given: well above binary64 rounding summed along a row. */
         private val ROUNDING = BigDecimal("0.000000001")
 
-        /** Bounds the exact violation above by its 16 printed digits. */
-        private val PRINTED = BigDecimal("1.00000000000001")
         private val SIZE = Regex("""MIP has (\d+) vars""")
         private val CHECK = Regex("""Check SOL: Integrality (\d) Constraints (\d) Objective (\d)""")
         private val VIOLATIONS = Regex("""Maximum violations: Integrality \S+ Constraints ([0-9.e+-]+) Objective ([0-9.e+-]+)""")
