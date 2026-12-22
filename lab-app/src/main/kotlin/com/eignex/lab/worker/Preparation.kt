@@ -106,9 +106,20 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         val log = directory.resolve("setup.log"); val errors = directory.resolve("setup.err")
         fun run(tree: Path, command: String, output: Path = log, environment: Map<String, String> = env) {
             checkActive()
+            val memoryBefore = BuildDiagnostics.cgroupMemoryEvents()
+            var termination: ProcessTermination? = null
             val exit = trace.step("selection") { supervisor.run(Background.build(listOf("bash", "-c", command)), tree, environment, output, errors, timeout,
-                graceMs = Experiments.STOP_GRACE_SEC * 1000, runRemainingMs = remainingRunMs(), remainingLeaseMs = ::remaining) }
-            checkPreparationExit(exit) { "preparation command failed (exit $exit): " + Files.readString(errors).takeLast(8192) }
+                graceMs = Experiments.STOP_GRACE_SEC * 1000, runRemainingMs = remainingRunMs(),
+                observeTermination = { termination = it }, remainingLeaseMs = ::remaining) }
+            if (exit != 0) {
+                val memoryAfter = BuildDiagnostics.cgroupMemoryEvents()
+                val oomKilled = BuildDiagnostics.oomKilled(memoryBefore, memoryAfter)
+                val summary = BuildDiagnostics.describe(exit, termination, manifest.budget,
+                    memoryBefore = memoryBefore, memoryAfter = memoryAfter)
+                checkPreparationExit(exit, signal = termination?.signal, oomKilled = oomKilled) {
+                    "preparation command failed ($summary): " + Files.readString(errors).takeLast(8192)
+                }
+            }
         }
         val inputDigests = BenchInputDigests(::checkActive)
         val builtSelectionKeys = mutableMapOf<String, String?>()

@@ -35,8 +35,12 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                        private val startMaintenance: (Thread) -> Unit = Thread::start,
                        private val observeBuild: (Path, Path, PreparationBuildDiagnostic) -> Unit = { _, _, _ -> },
                        /** The shared Gradle remote build cache's loopback address ([GradleCacheProxy]), when there is one. */
-                       private val remoteCache: () -> String? = { null }) {
+                       private val remoteCache: () -> String? = { null },
+                       /** Bounds concurrent compilations inside this one worker container (null leaves node-level slots in charge). */
+                       maxLocalBuilds: Int? = null) {
+    init { require(maxLocalBuilds == null || maxLocalBuilds in 1..64) }
     private val dependencyScope = ThreadLocal<DependencyPins?>()
+    private val localCompiler = maxLocalBuilds?.let { java.util.concurrent.Semaphore(it, true) }
     private val maintenance = WorkerBuildCacheMaintenance(root, maxBytes, dependencyBytes, startMaintenance)
     @Serializable internal data class Entry(val identity: String, val files: List<InputFile>, val workspaceManifest: String? = null)
 
@@ -164,6 +168,7 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
         private fun run(argv: List<String>, directory: Path, runEnvironment: Map<String, String> = env, kind: String = "checkout") {
             val child = PreparationBuildDiagnostic(kind = kind, stage = trace.snapshot().stage, sourceCommit = bundle.commit)
             observeBuild(log, errors, child)
+            val memoryBefore = BuildDiagnostics.cgroupMemoryEvents()
             var termination: ProcessTermination? = null
             val exit = try {
                 supervisor.run(Background.build(argv), directory, runEnvironment, log, errors, build.timeoutSec,
@@ -181,7 +186,18 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                 fun tail(path: Path): String = java.io.RandomAccessFile(path.toFile(), "r").use { input ->
                     input.seek((input.length() - 8192).coerceAtLeast(0)); String(ByteArray((input.length() - input.filePointer).toInt()).also { input.readFully(it) })
                 }
-                checkPreparationExit(exit) { "exit $exit\n" + tail(errors) + "\n" + tail(log) }
+                val memoryAfter = BuildDiagnostics.cgroupMemoryEvents()
+                val oomKilled = BuildDiagnostics.oomKilled(memoryBefore, memoryAfter)
+                val summary = BuildDiagnostics.describe(exit, termination, budget, if (kind == "compilation") heap else null,
+                    memoryBefore, memoryAfter)
+                try {
+                    checkPreparationExit(exit, signal = termination?.signal, oomKilled = oomKilled) {
+                        "$summary\n" + tail(errors) + "\n" + tail(log)
+                    }
+                } catch (failure: WorkerInfrastructureFailure) {
+                    println("worker build: $kind infrastructure failure: $summary")
+                    throw failure
+                }
             }
         }
 
@@ -325,14 +341,32 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
         return false
     }
 
-    /** Node-local slots bound cold compilers across allocations; warm cache hits bypass this gate. */
+    /** Node-local slots bound cold compilers across allocations; warm cache hits bypass this gate. When
+     * [localCompiler] is set, this container also caps its own concurrent compilations so parallel attempts never
+     * split one container's memory limit across multiple Gradle daemons. */
     internal fun <T> compilationSlot(run: () -> Long?, lease: () -> Long, slots: Int =
         System.getenv("LAB_WORKER_MAX_CONCURRENT_BUILDS")?.toIntOrNull() ?: 2, use: () -> T): T {
-        return CompilerAdmission(root).use(slots, {
+        fun checkActive() {
             if (run()?.let { it <= 0 } == true) throw RunDeadlineExceeded()
             if (lease() <= 0) throw LeaseLost("build lease expired while waiting for compiler")
             if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("compiler wait cancelled")
-        }, use)
+        }
+        val local = localCompiler
+        if (local != null) {
+            while (true) {
+                checkActive()
+                val acquired = try { local.tryAcquire(50, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw java.util.concurrent.CancellationException("compiler wait cancelled")
+                }
+                if (acquired) break
+            }
+        }
+        return try {
+            CompilerAdmission(root).use(slots, ::checkActive, use)
+        } finally {
+            local?.release()
+        }
     }
 
     /** The verified tree's identity: its [buildRecipe] and this worker's JDK, platform and Gradle init scripts. */

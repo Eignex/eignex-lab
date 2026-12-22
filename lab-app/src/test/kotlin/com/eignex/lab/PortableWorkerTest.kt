@@ -1203,7 +1203,39 @@ class PortableWorkerTest {
         assertEquals(input.commit, evidence.sourceCommit)
         assertTrue(evidence.stderr.contains("expected-compile-failure"))
         assertTrue(failure.detail.contains("expected-compile-failure")); assertTrue(failure.detail.contains("exit 3"))
+        assertTrue(failure.detail.contains("signal=0"), failure.detail)
+        assertTrue(failure.detail.contains("budget=512 MiB"), failure.detail)
+        assertTrue(failure.detail.contains("heap=${buildHeapMiB(512)} MiB"), failure.detail)
         assertTrue(Files.list(root.resolve("builds")).use { files -> files.noneMatch { Files.isDirectory(it) && it.fileName.toString().matches(SHA256) } })
+    }
+
+    @Test fun `disappeared Gradle daemon and signalled build are infrastructure losses with diagnostics`(): Unit = service { socket ->
+        val budget = ResourceBudget(1000, 512)
+        val (disappeared, disappearedBytes) = bundle(mapOf(
+            "gradlew" to "echo 'Gradle build daemon disappeared unexpectedly (it may have been killed or may have crashed)' >&2; exit 1",
+        ))
+        val disappearedSource = VerifiedCache(root.resolve("daemon-sources")).stage(disappeared) { ByteArrayInputStream(disappearedBytes) }
+        val daemonFailure = assertFailsWith<WorkerInfrastructureFailure> {
+            WorkerBuildCache(root.resolve("daemon-builds"), ProcessSupervisor(socket))
+                .prepare(disappeared.copy(build = WorkerBuild(listOf("installDist"))), disappearedSource, budget, System.getenv()) { 10000 }
+        }
+        assertEquals(WORKER_TEMPORARY_EXIT, workerProcessExit(daemonFailure))
+        assertTrue(daemonFailure.message.orEmpty().contains("exit 1 ("), daemonFailure.message)
+        assertTrue(daemonFailure.message.orEmpty().contains("signal=0"), daemonFailure.message)
+        assertTrue(daemonFailure.message.orEmpty().contains("budget=512 MiB"), daemonFailure.message)
+        assertTrue(daemonFailure.message.orEmpty().contains("Gradle build daemon disappeared unexpectedly"), daemonFailure.message)
+        assertTrue(Files.list(root.resolve("daemon-builds")).use { files -> files.noneMatch { Files.isDirectory(it) && it.fileName.toString().matches(SHA256) } })
+
+        val (killed, killedBytes) = bundle(mapOf("gradlew" to "kill -9 $$"))
+        val killedSource = VerifiedCache(root.resolve("killed-sources")).stage(killed) { ByteArrayInputStream(killedBytes) }
+        val signalFailure = assertFailsWith<WorkerInfrastructureFailure> {
+            WorkerBuildCache(root.resolve("killed-builds"), ProcessSupervisor(socket))
+                .prepare(killed.copy(build = WorkerBuild(listOf("installDist"))), killedSource, budget, System.getenv()) { 10000 }
+        }
+        assertEquals(WORKER_TEMPORARY_EXIT, workerProcessExit(signalFailure))
+        assertTrue(signalFailure.message.orEmpty().contains("signal=9/SIGKILL"), signalFailure.message)
+        assertTrue(signalFailure.message.orEmpty().contains("budget=512 MiB"), signalFailure.message)
+        assertTrue(Files.list(root.resolve("killed-builds")).use { files -> files.noneMatch { Files.isDirectory(it) && it.fileName.toString().matches(SHA256) } })
     }
 
     @Test fun `long profile command succeeds and retains the literal invocation as an artifact`(): Unit = service { socket ->
@@ -1237,6 +1269,22 @@ class PortableWorkerTest {
             release.countDown(); a.get(2, java.util.concurrent.TimeUnit.SECONDS)
             b.get(2, java.util.concurrent.TimeUnit.SECONDS)
             assertFailsWith<IllegalStateException> { second.compilationSlot({ null }, { 0 }, slots = 1) { error("not admitted") } }
+        } finally { release.countDown(); pool.shutdownNow() }
+    }
+
+    @Test fun `one worker container compiles at most one build at a time even with multiple node slots`() {
+        val cacheRoot = Files.createDirectories(root.resolve("container-compile-slots"))
+        val container = WorkerBuildCache(cacheRoot, ProcessSupervisor(root.resolve("unused")), maxLocalBuilds = 1)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val a = pool.submit { container.compilationSlot({ null }, { 10000 }, slots = 2) { entered.countDown(); release.await() } }
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            val b = pool.submit<String> { container.compilationSlot({ null }, { 10000 }, slots = 2) { "compiled" } }
+            assertFailsWith<java.util.concurrent.TimeoutException> { b.get(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            release.countDown(); a.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("compiled", b.get(2, java.util.concurrent.TimeUnit.SECONDS))
         } finally { release.countDown(); pool.shutdownNow() }
     }
 

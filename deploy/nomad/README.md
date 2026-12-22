@@ -557,10 +557,12 @@ no provider credentials enter manifests or consumer processes.
 The portable input transport only uses HTTPS, metadata probes and conditional PUT. See the provider setup in
 `deploy/infra/README.md`. Saved recipes and accepted preparations retain their original inputs and worker release.
 
-A failed source build reports its bounded diagnostic tail through its authenticated attempt. The coordinator
-fences all sibling sessions and records a permanent `source-build` failure, rather than repeatedly treating a
-compiler error as Spot loss. A stale generation cannot fail replacement work. Failure acknowledgements are
-idempotent. Transport loss and actual allocation revocation continue to replace whole unfinished iterations.
+A failed source build reports its bounded diagnostic tail (including exit signal, memory budget/cgroup limits, cgroup
+OOM counters and host memory) through its authenticated attempt. The coordinator fences all sibling sessions and records
+a permanent `source-build` failure, rather than repeatedly treating a compiler error as Spot loss. A stale generation
+cannot fail replacement work. Failure acknowledgements are idempotent. Transport loss, killed/disappeared Gradle build
+daemons, cgroup OOM kills, signalled build processes and actual allocation revocation continue to replace whole
+unfinished iterations.
 Preparation/build commands can explicitly report temporary dependency failures with exit `75` (`EX_TEMPFAIL`).
 These exit through infrastructure recovery without calling the permanent build-failure endpoint or spending a
 code attempt. Solver exit codes remain solver outcomes. Consumers must reserve this signal for infrastructure

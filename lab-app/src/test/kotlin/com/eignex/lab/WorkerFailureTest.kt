@@ -74,6 +74,35 @@ class WorkerFailureTest {
         assertFalse(buildCacheEntryUnusable("Could not store entry c952e4094dd8a601e0fa57eb10717e01 in remote build cache: Storing entry failed (HTTP 503)"))
     }
 
+    @Test fun `a disappeared Gradle build daemon is an infrastructure loss, not a code failure`() {
+        val messages = listOf(
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\nGradle build daemon disappeared unexpectedly (it may have been killed or may have crashed)",
+            "The message received from the daemon indicates that the daemon has disappeared.\nBuild request sent: Build{id=1}",
+        )
+        for (output in messages) {
+            assertTrue(buildDaemonDisappeared(output), output)
+            val failure = assertFailsWith<WorkerInfrastructureFailure>(output) { checkPreparationExit(1) { "exit 1\n$output" } }
+            assertEquals(WORKER_TEMPORARY_EXIT, workerProcessExit(failure))
+        }
+        assertFalse(buildDaemonDisappeared("e: file:///src/Main.kt:3:5 Unresolved reference 'connect'."))
+    }
+
+    @Test fun `a signalled or cgroup OOM-killed build is an infrastructure loss, not a code failure`() {
+        val signalled = assertFailsWith<WorkerInfrastructureFailure> {
+            checkPreparationExit(137, signal = 9) { "exit 137 (signal=9/SIGKILL)" }
+        }
+        assertEquals(WORKER_TEMPORARY_EXIT, workerProcessExit(signalled))
+
+        val oomKilled = assertFailsWith<WorkerInfrastructureFailure> {
+            checkPreparationExit(1, signal = 0, oomKilled = true) { "exit 1 (signal=0, cgroupOomKill=+1/1)" }
+        }
+        assertEquals(WORKER_TEMPORARY_EXIT, workerProcessExit(oomKilled))
+
+        assertFailsWith<WorkerBuildFailure> {
+            checkPreparationExit(1, signal = 0, oomKilled = false) { "exit 1 (signal=0)\ne: compile error" }
+        }
+    }
+
     @Test fun `successful preparation does not read failure output`() {
         checkPreparationExit(0) { error("should not read logs") }
     }
