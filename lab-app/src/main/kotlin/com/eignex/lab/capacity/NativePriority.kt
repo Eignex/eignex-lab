@@ -109,13 +109,24 @@ internal class NativePriority(
                         } else 1
                         val jobMaxVcpus = maxVcpusPerJob ?: queueSettings?.maxVcpusPerJob ?: recipe?.maxVcpusPerJob
                         val cpuCap = if (it.nativeWidthCapped) listOfNotNull(it.sessionVcpus, jobMaxVcpus).minOrNull() else jobMaxVcpus
-                        val prep = store.execution.acceptedPreparation(it.id)
-                        val plannedCases = prep?.let { accepted ->
+                        val nativeTarget = (policy?.targets ?: queueSettings?.targets)?.firstOrNull { target ->
+                            target.native && (tags == null || NodeTags.matches(it.experiment.nodeTags, target.capabilities))
+                        }
+                        // Local observed tags (Config.localNodeTags) omit platform:mac, while bench plans emit platform:mac;
+                        // augment local tags with the native platform so Mac-pinned higher-priority jobs still preempt lower work.
+                        val effectiveTags = tags?.let { t ->
+                            if ("local" in t && t.none { tag -> tag.startsWith("platform:") }) t + "platform:${nativeTarget?.os ?: "mac"}" else t
+                        }
+                        val acceptedPreps = store.execution.acceptedPreparations(it.id)
+                        fun casesOf(accepted: PreparationResult) =
                             accepted.armPlans.values.ifEmpty { listOfNotNull(accepted.benchPlan) }.flatMap { plan -> plan.cases }
-                        }.orEmpty()
-                        if (tags != null && plannedCases.any { case ->
-                                case.resources.requiredTags.isNotEmpty() && !NodeTags.matches(NodeSelector(require = case.resources.requiredTags), tags)
-                            }) {
+                        fun matchesTags(accepted: PreparationResult): Boolean = effectiveTags == null || casesOf(accepted).none { case ->
+                            case.resources.requiredTags.isNotEmpty() && !NodeTags.matches(NodeSelector(require = case.resources.requiredTags), effectiveTags)
+                        }
+                        val prep = acceptedPreps.firstOrNull { (_, accepted) -> matchesTags(accepted) }?.second
+                            ?: acceptedPreps.firstOrNull()?.second
+                        val plannedCases = prep?.let(::casesOf).orEmpty()
+                        if (prep != null && !matchesTags(prep)) {
                             false
                         } else {
                             val preparedBench = plannedCases.takeIf { cases -> cases.isNotEmpty() }?.let { cases ->
@@ -146,9 +157,6 @@ internal class NativePriority(
                             val hostCpuCeiling = nativeSolveCpuCapacity?.let { cap ->
                                 (cap - headroomAboveIt - nonPreemptibleCpu).coerceAtLeast(0L)
                             } ?: Long.MAX_VALUE
-                            val nativeTarget = (policy?.targets ?: queueSettings?.targets)?.firstOrNull { target ->
-                                target.native && (tags == null || NodeTags.matches(it.experiment.nodeTags, target.capabilities))
-                            }
                             if (nativeTarget != null && policy != null) {
                                 val prepManifest = prep?.let { _ -> store.execution.acceptedPreparationManifest(it.id) }
                                 val buildTarget = prepManifest?.bundles?.firstOrNull()?.build?.preparation?.target
@@ -156,10 +164,11 @@ internal class NativePriority(
                                     !prepManifest.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == nativeTarget.os && b.arch == nativeTarget.arch } }) {
                                     false
                                 } else {
+                                    val preparedBundles = acceptedPreps.flatMap { entry -> entry.second.bundles }
                                     val bundles = if (prep == null || prepManifest == null) emptyList()
                                     else if (buildTarget != null) prep.bundles
                                     else prepManifest.bundles.map { orig ->
-                                        prep.bundles.singleOrNull { b -> b.commit == orig.commit && b.os == orig.os && b.arch == orig.arch } ?: orig
+                                        preparedBundles.lastOrNull { b -> b.commit == orig.commit && b.os == orig.os && b.arch == orig.arch } ?: orig
                                     }
                                     val buildMemoryMiB = if (bundles.isEmpty()) 0 else policy.solveBuildMemoryMiB(
                                         nativeTarget, it, bundles,

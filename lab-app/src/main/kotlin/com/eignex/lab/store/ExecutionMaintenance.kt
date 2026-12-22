@@ -14,8 +14,8 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
      * rowid looked at, null once none is left. Call again with it until null.
      */
     fun splitPreparationResults(after: Long, batch: Int = 10): Long? = store.executionTransaction { db ->
-        val rows = db.sqlRows("SELECT rowid, result FROM iteration_attempts WHERE rowid > ? AND iteration_id = ? AND state = 'committed' ORDER BY rowid LIMIT ?",
-            after, ExecutionStore.PREPARATION, batch) { it.getLong(1) to it.getString(2) }
+        val rows = db.sqlRows("SELECT rowid, result FROM iteration_attempts WHERE rowid > ? AND (iteration_id = ? OR iteration_id LIKE ?) AND state = 'committed' ORDER BY rowid LIMIT ?",
+            after, ExecutionStore.PREPARATION, "${ExecutionStore.PREPARATION}:%", batch) { it.getLong(1) to it.getString(2) }
         for ((rowid, text) in rows) {
             val split = text?.let { db.splitResult(it) } ?: continue
             if (split != text) db.sqlUpdate("UPDATE iteration_attempts SET result = ? WHERE rowid = ?", split, rowid)
@@ -43,7 +43,7 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
         db.sqlUpdate("""DELETE FROM manifest_parts WHERE sha NOT IN (SELECT value FROM execution_manifests m, json_each(m.manifest)
             WHERE json_valid(m.manifest) AND key LIKE '%$MANIFEST_PART_REF')
             AND sha NOT IN (SELECT value FROM iteration_attempts a, json_each(a.result, '$.preparation')
-            WHERE a.iteration_id = '${ExecutionStore.PREPARATION}' AND a.state = 'committed' AND json_valid(a.result) AND key LIKE '%$MANIFEST_PART_REF')""")
+            WHERE (a.iteration_id = '${ExecutionStore.PREPARATION}' OR a.iteration_id LIKE '${ExecutionStore.PREPARATION}:%') AND a.state = 'committed' AND json_valid(a.result) AND key LIKE '%$MANIFEST_PART_REF')""")
     }
 
     /** Move at most [batch] manifests still in their session rows to `execution_manifests`; how many moved. Call again

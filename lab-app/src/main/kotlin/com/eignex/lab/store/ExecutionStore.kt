@@ -31,11 +31,12 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun session(id: String): ExecutionSession? = store.executionRead { it.session(id) }
 
     /** Where session [id]'s worker was placed ([SessionPlacement]), as kept when it was created. */
-    fun placement(id: String): SessionPlacement = store.executionRead { db ->
-        db.sqlRows("SELECT placement, preparation_slots FROM execution_sessions WHERE id = ?", id) { row ->
+    fun placement(id: String): SessionPlacement = store.executionRead { it.sessionPlacement(id) }
+
+    private fun Tx.sessionPlacement(id: String): SessionPlacement =
+        sqlRows("SELECT placement, preparation_slots FROM execution_sessions WHERE id = ?", id) { row ->
             row.getString(1)?.let { value -> SessionPlacement.parse(value).copy(preparationSlots = row.getObject(2)?.let { row.getInt(2) }) }
-        }.singleOrNull()
-    } ?: SessionPlacement.of(submission(id))
+        }.singleOrNull() ?: SessionPlacement.of(sqlRows("SELECT payload FROM execution_outbox WHERE id = ?", "$id:submit") { it.getString(1) }.single())
 
     /** Explicit provider losses of unfinished preparations only; successful receipts and unexplained exits do not count. */
     internal fun preparationInterruptions(job: Long, nodeClass: String): Int = store.executionRead { db ->
@@ -307,11 +308,19 @@ class ExecutionStore internal constructor(private val store: Store) {
         check(expectedSessionVcpus == null || job.sessionVcpus == expectedSessionVcpus) { "job width changed during admission" }
         check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
         check(replacingSolve == null || !hasLiveSession(db, jobId, ExecutionClass.SOLVE)) { "a live solve session already exists" }
-        if (executionClass == ExecutionClass.PREPARE) {
-            check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
-            check(expectedPreparationRetry == null || !job.paused) { "job paused during preparation retry" }
-        }
         val placement = SessionPlacement.of(payload)
+        if (executionClass == ExecutionClass.PREPARE) {
+            val prepIter = placement.preparationIteration
+            if (prepIter == null) {
+                check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
+                check(expectedPreparationRetry == null || !job.paused) { "job paused during preparation retry" }
+            } else {
+                check(isSupplementalPreparation(prepIter)) { "invalid supplemental preparation iteration $prepIter" }
+                check(job.setupDone) { "supplemental preparation requires primary preparation first" }
+                check(!db.isPreparationCommitted(jobId, prepIter)) { "supplemental preparation $prepIter already committed" }
+                check(!db.hasLiveSupplementalPreparation(jobId, prepIter)) { "a live supplemental preparation for $prepIter already exists" }
+            }
+        }
         val pool = placement.pool
         if (pool is WorkerPool.Native) {
             val limit = pool.limits
@@ -402,9 +411,13 @@ class ExecutionStore internal constructor(private val store: Store) {
             }
             if (session.executionClass == ExecutionClass.PREPARE) {
                 if (running.isNotEmpty()) return@executionTransaction null
-                if (store.job(session.jobId)!!.setupDone || db.sqlRows("SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = 'preparation' AND state = 'committed'", session.jobId) { it.getInt(1) }.isNotEmpty()) return@executionTransaction null
-                val iteration = "preparation"
-                val generation = db.sqlRows("SELECT COALESCE(MAX(generation), 0) + 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ?", session.jobId, iteration) { it.getInt(1) }.single()
+                val iteration = db.sessionPlacement(id).preparationIteration ?: PREPARATION
+                if (iteration == PREPARATION && store.job(session.jobId)!!.setupDone) return@executionTransaction null
+                if (db.isPreparationCommitted(session.jobId, iteration)) return@executionTransaction null
+                val generation = db.sqlRows(
+                    "SELECT COALESCE(MAX(generation), 0) + 1 FROM iteration_attempts WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?)",
+                    session.jobId, PREPARATION, "$PREPARATION:%"
+                ) { it.getInt(1) }.single()
                 val claimToken = claimToken(token, iteration, generation)
                 db.sqlUpdate("INSERT INTO iteration_attempts (job_id, iteration_id, generation, session_id, allocation_id, token_hash, lease_until, state, indices, started_at, parallel_limit) VALUES (?, ?, ?, ?, ?, ?, ?, 'claimed', '[]', ?, 1)",
                     session.jobId, iteration, generation, id, allocation, digest(claimToken), at + leaseMs, at)
@@ -504,7 +517,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             // Keep the original JSON shape readable by an older coordinator after rollback.
             Json.encodeToString(progress.copy(caches = emptyMap())), at, Json.encodeToString(progress.caches), attempt.jobId, owner.iteration, owner.generation)
         if (prior?.stage != progress.stage) {
-            val detail = if (attempt.iteration == PREPARATION) "preparation:${progress.stage}:${owner.generation}"
+            val detail = if (isPreparationIteration(attempt.iteration)) "${attempt.iteration}:${progress.stage}:${owner.generation}"
                 else "solve-staging:${progress.stage}:${owner.iteration}:${owner.generation}"
             db.event(attempt.jobId, owner.session, detail, at)
         }
@@ -513,7 +526,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     /** Keep failure observations independently of progress JSON so an older coordinator can still read progress. */
     fun preparationDiagnostics(owner: AttemptOwner, diagnostics: PreparationDiagnostics, at: Long = now()) = store.executionTransaction { db ->
         val attempt = db.attempt(owner, at)
-        require(attempt.iteration == "preparation" && attempt.state == AttemptState.PREPARING)
+        require(isPreparationIteration(attempt.iteration) && attempt.state == AttemptState.PREPARING)
         require(diagnostics.budget == db.session(owner.session)!!.budget) { "diagnostic budget differs from reservation" }
         val prior = db.sqlRows("SELECT preparation_diagnostics FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND generation = ?",
             attempt.jobId, owner.iteration, owner.generation) { it.getString(1)?.let { value -> Json.decodeFromString<PreparationDiagnostics>(value) } }.single()
@@ -524,13 +537,18 @@ class ExecutionStore internal constructor(private val store: Store) {
             at, attempt.jobId, owner.iteration, owner.generation)
     }
 
-    /** A source/build error is permanent work failure, not another infrastructure revocation. */
+    /** A source/build error is permanent work failure, not another infrastructure revocation.
+     *  A supplemental platform preparation failure rejects only that platform so the already-prepared job keeps running. */
     fun rejectBuild(owner: AttemptOwner, detail: String, at: Long = now()) = store.executionTransaction { db ->
         val reason = "source-build: " + detail.take(16_384)
         val prior = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
         if (store.job(prior.jobId)?.let { it.status == Status.FAILED && it.error == reason } == true) return@executionTransaction
         val attempt = db.attempt(owner, at)
         require(attempt.state in setOf(AttemptState.CLAIMED, AttemptState.PREPARING)) { "build failure outside preparation" }
+        if (isSupplementalPreparation(attempt.iteration)) {
+            db.rejectSupplementalPreparation(attempt.jobId, owner.session, attempt.iteration, detail, at)
+            return@executionTransaction
+        }
         db.stopWork(attempt.jobId, "source-build-failed", at)
         db.sqlUpdate("UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?, run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0 WHERE id = ? AND status IN ('QUEUED', 'RUNNING')", reason, at, at, attempt.jobId)
         db.event(attempt.jobId, owner.session, "source-build-failed", at)
@@ -539,7 +557,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     /** Count reproducible coordinator errors, never worker/node losses. Durable across replacement and restart. */
     internal fun preparationError(owner: AttemptOwner, fingerprint: String, at: Long = now()): Int = store.executionTransaction { db ->
         val attempt = db.attempt(owner, at)
-        require(attempt.iteration == "preparation" && attempt.state == AttemptState.PREPARING)
+        require(isPreparationIteration(attempt.iteration) && attempt.state == AttemptState.PREPARING)
         val event = "preparation-error:$fingerprint"
         db.event(attempt.jobId, owner.session, event, at)
         db.countSinceRetry(attempt.jobId, event)
@@ -549,23 +567,27 @@ class ExecutionStore internal constructor(private val store: Store) {
     internal fun preparationExited(id: String, code: Int, at: Long = now()): PreparationExitFailure? = store.executionTransaction { db ->
         val session = db.session(id) ?: return@executionTransaction null
         if (session.executionClass != ExecutionClass.PREPARE || session.desired != Desired.RUN) return@executionTransaction null
-        if (db.sqlRows("SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = 'preparation' AND state = 'committed'", session.jobId) { true }.isNotEmpty()) return@executionTransaction null
+        val iteration = db.sessionPlacement(id).preparationIteration ?: PREPARATION
+        if (db.isPreparationCommitted(session.jobId, iteration)) return@executionTransaction null
         val progress = db.sqlRows("SELECT preparation_progress FROM iteration_attempts WHERE session_id = ? AND state IN $ACTIVE_ATTEMPTS", id) {
             it.getString(1)?.let { value -> Json.decodeFromString<PreparationProgress>(value) }
         }
         val stage = progress.singleOrNull()?.stage ?: if (progress.isNotEmpty()) "unreported" else if (session.allocation == null) "registration" else "claim"
-        val fingerprint = digest("${session.release}:$stage:$code")
+        val fingerprint = digest("${session.release}:$iteration:$stage:$code")
         val detail = "preparation-worker-exit:$fingerprint:exit=$code,stage=$stage,release=${session.release}"
         if (db.sqlRows("SELECT 1 FROM execution_events WHERE session_id = ? AND detail = ?", id, detail) { true }.isEmpty())
             db.event(session.jobId, id, detail, at)
         val count = db.countSinceRetry(session.jobId, detail)
         // The worker reports what ended it before exiting; carry it into the failure, which is all the job log shows.
         val error = db.sqlRows("""SELECT json_extract(preparation_diagnostics, '$.error') FROM iteration_attempts
-            WHERE job_id = ? AND iteration_id = 'preparation' AND json_extract(preparation_diagnostics, '$.error') IS NOT NULL
-            ORDER BY generation DESC LIMIT 1""", session.jobId) { it.getString(1) }.singleOrNull()
-        if (count >= 3) db.failActive(session.jobId,
-            "Nomad preparation stopped after $count worker exits without acceptance at stage $stage (exit $code, release ${session.release})" +
-                if (error != null) ": $error" else "; inspect the worker log and retry after fixing the cause", at)
+            WHERE job_id = ? AND iteration_id = ? AND json_extract(preparation_diagnostics, '$.error') IS NOT NULL
+            ORDER BY generation DESC LIMIT 1""", session.jobId, iteration) { it.getString(1) }.singleOrNull()
+        if (count >= 3) {
+            val message = "Nomad preparation stopped after $count worker exits without acceptance at stage $stage (exit $code, release ${session.release})" +
+                if (error != null) ": $error" else "; inspect the worker log and retry after fixing the cause"
+            if (isSupplementalPreparation(iteration)) db.rejectSupplementalPreparation(session.jobId, id, iteration, message, at)
+            else db.failActive(session.jobId, message, at)
+        }
         PreparationExitFailure(count, stage, session.release)
     }
 
@@ -580,8 +602,12 @@ class ExecutionStore internal constructor(private val store: Store) {
         if (db.sqlRows("SELECT 1 FROM execution_events WHERE session_id = ? AND detail = ?", id, key) { true }.isEmpty())
             db.event(session.jobId, id, key, at)
         val count = db.countSinceRetry(session.jobId, key)
-        if (count >= 3) db.failActive(session.jobId,
-            "Nomad worker startup stopped after $count identical executable launch failures; fix the worker runtime and retry: ${diagnostic.take(8192)}", at)
+        if (count >= 3) {
+            val prepIter = if (session.executionClass == ExecutionClass.PREPARE) db.sessionPlacement(id).preparationIteration else null
+            val message = "Nomad worker startup stopped after $count identical executable launch failures; fix the worker runtime and retry: ${diagnostic.take(8192)}"
+            if (prepIter != null && isSupplementalPreparation(prepIter)) db.rejectSupplementalPreparation(session.jobId, id, prepIter, message, at)
+            else db.failActive(session.jobId, message, at)
+        }
         count
     }
 
@@ -605,7 +631,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
         db.attempt(owner, at)
         if (store.job(a.jobId)!!.runRemainingMs(at)?.let { it <= 0 } == true) throw RunDeadlineExceeded()
-        require((a.iteration == "preparation") == (result.preparation != null))
+        require(isPreparationIteration(a.iteration) == (result.preparation != null))
         require(!result.runTimedOut || store.job(a.jobId)?.experiment?.let(Experiments::runTimeoutSec) != null)
         require(a.state == AttemptState.UPLOADING) { "attempt is not uploading" }
         require(result.cases.map { it.index }.sorted() == a.indices.sorted()) { "all arms must be committed together, exactly once" }
@@ -636,7 +662,9 @@ class ExecutionStore internal constructor(private val store: Store) {
      */
     fun benchSelections(owner: AttemptOwner, keys: List<String>, at: Long = now()): List<BenchSelectionEntry> = store.executionRead { db ->
         val attempt = db.attempt(owner, at)
-        require(attempt.iteration == PREPARATION && attempt.state == AttemptState.PREPARING)
+        require(isPreparationIteration(attempt.iteration) && attempt.state == AttemptState.PREPARING)
+        // Supplemental platform preparations always plan natively for their target platform rather than reusing another platform's cached selection.
+        if (attempt.iteration != PREPARATION) return@executionRead emptyList()
         keys.flatMap { key ->
             db.sqlRows("SELECT entry FROM bench_selections WHERE selection_key = ?", key) {
                 Json.decodeFromString<BenchSelectionEntry>(it.getString(1))
@@ -808,10 +836,10 @@ class ExecutionStore internal constructor(private val store: Store) {
         AND id < (SELECT MAX(id) FROM execution_events WHERE job_id = ? AND detail = 'outputs-trimmed')
     """, job, job) { it.getString(1) }.toSet()
 
-    internal fun preparationTrimmed(job: Long): Boolean = store.executionRead { db ->
+    internal fun preparationTrimmed(job: Long, iteration: String = PREPARATION): Boolean = store.executionRead { db ->
         val trimmed = db.trimmedSessions(job)
         trimmed.isNotEmpty() && db.sqlRows("""SELECT session_id FROM iteration_attempts
-            WHERE job_id = ? AND iteration_id = ? AND state = 'committed'""", job, PREPARATION) {
+            WHERE job_id = ? AND iteration_id = ? AND state = 'committed'""", job, iteration) {
             it.getString(1) in trimmed
         }.singleOrNull() == true
     }
@@ -827,10 +855,12 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     internal fun <T> acceptedArtifacts(jobId: Long, value: (sha: String, trimmed: Boolean) -> T): Map<String, T> = store.executionRead { db ->
         val trimmed = db.trimmedSessions(jobId)
-        db.sqlRows("""SELECT artifact.key, artifact.value, attempt.session_id FROM iteration_attempts attempt,
+        db.sqlRows("""SELECT attempt.iteration_id, artifact.key, artifact.value, attempt.session_id FROM iteration_attempts attempt,
             json_each(CASE WHEN json_valid(attempt.result) THEN attempt.result ELSE '{}' END, '$.artifacts') artifact
             WHERE attempt.job_id = ? AND attempt.state = 'committed' AND artifact.type = 'text'
-            ORDER BY attempt.iteration_id""", jobId) { it.getString(1) to value(it.getString(2), it.getString(3) in trimmed) }.toMap()
+            ORDER BY attempt.iteration_id""", jobId) {
+            preparationArtifactName(it.getString(1), it.getString(2)) to value(it.getString(3), it.getString(4) in trimmed)
+        }.toMap()
     }
     /** The accepted outputs held in the regional result store, by sha256 to the size each result declared and the coordinator checked. */
     fun acceptedRegionalBlobs(jobId: Long): Map<String, Long> = store.executionRead { db ->
@@ -846,6 +876,47 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
     /** The job's accepted preparation, the one iteration whose result carries one. */
     fun acceptedPreparation(jobId: Long): PreparationResult? = accepted(jobId, PREPARATION)?.preparation
+    /** Every committed preparation of [jobId]: primary first, followed by any supplemental platform preparations. */
+    fun acceptedPreparations(jobId: Long): List<Pair<String, PreparationResult>> = store.executionRead { db ->
+        db.sqlRows("""SELECT iteration_id, result FROM iteration_attempts
+            WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?) AND state = 'committed'
+            ORDER BY CASE WHEN iteration_id = ? THEN 0 ELSE 1 END, iteration_id""",
+            jobId, PREPARATION, "$PREPARATION:%", PREPARATION) { row ->
+            row.getString(1) to requireNotNull(Json.decodeFromString<IterationResult>(db.joinResult(row.getString(2))).preparation)
+        }
+    }
+    internal fun isPreparationCommitted(jobId: Long, iteration: String = PREPARATION): Boolean =
+        store.executionRead { it.isPreparationCommitted(jobId, iteration) }
+
+    private fun Tx.isPreparationCommitted(jobId: Long, iteration: String): Boolean =
+        sqlRows("SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'", jobId, iteration) { true }.isNotEmpty()
+
+    private fun Tx.hasLiveSupplementalPreparation(jobId: Long, iteration: String): Boolean =
+        sqlRows("SELECT id FROM execution_sessions WHERE job_id = ? AND execution_class = 'prepare' AND desired != 'stop'", jobId) { it.getString(1) }
+            .any { sessionPlacement(it).preparationIteration == iteration }
+
+    private fun Tx.rejectSupplementalPreparation(jobId: Long, sessionId: String, iteration: String, detail: String, at: Long) {
+        session(sessionId)?.takeIf { it.desired != Desired.STOP }?.let { s ->
+            sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = ? WHERE id = ?", "supplemental-preparation-failed", sessionId)
+            sqlRows("SELECT * FROM iteration_attempts WHERE session_id = ? AND state IN $ACTIVE_ATTEMPTS", sessionId, map = ::attemptRow)
+                .forEach { invalidate(it, "rejected", at) }
+            stopIntent(s)
+        }
+        event(jobId, sessionId, "$SUPPLEMENTAL_REJECTED_PREFIX$iteration:${detail.take(512)}", at)
+    }
+
+    /** Supplemental platform preparation iterations rejected since the last manual retry. */
+    internal fun rejectedSupplementalPreparations(jobId: Long): Set<String> = store.executionRead { db ->
+        db.sqlRows("""SELECT detail FROM execution_events WHERE job_id = ? AND detail LIKE ?
+            AND id > COALESCE((SELECT MAX(id) FROM execution_events WHERE job_id = ? AND detail = 'manual-retry'), 0)""",
+            jobId, "$SUPPLEMENTAL_REJECTED_PREFIX%", jobId) { row ->
+            val rest = row.getString(1).removePrefix(SUPPLEMENTAL_REJECTED_PREFIX)
+            // Format: preparation:<os>:<arch>:<detail>
+            val parts = rest.split(':')
+            if (parts.size >= 3) "${parts[0]}:${parts[1]}:${parts[2]}" else null
+        }.filterNotNull().toSet()
+    }
+
     internal fun acceptedPreparationManifest(jobId: Long): WorkManifest {
         val session = store.executionRead { db ->
             db.sqlRows("SELECT session_id FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",
@@ -863,7 +934,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             SELECT MAX(e.id) FROM execution_events e WHERE e.job_id = retry.job_id AND e.detail = 'session-created')
         JOIN execution_sessions s ON s.id = previous.session_id AND s.execution_class = 'prepare'
         WHERE retry.job_id = ?
-            AND (retry.detail IN ('manual-retry', 'lost:placement-native-capacity', 'lost:placement-warm-capacity', 'lost:placement-quota-alternative')
+            AND (retry.detail IN ('manual-retry', 'lost:placement-native-capacity', 'lost:placement-warm-capacity', 'lost:placement-quota-alternative', 'lost:placement-spot-alternative')
                 OR (retry.detail = 'lost:priority' AND s.cpu_enforcement = ?))
             AND retry.id > previous.id
             AND EXISTS (SELECT 1 FROM execution_queue_recipes q WHERE q.job_id = retry.job_id)
@@ -938,7 +1009,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
     fun preparationSelection(owner: AttemptOwner, requestHash: String? = null): List<List<Problem>>? = store.executionRead { db ->
         val attempt = db.attempt(owner, now())
-        require(attempt.iteration == "preparation" && attempt.state == AttemptState.PREPARING)
+        require(isPreparationIteration(attempt.iteration) && attempt.state == AttemptState.PREPARING)
         db.sqlRows("SELECT request_hash, selected FROM execution_selections WHERE job_id = ? AND generation = ?", attempt.jobId, owner.generation) {
             if (requestHash != null && it.getString(1) != requestHash) throw ExecutionFenced("selection request changed")
             Json.decodeFromString<List<List<Problem>>>(it.getString(2))
@@ -946,7 +1017,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
     fun approvePreparationSelection(owner: AttemptOwner, requestHash: String, selected: List<List<Problem>>): List<List<Problem>> = store.executionTransaction { db ->
         val attempt = db.attempt(owner, now())
-        require(attempt.iteration == "preparation" && attempt.state == AttemptState.PREPARING)
+        require(isPreparationIteration(attempt.iteration) && attempt.state == AttemptState.PREPARING)
         val prior = db.sqlRows("SELECT request_hash, selected FROM execution_selections WHERE job_id = ? AND generation = ?", attempt.jobId, owner.generation) {
             if (it.getString(1) != requestHash) throw ExecutionFenced("selection request changed")
             Json.decodeFromString<List<List<Problem>>>(it.getString(2))
@@ -1103,9 +1174,21 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     companion object {
         private const val SOLVE_WIDTH_CHANGED = "solve-width-changed"
+        private const val SUPPLEMENTAL_REJECTED_PREFIX = "supplemental-preparation-rejected:"
         const val LEASE_MS = 90_000L
         /** The iteration id of a job's preparation: the one accepted result that carries a [PreparationResult]. */
         const val PREPARATION = "preparation"
+        private val SUPPLEMENTAL_PREPARATION = Regex("^preparation:[a-z0-9]+:[a-z0-9_]+$")
+        internal fun platformPreparation(os: String, arch: String): String = "$PREPARATION:$os:$arch".also {
+            require(isSupplementalPreparation(it)) { "invalid platform preparation id $it" }
+        }
+        internal fun isSupplementalPreparation(iteration: String): Boolean = SUPPLEMENTAL_PREPARATION.matches(iteration)
+        internal fun isPreparationIteration(iteration: String): Boolean = iteration == PREPARATION || isSupplementalPreparation(iteration)
+        /** Logical and projected path for an artifact of [iteration]; supplemental preparations namespace `preparation/`. */
+        internal fun preparationArtifactName(iteration: String, name: String): String =
+            if (isSupplementalPreparation(iteration) && name.startsWith("preparation/")) {
+                "preparation/${iteration.removePrefix("$PREPARATION:").replace(':', '-')}/${name.removePrefix("preparation/")}"
+            } else name
         private val ACTIVE_ATTEMPTS = AttemptState.ACTIVE_SQL
         /** What a worker may name a claim ([claim]): a random hex string of its choosing. */
         internal val CLAIM_ID = Regex("[0-9a-f]{16,64}")

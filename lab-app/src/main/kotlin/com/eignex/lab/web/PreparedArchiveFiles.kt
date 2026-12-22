@@ -13,15 +13,23 @@ internal class PreparedArchiveFiles(private val config: Config, private val stor
                                    private val verification: ArtifactFileVerification = ArtifactFileVerification()) {
     data class Archive(val file: Path, val sha256: String)
 
-    private fun trimmed(job: Long) = Files.exists(config.jobDir(job).resolve(JobFileNames.TRIMMED)) ||
-        store.execution.preparationTrimmed(job)
+    private fun trimmedDirectory(job: Long) = Files.exists(config.jobDir(job).resolve(JobFileNames.TRIMMED))
 
     private fun accepted(job: Long): Map<String, String> {
         // A fetch must not resurrect bulk that the existing retention policy has already trimmed.
-        if (trimmed(job)) return emptyMap()
-        return store.execution.acceptedPreparation(job)?.artifacts.orEmpty().filter { (name, sha) ->
-            name.startsWith("preparation/") && name.endsWith(".zip") && sha.matches(SHA256)
-        }.also { archives -> archives.keys.forEach { safeRelative(it) } }
+        if (trimmedDirectory(job)) return emptyMap()
+        return buildMap {
+            for ((iteration, prep) in store.execution.acceptedPreparations(job)) {
+                if (store.execution.preparationTrimmed(job, iteration)) continue
+                for ((name, sha) in prep.artifacts) {
+                    if (name.startsWith("preparation/") && name.endsWith(".zip") && sha.matches(SHA256)) {
+                        val logical = ExecutionStore.preparationArtifactName(iteration, name)
+                        safeRelative(logical)
+                        put(logical, sha)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -43,10 +51,13 @@ internal class PreparedArchiveFiles(private val config: Config, private val stor
         val projected = jobFile(config.jobDir(job), segments) // Validate request paths before looking up any blob.
         val sha = accepted(job)[segments.joinToString("/")]
         if (sha == null) {
-            if (trimmed(job)) return null
-            val snapshot = store.execution.acceptedPreparation(job)?.bundles?.singleOrNull {
-                it.tree != null && segments == listOf("preparation", "${it.commit}.zip")
-            } ?: return null
+            if (trimmedDirectory(job)) return null
+            val snapshot = store.execution.acceptedPreparations(job).flatMap { (iteration, prep) ->
+                if (store.execution.preparationTrimmed(job, iteration)) emptyList()
+                else prep.bundles.filter {
+                    it.tree != null && segments == ExecutionStore.preparationArtifactName(iteration, "preparation/${it.commit}.zip").split('/')
+                }
+            }.singleOrNull() ?: return null
             // An explicit export stays available without making every ordinary result fetch create a ZIP.
             val hold = store.holds.take(job, JobTrim.HOLD_MS)
             try { return available {

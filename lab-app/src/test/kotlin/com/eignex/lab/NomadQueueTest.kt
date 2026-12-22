@@ -2988,4 +2988,472 @@ class NomadQueueTest {
         val secondPrep = store.execution.sessions(second).single()
         assertEquals("portable-spot", store.execution.placement(secondPrep.id).nodeClass)
     }
+
+    @Test fun `saturated Mac build cores do not trap auto preparation while localFirstMs defers cold cloud`() {
+        val policy = settings.copy(localFirstMs = 600_000)
+        val split = config.copy(cores = 2, buildCores = 4)
+        var now = 10_000_000L
+        val filler = job(ExperimentSpec("local-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val q = queue(policy = policy, capacity = pools(), of = split, clock = { now })
+        q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
+        assertEquals(2000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertEquals(0L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
+
+        // New auto job arrives while Mac solve cores are full and cold cloud is deferred by localFirstMs:
+        // must wait instead of falling through to Mac build cores and locking itself to macOS.
+        val autoJob = job(ExperimentSpec("auto-no-mac-trap", sessionVcpus = 1, host = HostPlacement.AUTO))
+        now = store.job(autoJob)!!.createdAt
+        q.reconcile()
+        assertTrue(store.execution.sessions(autoJob).isEmpty(), "must not fall back to saturated Mac build cores")
+
+        // Once localFirstMs elapses, preparation starts on cloud.
+        now += policy.localFirstMs
+        q.reconcile()
+        val cloudPrep = store.execution.sessions(autoJob).single()
+        assertEquals("portable-spot", store.execution.placement(cloudPrep.id).nodeClass)
+    }
+
+    @Test fun `warm paid cloud pool at quota limit still wins preparation over Mac and cold cloud`() {
+        val gcp = target(NomadPlatform.LINUX, "gcp-spot").copy(tags = setOf("arch:arm64"))
+        val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, gcp, hetzner), maxSessionsPerJob = 1, localFirstMs = 0)
+        val gcpPool = CapacityPool("gcp", "gcp-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10)
+        val hetznerPool = CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
+            billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val cap = CapacitySettings(listOf(gcpPool, hetznerPool), 32)
+        val now = 10_000_000L
+        control.nodeInventory["hetzner-1"] = buildJsonObject {
+            put("ID", "hetzner-1"); put("NodeClass", "hetzner-spot"); put("Status", "ready")
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "h1") }
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        // Hetzner is at its quota limit (cannot launch a NEW node), yet its ready paid node is completely idle.
+        val snap = CapacitySnapshot(
+            generatedAt = now, ageMs = 0L,
+            decision = CapacityDecision(mapOf("gcp" to 0, "hetzner" to 1), emptyList(), emptyList(), emptyMap()),
+            nodes = listOf(CapacityNode("hetzner:h1", "hetzner", CapacityNodeState.READY, launchedAt = now - 600_000L)),
+            failures = emptyMap(), pools = cap.pools, quotaLimitedPools = setOf("hetzner"),
+        )
+        val id = job(ExperimentSpec("warm-quota-limited-hetzner", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val q = queue(policy = policy, capacity = cap, nativeFree = true, clock = { now }, snapshot = { snap })
+        q.reconcile()
+        val prep = store.execution.sessions(id).single()
+        assertEquals("hetzner-spot", store.execution.placement(prep.id).nodeClass,
+            "idle paid warm node must still beat Mac and cold cloud even when its pool is at its quota limit")
+    }
+
+    @Test fun `handoffPendingPreparation moves Spot-short cloud prep to another cloud pool before a saturated Mac`() {
+        val arm = target(NomadPlatform.LINUX, "arm-spot").copy(tags = setOf("arch:arm64"))
+        val amd = target(NomadPlatform.LINUX, "amd-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, arm, amd), maxSessionsPerJob = 1, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
+            CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ), 32)
+        val split = config.copy(cores = 2, buildCores = 4)
+        var short = emptySet<String>()
+        val now = 10_000_000L
+        val q = NomadQueue(split, store, backend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap, clock = Clock { now },
+            spotShortages = { short },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
+            })
+        // Fill Mac solve cores with a local-only job while Mac build cores remain free.
+        val filler = job(ExperimentSpec("mac-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
+
+        // Auto job prepares on cheaper arm-spot (Mac solve cores are full).
+        val autoJob = job(ExperimentSpec("spot-short-prep", sessionVcpus = 1, host = HostPlacement.AUTO))
+        q.reconcile()
+        val armPrep = store.execution.sessions(autoJob).single()
+        assertEquals("arm-spot", store.execution.placement(armPrep.id).nodeClass)
+
+        // arm-spot now suffers a Spot shortage: handoff must move prep to amd-spot, NOT saturated Mac build cores.
+        short = setOf("arm")
+        q.reconcile()
+        assertEquals(Desired.STOP, store.execution.session(armPrep.id)!!.desired)
+        assertEquals(SPOT_ALTERNATIVE, store.execution.reports(autoJob).single { it.session.id == armPrep.id }.observation)
+        val movedPrep = store.execution.sessions(autoJob).single { it.desired == Desired.RUN }
+        assertEquals("amd-spot", store.execution.placement(movedPrep.id).nodeClass)
+    }
+
+    @Test fun `Mac-pinned auto bench job supplementally prepares and solves on idle warm cloud node when Mac is busy`() {
+        val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, hetzner), maxSessionsPerJob = 4, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
+                billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000),
+        ), 16)
+        val split = config.copy(cores = 4, buildCores = 4)
+        val now = 10_000_000L
+        val sha = "a".repeat(40)
+        val spec = ExperimentSpec("mac-pinned-fzn", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val id = job(spec)
+        val q = NomadQueue(split, store, backend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap, clock = Clock { now },
+            capacitySnapshot = {
+                if ("hetzner-1" !in control.nodeInventory) null else CapacitySnapshot(
+                    generatedAt = now, ageMs = 0L,
+                    decision = CapacityDecision(mapOf("hetzner" to 1), emptyList(), emptyList(), emptyMap()),
+                    nodes = listOf(CapacityNode("hetzner:h1", "hetzner", CapacityNodeState.READY, launchedAt = now - 600_000L)),
+                    failures = emptyMap(), pools = cap.pools,
+                )
+            },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, sha) } to
+                    targets.distinctBy { it.os to it.arch }.map {
+                        input(job.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
+                    }
+            })
+
+        // Initially no cloud nodes are warm and Mac is free: job prepares on Mac and gets Mac-pinned requiredTags.
+        q.reconcile()
+        val macPrep = store.execution.sessions(id).single()
+        assertTrue(store.execution.placement(macPrep.id).native)
+        prepare(id, count = 3, caseMemoryMiB = 512, requiredTags = setOf("platform:mac", "arch:arm64"), session = macPrep)
+        backend.reconcile()
+
+        // Higher-priority local-only job now fills all 4 Mac solve cores.
+        val blocker = job(ExperimentSpec("local-blocker", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        store.setPriority(blocker, 10)
+        q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
+        assertEquals(4000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+
+        // An idle paid Hetzner x86_64 node is ready: Mac-pinned job triggers supplemental preparation on Hetzner.
+        control.nodeInventory["hetzner-1"] = buildJsonObject {
+            put("ID", "hetzner-1"); put("NodeClass", "hetzner-spot"); put("Status", "ready")
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "h1") }
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val freshQueue = NomadQueue(split, store, freshBackend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap, clock = Clock { now },
+            capacitySnapshot = {
+                CapacitySnapshot(
+                    generatedAt = now, ageMs = 0L,
+                    decision = CapacityDecision(mapOf("hetzner" to 1), emptyList(), emptyList(), emptyMap()),
+                    nodes = listOf(CapacityNode("hetzner:h1", "hetzner", CapacityNodeState.READY, launchedAt = now - 600_000L)),
+                    failures = emptyMap(), pools = cap.pools,
+                )
+            })
+        freshQueue.reconcile()
+        val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        assertEquals("hetzner-spot", store.execution.placement(suppPrep.id).nodeClass)
+        assertEquals("preparation:linux:amd64", store.execution.placement(suppPrep.id).preparationIteration)
+
+        // Reconciling while supplemental prep is in flight must NOT prematurely retire it as "prepared".
+        freshBackend.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(suppPrep.id)!!.desired)
+
+        // Worker runs supplemental preparation on linux/amd64 and commits Linux-pinned plan.
+        val token = solveToken(suppPrep)
+        store.execution.bind(suppPrep.id, token, "alloc-supp-prep", "hetzner-1", policy.release)
+        val claim = store.execution.claim(suppPrep.id, token, "alloc-supp-prep")!!
+        assertEquals("preparation:linux:amd64", claim.owner.iteration)
+        store.execution.phase(claim.owner, "preparing")
+        val linuxBundle = input(id, "linux", "amd64").copy(build = null)
+        val linuxPlan = com.eignex.lab.bench.BenchPlan((0 until 3).map { idx ->
+            com.eignex.lab.bench.BenchCase("p$idx",
+                resources = com.eignex.lab.bench.BenchResources(1, 512, 1, setOf("platform:linux", "arch:x86_64")))
+        })
+        val offered = listOf(linuxPlan.cases.map(BenchRuns::problem))
+        val selected = freshBackend.selectPreparation(claim.owner, offered)
+        assertEquals(offered, selected)
+        store.execution.phase(claim.owner, "uploading")
+        val prepResult = PreparationResult(selected, listOf(linuxBundle),
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256),
+            benchPlan = linuxPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to linuxPlan })
+        assertTrue(freshBackend.commit(claim.owner, IterationResult(emptyList(), prepResult.artifacts, preparation = prepResult)))
+        freshBackend.reconcile()
+        assertEquals(Desired.STOP, store.execution.session(suppPrep.id)!!.desired)
+
+        // Now admission immediately places solve sessions on the idle Hetzner node using the Linux preparation!
+        freshQueue.reconcile()
+        val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertTrue(solves.isNotEmpty(), "Mac-pinned job must now solve on idle Hetzner node via supplemental preparation")
+        assertTrue(solves.all { store.execution.placement(it.id).nodeClass == "hetzner-spot" })
+        val solveManifest = store.execution.manifest(solves.first().id)
+        assertTrue(solveManifest.cases.all { it.executionCase?.resources?.requiredTags == setOf("platform:linux", "arch:x86_64") })
+        assertTrue(solveManifest.bundles.any { it.os == "linux" && it.arch == "amd64" && it.build == null })
+    }
+
+    @Test fun `supplemental preparation failure rejects only that platform without failing the already-prepared job`() {
+        val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, hetzner), maxSessionsPerJob = 2, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))), 16)
+        val split = config.copy(cores = 4, buildCores = 4)
+        val sha = "a".repeat(40)
+        val spec = ExperimentSpec("supp-fail-safe", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val id = job(spec)
+        val q = NomadQueue(split, store, backend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap,
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, sha) } to
+                    targets.distinctBy { it.os to it.arch }.map {
+                        input(job.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
+                    }
+            })
+        q.reconcile()
+        prepare(id, count = 2, caseMemoryMiB = 512, requiredTags = setOf("platform:mac", "arch:arm64"))
+        backend.reconcile()
+
+        // Fill Mac solve cores and let supplemental prep start on Hetzner.
+        val blocker = job(ExperimentSpec("local-blocker", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        store.setPriority(blocker, 10)
+        q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
+
+        val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        val token = solveToken(suppPrep)
+        store.execution.bind(suppPrep.id, token, "alloc-fail", "hetzner-1", policy.release)
+        val claim = store.execution.claim(suppPrep.id, token, "alloc-fail")!!
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.rejectBuild(claim.owner, "gradle rate limit")
+
+        // Job stays active, supplemental session stops, and linux/amd64 is not retried in a loop.
+        assertEquals(Status.RUNNING, store.job(id)!!.status)
+        assertNull(store.job(id)!!.error)
+        assertEquals(Desired.STOP, store.execution.session(suppPrep.id)!!.desired)
+        assertTrue("preparation:linux:amd64" in store.execution.rejectedSupplementalPreparations(id))
+        q.reconcile()
+        assertEquals(2, store.execution.sessions(id).count { it.executionClass == ExecutionClass.PREPARE })
+    }
+
+    @Test fun `cloud-pinned bench job whose node closes supplementally prepares and moves pending solves to idle other-arch node`() {
+        val arm = target(NomadPlatform.LINUX, "gcp-arm-spot").copy(tags = setOf("arch:arm64"))
+        val x86 = target(NomadPlatform.LINUX, "hetzner-x86-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(arm, x86), maxSessionsPerJob = 2, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("arm", "gcp-arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
+            CapacityPool("x86", "hetzner-x86-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
+                billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000),
+        ), 32)
+        val now = 10_000_000L
+        val sha = "a".repeat(40)
+        val spec = ExperimentSpec("arm-node-closed-fzn", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val id = job(spec)
+
+        // First reconcile fills maxSessionsPerJob = 1 with a pending arm64 solve while no x86 node is warm yet.
+        val policy1 = policy.copy(maxSessionsPerJob = 1)
+        val initialQ1 = NomadQueue(config, store, backend, artifacts, policy1, { true },
+            nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, sha) } to
+                    targets.distinctBy { it.os to it.arch }.map {
+                        input(job.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
+                    }
+            })
+        initialQ1.reconcile()
+        val armPrep = store.execution.sessions(id).single()
+        assertEquals("gcp-arm-spot", store.execution.placement(armPrep.id).nodeClass)
+        prepare(id, count = 2, caseMemoryMiB = 512, requiredTags = setOf("platform:linux", "arch:arm64"), session = armPrep)
+        backend.reconcile()
+        // Enqueue the single allowed solve session on arm64 (reaching active.size >= limit) BEFORE x86 becomes warm.
+        initialQ1.reconcile()
+        val armSolves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertEquals(1, armSolves.size)
+        assertEquals("gcp-arm-spot", store.execution.placement(armSolves.single().id).nodeClass)
+
+        // The arm64 node is now gone (closed) while active.size == limit, and a paid x86_64 node is idle.
+        control.nodeInventory["hetzner-1"] = buildJsonObject {
+            put("ID", "hetzner-1"); put("NodeClass", "hetzner-x86-spot"); put("Status", "ready")
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "h1") }
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val freshQ = NomadQueue(config, store, freshBackend, artifacts, policy1, { true },
+            nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now },
+            capacitySnapshot = {
+                CapacitySnapshot(
+                    generatedAt = now, ageMs = 0L,
+                    decision = CapacityDecision(mapOf("arm" to 0, "x86" to 1), emptyList(), emptyList(), emptyMap()),
+                    nodes = listOf(CapacityNode("x86:h1", "x86", CapacityNodeState.READY, launchedAt = now - 600_000L)),
+                    failures = emptyMap(), pools = cap.pools,
+                )
+            })
+        freshQ.reconcile()
+
+        // Even with active.size == limit (1 pending arm64 solve), supplemental prep starts on the idle x86_64 node!
+        val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        assertEquals("hetzner-x86-spot", store.execution.placement(suppPrep.id).nodeClass)
+        assertEquals("preparation:linux:amd64", store.execution.placement(suppPrep.id).preparationIteration)
+
+        // Commit supplemental linux/amd64 preparation (deliberately returned in reversed planner order to verify
+        // offered order is preserved), then run hourly manifest cleanup to verify supplemental bundles are retained.
+        val token = solveToken(suppPrep)
+        store.execution.bind(suppPrep.id, token, "alloc-x86-prep", "hetzner-1", policy1.release)
+        val claim = store.execution.claim(suppPrep.id, token, "alloc-x86-prep")!!
+        store.execution.phase(claim.owner, "preparing")
+        val x86Bundle = input(id, "linux", "amd64").copy(build = null)
+        val x86Plan = com.eignex.lab.bench.BenchPlan((1 downTo 0).map { idx ->
+            com.eignex.lab.bench.BenchCase("p$idx",
+                resources = com.eignex.lab.bench.BenchResources(1, 512, 1, setOf("platform:linux", "arch:x86_64")))
+        })
+        val offered = listOf(x86Plan.cases.map(BenchRuns::problem))
+        val selected = freshBackend.selectPreparation(claim.owner, offered)
+        assertEquals(offered, selected, "supplemental selection must preserve offered planner order")
+        store.execution.phase(claim.owner, "uploading")
+        // An arm plan with tampered workload input bytes must be rejected against the frozen primary preparation.
+        val tamperedArmPlan = com.eignex.lab.bench.BenchPlan(x86Plan.cases.map {
+            it.copy(attributes = it.attributes + ("labInputDigest" to "tampered"))
+        })
+        val tamperedResult = PreparationResult(selected, listOf(x86Bundle),
+            artifacts = mapOf("preparation/$sha.zip" to x86Bundle.sha256),
+            benchPlan = x86Plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to tamperedArmPlan })
+        assertFailsWith<IllegalArgumentException> {
+            freshBackend.commit(claim.owner, IterationResult(emptyList(), tamperedResult.artifacts, preparation = tamperedResult))
+        }
+        val prepResult = PreparationResult(selected, listOf(x86Bundle),
+            artifacts = mapOf("preparation/$sha.zip" to x86Bundle.sha256),
+            benchPlan = x86Plan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to x86Plan })
+        assertTrue(freshBackend.commit(claim.owner, IterationResult(emptyList(), prepResult.artifacts, preparation = prepResult)))
+        freshBackend.reconcile()
+        store.executionMaintenance.dropUnusedManifestParts()
+        val retainedSupp = store.execution.acceptedPreparations(id).single { it.first == "preparation:linux:amd64" }.second
+        assertEquals(listOf(x86Bundle), retainedSupp.bundles,
+            "dropUnusedManifestParts must retain bundle parts referenced by supplemental preparations")
+
+        // Next reconcile immediately moves the pending arm64 solve onto the idle x86_64 node using the prebuilt bundle!
+        freshQ.reconcile()
+        assertTrue(armSolves.all { store.execution.session(it.id)!!.desired == Desired.STOP })
+        val x86Solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertTrue(x86Solves.isNotEmpty() && x86Solves.all { store.execution.placement(it.id).nodeClass == "hetzner-x86-spot" })
+        assertTrue(store.execution.manifest(x86Solves.single().id).bundles.any { it.os == "linux" && it.arch == "amd64" && it.build == null })
+    }
+
+    @Test fun `supplemental preparation validates corpus inputs against frozen primary while allowing platform compiler bytes`() {
+        val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, hetzner), maxSessionsPerJob = 2, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))), 16)
+        val split = config.copy(cores = 4, buildCores = 4)
+        val sha = "a".repeat(40)
+        val spec = ExperimentSpec("supp-input-validation", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val id = job(spec)
+        val q = NomadQueue(split, store, backend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap,
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, sha) } to
+                    targets.distinctBy { it.os to it.arch }.map {
+                        input(job.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
+                    }
+            })
+        q.reconcile()
+        val macPrep = store.execution.sessions(id).single()
+        val (macClaim, macRecipe) = preparing(id, macPrep)
+        val macBundle = macRecipe.bundles.first { it.os == "mac" }.copy(build = null)
+        fun corpusZip(path: String, content: String): WorkerBundle {
+            val bytes = ByteArrayOutputStream().also { out ->
+                ZipOutputStream(out).use { zip ->
+                    zip.putNextEntry(ZipEntry(path).apply { time = 0 }); zip.write(content.toByteArray()); zip.closeEntry()
+                }
+            }.toByteArray()
+            val zipSha = sha256Hex(bytes)
+            artifacts.put(id, zipSha, bytes.size.toLong(), 0, ByteArrayInputStream(bytes))
+            return WorkerBundle(zipSha, listOf(InputFile(path, ExecutionStore.digest(content), content.length.toLong())),
+                Repositories.DEFAULT, sha, "mac", "arm64", "corpus-v1")
+        }
+        val corpusBundle = corpusZip("mzn/model.mzn", "var 1..3: x; solve satisfy;")
+        val modelSha = corpusBundle.files.single().sha256
+        val corpusInputs = listOf(
+            com.eignex.lab.bench.BenchInput("mzn/model.mzn", com.eignex.lab.bench.BenchInputRoot.CORPUS, "model", modelSha),
+            com.eignex.lab.bench.BenchInput("klause-bench/build/lab-runtime/minizinc", com.eignex.lab.bench.BenchInputRoot.SOURCE, "compiler", null),
+        )
+        val macCompilerFile = SharedInput(InputFile("klause-bench/build/lab-runtime/minizinc", "2".repeat(64), 100), "input-blobs/${"2".repeat(64)}")
+        val linuxCompilerFile = SharedInput(InputFile("klause-bench/build/lab-runtime/minizinc", "3".repeat(64), 100), "input-blobs/${"3".repeat(64)}")
+        val macCase0 = com.eignex.lab.bench.BenchCase("p0", inputs = corpusInputs,
+            resources = com.eignex.lab.bench.BenchResources(1, 512, 1, setOf("platform:mac", "arch:arm64")),
+            attributes = mapOf("labInputDigest" to "mac-digest", "seed" to "7"))
+        val macCase1 = macCase0.copy(id = "p1")
+        val macPlan = com.eignex.lab.bench.BenchPlan(listOf(macCase0, macCase1))
+        store.execution.phase(macClaim.owner, "preparing")
+        val macSelected = backend.selectPreparation(macClaim.owner, listOf(macPlan.cases.map(BenchRuns::problem)))
+        store.execution.phase(macClaim.owner, "uploading")
+        val macLogBytes = "mac setup log\n".toByteArray()
+        val macLogSha = sha256Hex(macLogBytes)
+        artifacts.put(id, macLogSha, macLogBytes.size.toLong(), 0, ByteArrayInputStream(macLogBytes))
+        val macResult = PreparationResult(macSelected, listOf(macBundle), corpus = corpusBundle,
+            artifacts = mapOf("preparation/$sha.zip" to macBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256,
+                "preparation/setup.log" to macLogSha),
+            benchPlan = macPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = macRecipe.arms.associate { it.arm.label to macPlan },
+            sharedSourceInputs = listOf(macCompilerFile))
+        assertTrue(backend.commit(macClaim.owner, IterationResult(emptyList(), macResult.artifacts, preparation = macResult)))
+        backend.reconcile()
+
+        // Fill Mac solve cores so supplemental prep starts on Hetzner.
+        val blocker = job(ExperimentSpec("local-blocker", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        store.setPriority(blocker, 10)
+        q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
+        val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        val token = solveToken(suppPrep)
+        store.execution.bind(suppPrep.id, token, "alloc-supp-val", "hetzner-1", policy.release)
+        val claim = store.execution.claim(suppPrep.id, token, "alloc-supp-val")!!
+        store.execution.phase(claim.owner, "preparing")
+        val linuxBundle = input(id, "linux", "amd64").copy(build = null)
+
+        val okCase0 = macCase0.copy(
+            resources = com.eignex.lab.bench.BenchResources(1, 512, 1, setOf("platform:linux", "arch:x86_64")),
+            attributes = mapOf("labInputDigest" to "linux-digest", "seed" to "7"))
+        val okCase1 = okCase0.copy(id = "p1")
+        val okPlan = com.eignex.lab.bench.BenchPlan(listOf(okCase0, okCase1))
+        val okSelected = backend.selectPreparation(claim.owner, listOf(okPlan.cases.map(BenchRuns::problem)))
+        store.execution.phase(claim.owner, "uploading")
+
+        // Changing corpus file bytes must be rejected, even when approved in selection.
+        val tamperedCorpus = corpusZip("mzn/model.mzn", "var 1..9: x; solve satisfy;")
+        val badResult = PreparationResult(okSelected, listOf(linuxBundle), corpus = tamperedCorpus,
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to tamperedCorpus.sha256),
+            benchPlan = okPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to okPlan },
+            sharedSourceInputs = listOf(linuxCompilerFile))
+        val failure = assertFailsWith<IllegalArgumentException> {
+            backend.commit(claim.owner, IterationResult(emptyList(), badResult.artifacts, preparation = badResult))
+        }
+        assertContains(failure.message!!, "supplemental preparation resolved different corpus bytes")
+
+        // Changing seed control must also be rejected.
+        val badSeedPlan = com.eignex.lab.bench.BenchPlan(listOf(okCase0.copy(attributes = okCase0.attributes + ("seed" to "99")), okCase1))
+        val badSeedResult = PreparationResult(okSelected, listOf(linuxBundle), corpus = corpusBundle,
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256),
+            benchPlan = okPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to badSeedPlan },
+            sharedSourceInputs = listOf(linuxCompilerFile))
+        assertFailsWith<IllegalArgumentException> {
+            backend.commit(claim.owner, IterationResult(emptyList(), badSeedResult.artifacts, preparation = badSeedResult))
+        }
+
+        // Keeping corpus bytes identical while changing only staged compiler bytes and labInputDigest succeeds.
+        val linuxLogBytes = "linux setup log\n".toByteArray()
+        val linuxLogSha = sha256Hex(linuxLogBytes)
+        artifacts.put(id, linuxLogSha, linuxLogBytes.size.toLong(), 0, ByteArrayInputStream(linuxLogBytes))
+        val okResult = PreparationResult(okSelected, listOf(linuxBundle), corpus = corpusBundle,
+            artifacts = mapOf("preparation/$sha.zip" to linuxBundle.sha256, "preparation/corpus.zip" to corpusBundle.sha256,
+                "preparation/setup.log" to linuxLogSha),
+            benchPlan = okPlan, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("b", "b"),
+            armPlans = store.plans.arms(id).associate { it.arm.label to okPlan },
+            sharedSourceInputs = listOf(linuxCompilerFile))
+        assertTrue(backend.commit(claim.owner, IterationResult(emptyList(), okResult.artifacts, preparation = okResult)))
+
+        // Both primary and supplemental preparation artifacts and archives stay independently accessible.
+        val accepted = store.execution.acceptedArtifacts(id)
+        assertEquals(macLogSha, accepted["preparation/setup.log"], "primary preparation/setup.log must not be overwritten")
+        assertEquals(linuxLogSha, accepted["preparation/linux-amd64/setup.log"], "supplemental setup.log must be namespaced")
+        val archives = com.eignex.lab.web.PreparedArchiveFiles(config, store, artifacts)
+        val listed = archives.entries(id).associate { it.path to it.sha256 }
+        assertEquals(macBundle.sha256, listed["preparation/$sha.zip"])
+        assertEquals(linuxBundle.sha256, listed["preparation/linux-amd64/$sha.zip"])
+        assertEquals(linuxBundle.sha256, archives.resolve(id, listOf("preparation", "linux-amd64", "$sha.zip"))?.sha256)
+    }
 }
