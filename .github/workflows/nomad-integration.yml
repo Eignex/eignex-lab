@@ -1,0 +1,78 @@
+name: nomad-integration
+
+# The live Nomad probes spin up two isolated sandboxes and build the worker container image. The build workflow
+# calls this one outside pull requests; a pull request runs it when it touches Nomad, worker/supervisor protocol or build files.
+on:
+  pull_request:
+    paths:
+      - '**/*.gradle.kts'
+      - '**/gradle.properties'
+      - 'gradle/**'
+      - 'deploy/nomad/**'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/nomad/**'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/WorkerApi.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/CoordinatorClient.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/WorkerCli.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/worker/WorkerSession.kt'
+      - 'lab-app/src/main/kotlin/com/eignex/lab/util/Process*.kt'
+      - 'lab-app/src/main/resources/worker-*.init.gradle'
+      - 'lab-app/src/test/kotlin/com/eignex/lab/ConnectedNomadTest.kt'
+      - '.github/actions/setup-build/**'
+      - '.github/scripts/maven-central-mirror.init.gradle.kts'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/nomad-integration.yml'
+  workflow_call:
+    secrets:
+      GRADLE_ENCRYPTION_KEY:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The group differs from the caller's, which would otherwise wait on itself.
+concurrency:
+  group: nomad-integration-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  nomad-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # The default key hashes the calling workflow's name, so pull requests would never find the entry main saves.
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: nomad-integration
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up build
+        uses: ./.github/actions/setup-build
+        with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+      - name: Build controller and connected test classes
+        run: ./gradlew :lab-app:installDist :lab-app:testClasses
+      - name: Install pinned Nomad prototype
+        run: bash deploy/nomad/sandbox.sh install
+      - name: Start isolated Nomad prototype
+        run: bash deploy/nomad/sandbox.sh start
+      - name: Verify shared sessions and hard resource limits
+        # Disk usage decides when a Nomad client collects finished allocations; shown for diagnosing log reads.
+        run: df -h / && bash deploy/nomad/sandbox.sh verify
+      - name: Stop Nomad prototype
+        if: always()
+        run: bash deploy/nomad/sandbox.sh stop
+      - name: Verify connected worker, coordinator restart and allocation loss
+        run: bash deploy/nomad/connected-probe.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: nomad-prototype-verification
+          path: build/nomad-prototype/verification.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: nomad-integration-tests
+          path: lab-app/build/test-results/verifyConnectedNomad/

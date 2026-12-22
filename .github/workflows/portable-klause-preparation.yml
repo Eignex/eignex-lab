@@ -1,0 +1,58 @@
+name: portable-klause-preparation
+
+# Checks the historical Klause ARM64 preparation init scripts on Linux ARM64. The build workflow calls this one
+# outside pull requests; a pull request runs it only when those init scripts or build setup change.
+on:
+  pull_request:
+    paths:
+      - 'lab-app/src/main/resources/worker-jvm.init.gradle'
+      - 'lab-app/src/main/resources/worker-klause-linux-arm64.init.gradle'
+      - '.github/actions/setup-build/**'
+      - '.github/scripts/maven-central-mirror.init.gradle.kts'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/portable-klause-preparation.yml'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The group differs from the caller's, which would otherwise wait on itself.
+concurrency:
+  group: portable-klause-preparation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  portable-klause-preparation:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      # The default key hashes the calling workflow's name, so pull requests would never find the entry main saves.
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB_INSTANCE: portable-klause-preparation
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up build
+        uses: ./.github/actions/setup-build
+        with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      - name: Check out the Klause baseline from the failed lab preparation
+        uses: actions/checkout@v7
+        with:
+          repository: Eignex/klause
+          ref: 279d117483c6b0fd59f019be0d8f0ccc985506df
+          path: test-klause-source
+          persist-credentials: false
+      - name: Prepare the historical portable CLI on Linux ARM64
+        working-directory: test-klause-source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          init_dir=../lab-app/src/main/resources
+          ./gradlew :klause-cli:installJvmDist :klause-bench:installCliHarness :klause-bench:prepareLabRuntime \
+            --no-daemon --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process \
+            --init-script "$init_dir/worker-jvm.init.gradle" --init-script "$init_dir/worker-klause-linux-arm64.init.gradle"
+          runtime=klause-bench/build/lab-runtime/minizinc
+          "$runtime/bin/minizinc" --version
+          test -s "$runtime/share/minizinc/std/alldifferent.mzn"

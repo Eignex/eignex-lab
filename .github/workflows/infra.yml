@@ -1,14 +1,16 @@
 name: nomad-infrastructure
 on:
   pull_request:
+    paths: ['deploy/**', '.github/workflows/infra.yml']
   push:
     branches: [main]
+    paths: ['deploy/**', '.github/workflows/infra.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   validate:
