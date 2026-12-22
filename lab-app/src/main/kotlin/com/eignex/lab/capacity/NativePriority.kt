@@ -21,8 +21,16 @@ import com.eignex.lab.util.*
  * CPU and memory bandwidth ([headroom]): [headroomCores] beside a schedule's run, [confirmationHeadroomCores] beside a
  * confirmation, which decides whether a regression is real.
  */
-internal class NativePriority(private val store: Store, private val headroomCores: Int = 0,
-                              private val confirmationHeadroomCores: Int = 0, private val preparationCpuCeiling: Int = Int.MAX_VALUE) {
+internal class NativePriority(
+    private val store: Store,
+    private val headroomCores: Int = 0,
+    private val confirmationHeadroomCores: Int = 0,
+    private val preparationCpuCeiling: Int = Int.MAX_VALUE,
+    private val nativeMaxParallel: Int? = null,
+    private val maxVcpusPerJob: Int? = null,
+    private val perHostParallel: Int? = null,
+    private val maxSessionsPerJob: Int? = null,
+) {
     /** Whether job [id] may start native work now on a worker with [tags] (every native worker when null). */
     fun allows(id: Long, tags: Set<String>? = null): Boolean = headroom(id, tags) != null
 
@@ -75,11 +83,25 @@ internal class NativePriority(private val store: Store, private val headroomCore
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
                 it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
                 // A scheduled run or confirmation capped at its session width has no use for more of the machine once full;
-                // submitted jobs scale across free native cores up to their job CPU limit while unclaimed rows remain.
-                it.nativeWidthCapped -> (native[it.id] ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
+                // submitted jobs scale across free native cores until an admission limit prevents another native session.
+                it.nativeWidthCapped -> (native[it.id]?.solveCpuMillis ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), it.sessionVcpus * 1000L)
                 else -> {
-                    val cap = store.execution.storedQueueRecipe(it.id)?.maxVcpusPerJob
-                    cap == null || (native[it.id] ?: 0L) < maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), cap * 1000L)
+                    val held = native[it.id] ?: ExecutionStore.NativeJobWork()
+                    if (held.solveSessions == 0) true
+                    else {
+                        val recipe by lazy { store.execution.storedQueueRecipe(it.id) }
+                        val sessionsCap = maxSessionsPerJob ?: recipe?.maxSessionsPerJob
+                        val parallelCap = listOfNotNull(nativeMaxParallel, perHostParallel ?: recipe?.perHostParallel).minOrNull()
+                        val minCases = if (it.experiment.simultaneousArms)
+                            runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
+                        else 1
+                        val cpuCap = maxVcpusPerJob ?: recipe?.maxVcpusPerJob
+                        val minSessionCpu = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(),
+                            runCatching { Experiments.caseCpus(it.experiment) }.getOrDefault(1) * 1000L)
+                        (sessionsCap == null || held.solveSessions < sessionsCap) &&
+                            (parallelCap == null || held.solveParallel + minCases <= parallelCap) &&
+                            (cpuCap == null || held.solveCpuMillis + minSessionCpu <= maxOf(minSessionCpu, cpuCap * 1000L))
+                    }
                 }
             }
         }

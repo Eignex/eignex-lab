@@ -42,6 +42,10 @@ class NomadBackend(
     private val solveAllowed: () -> Boolean = { true },
     private val pendingPlacement: (JsonObject, ResourceBudget) -> JsonObject = { job, _ -> job },
     private val cloudPriority: (Long, String?) -> Boolean = { id, nodeClass -> CloudPriority(store).allows(id, nodeClass) },
+    private val nativeMaxParallel: Int? = null,
+    private val maxVcpusPerJob: Int? = null,
+    private val perHostParallel: Int? = null,
+    private val maxSessionsPerJob: Int? = null,
 ) {
     val logs = WorkerLogs(store, jobDirectory)
     internal val diagnostics = WorkerDiagnostics(store, jobDirectory)
@@ -49,7 +53,8 @@ class NomadBackend(
     private val cpuPlacement = NomadCpuPlacement(nomad)
     private val preparationAdmission = PreparationAdmission(store)
     private val nativePriority = NativePriority(store, nativeHeadroomCores, confirmationHeadroomCores,
-        if (nativeBuildCores > 0) nativeBuildCores * 1000 else nativeCapacity?.cpuMillis ?: Int.MAX_VALUE)
+        if (nativeBuildCores > 0) nativeBuildCores * 1000 else nativeCapacity?.cpuMillis ?: Int.MAX_VALUE,
+        nativeMaxParallel, maxVcpusPerJob, perHostParallel, maxSessionsPerJob)
     private val reconciler = NomadReconciler(
         store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, { nativePriority.allows(it, nativeNodeTags) },
         ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority,

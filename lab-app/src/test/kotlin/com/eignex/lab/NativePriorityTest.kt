@@ -104,4 +104,29 @@ class NativePriorityTest {
         startNativeSolve(sweep, "sweep-1")
         assertTrue(priority.allows(low, tags), "scheduled sweep at its 1.5-vCPU session width lets lower-priority work backfill")
     }
+
+    @Test fun `submitted job releases native priority once parallel session or CPU admission limits prevent another session`() {
+        val low = job("low")
+        val high = job("high-capped", 10)
+        val spec = store.job(high)!!.experiment
+        val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
+        val problems = listOf(Problem("s", "p1"), Problem("s", "p2"), Problem("s", "p3"))
+        store.plan(high, arms, problems, Experiments.cases(3, arms.size, spec.seeds), List(3) { "true" to 5L })
+        store.setup(high, "a".repeat(40))
+        val budget = ResourceBudget(1500, 1024, 1)
+        val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), budget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
+        store.execution.createSession("high-1", high, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
+
+        assertFalse(NativePriority(store, nativeMaxParallel = 2, maxVcpusPerJob = 16, maxSessionsPerJob = 4).allows(low, tags),
+            "still room for another native session under all limits")
+        assertTrue(NativePriority(store, nativeMaxParallel = 1, maxVcpusPerJob = 16, maxSessionsPerJob = 4).allows(low, tags),
+            "LAB_MAX_PARALLEL reached")
+        assertTrue(NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 16, perHostParallel = 1, maxSessionsPerJob = 4).allows(low, tags),
+            "perHostParallel reached")
+        assertTrue(NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 16, maxSessionsPerJob = 1).allows(low, tags),
+            "maxSessionsPerJob reached")
+        assertTrue(NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 2, maxSessionsPerJob = 4).allows(low, tags),
+            "remaining maxVcpusPerJob budget (500 mCPU) cannot fit another 1.5-vCPU session")
+    }
 }
