@@ -65,8 +65,6 @@ data class Config(
     val trimAgeMs: Long = Defaults.TRIM_AGE_DAYS * MS_PER_DAY,
     /** How long after a job ended [JobRetention] forgets it, record and directory; 0 keeps every job. */
     val jobRetentionMs: Long = 0,
-    /** The longest an experiment may take, every case using its whole budget, before it needs `"confirm": true`. */
-    val maxExperimentHours: Long = Defaults.MAX_EXPERIMENT_HOURS,
     /** Wait for `docker info` to succeed before taking jobs: set where reference solvers run in containers. */
     val requireDocker: Boolean = false,
     /** The reference image tags a Docker cleanup ([DockerCleanup]) always keeps; their repositories are the ones it
@@ -186,7 +184,6 @@ data class Config(
                 jobsTargetFreeBytes = read.long("LAB_JOBS_TARGET_FREE_GB", Defaults.JOBS_TARGET_FREE_GB, 0L..100_000) * BYTES_PER_GB,
                 trimAgeMs = read.long("LAB_TRIM_AGE_DAYS", Defaults.TRIM_AGE_DAYS, 1L..3650) * MS_PER_DAY,
                 jobRetentionMs = read.long("LAB_JOB_RETENTION_DAYS", 0L, 0L..3650) * MS_PER_DAY,
-                maxExperimentHours = read.long("LAB_MAX_EXPERIMENT_HOURS", Defaults.MAX_EXPERIMENT_HOURS, 1L..24 * 365),
                 requireDocker = read.flag("LAB_REQUIRE_DOCKER", false),
                 dockerKeep = list(read.string("LAB_DOCKER_KEEP", Defaults.DOCKER_KEEP)),
                 dockerCleanupDays = read.long("LAB_DOCKER_CLEANUP_DAYS", Defaults.DOCKER_CLEANUP_DAYS, 0L..365),
@@ -327,7 +324,6 @@ object Defaults {
     /** Below this much free on the hot volume, ended jobs are archived without waiting out their grace. */
     const val HOT_TARGET_FREE_GB = 25L
     const val TRIM_AGE_DAYS = 7L
-    const val MAX_EXPERIMENT_HOURS = 24L
     const val DOCKER_CLEANUP_DAYS = 7L
     const val RETRY_ATTEMPTS = 6
     const val RETRY_BASE_SEC = 15L

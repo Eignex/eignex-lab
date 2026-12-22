@@ -15,7 +15,7 @@ object Experiments {
 
     /**
      * What [spec] measures, as a short hash: its problems, arms, seeds and repeats. Its name, the ref a schedule pins
-     * on each run, and how it is run (vcpus, priority, confirm) are left out, so every run of an unchanged schedule
+     * on each run, and how it is run (sessionVcpus, priority) are left out, so every run of an unchanged schedule
      * shares one fingerprint and an edited one starts another. Where it runs ([ExperimentSpec.host]) is left out
      * too: a schedule moved between the local machine and the cloud, or a run taken
      * by either, still measures the same thing, and a stored spec that names any host matches one that names another.
@@ -40,7 +40,6 @@ object Experiments {
             sessionVcpus = spec.sessionVcpus.takeIf { series },
             simultaneousArms = spec.simultaneousArms && (!sweep || series),
             priority = 0,
-            confirm = false,
             host = LAB_HOST,
             profile = spec.work.profile?.copy(runTimeoutSec = null),
             bench = spec.work.bench?.copy(runTimeoutSec = null),
@@ -347,17 +346,6 @@ object Experiments {
 
     /** The problem a profile job's single case stands for: it runs no problem, and contributes no reference row. */
     fun profileProblem(spec: ExperimentSpec) = Problem("profile", spec.name)
-
-    /** Hours [cases] take, each using its full budget, run [parallel] at once within [cores]: the cost of a run where
-     *  nothing solves early. The tighter of the two limits sets it. [parallel] counts cases ([caseConcurrency]). */
-    fun estimateHours(cases: List<Case>, arms: List<Arm>, parallel: Int, cores: Int = Int.MAX_VALUE): Double =
-        estimateHours(cases.map { arms[it.arm] }, parallel, cores)
-
-    internal fun estimateHours(armsPerCase: List<Arm>, parallel: Int, cores: Int): Double {
-        val byCount = armsPerCase.sumOf { it.timeoutMs } / parallel.toDouble()
-        val byCores = armsPerCase.sumOf { it.timeoutMs * it.cores } / cores.toDouble()
-        return maxOf(byCount, byCores) / MS_PER_HOUR
-    }
 
     /** What [ExperimentSpec.compilationRecording] may be: JFR alone, or JFR and HotSpot's compilation log. */
     const val COMPILATION_JFR = "jfr"

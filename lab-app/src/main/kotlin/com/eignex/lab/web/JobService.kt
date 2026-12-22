@@ -104,8 +104,8 @@ class JobService internal constructor(private val config: Config, private val st
     fun pause(id: Long): Action =
         if (store.setPaused(id, true)) Action.Done("paused") else Action.Refused("no unfinished job")
 
-    fun resume(id: Long, confirmHours: Boolean): Action =
-        store.resume(id, confirmHours)?.let { Action.Refused(it) } ?: Action.Done("resumed")
+    fun resume(id: Long): Action =
+        store.resume(id)?.let { Action.Refused(it) } ?: Action.Done("resumed")
 
     /** The worktrees job [id] built, its own and those of its other commits; the mirror forgets them at its next prune. */
     private fun worktrees(id: Long): List<File> =

@@ -55,13 +55,7 @@ internal fun FlowContent.jobControls(job: Job) {
 private fun FlowContent.activeControls(job: Job) {
     val id = job.id
     div(classes = "actions job-actions") {
-        if (job.preparedAdmissionHold == PreparedAdmissionHold.Hours) {
-            button {
-                attributes["onclick"] =
-                    "act('/jobs/$id/resume?confirm=true', null, 'Confirm the estimated experiment hours and resume job $id?')"
-                text("confirm hours and resume")
-            }
-        } else if (job.paused) {
+        if (job.paused) {
             button {
                 attributes["onclick"] = "act('/jobs/${id}/resume')"
                 text("resume")

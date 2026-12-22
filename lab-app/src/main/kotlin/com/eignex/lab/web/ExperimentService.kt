@@ -66,7 +66,7 @@ class ExperimentService internal constructor(
         if (frozen.isEmpty()) return Submission.Refused(if (indices.isEmpty()) "job $id has no failed cases" else "those cases name no bench workload")
         // Scheduled runs and confirmations carry '@' and '~' in their names; a rerun is an ordinary job.
         val name = original.name.substringBefore('@').substringBefore('~')
-        return queue(original.copy(name = "$name-rerun-$id", confirm = false,
+        return queue(original.copy(name = "$name-rerun-$id",
             description = "Reruns ${frozen.size} workload(s) of job $id. ${original.description}".trim())
             .withWork(Work.Bench(bench.copy(frozenCases = frozen, replayJobs = emptyMap()))))
     }
