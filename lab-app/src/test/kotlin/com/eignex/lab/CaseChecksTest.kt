@@ -35,7 +35,7 @@ class CaseChecksTest {
     }
 
     @ParameterizedTest
-    @CsvSource("MINIZINC, true", "MPS, true", "MPS, false", "WBO, true")
+    @CsvSource("MINIZINC, true", "LP, true", "LP, false", "WBO, true")
     fun `formats without a checker retain their native record through ordinary checks and rechecks`(format: String, requested: Boolean) {
         val root = testDir("native-checks")
         try {
@@ -52,13 +52,13 @@ class CaseChecksTest {
 
             val result = coordinatorCheck(store, checks, id, 0)
             val projected = store.plans.cases(id).single().record!!.jsonObject
-            if (format == "MPS" && requested) {
+            if (format == "LP" && requested) {
                 val receipt = LabCheck.parse(projected.getValue("labCheck").toString())
                 assertNotNull(receipt)
                 assertEquals(receipt, LabCheck.parse(result))
                 assertEquals(LabCheck.UNSUPPORTED, receipt.state)
                 assertEquals("none", receipt.checker)
-                assertEquals("no independent source checker is registered for format MPS", receipt.reason)
+                assertEquals("no independent source checker is registered for format LP", receipt.reason)
             } else {
                 assertEquals(if (requested) "unchecked: no applicable source checker" else "not-required", result)
                 assertFalse("labCheck" in projected)

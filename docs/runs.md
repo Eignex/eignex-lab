@@ -497,8 +497,9 @@ has no implicit solver executable, build layout, corpus selections or JVM profil
 
 ## Source checking
 
-Source validation uses the official XCSP3 checker, Dolmen for SMT-LIB models, VeriPB for OPB and WCNF points and the
-lab's complete DIMACS SAT evaluator. MiniZinc, MPS and WBO retain native results without a lab point check. Native
+Source validation uses the official XCSP3 checker, Dolmen for SMT-LIB models, VeriPB for OPB and WCNF points,
+the MIPLIB solchecker for linear MPS points and the lab's complete DIMACS SAT evaluator. MiniZinc and WBO retain
+native results without a lab point check. Native
 optimization completion counts without an independent assignment receipt; checker rejection and checked
 counterexamples still withdraw claims. Assignment validity and native completion are separate evidence.
 See [Independent source checking](source-checking.md) for qualification and supported checker boundaries.

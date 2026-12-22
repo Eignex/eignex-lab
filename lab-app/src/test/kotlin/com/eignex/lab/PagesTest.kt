@@ -55,14 +55,14 @@ class PagesTest {
             val record = Json.parseToJsonElement("""{"solver":"klause","kind":"optimize","feasible":true,"proven":true,"objective":7}""")
             fun case(format: String, index: Int = 0) = CaseResult(index, Status.DONE,
                 Problem("fixture", "p$index", format = format), "native", record = record)
-            val message = "Source validation was requested, but no lab checker is available for MPS."
-            val cases = listOf(case("MPS"), case("mps", 1), case("DIMACS", 2))
+            val message = "Source validation was requested, but no lab checker is available for LP."
+            val cases = listOf(case("LP"), case("lp", 1), case("DIMACS", 2))
 
             val page = jobPage(config.status, job, false, arms, cases, files = JobDirView.NONE)
 
             assertContains(page, message)
             assertContains(page, "Checker availability is optional; native solver results still count.")
-            assertFalse(page.contains("available for MPS, MPS"))
+            assertFalse(page.contains("available for LP, LP"))
             assertTrue(Outcome.of(record)!!.proven)
             val unrequested = job.copy(experiment = spec.copy(bench = spec.work.bench!!.copy(sourceValidation = false)))
             assertFalse(jobPage(config.status, unrequested, false, arms, cases, files = JobDirView.NONE).contains(message))

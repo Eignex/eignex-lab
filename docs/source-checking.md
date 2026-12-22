@@ -1,10 +1,9 @@
 # Independent source checking
 
 The lab checks retained assignments against original source bytes through pinned external checkers: the official
-XCSP3 solution checker, Dolmen for SMT-LIB models and VeriPB for OPB and WCNF points. The only lab-owned evaluator
-is the complete DIMACS SAT assignment check. MiniZinc, MPS, LP, AMPL NL and WBO have no lab assignment checker.
-MPS cases run with `bench.sourceValidation=true` report `record.labCheck.state=unsupported` separately from
-the solver's native verdict. Paired MPS comparisons use native solver outcomes under matched tolerances and thresholds.
+XCSP3 solution checker, Dolmen for SMT-LIB models, VeriPB for OPB and WCNF points and the MIPLIB solchecker for
+linear MPS points. The only lab-owned evaluator is the complete DIMACS SAT assignment check. MiniZinc, LP, AMPL NL and
+WBO have no lab assignment checker. Paired MPS comparisons use matched tolerances and thresholds.
 LP and AMPL NL reference cases report witness checking as unsupported separately from the solver's native verdict.
 
 `SourceChecker` binds a complete witness and objective to original model bytes through `sourceHashes`; source
@@ -89,6 +88,38 @@ left every point satisfying such a clause `unknown`.
 VeriPB runs under the bounded tool envelope Dolmen uses, with 60 CPU seconds, a 65-second deadline, a 4 GiB
 address space and complete output and cleanup evidence. Anything else it prints is `unknown`; a timeout or
 incomplete envelope is `not-run`.
+
+## Linear MPS points
+
+`MpsChecker` registers `MPS` under `lab-mps-solchecker-1.0.4-longnum-point-v2`. It runs the
+[MIPLIB 2017](https://miplib.zib.de) solution checker 1.0.4 (MIT, Zuse Institute Berlin), which evaluates bounds, rows,
+indicators, integrality and the objective in exact rational arithmetic. The lab bundles the unmodified upstream archive
+(SHA-256 `37b21a7f…b052b47b9`) and a patch that only raises three fixed input limits, so exact values of up to 4,095
+characters are read. The host that checks cases builds the binary once into `$LAB_DATA/checkers/` with `c++`, `patch`,
+GMP and zlib; until it can, MPS checks are `not-run`.
+
+The tolerance is the absolute feasibility tolerance in the record's effective `numericalSemantics`. Solchecker scales
+the tolerance it is given by each row's magnitude but also prints the largest unscaled violations, and both decide:
+
+- `valid`: solchecker accepts the point, and the largest violation of the constraints and of the claimed objective is
+  within the declared tolerance.
+- `invalid`: solchecker rejects the point, under exact integrality and the declared tolerance, or 1e-9 if that is larger.
+- `unknown`: accepted, but only under the scaled tolerance. A solver that reads the source's decimals as binary64 can
+  differ from their exact values by rounding that grows with the row, so this withdraws nothing.
+
+The witness is the record's final `v name=value` line. It must name exactly the variables solchecker read, or the check
+is `unknown`. A value without an exact decimal, such as `1/3`, is `unsupported`, as are records without numerical
+semantics, with a relative tolerance or with default bounds other than solchecker's.
+
+Solchecker silently misreads some sources, so `MpsSource` refuses these as `unsupported` before it runs: objective
+constants, SOS, user cut, quadratic and other extension sections, semicontinuous columns, a negative upper bound without
+a lower bound, repeated bounds, vectors or coefficients, and values that are not decimals. It also repeats an upper bound
+of one after a later lower bound of the same column, because solchecker otherwise drops it. A source solchecker rejects
+itself, such as one without an `RHS` section, is `unsupported` in its own words.
+
+Solchecker runs under the bounded tool envelope Dolmen uses, with 60 CPU seconds, a 65-second deadline, a 4 GiB
+address space and complete output and cleanup evidence. A crash is `unknown`; a timeout or incomplete envelope is
+`not-run`.
 
 ## Original DIMACS SAT points
 

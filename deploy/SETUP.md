@@ -5,6 +5,8 @@ use the [HTTP client workflow](../docs/runs.md); SSH access and host discovery s
 
 Use macOS or Linux with Git, jq and any JDK 17+ to launch Gradle. Gradle provisions the JDK 25 the services run on.
 On a Mac, install Homebrew's `gnu-time` (`gtime`) so its native worker can take jobs that record adapter resources.
+The host that checks finished cases builds the MIPLIB solchecker on first use, which needs a C++ compiler, `patch`, GMP
+and zlib (on a Mac, the command line tools and Homebrew's `gmp`); without them MPS checks are `not-run`.
 Benchmark runtimes and backend checks belong to each repository adapter.
 
 ```sh
