@@ -1342,7 +1342,7 @@ internal fun preparationSelection(store: Store, spec: ExperimentSpec, requested:
             val solver = Experiments.arms(spec).map { it.values["solver"] }.distinct().singleOrNull()
             return requested.map { group ->
                 val references = group.map { it.referenceKey }.distinct().chunked(256).flatMap { keys ->
-                    active(); store.references.matching(keys, solver).entries.map { it.key to it.value }
+                    active(); store.references.matching(keys, solver, requireBound = true).entries.map { it.key to it.value }
                 }.toMap()
                 group.filter { problem ->
                     val selectedMode = bench.referenceFilters[problem.suite] ?: mode

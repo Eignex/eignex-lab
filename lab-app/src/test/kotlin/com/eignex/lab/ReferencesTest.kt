@@ -548,4 +548,67 @@ class ReferencesTest {
         }
         assertEquals(listOf(true, false), listOf("a", "b").map { store.references.rows("satcomp", it).single().stale })
     }
+
+    @Test
+    fun `an unidentified version never displaces a versioned row on the same source`() {
+        val store = Store(testDir("lab").resolve("lab.db"))
+        val key = ProblemKey("smtlib-qf_lia", "p")
+        val versioned = Reference("z3", false, null, true, false, 100, 10_000, version = "Z3 5.1.0", sourceIdentity = identity("m1"))
+        val blank = versioned.copy(proven = true, version = "")
+        val placeholder = versioned.copy(proven = true, version = "unknown")
+
+        store.references.put(listOf(key to versioned), "lab:1")
+        assertEquals(0, store.references.put(listOf(key to blank), "lab:2"))
+        assertEquals(0, store.references.put(listOf(key to placeholder), "lab:3"))
+        assertEquals(versioned, store.references.rows(key.collection, key.problem).single())
+
+        val upgraded = versioned.copy(version = "Z3 5.2.0", proven = false)
+        assertEquals(1, store.references.put(listOf(key to upgraded), "lab:4"))
+        assertEquals(upgraded, store.references.rows(key.collection, key.problem).single())
+    }
+
+    @Test
+    fun `per-solver matching uses the problem's newest bound source across solvers and requireBound rejects unbound rows`() {
+        val store = Store(testDir("lab").resolve("lab.db"))
+        val boundElsewhere = ProblemKey("miplib2017", "a")
+        val staleSource = ProblemKey("miplib2017", "b")
+        val unboundOnly = ProblemKey("hakank", "c")
+        val unversionedBound = ProblemKey("hakank", "d")
+        val ready = ProblemKey("miplib2017", "e")
+
+        val scipNew = Reference("scip", false, 10.0, true, true, 50, 60_000, version = "scip|v2", sourceIdentity = identity("m-new"))
+        val highsUnbound = Reference("highs", false, 10.0, true, true, 50, 60_000, version = "HiGHS 1.15.1", sourceIdentity = null)
+        val highsOldSource = Reference("highs", false, 10.0, true, true, 50, 60_000, version = "HiGHS 1.15.1", sourceIdentity = identity("m-old"))
+        val chuffedUnbound = Reference("chuffed", false, null, true, true, 50, 60_000, version = "", sourceIdentity = null)
+        val cpSatNoVersion = Reference("cp-sat", false, null, true, true, 50, 60_000, version = "", sourceIdentity = identity("h-1"))
+        val highsReady = Reference("highs", false, 10.0, true, true, 50, 60_000, version = "HiGHS 1.15.1", sourceIdentity = identity("m-ready"))
+
+        store.references.put(
+            listOf(
+                boundElsewhere to scipNew,
+                boundElsewhere to highsUnbound,
+                staleSource to highsOldSource,
+                unboundOnly to chuffedUnbound,
+                unversionedBound to cpSatNoVersion,
+                ready to highsReady,
+            ),
+            "lab:1",
+        )
+        // Ensure scipNew on staleSource has a strictly newer updated_at than highsOldSource.
+        Thread.sleep(5)
+        store.references.put(listOf(staleSource to scipNew), "lab:2")
+
+        // Across solvers, highs has no match on boundElsewhere (scip is bound) or staleSource (scip moved to m-new).
+        assertEquals(null, store.references.matching(listOf(boundElsewhere), solver = "highs")[boundElsewhere])
+        assertEquals(null, store.references.matching(listOf(staleSource), solver = "highs")[staleSource])
+        assertEquals(highsReady, store.references.matching(listOf(ready), solver = "highs", requireBound = true)[ready])
+
+        // With requireBound, unbound-only and versionless-bound rows do not satisfy MISSING or PROVEN selection.
+        assertEquals(null, store.references.matching(listOf(unboundOnly), solver = "chuffed", requireBound = true)[unboundOnly])
+        assertEquals(null, store.references.matching(listOf(unversionedBound), solver = "cp-sat", requireBound = true)[unversionedBound])
+        assertEquals(null, store.references.matching(listOf(unboundOnly), requireBound = true)[unboundOnly])
+        assertEquals(null, store.references.matching(listOf(unversionedBound), requireBound = true)[unversionedBound])
+        // Historical default (requireBound = false) still returns unbound rows when no bound source exists.
+        assertEquals(chuffedUnbound, store.references.matching(listOf(unboundOnly), solver = "chuffed")[unboundOnly])
+    }
 }
