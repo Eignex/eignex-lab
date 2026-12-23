@@ -52,6 +52,8 @@ data class Outcome(
     val reportedProven: Boolean = false,
     val optimumAssessment: OptimumAssessment? = null,
     val nativeProven: Boolean = proven,
+    /** Per-query response sequence for an incremental (multi-query) SMT-LIB run, or null for single-query runs. */
+    val transcript: IncrementalTranscript? = null,
 ) {
     init {
         requireConsistent(feasible, objective, proven)
@@ -62,7 +64,13 @@ data class Outcome(
 
     /** Satisfaction is decided by either verdict; optimization distinguishes completion from an incumbent. */
     val rank: Int get() = when {
-        error || feasible == null -> 0
+        error -> 0
+        transcript != null -> when {
+            transcript.solvedQueries == 0 -> 0
+            transcript.complete -> 2
+            else -> 1
+        }
+        feasible == null -> 0
         proven || feasible == false || !optimize -> 2
         else -> 1
     }
@@ -101,15 +109,27 @@ data class Outcome(
             val policy = (fields["validationPolicy"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
             val rejected = SourceValidation.rejects(validation)
             val optimum = OptimumClaims.assessment(fields)
+            val transcript = IncrementalTranscript.fromStats { stat(fields, it) }
+            val effectiveFeasible = when {
+                rejected -> null
+                transcript != null -> if (transcript.solvedQueries > 0) true else null
+                else -> reportedFeasible
+            }
+            val effectiveObjective = if (rejected || transcript != null || effectiveFeasible == false) null else objective
+            val effectiveProven = when {
+                rejected -> false
+                transcript != null -> transcript.complete
+                else -> proven && effectiveFeasible != null && optimum?.state != OptimumAssessment.CONTRADICTED
+            }
+            val rawClaimed = if (transcript != null) transcript.solvedQueries > 0 else reportedFeasible == true
             return Outcome(
                 optimize = field("kind")?.content == "optimize",
                 maximize = field("maximize")?.booleanOrNull ?: false,
-                feasible = if (rejected) null else reportedFeasible,
+                feasible = effectiveFeasible,
                 // A record that says two things at once reads as the one it can mean ([Decision]): an infeasibility has no
                 // objective, and an undecided solve proved nothing.
-                objective = if (rejected || reportedFeasible == false) null else objective,
-                proven = !rejected && proven && reportedFeasible != null &&
-                    optimum?.state != OptimumAssessment.CONTRADICTED,
+                objective = effectiveObjective,
+                proven = effectiveProven,
                 timeToBestMs = if (rejected) null else timeToBest,
                 budgetMs = field("budgetMs")?.longOrNull ?: 0,
                 error = field("command")?.content == "ERROR" || stat(fields, "referenceError") != null,
@@ -119,7 +139,7 @@ data class Outcome(
                 sourceValidationReason = reason,
                 validationPolicy = policy,
                 witness = if (lab != null) SourceValidation.labCheck(validation) else if (policy != null || fields.containsKey("finalWitness")) SourceValidation.check(validation, policy, reason) else null,
-                claimedSolution = reportedFeasible == true || stat(fields, "reportedFeasible") == "true",
+                claimedSolution = rawClaimed || stat(fields, "reportedFeasible") == "true",
                 reportedObjective = stat(fields, "reportedObjective")?.takeUnless { it == "null" },
                 reportedProven = stat(fields, "reportedProven") == "true",
                 solveTimeMs = stat(fields, "solveTime")?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
@@ -127,7 +147,8 @@ data class Outcome(
                 elapsedMs = field("elapsedMs")?.longOrNull?.takeIf { it >= 0 },
                 processors = field("processors")?.content?.toIntOrNull()?.takeIf { it > 0 },
                 optimumAssessment = optimum,
-                nativeProven = proven,
+                nativeProven = if (transcript != null) transcript.complete else proven,
+                transcript = if (rejected) null else transcript,
             )
         }
 
@@ -206,6 +227,14 @@ object Compare {
      * small is the machine's noise, and the time split alone would call it a win.
      */
     fun points(a: Outcome, b: Outcome): Double {
+        if (a.transcript != null || b.transcript != null) {
+            val sa = if (a.error) 0 else a.transcript?.solvedQueries ?: 0
+            val sb = if (b.error) 0 else b.transcript?.solvedQueries ?: 0
+            if (sa == 0 && sb == 0) return 0.0
+            if (sa != sb) return if (sa > sb) 1.0 else 0.0
+            if (abs(a.timeMs - b.timeMs) <= maxOf(TIE_MS, (TIE_SHARE * maxOf(a.timeMs, b.timeMs)).toLong())) return 0.5
+            return b.timeMs.toDouble() / (a.timeMs + b.timeMs)
+        }
         val ar = a.rank; val br = b.rank
         if (ar != br) return if (ar > br) 1.0 else 0.0
         if (ar == 0) return 0.0
@@ -283,6 +312,21 @@ object Compare {
      */
     fun disagreements(outcomes: List<Triple<Problem, String, Outcome>>): List<Disagreement> =
         outcomes.groupBy { it.first }.mapNotNull { (problem, entries) ->
+            if (entries.any { it.third.transcript != null }) {
+                val valid = entries.filter { !it.third.error && it.third.transcript != null }
+                for (i in valid.indices) {
+                    for (j in i + 1 until valid.size) {
+                        val a = valid[i]
+                        val b = valid[j]
+                        if (a.second == b.second) continue
+                        val diffs = a.third.transcript!!.disagreements(b.third.transcript!!)
+                        if (diffs.isNotEmpty()) {
+                            return@mapNotNull Disagreement(problem, IncrementalTranscript.describeDisagreements(a.second, b.second, diffs))
+                        }
+                    }
+                }
+                return@mapNotNull null
+            }
             val infeasible = entries.filter { it.third.feasible == false && !it.third.error }.map { it.second }.distinct()
             val feasible = entries.filter { it.third.feasible == true }.map { it.second }.distinct()
             if (infeasible.isNotEmpty() && feasible.isNotEmpty()) {

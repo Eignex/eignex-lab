@@ -83,6 +83,16 @@ internal object Schema {
             if ("source_job_id" !in columns) s.execute("ALTER TABLE problem_features ADD COLUMN source_job_id INTEGER")
             if ("updated_at" !in columns) s.execute("ALTER TABLE problem_features ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
         } },
+        // 28: persist per-query response transcripts and total query counts for incremental SMT-LIB reference rows.
+        { db -> db.createStatement().use { s ->
+            val columns = buildSet {
+                s.executeQuery("PRAGMA table_info(reference_rows)").use { r ->
+                    while (r.next()) add(r.getString("name"))
+                }
+            }
+            if ("incremental_responses" !in columns) s.execute("ALTER TABLE reference_rows ADD COLUMN incremental_responses TEXT")
+            if ("incremental_total_queries" !in columns) s.execute("ALTER TABLE reference_rows ADD COLUMN incremental_total_queries INTEGER")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */

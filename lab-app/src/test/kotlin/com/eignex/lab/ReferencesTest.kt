@@ -553,7 +553,8 @@ class ReferencesTest {
     fun `an unidentified version never displaces a versioned row on the same source`() {
         val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("smtlib-qf_lia", "p")
-        val versioned = Reference("z3", false, null, true, false, 100, 10_000, version = "Z3 5.1.0", sourceIdentity = identity("m1"))
+        val versioned = Reference("z3", false, null, true, false, 100, 10_000,
+            version = "Z3 version 5.5.0 - 64 bit|sha256=${"a".repeat(64)}|smt-reference-v4", sourceIdentity = identity("m1"))
         val blank = versioned.copy(proven = true, version = "")
         val placeholder = versioned.copy(proven = true, version = "unknown")
 
@@ -562,7 +563,7 @@ class ReferencesTest {
         assertEquals(0, store.references.put(listOf(key to placeholder), "lab:3"))
         assertEquals(versioned, store.references.rows(key.collection, key.problem).single())
 
-        val upgraded = versioned.copy(version = "Z3 5.2.0", proven = false)
+        val upgraded = versioned.copy(version = "Z3 version 5.5.1 - 64 bit|sha256=${"b".repeat(64)}|smt-reference-v4", proven = false)
         assertEquals(1, store.references.put(listOf(key to upgraded), "lab:4"))
         assertEquals(upgraded, store.references.rows(key.collection, key.problem).single())
     }

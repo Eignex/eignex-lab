@@ -89,6 +89,32 @@ object References {
         val solveMs = stat("solveTime")?.toDoubleOrNull()?.let { (it * 1000).toLong() }
         // Without a solve time, as when MiniZinc refutes a model while flattening, the solve's wall-clock time.
         val wallMs = field("elapsedMs")?.longOrNull?.takeIf { it >= 0 }
+        val transcript = IncrementalTranscript.fromStats(::stat)
+        if (transcript != null) {
+            val incFeasible = if (transcript.solvedQueries > 0) true else null
+            val incProven = transcript.complete
+            val timedOut = stat("referenceStatus") == "timeout"
+            val incElapsedMs = when {
+                timedOut -> budgetMs
+                incFeasible != null -> solveMs ?: wallMs ?: budgetMs
+                else -> budgetMs
+            }
+            return Reference(
+                solver = solver,
+                maximize = false,
+                objective = null,
+                feasible = incFeasible,
+                proven = incProven,
+                elapsedMs = incElapsedMs,
+                budgetMs = budgetMs,
+                version = stat("referenceVersion").orEmpty(),
+                validation = stat("validation"),
+                dualBound = null,
+                stale = stale(solver, stat("referenceVersion").orEmpty()),
+                sourceIdentity = identity(record),
+                transcript = transcript,
+            )
+        }
         val elapsedMs = when {
             proven -> solveMs ?: wallMs ?: budgetMs
             feasible == true -> field("timeToFirstFeasibleMs")?.longOrNull ?: solveMs ?: wallMs ?: budgetMs
@@ -207,24 +233,48 @@ object References {
      * stay as they were, as evidence of the contradiction ([conflicts]). Only a row on the same source can dispute one.
      */
     fun trusted(rows: List<Reference>): List<Reference> = rows.map { a ->
-        val disputed = a.proven && rows.any { b ->
-            val y = b.objective
-            b.solver != a.solver && b.sourceIdentity == a.sourceIdentity && b.feasible == true && (
-                a.feasible == false ||
-                    y != null && a.objective != null && beyond(y, a.objective, a.maximize) ||
-                    y != null && a.dualBound != null && beyond(y, a.dualBound, a.maximize)
-                )
-        }
-        when {
-            !disputed -> a
-            a.feasible == false -> a.copy(feasible = null, proven = false)
-            else -> a.copy(proven = false)
+        if (a.transcript != null) {
+            val disputedIndices = rows.filter { b ->
+                b.solver != a.solver && b.sourceIdentity == a.sourceIdentity && b.transcript != null
+            }.flatMap { b ->
+                a.transcript.disagreements(b.transcript!!).map { it.queryIndex - 1 }
+            }.toSet()
+            if (disputedIndices.isEmpty()) a
+            else {
+                val masked = a.transcript.maskDisputed(disputedIndices)
+                a.copy(feasible = if (masked.solvedQueries > 0) true else null, proven = masked.complete, transcript = masked)
+            }
+        } else {
+            val disputed = a.proven && rows.any { b ->
+                val y = b.objective
+                b.solver != a.solver && b.sourceIdentity == a.sourceIdentity && b.transcript == null && b.feasible == true && (
+                    a.feasible == false ||
+                        y != null && a.objective != null && beyond(y, a.objective, a.maximize) ||
+                        y != null && a.dualBound != null && beyond(y, a.dualBound, a.maximize)
+                    )
+            }
+            when {
+                !disputed -> a
+                a.feasible == false -> a.copy(feasible = null, proven = false)
+                else -> a.copy(proven = false)
+            }
         }
     }
 
     /** Whether [a] is the better verdict on a problem than [b]: decided over undecided, proven over unproven,
-     *  then the better objective, then the bigger budget, which makes an equal verdict the more telling one. */
+     *  then the better objective, then the bigger budget, which makes an equal verdict the more telling one.
+     *  For incremental SMT-LIB transcripts, more solved queries wins, then completion, then answered queries, then budget. */
     internal fun stronger(a: Reference, b: Reference): Boolean {
+        if (a.transcript != null || b.transcript != null) {
+            val ta = a.transcript
+            val tb = b.transcript
+            if ((ta != null) != (tb != null)) return ta != null
+            ta!!; tb!!
+            if (ta.solvedQueries != tb.solvedQueries) return ta.solvedQueries > tb.solvedQueries
+            if (ta.complete != tb.complete) return ta.complete
+            if (ta.answeredQueries != tb.answeredQueries) return ta.answeredQueries > tb.answeredQueries
+            return a.budgetMs > b.budgetMs
+        }
         if ((a.feasible != null) != (b.feasible != null)) return a.feasible != null
         if (a.proven != b.proven) return a.proven
         val (x, y) = a.objective to b.objective
@@ -259,6 +309,30 @@ object References {
                 val key = problem.referenceKey
                 val reference = references[key]?.takeIf { applicable(listOf(it), sources[key]).isNotEmpty() } ?: continue
                 covered++
+                val refTranscript = reference.transcript
+                if (refTranscript != null || runs.any { it.transcript != null }) {
+                    val solved = runs.any { it.rank > 0 }
+                    val refSolved = refTranscript?.let { it.solvedQueries > 0 } ?: (reference.feasible != null)
+                    when {
+                        solved && refSolved -> bothSolved++
+                        solved -> armOnly++
+                        refSolved -> referenceOnly++
+                    }
+                    if (refTranscript != null) {
+                        val armTranscripts = runs.mapNotNull { it.transcript?.takeUnless { _ -> it.error } }
+                        for (t in armTranscripts) {
+                            val diffs = t.disagreements(refTranscript)
+                            if (diffs.isNotEmpty()) {
+                                disagreements += Disagreement(problem, IncrementalTranscript.describeDisagreements(label, reference.solver, diffs))
+                            }
+                        }
+                        val bestQueries = armTranscripts.maxOfOrNull { it.solvedQueries }
+                        if (bestQueries != null && bestQueries > refTranscript.solvedQueries && !reference.proven) {
+                            better++
+                        }
+                    }
+                    continue
+                }
                 val solved = runs.any { it.rank > 0 }
                 val refSolved = reference.feasible != null
                 when {
@@ -312,6 +386,13 @@ object References {
     fun conflicts(rows: List<Reference>): List<String> = buildList {
         for (a in rows) {
             for (b in rows.filter { it.solver != a.solver && it.sourceIdentity == a.sourceIdentity }) {
+                if (a.transcript != null || b.transcript != null) {
+                    if (a.transcript != null && b.transcript != null && a.solver < b.solver) {
+                        val diffs = a.transcript.disagreements(b.transcript)
+                        if (diffs.isNotEmpty()) add(IncrementalTranscript.describeDisagreements(a.solver, b.solver, diffs))
+                    }
+                    continue
+                }
                 if (a.feasible == false && a.proven && b.feasible == true) add("${a.solver} proves infeasible, ${b.solver} found a solution")
                 val (x, y) = a.objective to b.objective
                 if (a.solver < b.solver && a.proven && b.proven && x != null && y != null && !same(x, y)) {

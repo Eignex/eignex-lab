@@ -40,15 +40,23 @@ data class ToolResourceReceipt(
     val policy: String = "smt-tool-envelope-v1",
 ) {
     /** Complete limits and output, with no timeout, memory excess or unreaped child. */
-    fun qualified(): Boolean = schemaVersion == 1 && policy == "smt-tool-envelope-v1" &&
+    private fun qualifiedEnvelope(): Boolean = schemaVersion == 1 && policy == "smt-tool-envelope-v1" &&
         command.isNotEmpty() && toolCommand.isNotEmpty() && cpuSeconds > 0 && timeoutMs > 0 &&
         fileLimitBytes == (if (memory.policy == ToolMemoryReceipt.DARWIN) ToolProcess.OUTPUT_CAP / 2L else ToolProcess.OUTPUT_CAP.toLong()) &&
-        exit != null && !timedOut && cleanupComplete &&
-        elapsedMs in 0..timeoutMs && memory.qualified() && utf8Valid &&
+        cleanupComplete && elapsedMs >= 0 && memory.qualified() && utf8Valid &&
         stdoutBytes in 0 until fileLimitBytes && stderrBytes in 0 until fileLimitBytes &&
         stdoutBytes == stdoutCapturedBytes.toLong() && stderrBytes == stderrCapturedBytes.toLong() &&
         listOf(stdinSha256, stdoutSha256, stderrSha256).all { it.matches(Regex("[0-9a-f]{64}")) } &&
         inputFiles.all { (path, hash) -> File(path).isAbsolute && hash.matches(Regex("[0-9a-f]{64}")) } && commandMatches()
+
+    fun qualified(): Boolean = qualifiedEnvelope() && exit != null && !timedOut && elapsedMs <= timeoutMs
+
+    /**
+     * Qualification for an incremental SMT-LIB timeout prefix: permits watchdog termination (`timedOut == true`,
+     * null exit, and wall time past `timeoutMs`) while still enforcing output integrity, memory limits, cleanup,
+     * input digests, and wrapper command identity.
+     */
+    fun qualifiedPrefix(): Boolean = qualifiedEnvelope() && (timedOut || (exit != null && elapsedMs <= timeoutMs))
 
     private fun commandMatches(): Boolean {
         val darwin = memory.policy == ToolMemoryReceipt.DARWIN

@@ -11,12 +11,39 @@ import java.util.concurrent.TimeUnit
 internal object NativeReference {
     private const val EXIT_WAIT_MS = 5_000L
 
+    data class ProcessOutput(
+        val stdout: String,
+        val stderr: String,
+        val elapsedMs: Long,
+        val exitCode: Int,
+        val timedOut: Boolean,
+    )
+
     fun exec(cmd: List<String>, timeoutMillis: Long, input: ((Writer) -> Unit)? = null): Pair<String, Long> {
         val startNanos = System.nanoTime()
         WatchedProcess.start(ProcessBuilder(cmd).redirectErrorStream(true), timeoutMillis, input).use { watched ->
             val stdout = watched.process.inputStream.bufferedReader().readText()
             watched.process.waitFor(EXIT_WAIT_MS, TimeUnit.MILLISECONDS)
             return stdout to (System.nanoTime() - startNanos) / NANOS_PER_MS
+        }
+    }
+
+    fun execProcess(cmd: List<String>, timeoutMillis: Long, input: ((Writer) -> Unit)? = null): ProcessOutput {
+        val startNanos = System.nanoTime()
+        WatchedProcess.start(ProcessBuilder(cmd), timeoutMillis, input).use { watched ->
+            val errBuf = StringBuilder()
+            val errReader = Thread {
+                try {
+                    watched.process.errorStream.bufferedReader().use { errBuf.append(it.readText()) }
+                } catch (_: Throwable) {
+                    // Best-effort stderr drain; process exit/timeout already captured.
+                }
+            }.apply { isDaemon = true; start() }
+            val stdout = watched.process.inputStream.bufferedReader().readText()
+            val exited = watched.process.waitFor(EXIT_WAIT_MS, TimeUnit.MILLISECONDS)
+            errReader.join(EXIT_WAIT_MS)
+            val exitCode = if (exited) watched.process.exitValue() else 137
+            return ProcessOutput(stdout, errBuf.toString(), (System.nanoTime() - startNanos) / NANOS_PER_MS, exitCode, watched.timedOut)
         }
     }
 

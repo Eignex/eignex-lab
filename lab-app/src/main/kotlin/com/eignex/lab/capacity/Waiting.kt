@@ -60,6 +60,10 @@ data class JobPlacement(
     val executingParallel: Int = 0,
     val pendingParallel: Int = 0,
     val parallelismReason: String? = null,
+    /** Effective target binding imposed by committed preparations (e.g. native worker when an auto job prepared on macOS). */
+    val preparedBinding: String? = null,
+    /** Active job IDs currently blocking or holding the native worker ahead of this job. */
+    val blockedBy: List<Long> = emptyList(),
 )
 
 /** Nomad placement diagnostics plus the maintenance runner's local analysis. */
@@ -80,7 +84,13 @@ object Waiting {
     fun localWork(job: Job, dir: Path?): LocalWork = LocalWork(job.id, job.name, job.priority, "analysis",
         done = job.done, total = job.total, running = job.running, doing = "analysing retained results")
 
-    fun waiting(job: Job, view: QueueView): String = when {
+    data class NomadWaitDiagnosis(
+        val reason: String,
+        val preparedBinding: String? = null,
+        val blockedBy: List<Long> = emptyList(),
+    )
+
+    fun waiting(job: Job, view: QueueView, nomad: NomadWaitDiagnosis? = null): String = when {
         job.cancelRequested -> "cancel requested: it ends without running"
         job.preparedAdmissionHold != null -> job.error ?: "waiting for a prepared admission decision"
         job.paused -> "paused: no worker takes it until resumed (lab resume ${job.id})"
@@ -89,7 +99,161 @@ object Waiting {
         job.experiment.isAnalysis == true -> "waiting for native execution to finish before local analysis"
         view.nativeUpdatePending && Placement.restrictedToLocal(job.experiment, job.origin, Placement.cloudSchedule(job.origin, view.schedules)) ->
             "local host draining for a lab update; resumes once running local cases finish"
+        nomad != null -> nomad.reason
         else -> "Nomad: waiting for session admission or compatible capacity; lab execution ${job.id} shows allocations"
+    }
+
+    internal fun diagnoseNomadWait(
+        status: StatusSettings,
+        store: Store,
+        job: Job,
+        view: QueueView,
+        activePreps: List<ExecutionSession>,
+        pendingCloud: List<ExecutionStore.PendingCloudSession>,
+        snapshot: CapacitySnapshot?,
+        readyCloudNodes: Int,
+    ): NomadWaitDiagnosis {
+        if (job.backend != Backend.NOMAD || job.experiment.isAnalysis == true) {
+            return NomadWaitDiagnosis("Nomad: waiting for session admission or compatible capacity; lab execution ${job.id} shows allocations")
+        }
+        val policy = status.queueSettings ?: store.execution.storedQueueRecipe(job.id)
+        val acceptedPreps = if (job.setupDone) store.execution.acceptedPreparations(job.id) else emptyList()
+        val prepManifest = if (acceptedPreps.isNotEmpty()) runCatching { store.execution.acceptedPreparationManifest(job.id) }.getOrNull() else null
+        val buildTarget = prepManifest?.bundles?.firstOrNull()?.build?.preparation?.target
+
+        fun casesOf(prep: PreparationResult) =
+            prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }.flatMap { it.cases }
+
+        fun requiredTagsOf(prep: PreparationResult): Set<String> =
+            casesOf(prep).flatMap { it.resources.requiredTags }.toSet()
+
+        fun prepMatchesTarget(prep: PreparationResult, target: NomadQueueTarget): Boolean {
+            val cases = casesOf(prep)
+            if (cases.any { c -> c.resources.requiredTags.isNotEmpty() && !NodeTags.matches(NodeSelector(require = c.resources.requiredTags), target.capabilities) }) {
+                return false
+            }
+            if (buildTarget != null && prepManifest != null &&
+                !prepManifest.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == target.os && b.arch == target.arch } }) {
+                return false
+            }
+            return true
+        }
+
+        val preparedNativeOnly = when {
+            acceptedPreps.isEmpty() || job.experiment.host != HostPlacement.AUTO -> false
+            policy != null -> {
+                val eligibleTargets = policy.targets.filter { NodeTags.matches(job.experiment.nodeTags, it.capabilities) }
+                val matchedTargets = eligibleTargets.filter { target -> acceptedPreps.any { (_, prep) -> prepMatchesTarget(prep, target) } }
+                matchedTargets.isNotEmpty() && matchedTargets.all { it.native }
+            }
+            else -> {
+                val nativeOnlyTags = acceptedPreps.all { (_, prep) ->
+                    val req = requiredTagsOf(prep)
+                    req.isNotEmpty() && ("platform:mac" in req || "local" in req)
+                }
+                val nativeOnlyBundles = buildTarget != null && acceptedPreps.all { (_, prep) ->
+                    prep.bundles.isNotEmpty() && prep.bundles.all { it.os == "mac" }
+                }
+                nativeOnlyTags || nativeOnlyBundles
+            }
+        }
+        val preparedBinding = if (preparedNativeOnly) {
+            val detail = acceptedPreps.flatMap { (_, prep) -> requiredTagsOf(prep) }.distinct().sorted().joinToString(", ")
+                .ifEmpty { acceptedPreps.flatMap { (_, prep) -> prep.bundles.map { "${it.os}/${it.arch}" } }.distinct().sorted().joinToString(", ") }
+            if (detail.isNotEmpty()) "native worker ($detail)" else "native worker"
+        } else null
+
+        val localOnly = Placement.localOnly(job.experiment, job.origin, Placement.cloudSchedule(job.origin, view.schedules))
+        val nativeBound = localOnly || preparedNativeOnly
+
+        val nativeTarget = policy?.targets?.firstOrNull { it.native }
+        val nativeTags = nativeTarget?.capabilities ?: status.local.tags.let { t ->
+            if ("local" in t && t.none { it.startsWith("platform:") }) t + "platform:mac" else t
+        }
+        val nativePrepCores = if (status.buildCores > 0) status.buildCores else status.local.cores
+        val nativePriority = NativePriority(
+            store = store,
+            headroomCores = policy?.nativeHeadroomCores ?: 0,
+            confirmationHeadroomCores = policy?.confirmationHeadroomCores ?: 0,
+            preparationCpuCeiling = nativePrepCores * 1000,
+            nativeMaxParallel = status.local.maxParallel,
+            maxVcpusPerJob = policy?.maxVcpusPerJob,
+            perHostParallel = policy?.perHostParallel,
+            maxSessionsPerJob = policy?.maxSessionsPerJob,
+            nativeSolveCpuCapacity = status.local.cores * 1000L,
+            nativeMemoryCapacityMiB = nativeTarget?.template?.budget?.memoryMiB?.toLong(),
+            defaultCaseMemoryMiB = policy?.caseMemoryMiB,
+            defaultSessionMemoryMiB = policy?.sessionMemoryMiB,
+            queueSettings = policy,
+            nativeBuildsApart = status.buildCores > 0,
+        )
+        val assessment = nativePriority.assess(job.id, nativeTags)
+
+        fun formatJob(other: Job): String {
+            val otherLocalOnly = Placement.localOnly(other.experiment, other.origin, Placement.cloudSchedule(other.origin, view.schedules))
+            val suffix = if (otherLocalOnly) ", local only" else ""
+            return "#${other.id} (p${other.priority}$suffix)"
+        }
+
+        if (nativeBound) {
+            val parts = ArrayList<String>()
+            if (preparedBinding != null) parts += "bound to $preparedBinding by preparation"
+            val blockedBy = when {
+                assessment.blockers.isNotEmpty() -> {
+                    parts += "blocked on native worker by ${assessment.blockers.joinToString(", ", transform = ::formatJob)}"
+                    assessment.blockers.map { it.id }
+                }
+                assessment.nativeHolders.isNotEmpty() -> {
+                    parts += "native worker held by ${assessment.nativeHolders.joinToString(", ", transform = ::formatJob)}"
+                    assessment.nativeHolders.map { it.id }
+                }
+                else -> emptyList()
+            }
+            if (preparedNativeOnly) {
+                val liveSupplemental = activePreps.any {
+                    it.jobId == job.id && store.execution.placement(it.id).preparationIteration != ExecutionStore.PREPARATION
+                }
+                val rejectedSupplemental = store.execution.rejectedSupplementalPreparations(job.id)
+                when {
+                    liveSupplemental -> parts += "supplemental cloud preparation running"
+                    rejectedSupplemental.isNotEmpty() -> parts += "supplemental cloud preparation rejected (${rejectedSupplemental.sorted().joinToString(", ") { it.removePrefix("preparation:") }})"
+                }
+            }
+            if (parts.isEmpty()) parts += "waiting for native session admission"
+            return NomadWaitDiagnosis(
+                reason = "Nomad: ${parts.joinToString("; ")}; lab execution ${job.id} shows allocations",
+                preparedBinding = preparedBinding,
+                blockedBy = blockedBy,
+            )
+        }
+
+        val jobPending = pendingCloud.filter { it.jobId == job.id }
+        if (jobPending.isNotEmpty()) {
+            val fresh = snapshot?.takeIf { it.ageMs in 0..CapacityCollector.FRESH_MS }
+            val waitingBySession = fresh?.decision?.waiting.orEmpty().associateBy { it.request }
+            val poolByClass = fresh?.pools.orEmpty().associateBy { it.nodeClass }
+            val detail = jobPending.map { pending ->
+                val pool = pending.nodeClass?.let(poolByClass::get)
+                val poolName = pool?.id ?: pending.nodeClass ?: "cloud"
+                val waitReason = waitingBySession[pending.id]?.reason
+                    ?: when {
+                        pool != null && fresh != null && pool.id in fresh.spotShortages -> "spot capacity shortage"
+                        pool != null && fresh != null && pool.id in fresh.quotaLimitedPools -> "pool vCPU quota limit"
+                        else -> "awaiting allocation"
+                    }
+                "${pending.executionClass.stored} on $poolName ($waitReason)"
+            }.distinct().joinToString("; ")
+            return NomadWaitDiagnosis("Nomad: pending $detail; lab execution ${job.id} shows allocations")
+        }
+
+        if (assessment.blockers.isNotEmpty() && job.experiment.host == HostPlacement.AUTO && readyCloudNodes == 0) {
+            return NomadWaitDiagnosis(
+                reason = "Nomad: waiting for cloud capacity; native worker blocked by ${assessment.blockers.joinToString(", ", transform = ::formatJob)}; lab execution ${job.id} shows allocations",
+                blockedBy = assessment.blockers.map { it.id },
+            )
+        }
+
+        return NomadWaitDiagnosis("Nomad: waiting for session admission or compatible capacity; lab execution ${job.id} shows allocations")
     }
 
     fun view(status: StatusSettings, store: Store, at: Long = now()): QueueView {
@@ -127,6 +291,10 @@ object Waiting {
                 else -> 1
             }
         }
+        val snapshot = readCapacityReport(status.paths.capacityReport)
+        val ready = snapshot?.takeIf { it.healthy && it.ageMs <= CapacityCollector.FRESH_MS }?.nodes.orEmpty().count { it.state == CapacityNodeState.READY }
+        val activePreps by lazy { store.execution.activePreparations() }
+        val pendingCloud by lazy { store.execution.pendingCloudSessions() }
         val jobs = active.sortedWith(
             compareBy<Job> { bucket(it) == 2 }
                 .thenByDescending { it.priority }
@@ -134,9 +302,14 @@ object Waiting {
                 .thenBy { positions[it.id] ?: Int.MAX_VALUE }
                 .thenBy { it.id },
         )
-            .map { placement(status, it, view, positions[it.id], history, progress[it.id].orEmpty(), assignments[it.id].orEmpty(), parallelism[it.id] ?: JobParallelism()) }
-        val snapshot = readCapacityReport(status.paths.capacityReport)
-        val ready = snapshot?.takeIf { it.healthy && it.ageMs <= CapacityCollector.FRESH_MS }?.nodes.orEmpty().count { it.state == CapacityNodeState.READY }
+            .map { job ->
+                val jobNodes = assignments[job.id].orEmpty()
+                val activity = jobActivity(job, jobNodes)
+                val needsDiagnosis = !job.paused && !job.cancelRequested && job.preparedAdmissionHold == null &&
+                    (job.status == Status.QUEUED || activity == "WAITING")
+                val nomad = if (needsDiagnosis) diagnoseNomadWait(status, store, job, view, activePreps, pendingCloud, snapshot, ready) else null
+                placement(status, job, view, positions[job.id], history, progress[job.id].orEmpty(), jobNodes, parallelism[job.id] ?: JobParallelism(), nomad)
+            }
         val failing = snapshot?.takeIf { it.ageMs <= CapacityCollector.FRESH_MS }?.failures.orEmpty().keys.sorted()
         val failures = if (failing.isEmpty()) "" else "; capacity failures on ${failing.joinToString()}"
         return PlacementReport(at, ready > 0, "Nomad: $ready ready cloud nodes$failures; see /nodes", view.local, jobs,
@@ -144,7 +317,8 @@ object Waiting {
     }
 
     internal fun placement(status: StatusSettings, job: Job, view: QueueView, position: Int?, history: (Job) -> CaseHistory?,
-                  hosts: List<HostProgress> = emptyList(), nodes: List<JobNode>? = null, parallelism: JobParallelism = JobParallelism()): JobPlacement {
+                  hosts: List<HostProgress> = emptyList(), nodes: List<JobNode>? = null, parallelism: JobParallelism = JobParallelism(),
+                  nomad: NomadWaitDiagnosis? = null): JobPlacement {
         val host = job.experiment.host
         val estimate = if (job.status.isActive) Estimates.estimate(job, history, status.local.cores, status.local.maxParallel) else null
         val activity = nodes?.let { jobActivity(job, it) }
@@ -154,7 +328,7 @@ object Waiting {
             job.paused, job.cancelRequested, position.takeIf { job.status == Status.QUEUED },
             view.localQueue.indexOf(job.id).takeIf { it >= 0 }?.plus(1),
             estimate?.let { PlacementEstimate(it.cases, it.coreHours, it.localHours, it.note) },
-            if (awaitingAdmission || job.status == Status.QUEUED || activity == "WAITING") waiting(job, view) else null,
+            if (awaitingAdmission || job.status == Status.QUEUED || activity == "WAITING") waiting(job, view, nomad) else null,
             if (job.status == Status.RUNNING) when {
                 awaitingAdmission || activity == "WAITING" -> null
                 activity == "CHECKING" -> "ingesting results and checking outputs"
@@ -168,7 +342,9 @@ object Waiting {
                 !job.setupDone -> "Worker slots await input preparation"
                 parallelism.pending > 0 -> "${parallelism.pending} worker slots await a compatible allocation"
                 else -> "Additional slots await worker admission, resource availability or priority"
-            })
+            },
+            preparedBinding = nomad?.preparedBinding,
+            blockedBy = nomad?.blockedBy.orEmpty())
     }
 
     fun hostsText(local: Boolean, nodes: Int): String =

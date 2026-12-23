@@ -79,4 +79,38 @@ class SmtCheckerTest {
         assertContains(optimisation.reason, "UNSAT claims are compared with stored reference verdicts")
         assertEquals(null, Dolmen(work, os = "Windows 11", arch = "amd64").artifact)
     }
+
+    @Test
+    fun `incremental SMT-LIB cases are marked unsupported for Dolmen both without and with a witness`() {
+        val incSource = "(set-logic QF_LIA)\n(declare-fun x () Int)\n(assert (> x 0))\n(check-sat)\n(assert (< x 0))\n(check-sat)\n(exit)\n"
+        val problemFile = file("smt-test/QF_LIA/inc.smt2", incSource)
+        val incProblem = Problem("smt-test", "QF_LIA/inc", collection = "smt-test", format = "SMTLIB")
+        val failDolmen = testFile("dolmen-unused", "").toFile().apply {
+            writeText("#!/bin/sh\necho should-not-run >&2; exit 99\n")
+            setExecutable(true)
+        }
+        val checker = smtChecker({ failDolmen })
+
+        // Normal incremental record: no finalWitness, incremental stats present -> UNSUPPORTED (not NOT_RUN).
+        val noWitnessRecord = buildJsonObject {
+            put("solver", "klause")
+            put("kind", "satisfy")
+            put("maximize", false)
+            put("feasible", true)
+            put("sourceHashes", buildJsonObject { put("model", sha256(problemFile)) })
+            put("stats", buildJsonObject {
+                put("smtIncremental", "true")
+                put("smtIncrementalResponses", "su")
+                put("smtIncrementalTotalQueries", "2")
+            })
+        }
+        val withoutWitness = checker.check(incProblem, noWitnessRecord)!!
+        assertEquals(LabCheck.UNSUPPORTED, withoutWitness.state)
+        assertContains(withoutWitness.reason, "verdict-compared")
+
+        // Multi-query source file even if a witness was attached without incremental stats -> still UNSUPPORTED without running Dolmen.
+        val withWitness = checker.check(incProblem, record(model(1, 4), null, mapOf("model" to problemFile)))!!
+        assertEquals(LabCheck.UNSUPPORTED, withWitness.state)
+        assertContains(withWitness.reason, "verdict-compared")
+    }
 }

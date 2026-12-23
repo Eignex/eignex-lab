@@ -40,6 +40,10 @@ data class ScoreCell(
     val problems: Int,
     val budgetMs: Long? = null,
     val referenceBudgets: Map<Long, Int> = emptyMap(),
+    /** Sum of solved queries across incremental SMT-LIB problems in this cell (0 when none are incremental). */
+    val candidateQueries: Int = 0,
+    val referenceQueries: Int = 0,
+    val totalQueries: Int = 0,
 ) {
     /** Candidate's share of the points awarded; null when neither side scored. */
     val share: Double? get() = (candidate + reference).takeIf { it > 0 }?.let { candidate / it }
@@ -69,6 +73,9 @@ data class VerdictSummary(
     val invalid: Boolean = false,
     val runs: Int = 1,
     val solvedRuns: Int = 0,
+    /** Solved and total `(check-sat)` queries for incremental SMT-LIB benchmarks; null for single-query problems. */
+    val solvedQueries: Int? = null,
+    val totalQueries: Int? = null,
 )
 
 /** One problem against one reference, for a cell's drill-down. */
@@ -90,6 +97,9 @@ data class ScoreProblem(
     val referenceSolver: String = solver,
     val candidateVerdict: VerdictSummary? = null,
     val referenceVerdict: VerdictSummary? = null,
+    val candidateQueries: Int = 0,
+    val referenceQueries: Int = 0,
+    val totalQueries: Int = 0,
 )
 
 @Serializable
@@ -214,6 +224,9 @@ object Scoreboard {
                     points.size,
                     points.map { it.budgetMs }.distinct().singleOrNull(),
                     points.groupingBy { it.referenceBudgetMs }.eachCount().toSortedMap(),
+                    candidateQueries = points.sumOf { it.candidateQueries },
+                    referenceQueries = points.sumOf { it.referenceQueries },
+                    totalQueries = points.sumOf { it.totalQueries },
                 )
             },
         )
@@ -303,6 +316,7 @@ object Scoreboard {
                 timeToBestMs = reference.elapsedMs,
                 budgetMs = reference.budgetMs,
                 error = false,
+                transcript = reference.transcript,
             )
             val candidateTime = if (runUntimed == null) comparableTimeMs(mine, reference) else null
             val pairTimed = runUntimed == null && candidateTime != null
@@ -314,6 +328,13 @@ object Scoreboard {
         }
         val untimed = runUntimed ?: tieUntimed
         val timed = untimed == null
+        val candSummary = summarizeCandidate(outcomes, reference.maximize)
+        val refTranscript = reference.transcript
+        val totalQueries = refTranscript?.totalQueries ?: outcomes.firstNotNullOfOrNull { it.transcript?.totalQueries } ?: 0
+        val candidateQueries = if (refTranscript != null || outcomes.any { it.transcript != null }) {
+            outcomes.map { if (it.error) 0 else it.transcript?.solvedQueries ?: 0 }.average().toInt()
+        } else 0
+        val referenceQueries = refTranscript?.solvedQueries ?: 0
         return ScoreProblem(
             problem = problem,
             solver = solver,
@@ -324,7 +345,7 @@ object Scoreboard {
             referenceBudgetMs = reference.budgetMs,
             untimed = untimed,
             referenceSolver = reference.solver,
-            candidateVerdict = summarizeCandidate(outcomes, reference.maximize),
+            candidateVerdict = candSummary,
             referenceVerdict = VerdictSummary(
                 feasible = reference.feasible,
                 objective = reference.objective,
@@ -332,7 +353,12 @@ object Scoreboard {
                 timeMs = reference.elapsedMs.takeIf { reference.feasible != null },
                 runs = 1,
                 solvedRuns = if (reference.feasible != null) 1 else 0,
+                solvedQueries = refTranscript?.solvedQueries,
+                totalQueries = refTranscript?.totalQueries,
             ),
+            candidateQueries = candidateQueries,
+            referenceQueries = referenceQueries,
+            totalQueries = totalQueries,
         )
     }
 
@@ -344,12 +370,18 @@ object Scoreboard {
      * - unproven optimization cannot be timed against a reference row that lacks time-to-best.
      */
     private fun comparableTimeMs(mine: Outcome, reference: Reference): Long? = when {
+        mine.transcript != null || reference.transcript != null -> mine.solveTimeMs ?: mine.elapsedMs ?: mine.timeToBestMs
         !mine.optimize || mine.feasible == false -> mine.solveTimeMs ?: mine.elapsedMs ?: mine.timeToBestMs
         mine.proven && reference.proven -> mine.solveTimeMs ?: mine.elapsedMs
         else -> null
     }
 
     private fun tiesOnQuality(a: Outcome, b: Outcome, scoring: Scoring): Boolean {
+        if (a.transcript != null || b.transcript != null) {
+            val sa = if (a.error) 0 else a.transcript?.solvedQueries ?: 0
+            val sb = if (b.error) 0 else b.transcript?.solvedQueries ?: 0
+            return sa > 0 && sa == sb
+        }
         if (a.rank == 0 || b.rank == 0) return false
         if (scoring == Scoring.COMPLETE && a.rank != b.rank) return false
         val (oa, ob) = a.objective to b.objective
@@ -374,10 +406,18 @@ object Scoreboard {
             invalid = SourceValidation.rejects(best.sourceValidation),
             runs = runs.size,
             solvedRuns = runs.count { it.rank > 0 },
+            solvedQueries = best.transcript?.solvedQueries,
+            totalQueries = best.transcript?.totalQueries,
         )
     }
 
     private fun betterOutcome(a: Outcome, b: Outcome, maximize: Boolean): Boolean {
+        if (a.transcript != null || b.transcript != null) {
+            val sa = if (a.error) 0 else a.transcript?.solvedQueries ?: 0
+            val sb = if (b.error) 0 else b.transcript?.solvedQueries ?: 0
+            if (sa != sb) return sa > sb
+            return sa > 0 && a.timeMs < b.timeMs
+        }
         if (a.rank != b.rank) return a.rank > b.rank
         if (a.rank > 0) {
             val (oa, ob) = a.objective to b.objective
@@ -397,10 +437,20 @@ object Scoreboard {
      * Points [a] earns against [b] by the MiniZinc Challenge rule of [scoring], which ranks the two results in
      * order: solved (a solution or an infeasibility) over unsolved; under [Scoring.COMPLETE] a proof (an optimum,
      * an infeasibility, a solved satisfaction problem) over none; then the better objective, within [References.same]
-     * since a reference prints its objective with noise. An equal result splits by time when the two were [timed] alike
-     * under [Scoring.COMPLETE], evenly otherwise; two unsolved score nothing.
+     * since a reference prints its objective with noise. For incremental SMT-LIB benchmarks, the side with more
+     * solved queries within budget takes 1.0 (SMT-COMP incremental track scoring). An equal result splits by time
+     * when the two were [timed] alike under [Scoring.COMPLETE], evenly otherwise; two unsolved score nothing.
      */
     internal fun points(a: Outcome, b: Outcome, timed: Boolean, scoring: Scoring = Scoring.COMPLETE): Double {
+        if (a.transcript != null || b.transcript != null) {
+            val sa = if (a.error) 0 else a.transcript?.solvedQueries ?: 0
+            val sb = if (b.error) 0 else b.transcript?.solvedQueries ?: 0
+            if (sa == 0 && sb == 0) return 0.0
+            if (sa != sb) return if (sa > sb) 1.0 else 0.0
+            if (!timed || scoring == Scoring.INCOMPLETE) return HALF
+            val close = kotlin.math.abs(a.timeMs - b.timeMs) <= maxOf(Compare.TIE_MS, (Compare.TIE_SHARE * maxOf(a.timeMs, b.timeMs)).toLong())
+            return if (close) HALF else b.timeMs.toDouble() / (a.timeMs + b.timeMs)
+        }
         val solvedA = a.rank > 0
         val solvedB = b.rank > 0
         if (solvedA != solvedB) return if (solvedA) 1.0 else 0.0

@@ -804,6 +804,11 @@ private fun verdictSummary(v: VerdictSummary?, solver: String? = null): Html = b
             text("unsupported")
         }
         v.invalid -> span(classes = "FAILED") { text("invalid solution") }
+        v.solvedQueries != null -> {
+            val label = if (v.totalQueries != null) "${v.solvedQueries}/${v.totalQueries} queries" else "${v.solvedQueries} queries"
+            if (v.solvedQueries == 0) span(classes = "muted") { text(label) }
+            else text(if (v.proven) "$label*" else label)
+        }
         v.feasible == false -> text(if (v.proven) "infeasible*" else "infeasible")
         v.feasible == null -> span(classes = "muted") { text("unknown") }
         v.objective != null -> text(number(v.objective) + if (v.proven) "*" else "")
@@ -858,8 +863,12 @@ private fun scoreCell(cell: ScoreCell?, href: String, selected: Boolean = false)
             style = tint
             a(href = href, classes = "plain") {
                 val problemWord = if (cell.problems == 1) "problem" else "problems"
+                val queryNote = if (cell.candidateQueries > 0 || cell.referenceQueries > 0 || cell.totalQueries > 0) {
+                    val totalPart = if (cell.totalQueries > 0) " / ${cell.totalQueries}" else ""
+                    "; queries solved: ${cell.candidateQueries} vs ${cell.referenceQueries}$totalPart"
+                } else ""
                 title =
-                    "Klause ${"%.1f".format(Locale.ROOT, cell.candidate)} vs ${"%.1f".format(Locale.ROOT, cell.reference)} over ${cell.problems} $problemWord" +
+                    "Klause ${"%.1f".format(Locale.ROOT, cell.candidate)} vs ${"%.1f".format(Locale.ROOT, cell.reference)} over ${cell.problems} $problemWord$queryNote" +
                         if (cell.referenceBudgets.size > 1) "; reference budgets: $perBudget" else ""
                 strong(classes = "score-value") { +"${"%.1f".format(Locale.ROOT, share * 100)}%" }
                 small(classes = "score-count muted") { +"${cell.problems} $problemWord" }
