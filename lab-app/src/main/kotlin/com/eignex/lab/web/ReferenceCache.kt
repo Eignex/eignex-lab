@@ -203,9 +203,9 @@ internal fun candidateRuns(store: Store): Pair<List<Job>, List<Job>> {
     return scheduled to recent
 }
 
-/** Pick the first grouping dimension with real (non-catch-all) values, defaulting to [Dimension.CLASS]. */
+/** Pick the first grouping dimension with real (non-catch-all) values, defaulting to [Dimension.THEME]. */
 private fun defaultDimension(options: Map<Dimension, List<String>>): Dimension =
-    DEFAULT_DIMENSIONS.firstOrNull { d -> options[d].orEmpty().any { !Scoreboard.isCatchAll(it) } } ?: Dimension.CLASS
+    DEFAULT_DIMENSIONS.firstOrNull { d -> options[d].orEmpty().any { !Scoreboard.isCatchAll(it) } } ?: Dimension.THEME
 
 /**
  * The scoreboard for [params]: `job` (default the latest scheduled or recent Klause run), `arm`, `by`, a filter per
@@ -227,7 +227,7 @@ internal fun scoreboardView(
     val scoring = if (params["scoring"].equals("incomplete", ignoreCase = true)) Scoring.INCOMPLETE else Scoring.COMPLETE
     if (job == null) {
         return ScoreboardView(
-            scheduledRuns, recentRuns, null, emptyList(), null, explicitBy ?: Dimension.CLASS, filters, scoring,
+            scheduledRuns, recentRuns, null, emptyList(), null, explicitBy ?: Dimension.THEME, filters, scoring,
             emptyMap(), null, null, emptyList(),
         )
     }
@@ -237,12 +237,12 @@ internal fun scoreboardView(
         ?: candidateArms.firstOrNull()?.arm?.label
     val arm = candidateArms.firstOrNull { it.arm.label == label }?.arm
         ?: return ScoreboardView(
-            scheduledRuns, recentRuns, job, emptyList(), null, explicitBy ?: Dimension.CLASS, filters, scoring,
+            scheduledRuns, recentRuns, job, emptyList(), null, explicitBy ?: Dimension.THEME, filters, scoring,
             emptyMap(), null, null, emptyList(),
         )
     val (cases, references, features) = inputs(job, label).let { Triple(it.cases, it.references, it.features) }
     val problems = cases.distinctBy { it.problem.referenceKey }.map { it.problem }
-    val profiles = Scoreboard.profiles(cases, features)
+    val profiles = Scoreboard.profiles(cases)
     val options = Dimension.entries.associateWith { d ->
         problems.flatMap { p ->
             val key = p.referenceKey
@@ -265,4 +265,4 @@ internal fun scoreboardView(
 
 private const val RECENT_SCAN = 60
 private const val RECENT_LIMIT = 15
-private val DEFAULT_DIMENSIONS = listOf(Dimension.CLASS, Dimension.THEME, Dimension.FORMAT, Dimension.SUITE)
+private val DEFAULT_DIMENSIONS = listOf(Dimension.THEME, Dimension.FORMAT, Dimension.SUITE)

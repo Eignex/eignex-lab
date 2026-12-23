@@ -110,7 +110,7 @@ class ScoreboardTest {
     }
 
     @Test
-    fun `declared bench case attributes supply themes and logic when stored problem features are absent`() {
+    fun `declared bench case attributes supply themes when stored problem features are absent`() {
         val benchProblem = BenchRuns.problem(
             BenchCase(
                 "smt/nra-1",
@@ -118,8 +118,8 @@ class ScoreboardTest {
                     "recordSchema" to "solver-v1",
                     "collection" to "smtlib-qf_nra",
                     "problem" to "nra-1",
-                    "themes" to "nonlinear, algebra",
-                    "logic" to "QF_NRA",
+                    "themes" to "nonlinear-real, free-functions",
+                    "logic" to "QF_UFNRA",
                     "format" to "SMTLIB",
                 ),
             ),
@@ -137,37 +137,25 @@ class ScoreboardTest {
         )
 
         val byTheme = Scoreboard.board(cases, arm, references, emptyMap(), Dimension.THEME)
-        val byClass = Scoreboard.board(cases, arm, references, emptyMap(), Dimension.CLASS)
 
-        assertEquals(listOf("algebra", "nonlinear"), byTheme.rows.map { it.group }.sorted())
-        assertEquals(listOf("nonlinear real"), byClass.rows.map { it.group })
+        assertEquals(listOf("free-functions", "nonlinear-real"), byTheme.rows.map { it.group }.sorted())
     }
 
     @Test
-    fun `unprofiled runs derive a class from logic or load errors`() {
+    fun `profile traits come only from solver profile stats and default to unknown when unprofiled`() {
         fun record(stats: String) =
             """{"kind":"satisfy","maximize":false,"feasible":true,"objective":null,"proven":true,"timeToBestMs":5,"budgetMs":60000,"stats":{$stats}}"""
         val cases = listOf(
-            case("nra", record(""""solvePipeline":"refuted"""")),
-            case("qp", record(""""solvePipeline":"refuted"""")),
-            case("lp", record(""""solvePipeline":"refuted"""")),
-            case("mip", record(""""solvePipeline":"refuted"""")),
-            case("bad", record(""""loadError":"no such file"""")),
-        )
-        val features = mapOf(
-            ProblemKey("c", "nra") to ProblemFeatures("c", "nra", logic = "QF_NRA"),
-            ProblemKey("c", "qp") to ProblemFeatures("c", "qp", logic = "QP"),
-            ProblemKey("c", "lp") to ProblemFeatures("c", "lp", logic = "LP"),
-            ProblemKey("c", "mip") to ProblemFeatures("c", "mip", logic = "MIP"),
+            case("sched", record(""""profile":"FiniteCp optimizing=true wide=true scheduling=true"""")),
+            case("plain", record(""""profile":"Sat optimizing=false wide=false scheduling=false"""")),
+            case("unprofiled", record(""""solvePipeline":"polynomial-theory"""")),
         )
 
-        val profiles = Scoreboard.profiles(cases, features).mapKeys { it.key.problem }
+        val profiles = Scoreboard.profiles(cases).mapKeys { it.key.problem }
 
-        assertEquals(
-            mapOf("nra" to "Nonlinear", "qp" to "Nonlinear", "lp" to "Continuous", "mip" to "MixedInteger", "bad" to "did not load"),
-            profiles.mapValues { it.value.problemClass },
-        )
-        assertEquals(listOf("unknown"), Scoreboard.values(Dimension.TRAIT, cases[0].problem, null, emptyList(), profiles["nra"]))
+        assertEquals(listOf("scheduling", "wide domains"), Scoreboard.values(Dimension.TRAIT, cases[0].problem, null, emptyList(), profiles["sched"]))
+        assertEquals(listOf("neither"), Scoreboard.values(Dimension.TRAIT, cases[1].problem, null, emptyList(), profiles["plain"]))
+        assertEquals(listOf("unknown"), Scoreboard.values(Dimension.TRAIT, cases[2].problem, null, emptyList(), profiles["unprofiled"]))
     }
 
     private val shortArm = Arm("candidate", mapOf("timeout" to "10000"))
@@ -317,6 +305,29 @@ class ScoreboardTest {
             }
             assertEquals(listOf("mip"), groups)
         }
+    }
+
+    @Test
+    fun `scoreboard defaults to theme when problems have themes and falls back to format otherwise`() {
+        val store = Store(testDir("ref-default-dim").resolve("lab.db"))
+        val p1 = Problem("smt", "p1", collection = "smtlib-qf_lra", format = "SMTLIB")
+        store.references.put(listOf(p1.referenceKey to Reference("z3", false, null, true, true, 50, 10_000)), "test")
+        val jobId = store.create("sweep", "main", emptyList(), experiment = ExperimentSpec("sweep", listOf(mapOf("suite" to "smt"))))
+        store.plan(jobId, listOf(PlannedArm(shortArm, "abc")), listOf(p1), Experiments.cases(1, 1, emptyList()), listOf("true" to 10L))
+        store.caseRecord(
+            jobId,
+            0,
+            """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":10,"budgetMs":10000,"stats":{"profile":"FiniteCp optimizing=false wide=false scheduling=false"}}""",
+        )
+        store.finish(jobId, Status.DONE)
+
+        val withoutThemes = scoreboardView(store, io.ktor.http.parametersOf("job", jobId.toString()))
+        assertEquals(Dimension.FORMAT, withoutThemes.by)
+
+        store.references.putFeatures(listOf(ProblemFeatures("smtlib-qf_lra", "p1", listOf("linear-real"), "arithmetic", "QF_LRA")))
+        val withThemes = scoreboardView(store, io.ktor.http.parametersOf("job", jobId.toString()))
+        assertEquals(Dimension.THEME, withThemes.by)
+        assertEquals(listOf("linear-real"), withThemes.board?.rows?.map { it.group })
     }
 
     @Test

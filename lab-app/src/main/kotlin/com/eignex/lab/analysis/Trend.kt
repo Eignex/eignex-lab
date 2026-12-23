@@ -294,7 +294,7 @@ object Trend {
         arms: List<PlannedArm>,
         cases: List<CaseResult>,
         references: Map<ProblemKey, Reference> = emptyMap(),
-        /** The classifier's features of the run's problems, which place a problem solver did not profile in a class. */
+        /** The classifier's features of the run's problems, supplying themes when not stored on the case. */
         features: Map<ProblemKey, ProblemFeatures> = emptyMap(),
     ): TrendRun? {
         val label = arms.firstOrNull()?.arm?.label ?: return null
