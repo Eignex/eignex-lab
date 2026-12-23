@@ -90,23 +90,28 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
      * With [solver], that solver's own current row, whatever the others say: what its backfill needs to know.
      *
      * Only rows that speak for one source count ([References.applicable]): with [sources] ([References.sources]), the
-     * one each problem's cases ran on. Without, as when selecting problems before any ran, the source of the newest
-     * bound row, else the unbound rows: the problem's name as it now stands.
+     * one each problem's cases ran on. Without, as when selecting problems before any ran, the source of the problem's
+     * newest bound row across all solvers, else the unbound rows: the problem's name as it now stands. With
+     * [requireBound], a problem with no bound source row has no matching reference (and because a bound source is
+     * required, [References.applicable] also requires an identified version).
      */
     fun matching(
         keys: Collection<ProblemKey>,
         solver: String? = null,
         sources: Map<ProblemKey, String?>? = null,
+        requireBound: Boolean = false,
     ): Map<ProblemKey, Reference> = synchronized(lock) {
         connection.sqlPrepared(
-            "SELECT * FROM reference_rows WHERE collection = ? AND problem = ? AND (? IS NULL OR solver = ?)",
+            "SELECT * FROM reference_rows WHERE collection = ? AND problem = ?",
         ) { select ->
             keys.distinct().mapNotNull { key ->
-                val current = select.rows(key.collection, key.problem, solver, solver) { r -> reference(r) to r.getLong("updated_at") }
+                val allCurrent = select.rows(key.collection, key.problem) { r -> reference(r) to r.getLong("updated_at") }
                     .filter { !it.first.stale }
                 val source = if (sources != null) sources[key]
-                else current.filter { it.first.sourceIdentity != null }.maxByOrNull { it.second }?.first?.sourceIdentity
-                val rows = References.applicable(current.map { it.first }, source)
+                else allCurrent.filter { it.first.sourceIdentity != null }.maxByOrNull { it.second }?.first?.sourceIdentity
+                if (requireBound && source == null) return@mapNotNull null
+                val candidate = if (solver == null) allCurrent else allCurrent.filter { it.first.solver == solver }
+                val rows = References.applicable(candidate.map { it.first }, source)
                     .let { if (solver == null) References.trusted(it) else it }
                 rows.reduceOrNull { a, b -> if (References.stronger(b, a)) b else a }?.let { key to it }
             }.toMap()

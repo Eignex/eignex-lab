@@ -2141,7 +2141,11 @@ class NomadBackendTest {
         val id = setup(2, spec, preparation = true); register()
         val claim = backend().claim(session.id, token, "allocation")!!
         store.execution.phase(claim.owner, "preparing")
-        store.references.put(listOf(ProblemKey("", "p1") to Reference("gecode", false, 1.0, true, true, 100, 60000)), "fixture")
+        store.references.put(
+            listOf(ProblemKey("", "p1") to Reference("gecode", false, 1.0, true, true, 100, 60000,
+                version = "gecode-fixture", sourceIdentity = "src-p1")),
+            "fixture",
+        )
         val requested = listOf(listOf(benchProblem("p0"), benchProblem("p1")))
         val selected = backend().selectPreparation(claim.owner, requested)
         assertEquals(listOf("p1"), selected.single().map { it.problem })
@@ -2155,6 +2159,34 @@ class NomadBackendTest {
         store.execution.phase(claim.owner, "uploading")
         assertFailsWith<IllegalArgumentException> { backend().commit(claim.owner, IterationResult(emptyList(), outputs, preparation = forged)) }
         assertTrue(store.execution.accepted(id).isEmpty())
+    }
+
+    @Test fun `missing reference selection keeps problems whose stored rows are unbound or lack a version`() {
+        val spec = ExperimentSpec(
+            "missing-backfill",
+            bench = BenchSpec("bench.json", referenceFilter = ReferenceFilterMode.MISSING),
+            base = mapOf("backend" to REFERENCE_BACKEND, "timeout" to "60000"),
+            configs = listOf(mapOf("label" to "chuffed", "solver" to "chuffed")),
+            host = HostPlacement.AUTO,
+        )
+        val id = setup(4, spec, platform = NomadPlatform.MAC, preparation = true); register()
+        val claim = backend().claim(session.id, token, "allocation")!!
+        store.execution.phase(claim.owner, "preparing")
+        store.references.put(
+            listOf(
+                ProblemKey("hakank", "unbound") to Reference("chuffed", false, null, true, true, 50, 60_000, version = "", sourceIdentity = null),
+                ProblemKey("hakank", "blank-version") to Reference("chuffed", false, null, true, true, 50, 60_000, version = "", sourceIdentity = "src-blank"),
+                ProblemKey("hakank", "other-bound") to Reference("cp-sat", false, null, true, true, 50, 60_000, version = "cp-sat-v1", sourceIdentity = "src-other"),
+                ProblemKey("hakank", "other-bound") to Reference("chuffed", false, null, true, true, 50, 60_000, version = "chuffed-v1", sourceIdentity = null),
+                ProblemKey("hakank", "ready") to Reference("chuffed", false, null, true, true, 50, 60_000, version = "chuffed-v1", sourceIdentity = "src-ready"),
+            ),
+            "fixture",
+        )
+        val requested = listOf(
+            listOf("unbound", "blank-version", "other-bound", "ready").map { benchProblem(it, collection = "hakank") },
+        )
+        val selected = backend().selectPreparation(claim.owner, requested)
+        assertEquals(listOf("unbound", "blank-version", "other-bound"), selected.single().map { it.problem })
     }
 
     @Test fun `reference-only preparation accepts the planner cache before applying reference resources`() = testApplication {

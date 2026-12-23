@@ -143,6 +143,12 @@ object References {
         return rows.mapValues { (key, list) -> applicable(list, sources[key]) }.filterValues { it.isNotEmpty() }
     }
 
+    private val PLACEHOLDER_VERSIONS = setOf("unknown", "null", "unavailable")
+
+    /** Whether [version] identifies the reference solver build rather than being blank or a placeholder. */
+    fun hasIdentifiedVersion(version: String): Boolean =
+        version.isNotBlank() && version.trim().lowercase() !in PLACEHOLDER_VERSIONS
+
     /**
      * The rows of one problem that speak for a run on [source]. A known source requires the identical source binding;
      * a problem name cannot bind a historical verdict to model bytes. The reference must also identify its version.
@@ -153,8 +159,7 @@ object References {
         if (source == MIXED_SOURCES) return emptyList()
         val (bound, unbound) = rows.partition { it.sourceIdentity != null }
         if (source == null) return unbound.ifEmpty { bound }
-        return bound.filter { it.sourceIdentity == source && it.version.isNotBlank() &&
-            it.version.trim().lowercase() !in setOf("unknown", "null", "unavailable") }
+        return bound.filter { it.sourceIdentity == source && hasIdentifiedVersion(it.version) }
     }
 
     /** The solvers whose rows from before [Reference.version] was kept are stale: MPS references, whose solutions
@@ -171,12 +176,15 @@ object References {
 
     /** Whether [incoming] takes the place of the same solver's [stored] row: a current row always over a stale one and
      *  never the other way, then a row bound to other source files, since the problem's name now means those (an
-     *  unbound row never displaces a bound one), then one produced another way, so a proof the old way judged wrongly
-     *  never outlives its correction, then any verdict at least as strong. */
+     *  unbound row never displaces a bound one), then an identified version over an unidentified one (and never the
+     *  other way) or a different identified version, so a proof the old way judged wrongly never outlives its
+     *  correction, then any verdict at least as strong. */
     fun replaces(incoming: Reference, stored: Reference): Boolean = when {
         incoming.stale != stored.stale -> stored.stale
         incoming.sourceIdentity != stored.sourceIdentity -> incoming.sourceIdentity != null
-        incoming.version != stored.version -> true
+        hasIdentifiedVersion(incoming.version) != hasIdentifiedVersion(stored.version) ->
+            hasIdentifiedVersion(incoming.version)
+        hasIdentifiedVersion(incoming.version) && incoming.version != stored.version -> true
         // An equally strong verdict refreshes the row, so a rerun corrects how it was timed or recorded.
         else -> incoming != stored && !stronger(stored, incoming)
     }
