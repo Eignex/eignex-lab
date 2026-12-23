@@ -548,5 +548,24 @@ class DbCompactionTest {
         assertEquals(1, store.plans.dropUnusedProvenances(idle = { true }), "drops the deleted job's provenance")
         assertEquals(1, store.plans.dropUnusedProvenanceParts(), "drops the unreferenced runtime part while keeping shared distribution")
         assertEquals(Json.parseToJsonElement(keptProv), store.plans.cases(keptJob).single().record?.jsonObject?.get("buildProvenance"))
+
+        // Skips orphan deletion while any case still has an inline buildProvenance awaiting compaction.
+        val unmigrated = experiment(store, problems = 1, arms = 1)
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.prepareStatement("UPDATE cases SET record = ? WHERE job_id = ? AND idx = 0").use {
+                it.setString(1, """{"kind":"satisfy","feasible":true,"buildProvenance":$goneProv}""")
+                it.setLong(2, unmigrated)
+                it.executeUpdate()
+            }
+        }
+        store.plans.putProvenance(sha256Hex(goneProv), goneProv)
+        assertEquals(0, store.plans.dropUnusedProvenances(idle = { true }), "waits until inline provenances are migrated")
+    }
+
+    @Test
+    fun `checks above the decoding limit stay uncompressed`() {
+        val payload = "{\"v\":\"${"a".repeat(5000)}\"}"
+        assertNotNull(StoredChecks.compact(payload, maxBytes = 10_000))
+        assertNull(StoredChecks.compact(payload, maxBytes = 4096))
     }
 }

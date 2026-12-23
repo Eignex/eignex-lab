@@ -209,12 +209,12 @@ Darwin)
   done
   # Keep Spotlight off on every lab volume across reboots and macOS updates. The plist is root-owned (0644 root:wheel)
   # and runs an inline script so a root daemon never executes user-writable files under $LAB_DATA.
-  # shellcheck disable=SC2016 # literal inline shell script for /bin/sh -c
-  spotlight_guard='seen="
+  IFS= read -r -d '' spotlight_guard <<'SPOTLIGHT_GUARD' || true
+seen="
 "
 for dir in "$@"; do
   [ -n "$dir" ] && [ -d "$dir" ] || continue
-  volume="$(df -P "$dir" 2>/dev/null | awk '\''NR == 2 { line = $0; for (i = 1; i < 6; i++) sub(/^[^ ]+ +/, "", line); print line }'\'')" || continue
+  volume="$(df -P "$dir" 2>/dev/null | awk 'NR == 2 { line = $0; for (i = 1; i < 6; i++) sub(/^[^ ]+ +/, "", line); print line }')" || continue
   case "$seen" in
     *"
 $volume
@@ -222,7 +222,7 @@ $volume
   esac
   seen="${seen}${volume}
 "
-  state="$(mdutil -s "$volume" 2>/dev/null | awk '\''NR > 1 && NF { sub(/^[ \t]+/, ""); print; exit }'\'')" || state=""
+  state="$(mdutil -s "$volume" 2>/dev/null | awk 'NR > 1 && NF { sub(/^[ \t]+/, ""); print; exit }')" || state=""
   case "$state" in
     "Indexing enabled"*)
       if [ "$volume" = / ]; then
@@ -233,7 +233,8 @@ $volume
       fi
       ;;
   esac
-done'
+done
+SPOTLIGHT_GUARD
   spotlight_dirs=(/)
   for dir in "$LAB_DATA" "${LAB_JOBS:-}" "${LAB_CORPUS:-}" "${LAB_JOBS_ARCHIVE:-}" "${LAB_ARTIFACT_ARCHIVE:-}"; do
     [[ -n "$dir" ]] && spotlight_dirs+=("$dir")

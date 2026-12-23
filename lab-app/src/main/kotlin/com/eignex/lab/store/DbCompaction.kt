@@ -87,7 +87,7 @@ internal object StoredRecords {
                 for ((k, v) in stats) if (k in INLINE_STATS) inline[k] = v else extra[k] = v
                 if (extra.isNotEmpty()) {
                     val raw = Json.encodeToString(JsonElement.serializer(), JsonObject(extra)).toByteArray(Charsets.UTF_8)
-                    if (raw.size >= EXTRA_STATS_MIN_BYTES) {
+                    if (raw.size in EXTRA_STATS_MIN_BYTES..ZSTD_MAX_DECODED_BYTES) {
                         val encoded = compressZstdBase64(raw)
                         if (encoded.length + EXTRA_STATS.length + 6 < raw.size) {
                             stored["stats"] = JsonObject(inline)
@@ -181,11 +181,11 @@ internal object StoredChecks {
     const val PREFIX = "zstd:"
     private const val MIN_BYTES = 2048
 
-    /** [text] compressed under [PREFIX], or null when already compressed, small, or not smaller. */
-    fun compact(text: String): String? {
+    /** [text] compressed under [PREFIX], or null when already compressed, small, above [maxBytes], or not smaller. */
+    fun compact(text: String, maxBytes: Int = ZSTD_MAX_DECODED_BYTES): String? {
         if (text.startsWith(PREFIX)) return null
         val raw = text.toByteArray(Charsets.UTF_8)
-        if (raw.size < MIN_BYTES) return null
+        if (raw.size < MIN_BYTES || raw.size > maxBytes) return null
         val encoded = PREFIX + compressZstdBase64(raw)
         return encoded.takeIf { it.length < raw.size }
     }

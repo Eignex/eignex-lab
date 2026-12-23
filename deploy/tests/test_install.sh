@@ -100,8 +100,7 @@ fi
 EOF
   chmod 755 "$root/bin/df" "$root/bin/mdutil"
   local guard
-  guard="$(awk "/^  spotlight_guard='/ { on=1; sub(/^  spotlight_guard='/, \"\"); print; next } on { if (/^done'\$/) { sub(/'\$/, \"\"); print; exit } print }" "$deploy/install.sh")"
-  guard="${guard//\'\\\'\'/\'}"
+  guard="$(awk "/<<'SPOTLIGHT_GUARD'/ { on=1; next } on { if (/^SPOTLIGHT_GUARD\$/) exit; print }" "$deploy/install.sh")"
   PATH="$root/bin:/usr/bin:/bin" /bin/sh -c "$guard" spotlight-off / "$root/data" "$root/data"
   equal 0 "$?" "guard exits cleanly"
   equal $'-i off /\n-i off /System/Volumes/Data\n-X /System/Volumes/Data\n-i off /System/Volumes/Data\n-d /System/Volumes/Data' \

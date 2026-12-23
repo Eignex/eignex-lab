@@ -87,6 +87,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
 
     /** [record] as it is stored ([StoredRecords.compact]), its provenance kept once in `provenances`. In a transaction. */
     internal fun storedRecord(record: String): String {
+        provenanceMutation.incrementAndGet()
         val compacted = StoredRecords.compact(record) ?: return record
         compacted.provenance?.let { (sha, json) -> keepProvenance(sha, json) }
         return compacted.text
@@ -181,31 +182,42 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
 
     /**
      * Drop orphaned build provenances no kept case record names any more, returning how many went. Scans `cases` in
-     * read-only chunks outside the write lock and only deletes while [idle] holds and no job or live execution session
-     * is active, so an in-flight worker's `GET`/`PUT provenances/<sha>` cannot race with deletion across processes.
+     * read-only chunks outside the write lock and only deletes while [idle] holds, no case still carries an inline
+     * `buildProvenance` awaiting compaction, neither another connection (`PRAGMA data_version`) nor this repository's
+     * provenance writers mutated the database since the scan began, and no job or live execution session is active.
      */
     fun dropUnusedProvenances(idle: () -> Boolean, batch: Int = 500): Int {
         if (!idle()) return 0
-        val watermark = reading { rows("SELECT COALESCE(MAX(rowid), 0) FROM provenances") { it.getLong(1) }.firstOrNull() ?: 0L }
+        val startMutation = provenanceMutation.get()
+        val (watermark, startDataVersion) = synchronized(lock) {
+            val provMax = rows("SELECT COALESCE(MAX(rowid), 0) FROM provenances") { it.getLong(1) }.firstOrNull() ?: 0L
+            val dataVer = rows("PRAGMA data_version") { it.getLong(1) }.firstOrNull() ?: 0L
+            provMax to dataVer
+        }
         if (watermark == 0L) return 0
         val referenced = HashSet<String>()
         var cursor = 0L
         while (true) {
-            if (!idle()) return 0
+            if (!idle() || provenanceMutation.get() != startMutation) return 0
             val chunk = reading {
                 rows(
-                    "SELECT rowid, json_extract(record, '$.buildProvenanceRef') FROM cases WHERE rowid > ? AND record IS NOT NULL ORDER BY rowid LIMIT ?",
+                    """SELECT rowid, json_extract(record, '$.buildProvenanceRef'),
+                              CASE WHEN json_valid(record) AND json_type(record, '$.buildProvenance') IS NOT NULL THEN 1 ELSE 0 END
+                       FROM cases WHERE rowid > ? AND record IS NOT NULL ORDER BY rowid LIMIT ?""",
                     cursor, PROVENANCE_SCAN_BATCH,
-                ) { r -> r.getLong(1) to r.getString(2) }
+                ) { r -> Triple(r.getLong(1), r.getString(2), r.getInt(3) != 0) }
             }
             if (chunk.isEmpty()) break
-            for ((_, sha) in chunk) if (sha != null) referenced += sha
+            for ((_, sha, inline) in chunk) {
+                if (inline) return 0 // Wait until DbCompaction finishes migrating inline provenances.
+                if (sha != null) referenced += sha
+            }
             cursor = chunk.last().first
         }
         val orphans = mutableListOf<String>()
         cursor = 0L
         while (true) {
-            if (!idle()) return 0
+            if (!idle() || provenanceMutation.get() != startMutation) return 0
             val chunk = reading {
                 rows(
                     "SELECT rowid, sha FROM provenances WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?",
@@ -221,7 +233,10 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
             if (!idle()) break
             val deleted = synchronized(lock) {
                 transaction {
-                    val active = rows("SELECT 1 FROM jobs WHERE status = 'RUNNING' LIMIT 1") { 1 }.isNotEmpty() ||
+                    val dataVer = rows("PRAGMA data_version") { it.getLong(1) }.firstOrNull() ?: -1L
+                    val active = provenanceMutation.get() != startMutation ||
+                        dataVer != startDataVersion ||
+                        rows("SELECT 1 FROM jobs WHERE status = 'RUNNING' LIMIT 1") { 1 }.isNotEmpty() ||
                         rows("SELECT 1 FROM execution_sessions WHERE desired != 'stop' LIMIT 1") { 1 }.isNotEmpty()
                     if (active) return@transaction -1
                     var count = 0
@@ -369,7 +384,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         ) { rows ->
             val problem = rows.getString(3)
             val text = rows.getString(6)
-            val check = rows.getString(9)
+            val check = rows.getString(9)?.let(StoredChecks::inflate)
             val stdout = rows.getString(12)
             // Include metadata and a per-case allowance, even for cases with no record yet.
             weigh?.invoke(problem.length.toLong() + (text?.length ?: 0) + (check?.length ?: 0) + (stdout?.length ?: 0) + 1024)
@@ -385,9 +400,13 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         }
     }
 
+    private val provenanceMutation = java.util.concurrent.atomic.AtomicLong()
+
     /** Keep provenance [json] under [sha], the sha256 of [json] itself, its shared parts kept once ([splitParts]). */
-    internal fun keepProvenance(sha: String, json: String) =
-        update("INSERT OR IGNORE INTO provenances (sha, provenance) VALUES (?, ?)", sha, splitParts(json))
+    internal fun keepProvenance(sha: String, json: String): Int {
+        provenanceMutation.incrementAndGet()
+        return update("INSERT OR IGNORE INTO provenances (sha, provenance) VALUES (?, ?)", sha, splitParts(json))
+    }
 
     internal fun insertCommands(jobId: Long, commands: List<CaseCommand>) = connection.sqlBatch(
         "INSERT INTO commands (job_id, idx, cmd, timeout_sec, status, cores) VALUES (?, ?, ?, ?, ?, ?)",
