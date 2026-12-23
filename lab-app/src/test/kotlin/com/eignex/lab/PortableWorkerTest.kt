@@ -1470,4 +1470,72 @@ class PortableWorkerTest {
         assertTrue(buildHeapMiB(4096) > 4096 / 3)
         assertEquals(16, buildHeapMiB(8))
     }
+
+    @Test fun `supplemental preparation stages frozen primary sharedInputs instead of reading worker local corpus`(): Unit = service { socket ->
+        val modelBytes = "var 1..3: x; solve satisfy;\n".toByteArray()
+        val extraBytes = "extra = 1;\n".toByteArray()
+        val modelSha = sha256Hex(modelBytes)
+        val extraSha = sha256Hex(extraBytes)
+        val blobs = mapOf(
+            "input-blobs/$modelSha" to modelBytes,
+            "input-blobs/$extraSha" to extraBytes,
+        )
+        val frozenShared = listOf(
+            SharedInput(InputFile("mzn/extra.dzn", extraSha, extraBytes.size.toLong()), "input-blobs/$extraSha"),
+            SharedInput(InputFile("mzn/model.mzn", modelSha, modelBytes.size.toLong()), "input-blobs/$modelSha"),
+        )
+        val program = """package fixture;
+            import java.nio.file.*;
+            public class Bench {
+                public static void main(String[] args) throws Exception {
+                    if ("describe".equals(args[0])) {
+                        System.out.print("{\"id\":\"fixture\",\"description\":\"frozen corpus\"}");
+                    } else if ("plan".equals(args[0])) {
+                        Path corpus = Path.of(System.getenv("LAB_CORPUS"));
+                        if (!Files.isRegularFile(corpus.resolve("mzn/extra.dzn"))) throw new Exception("missing frozen extra.dzn");
+                        if (Files.exists(corpus.resolve("mzn/worker-only.dzn"))) throw new Exception("leaked worker local corpus");
+                        System.out.print("{\"cases\":[{\"id\":\"p\",\"inputs\":[{\"path\":\"mzn/model.mzn\",\"root\":\"CORPUS\",\"role\":\"model\",\"sha256\":\"$modelSha\"},{\"path\":\"mzn\",\"root\":\"CORPUS\",\"role\":\"include\"}]}]}");
+                    } else throw new Exception("unexpected " + args[0]);
+                }
+            }
+        """.trimIndent()
+        val (input, bytes) = bundle(mapOf("Bench.java" to program,
+            "bench.json" to """{"main":"fixture.Bench","classpath":["build/classes"],"buildTasks":["installDist"]}""",
+            "gradlew" to "mkdir -p build/classes; javac -d build/classes Bench.java"))
+        val source = input.copy(build = WorkerBuild(listOf("installDist")))
+        val spec = ExperimentSpec("supp-frozen", bench = BenchSpec("bench.json"))
+        val manifest = WorkManifest("supp-frozen", "release", spec, Experiments.arms(spec).map { PlannedArm(it, source.commit) },
+            emptyList(), listOf(source), ResourceBudget(1000, 2048), preparationTimeoutSec = 60,
+            sharedInputs = frozenShared)
+        val transport = object : InputTransport {
+            override fun stored(key: String, sha: String): Long? = blobs[key]?.size?.toLong()
+            override fun matches(key: String, file: InputFile, md5: String) = error("frozen supplemental prep must not publish local bytes")
+            override fun put(key: String, source: Path, sha: String) = error("frozen supplemental prep must not upload corpus bytes")
+            override fun get(key: String, destination: Path, maxBytes: Long) {
+                Files.write(destination, requireNotNull(blobs[key]) { "missing blob $key" })
+            }
+        }
+        // Populate the worker's own shared corpus root with different files (missing extra.dzn, adding worker-only.dzn).
+        val workerCorpus = Files.createDirectories(root.resolve("worker-corpus"))
+        Files.createDirectories(workerCorpus.resolve("mzn"))
+        Files.write(workerCorpus.resolve("mzn/model.mzn"), modelBytes)
+        Files.writeString(workerCorpus.resolve("mzn/worker-only.dzn"), "drift = 99;\n")
+
+        val result = PreparationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),
+            WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)), { ByteArrayInputStream(bytes) },
+            source.os, source.arch, shared = SharedInputs(workerCorpus, transport))
+            .run(manifest, root.resolve("supp-dir"), { null }, { 80000 }) { hashFile(it) }
+
+        assertEquals(frozenShared, result.sharedInputs)
+        assertNull(result.corpus)
+        val frozenView = Files.createDirectories(root.resolve("expected-view"))
+        Files.createDirectories(frozenView.resolve("mzn"))
+        Files.write(frozenView.resolve("mzn/model.mzn"), modelBytes)
+        Files.write(frozenView.resolve("mzn/extra.dzn"), extraBytes)
+        val case = result.armPlans.values.single().cases.single()
+        assertEquals(
+            BenchRuns.pinned(case.copy(attributes = case.attributes - "labInputDigest"), frozenView, frozenView, trustDeclared = true).attributes["labInputDigest"],
+            case.attributes["labInputDigest"],
+        )
+    }
 }
