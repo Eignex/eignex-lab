@@ -35,6 +35,9 @@ internal const val QUOTA_ALTERNATIVE = "placement-quota-alternative"
 /** Cooldown between warm-cloud placement moves per job, preventing thrashing on cached node samples. */
 internal const val WARM_CLOUD_COOLDOWN_MS = 60_000L
 
+/** Preparation ordering tier for native build cores when native solve cores are full. */
+private const val SATURATED_NATIVE_TIER = 6
+
 /** Admission is repeatable from accepted preparation and persisted sessions, without a second queue database. */
 class NomadQueue(
     private val config: Config, private val store: Store, private val backend: NomadBackend,
@@ -206,17 +209,18 @@ class NomadQueue(
                             }
                         }
                     val nativeSolveReady = config.buildCores == 0 || sized.firstOrNull { it.native }?.let { nativeSolveAvailable(job, it, settings) } == true
-                    // When Mac solve cores are full (separate build cores) and a cloud pool is eligible to run this job
-                    // once localFirstMs elapses, wait rather than falling through to Mac build cores and locking the job to macOS.
-                    val deferSaturatedNative = !nativeSolveReady && sized.any { candidate ->
-                        !candidate.native &&
-                            cloudMayRun(candidate, job, preparationBudget(candidate, prepMemoryFloor, targetBundles(candidate)),
-                                settings, backlog, boundJobs, localCandidate = false) &&
-                            (backend.canPrepare(candidate.template, this.settings.maxConcurrentBuildsPerNode) ||
-                                preemptibleCloudPreparation(job, active, candidate.template.nodeClass) != null)
-                    }
+                    val short = shortClasses()
+                    val limited = quotaLimitedClasses()
+                    val congested = congestedClasses()
+                    val snapshot = freshSnapshot()
+                    val pools = capacitySettings?.pools.orEmpty().associateBy { it.nodeClass }
+                    val deferSaturatedNative = shouldDeferSaturatedNative(
+                        job, sized, nativeSolveReady, settings, active, backlog, boundJobs,
+                        short, limited, congested, snapshot, pools, acceptedNow,
+                    ) { preparationBudget(it, prepMemoryFloor, targetBundles(it)) }
                     val target = sized.any { it.native }.let { local ->
-                        orderedForPreparation(sized, nativeSolveReady, { acceptedHits[it.os to it.arch] ?: 0 }) {
+                        orderedForPreparation(sized, nativeSolveReady, { acceptedHits[it.os to it.arch] ?: 0 },
+                            short, limited, congested, snapshot, pools, acceptedNow) {
                             preparationBudget(it, prepMemoryFloor, targetBundles(it))
                         }.firstOrNull { candidate ->
                             (!candidate.native || !deferSaturatedNative) &&
@@ -608,8 +612,10 @@ class NomadQueue(
         val sourceWarm = source?.let { warmBilling(it, pending.budget, snapshot, pools, now, sourceExcluded) } ?: WarmBilling.NONE
         if (sourceWarm == WarmBilling.PAID_BLOCK || sourceWarm == WarmBilling.STANDARD) return
         val priority = cloudPriority(prepQueue)
-        fun warmAlternative(states: Set<WarmBilling>): Boolean = sized.any { target ->
+        val congested = congestedClasses()
+        fun warmAlternative(states: Set<WarmBilling>, allowCongested: Boolean = false): Boolean = sized.any { target ->
             !target.native && target.template.nodeClass != sourceClass &&
+                (allowCongested || target.template.nodeClass !in congested) &&
                 priority.allows(job.id, target.template.nodeClass) &&
                 warmBilling(target, targetPrepBudget(target), snapshot, pools, now) in states &&
                 (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
@@ -648,15 +654,23 @@ class NomadQueue(
             store.execution.moveUnallocatedPreparation(job.id, pending.id, SPOT_ALTERNATIVE, SpotFallback.RETRY_SPOT_MS, now)
             return
         }
-        if (sourceClass in limited) {
+        val sourceQuotaBlocked = sourceClass in limited && run {
             val sourcePool = capacitySettings?.pools?.singleOrNull { it.nodeClass == sourceClass }
             val staticallyUnlaunchable = sourcePool != null && capacitySettings.maxNodesFor(sourcePool) == 0
-            if ((staticallyUnlaunchable || pending.id in quotaWaitingSessions()) && hasColdCloudAlternative()) {
-                store.execution.moveUnallocatedPreparation(job.id, pending.id, QUOTA_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)
-                return
-            }
+            staticallyUnlaunchable || pending.id in quotaWaitingSessions()
         }
-        if (nativeTarget != null && (sourceClass in limited || sourceClass in short)) {
+        if (sourceQuotaBlocked && hasColdCloudAlternative()) {
+            store.execution.moveUnallocatedPreparation(job.id, pending.id, QUOTA_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)
+            return
+        }
+        if ((sourceClass in short || sourceQuotaBlocked) &&
+            warmAlternative(setOf(WarmBilling.PAID_BLOCK, WarmBilling.STANDARD), allowCongested = true)) {
+            store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)
+            return
+        }
+        if (nativeTarget != null && (sourceClass in short || sourceQuotaBlocked) &&
+            !shouldDeferSaturatedNative(job, sized, nativeSolveReady, prepQueue, active, backlog, boundJobs,
+                short, limited, congested, snapshot, pools, now, ::targetPrepBudget)) {
             val budget = targetPrepBudget(nativeTarget)
             if (backend.canPrepare(nativeTarget.template, this.settings.maxConcurrentBuildsPerNode) &&
                 nativePreparationFits(job.id, nativeTarget, budget)) {
@@ -1002,6 +1016,49 @@ class NomadQueue(
             memoryCeiling = (target.template.budget.memoryMiB - reservedMemory).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()) != null
     }
 
+    private fun preparationTier(
+        target: NomadQueueTarget, budget: ResourceBudget, nativeSolveReady: Boolean,
+        short: Set<String>, quotaLimited: Set<String>, congested: Set<String>,
+        snapshot: CapacitySnapshot?, pools: Map<String, CapacityPool>, now: Long,
+    ): Int = if (target.native) {
+        if (nativeSolveReady) 2 else SATURATED_NATIVE_TIER
+    } else {
+        val cls = target.template.nodeClass
+        val warmCongested = cls in congested
+        // Spot shortages and quota limits only block launching new nodes, never reusing already-ready warm capacity.
+        when (warmBilling(target, budget, snapshot, pools, now)) {
+            WarmBilling.PAID_BLOCK -> if (!warmCongested) 0 else 5
+            WarmBilling.STANDARD -> if (!warmCongested) 1 else 5
+            WarmBilling.NEAR_ROLLOVER -> if (!warmCongested) 3 else 7
+            WarmBilling.NONE -> when {
+                cls !in short && cls !in quotaLimited && !warmCongested -> 4
+                cls !in short && cls !in quotaLimited -> 5
+                cls !in short -> 7
+                else -> 8
+            }
+        }
+    }
+
+    /**
+     * When Mac solve cores are full (with separate build cores) and a compatible cloud pool outranks saturated Mac
+     * build cores (ready warm capacity, or an unblocked cold pool eligible once [NomadQueueSettings.localFirstMs]
+     * elapses), wait for cloud rather than falling through to Mac build cores and locking the job to macOS.
+     */
+    private fun shouldDeferSaturatedNative(
+        job: Job, sized: List<NomadQueueTarget>, nativeSolveReady: Boolean, settings: NomadQueueSettings,
+        active: List<Job>, backlog: List<Job>, boundJobs: Set<Long>,
+        short: Set<String>, quotaLimited: Set<String>, congested: Set<String>,
+        snapshot: CapacitySnapshot?, pools: Map<String, CapacityPool>, now: Long,
+        budget: (NomadQueueTarget) -> ResourceBudget,
+    ): Boolean = !nativeSolveReady && sized.any { candidate ->
+        if (candidate.native) return@any false
+        val candidateBudget = budget(candidate)
+        preparationTier(candidate, candidateBudget, nativeSolveReady, short, quotaLimited, congested, snapshot, pools, now) < SATURATED_NATIVE_TIER &&
+            cloudMayRun(candidate, job, candidateBudget, settings, backlog, boundJobs, localCandidate = false) &&
+            (backend.canPrepare(candidate.template, this.settings.maxConcurrentBuildsPerNode) ||
+                preemptibleCloudPreparation(job, active, candidate.template.nodeClass) != null)
+    }
+
     /**
      * Order preparation targets: prefer non-retiring, uncongested warm cloud nodes (already-paid hourly blocks first,
      * then per-second warm nodes) so auto jobs reuse idle cloud capacity, produce Linux builds and avoid pinning
@@ -1010,35 +1067,20 @@ class NomadQueue(
      * pools with headroom, then congested/saturated targets, quota-limited and Spot-short pools. Within each tier,
      * prefer cloud architectures that already have accepted builds cached before ranking by lowest cost per case.
      */
-    private fun orderedForPreparation(targets: List<NomadQueueTarget>, nativeSolveReady: Boolean,
-                                      acceptedBuildHits: (NomadQueueTarget) -> Int = { 0 },
-                                      budget: (NomadQueueTarget) -> ResourceBudget): List<NomadQueueTarget> {
-        val short = shortClasses()
-        val quotaLimited = quotaLimitedClasses()
-        val congested = congestedClasses()
-        val snapshot = freshSnapshot()
-        val pools = capacitySettings?.pools.orEmpty().associateBy { it.nodeClass }
-        val now = clock.now()
+    private fun orderedForPreparation(
+        targets: List<NomadQueueTarget>, nativeSolveReady: Boolean,
+        acceptedBuildHits: (NomadQueueTarget) -> Int = { 0 },
+        short: Set<String> = shortClasses(),
+        quotaLimited: Set<String> = quotaLimitedClasses(),
+        congested: Set<String> = congestedClasses(),
+        snapshot: CapacitySnapshot? = freshSnapshot(),
+        pools: Map<String, CapacityPool> = capacitySettings?.pools.orEmpty().associateBy { it.nodeClass },
+        now: Long = clock.now(),
+        budget: (NomadQueueTarget) -> ResourceBudget,
+    ): List<NomadQueueTarget> {
         val budgets = targets.associateWith(budget)
         return targets.sortedWith(compareBy<NomadQueueTarget> { target ->
-            if (target.native) {
-                if (nativeSolveReady) 2 else 6
-            } else {
-                val cls = target.template.nodeClass
-                val warmCongested = cls in congested
-                // Spot shortages and quota limits only block launching new nodes, never reusing already-ready warm capacity.
-                when (warmBilling(target, budgets.getValue(target), snapshot, pools, now)) {
-                    WarmBilling.PAID_BLOCK -> if (!warmCongested) 0 else 5
-                    WarmBilling.STANDARD -> if (!warmCongested) 1 else 5
-                    WarmBilling.NEAR_ROLLOVER -> if (!warmCongested) 3 else 7
-                    WarmBilling.NONE -> when {
-                        cls !in short && cls !in quotaLimited && !warmCongested -> 4
-                        cls !in short && cls !in quotaLimited -> 5
-                        cls !in short -> 7
-                        else -> 8
-                    }
-                }
-            }
+            preparationTier(target, budgets.getValue(target), nativeSolveReady, short, quotaLimited, congested, snapshot, pools, now)
         }.thenByDescending { target -> if (target.native) 0 else acceptedBuildHits(target) }
             .thenBy(nullsLast<Double>()) { pools[it.template.nodeClass]?.hourlyCostPerCase(budgets.getValue(it)) }
             .thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })

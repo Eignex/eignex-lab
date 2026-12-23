@@ -3456,4 +3456,115 @@ class NomadQueueTest {
         assertEquals(linuxBundle.sha256, listed["preparation/linux-amd64/$sha.zip"])
         assertEquals(linuxBundle.sha256, archives.resolve(id, listOf("preparation", "linux-amd64", "$sha.zip"))?.sha256)
     }
+
+    @Test fun `saturated Mac build cores do not oscillate with quota-limited cloud pools`() {
+        val arm = target(NomadPlatform.LINUX, "arm-spot").copy(tags = setOf("arch:arm64"))
+        val amd = target(NomadPlatform.LINUX, "amd-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, arm, amd), maxSessionsPerJob = 1, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
+            CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ), 32)
+        val split = config.copy(cores = 2, buildCores = 4)
+        val now = 10_000_000L
+        var waiting = emptyList<CapacityWait>()
+        fun snap() = CapacitySnapshot(
+            generatedAt = now, ageMs = 0L,
+            decision = CapacityDecision(mapOf("arm" to 2, "amd" to 2), emptyList(), waiting, emptyMap()),
+            nodes = emptyList(), failures = emptyMap(), pools = cap.pools,
+            quotaLimitedPools = setOf("arm", "amd"),
+        )
+        val q = NomadQueue(split, store, backend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap, clock = Clock { now },
+            capacitySnapshot = ::snap,
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
+            })
+        // Fill Mac solve cores with a local-only job while Mac build cores remain free.
+        val filler = job(ExperimentSpec("mac-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
+        assertEquals(2000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertEquals(0L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
+
+        // All cloud pools are quota-limited with no warm nodes: auto job uses saturated Mac build cores directly
+        // instead of deferring to quota-limited cloud and ping-ponging via placement-native-capacity.
+        val direct = job(ExperimentSpec("auto-direct-native", sessionVcpus = 1, host = HostPlacement.AUTO))
+        q.reconcile(); q.reconcile(); q.reconcile()
+        val directSessions = store.execution.sessions(direct)
+        assertEquals(1, directSessions.size, "must not churn preparation sessions across reconciles")
+        assertTrue(store.execution.placement(directSessions.single().id).native)
+
+        // Now both Mac solve cores AND Mac build cores are busy: a second auto job queues on quota-limited cloud.
+        val queuedCloud = job(ExperimentSpec("auto-queued-cloud", sessionVcpus = 1, host = HostPlacement.AUTO))
+        q.reconcile()
+        val cloudPrep = store.execution.sessions(queuedCloud).single()
+        assertFalse(store.execution.placement(cloudPrep.id).native)
+
+        // Mac build cores free up (Mac solve cores stay full), but cloudPrep is not reported as waiting on quota
+        // (e.g. a booting node covers it): handoff must leave it on cloud.
+        store.requestCancel(direct); backend.reconcile()
+        q.reconcile(); q.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(cloudPrep.id)!!.desired)
+        assertEquals(1, store.execution.sessions(queuedCloud).size)
+
+        // Once the capacity decision reports cloudPrep waiting on quota, handoff moves it ONCE to Mac without looping.
+        waiting = listOf(CapacityWait(cloudPrep.id, "capacity or vCPU limit"))
+        q.reconcile(); q.reconcile(); q.reconcile()
+        val finalSessions = store.execution.sessions(queuedCloud)
+        assertEquals(2, finalSessions.size, "handoff must replace once on native and never loop")
+        assertEquals("placement-native-capacity", store.execution.reports(queuedCloud).single { it.session.id == cloudPrep.id }.observation)
+        assertTrue(store.execution.placement(finalSessions.single { it.desired == Desired.RUN }.id).native)
+    }
+
+    @Test fun `handoffPendingPreparation does not move uncongested cold cloud prep toward a congested warm pool`() {
+        val arm = target(NomadPlatform.LINUX, "arm-spot").copy(tags = setOf("arch:arm64"))
+        val amd = target(NomadPlatform.LINUX, "amd-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(arm, amd), maxSessionsPerJob = 4, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("arm", "arm-spot", 8, 8192, 4, setOf("arch:arm64"), hourlyUsd = 0.10),
+            CapacityPool("amd", "amd-spot", 8, 8192, 4, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ), 64)
+        var now = 10_000_000L
+        // First job prepares on arm-spot and leaves an unallocated solve waiting there, marking arm-spot congested.
+        val first = job(ExperimentSpec("arm-congested", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val q = NomadQueue(config, store, backend, artifacts, policy, { true },
+            nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
+            })
+        q.reconcile()
+        prepare(first, 2, session = store.execution.sessions(first).single()); backend.reconcile()
+        q.reconcile()
+        assertTrue(store.execution.pendingCloudSessions().any {
+            it.jobId == first && it.executionClass == ExecutionClass.SOLVE && it.nodeClass == "arm-spot" && it.node == null
+        })
+
+        // Add a warm arm-spot node (still congested by the waiting solve) so arm-spot is tier 5 while cold amd-spot is tier 4.
+        control.nodeInventory["warm-arm"] = buildJsonObject {
+            put("ID", "warm-arm"); put("NodeClass", "arm-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
+        }
+        val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val freshQueue = NomadQueue(config, store, freshBackend, artifacts, policy, { true },
+            nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
+            })
+
+        val second = job(ExperimentSpec("cold-uncongested-amd", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        freshQueue.reconcile()
+        val amdPrep = store.execution.sessions(second).single()
+        assertEquals("amd-spot", store.execution.placement(amdPrep.id).nodeClass)
+
+        // Subsequent reconciles (even past WARM_CLOUD_COOLDOWN_MS) must keep amd-spot instead of churning toward congested arm-spot.
+        now += WARM_CLOUD_COOLDOWN_MS + 1_000L
+        freshQueue.reconcile()
+        assertEquals(Desired.RUN, store.execution.session(amdPrep.id)!!.desired)
+        assertEquals(listOf(amdPrep.id), store.execution.sessions(second).map { it.id })
+    }
 }
