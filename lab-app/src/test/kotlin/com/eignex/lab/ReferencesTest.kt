@@ -113,16 +113,17 @@ class ReferencesTest {
     fun `polynomial real references persist with their binary identity and enter ordinary comparisons`() {
         val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("klause-bench/smoke-corpus/qfnra-v1/core/algebraic", "algebraic/irrational-tower")
+        val version = "Z3 version 5.5.0 - 64 bit|sha256=${"a".repeat(64)}|smt-reference-v4"
         val record = Json.parseToJsonElement("""{"solver":"z3","kind":"satisfy","feasible":true,"proven":true,
             "budgetMs":10000,"command":"z3 -model input.smt2","stats":{"solveTime":"0.006",
-            "referenceVersion":"Z3 pinned|sha256=abc|smt-reference-v2","referenceStatus":"sat"}}""")
+            "referenceVersion":"$version","referenceStatus":"sat"}}""")
         val row = requireNotNull(References.of(record))
 
         store.references.put(listOf(key to row), "lab:1")
         val stored = store.references.matching(listOf(key), "z3")
 
         assertEquals(row, stored[key])
-        assertEquals("Z3 pinned|sha256=abc|smt-reference-v2", store.references.rows(key.collection, key.problem).single().version)
+        assertEquals(version, store.references.rows(key.collection, key.problem).single().version)
     }
 
     @Test
@@ -262,6 +263,73 @@ class ReferencesTest {
     }
 
     @Test
+    fun `Z3 references before 5_5_0 or without a pinned binary digest arrive stale`() {
+        val sha = "a".repeat(64)
+        for (staleVersion in listOf(
+            "",
+            "Z3 version 4.16.0 - 64 bit|sha256=$sha|smt-reference-v4",
+            "Z3 version 5.1.0 - 64 bit|sha256=$sha|memoryMb=2048|-model|smt-reference-v4",
+            "Z3 version 5.4.9 - 64 bit|sha256=$sha|smt-reference-v4",
+            "Z3 version 5.5.0 - 64 bit|smt-reference-v4",
+            "Z3 pinned|sha256=$sha|smt-reference-v4",
+        )) {
+            val record = Json.parseToJsonElement(
+                """{"solver":"z3","budgetMs":60000,"feasible":false,"proven":true,"stats":{"referenceVersion":"$staleVersion"}}""",
+            )
+            val captured = References.of(record)!!
+            assertEquals(true, captured.stale, "expected stale for $staleVersion")
+            assertEquals(false, captured.feasible)
+            assertEquals(true, captured.proven)
+        }
+        for (currentVersion in listOf(
+            "Z3 version 5.5.0 - 64 bit|sha256=$sha|memoryMb=2048|-model,sat.threads=1|smt-reference-v4",
+            "Z3 version 5.5.1 - 64 bit|sha256=$sha",
+            "Z3 version 5.10.0 - 64 bit|sha256=$sha|smt-reference-v4",
+            "Z3 version 6.0.0 - 64 bit|sha256=$sha|smt-reference-v4",
+        )) {
+            val record = Json.parseToJsonElement(
+                """{"solver":"z3","budgetMs":60000,"feasible":true,"proven":true,"stats":{"referenceVersion":"$currentVersion"}}""",
+            )
+            assertEquals(false, References.of(record)!!.stale, "expected current for $currentVersion")
+        }
+    }
+
+    @Test
+    fun `the runner retires pre-5_5_0 and unversioned Z3 rows and lets 5_5_0 replace them`() {
+        val file = testDir("lab").resolve("lab.db")
+        val store = Store(file)
+        val shaOld = "0".repeat(64)
+        val shaNew = "1".repeat(64)
+        val legacyKey = ProblemKey("klause-bench/smoke-corpus/smtlib", "fp-real-interval-sat")
+        val unversionedKey = ProblemKey("smtlib-qf_lia", "legacy")
+        val currentKey = ProblemKey("smtlib-qf_lia", "current")
+        val cvc5Key = ProblemKey("smtlib-qf_lia", "cvc5-row")
+        val legacy = Reference("z3", false, null, false, true, 42, 60_000,
+            version = "Z3 version 5.1.0 - 64 bit|sha256=$shaOld|smt-reference-v4")
+        val unversioned = Reference("z3", false, null, true, true, 10, 60_000, version = "")
+        val current = Reference("z3", false, null, true, true, 30, 60_000,
+            version = "Z3 version 5.5.0 - 64 bit|sha256=$shaNew|smt-reference-v4")
+        val cvc5 = Reference("cvc5", false, null, true, true, 15, 60_000, version = "cvc5|sha256=$shaOld")
+        store.references.put(listOf(legacyKey to legacy, unversionedKey to unversioned, currentKey to current, cvc5Key to cvc5), "seed")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { connection ->
+            connection.createStatement().use { it.execute("UPDATE reference_rows SET stale = 0") }
+        }
+
+        val reopened = Store(file)
+        assertEquals(2, reopened.references.retireStale())
+        assertEquals(0, reopened.references.retireStale())
+
+        assertEquals(legacy.copy(stale = true), reopened.references.rows(legacyKey.collection, legacyKey.problem).single())
+        assertEquals(setOf(currentKey, cvc5Key), reopened.references.matching(listOf(legacyKey, unversionedKey, currentKey, cvc5Key)).keys)
+
+        // A Z3 5.5.0 result replaces the retired Z3 5.1.0 false unsat, and a Z3 5.1.0 proof cannot overwrite 5.5.0.
+        val refreshed = current.copy(feasible = null, proven = false)
+        assertEquals(1, reopened.references.put(listOf(legacyKey to refreshed), "z3-5.5.0"))
+        assertEquals(0, reopened.references.put(listOf(legacyKey to legacy), "z3-5.1.0"))
+        assertEquals(refreshed, reopened.references.matching(listOf(legacyKey), "z3")[legacyKey])
+    }
+
+    @Test
     fun `a proof without a solve time is timed by the wall clock, and a rerun of it refreshes the stored row`() {
         val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("hakank", "building_a_house_model")
@@ -378,7 +446,8 @@ class ReferencesTest {
         store.caseRecord(id, 0, """{"kind":"satisfy","feasible":true,"sourceHashes":{"model":"m1"}}""")
         store.finish(id, Status.DONE)
         store.references.put(listOf(ProblemKey("c", "p") to ref(true, proven = true)), "lab:$id")
-        store.references.put(listOf(ProblemKey("c", "q") to ref(true, proven = true).copy(solver = "z3")), "import")
+        store.references.put(listOf(ProblemKey("c", "q") to ref(true, proven = true).copy(solver = "z3",
+            version = "Z3 version 5.5.0 - 64 bit|sha256=${"a".repeat(64)}|smt-reference-v4")), "import")
 
         assertEquals(1, store.references.bindLabSources(store.plans::scoringCases))
         val identity = References.identity(Json.parseToJsonElement("""{"sourceHashes":{"model":"m1"}}"""))

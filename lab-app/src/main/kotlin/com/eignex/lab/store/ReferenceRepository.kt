@@ -24,9 +24,14 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
                 }
             }.filterNotNull()
             val at = now()
-            for ((collection, problem, solver) in retired) {
-                update("UPDATE reference_rows SET stale = 1, updated_at = ? WHERE collection = ? AND problem = ? AND solver = ?",
-                    at, collection, problem, solver)
+            if (retired.isNotEmpty()) {
+                connection.sqlPrepared(
+                    "UPDATE reference_rows SET stale = 1, updated_at = ? WHERE collection = ? AND problem = ? AND solver = ?",
+                ) { stmt ->
+                    for ((collection, problem, solver) in retired) {
+                        stmt.update(at, collection, problem, solver)
+                    }
+                }
             }
             retired.size
         }

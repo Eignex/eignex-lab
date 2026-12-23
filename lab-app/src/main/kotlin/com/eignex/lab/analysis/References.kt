@@ -163,11 +163,22 @@ object References {
 
     internal const val XCSP_POLICY = "xcsp3-source-preserving-v2"
     private val xcspIdentity = com.eignex.lab.checker.sourcePreservingXcspIdentity(XCSP_POLICY)
+    // Z3 5.1.0 has a refutational soundness bug in symbolic Real-to-FloatingPoint rounding (Z3Prover/z3#10888, fixed in 5.5.0).
+    private val z3Identity = Regex("""^Z3 version (\d+)\.(\d+)\.(\d+)(?:\.\d+)?\b[^|]*\|sha256=[0-9a-f]{64}(?:\||$)""")
+
+    internal fun z3Trusted(version: String): Boolean {
+        val m = z3Identity.find(version) ?: return false
+        val major = m.groupValues[1].toIntOrNull() ?: return false
+        val minor = m.groupValues[2].toIntOrNull() ?: return false
+        if (m.groupValues[3].toIntOrNull() == null) return false
+        return major > 5 || (major == 5 && minor >= 5)
+    }
 
     internal fun stale(solver: String, version: String, collection: String = ""): Boolean =
         solver in UNCHECKED_SOLVERS && version.isEmpty() ||
             solver == "cp-sat" && (collection.startsWith("xcsp3-") || version.contains("xcsp3-")) &&
-            !xcspIdentity.matches(version)
+            !xcspIdentity.matches(version) ||
+            solver == "z3" && !z3Trusted(version)
 
     /** Whether [incoming] takes the place of the same solver's [stored] row: a current row always over a stale one and
      *  never the other way, then a row bound to other source files, since the problem's name now means those (an
