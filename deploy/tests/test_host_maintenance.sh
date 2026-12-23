@@ -227,6 +227,68 @@ test_maintenance_reports_a_lab_volume_spotlight_indexes() {
   equal 1 "$(jq '.errors | length' <<< "$out")" "one error for the one volume"
   equal "$(volume_of "$data")" "$(jq -r '.errors[0].spotlight' <<< "$out")" "names the data volume"
   check "says how to turn it off" grep -q "sudo mdutil -i off" <<< "$(jq -r '.errors[0].error' <<< "$out")"
+  if [[ "$(volume_of "$data")" != / ]]; then
+    check "persists disabled state after -X" grep -q "mdutil -X.*mdutil -i off.*mdutil -d" <<< "$(jq -r '.errors[0].error' <<< "$out")"
+  fi
+}
+
+test_transforms_eviction_keeps_newest_and_internal_and_respects_active_daemons_and_lock() {
+  setup_home
+  local transforms="$home/caches/9.7.0/transforms" jdir="$home/caches/journal-1" jlock
+  local old="00000000000000000000000000000001" new="00000000000000000000000000000002"
+  local holder ready="$root/jready" waited=0 report
+  mkdir -p "$transforms/.internal" "$transforms/$old" "$transforms/$new" "$jdir"
+  jlock="$jdir/journal-1.lock"
+  printf 'lock' > "$jlock"
+  printf 'internal' > "$transforms/.internal/state"
+  head -c 8192 /dev/zero > "$transforms/$old/blob"
+  head -c 8192 /dev/zero > "$transforms/$new/blob"
+  at 197001010001 "$transforms/$old"
+  at 197001010002 "$transforms/$new"
+  printf 'outside' > "$home/outside-target"
+  ln -s "$home/outside-target" "$transforms/00000000000000000000000000000003"
+  report="$(clean 123)"
+  equal '"gradle daemon active"' "$(jq '.transforms[0].skipped' <<< "$report")" "skips transforms while daemon active"
+  check "oldest kept while active" test -d "$transforms/$old"
+  with_lock "$jlock" sh -c 'echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 30' sh "$ready" &
+  holder=$!
+  while [[ ! -s "$ready" ]] && (( waited < 100 )); do sleep 0.1; waited=$((waited + 1)); done
+  check "holder took journal lock" test -s "$ready"
+  report="$(clean)"
+  equal '"in use"' "$(jq '.transforms[0].skipped' <<< "$report")" "skips transforms while journal locked"
+  check "oldest kept while locked" test -d "$transforms/$old"
+  kill "$holder" "$(cat "$ready")"
+  wait "$holder" 2>/dev/null
+  # Target 12 KiB so one ~8-12 KiB directory fits and the oldest is evicted.
+  report="$(clean_home "$home" " " 12288 8 3 7 "$(date +%s)")"
+  check "removed bytes reported" test "$(jq '.transformsBytesRemoved' <<< "$report")" -gt 0
+  check "oldest transform evicted" test ! -e "$transforms/$old"
+  check "newest transform kept" test -d "$transforms/$new"
+  equal "internal" "$(cat "$transforms/.internal/state")" ".internal preserved"
+  equal "outside" "$(cat "$home/outside-target")" "symlink target preserved"
+}
+
+test_maintenance_prunes_unused_releases_periodically() {
+  setup_home
+  local data="$root/data" out report
+  mkdir -p "$data/logs" "$data/releases/current-rel/bin" "$data/releases/unused-rel/bin"
+  ln -s current-rel "$data/releases/current"
+  out="$(LAB_PRUNE_PROCESSES="" LAB_PRUNE_SERVICES="" bash "$deploy/host-maintenance.sh" --data "$data" \
+    --gradle-home "$home" --prune-interval-sec 3600 --quiet --dns-settings "$root/none.json")"
+  equal 0 "$?" "exit status"
+  equal "" "$out" "quiet"
+  report="$(cat "$data/maintenance/gradle-maintenance.json")"
+  equal "[\"$data/releases/unused-rel\"]" "$(jq -c '.runtimePrune.deleted' <<< "$report")" "deleted unused release"
+  equal 1 "$(jq '.runtimePrune.kept' <<< "$report")" "kept current release"
+  check "unused release removed" test ! -e "$data/releases/unused-rel"
+  check "current release kept" test -d "$data/releases/current-rel"
+  # A second run inside the interval skips pruning without touching a new unused release.
+  mkdir -p "$data/releases/later-unused/bin"
+  LAB_PRUNE_PROCESSES="" LAB_PRUNE_SERVICES="" bash "$deploy/host-maintenance.sh" --data "$data" \
+    --gradle-home "$home" --prune-interval-sec 3600 --quiet --dns-settings "$root/none.json"
+  equal 0 "$?" "second run succeeds"
+  equal "null" "$(jq '.runtimePrune' "$data/maintenance/gradle-maintenance.json")" "throttled inside interval"
+  check "later unused kept until interval elapses" test -d "$data/releases/later-unused"
 }
 
 setup_address() {

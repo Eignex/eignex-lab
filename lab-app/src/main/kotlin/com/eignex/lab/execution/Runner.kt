@@ -70,6 +70,10 @@ class Runner(
             // Provenances stored whole before their shared parts were kept once.
             val split = drainCursor { store.plans.splitProvenances(it) }
             if (split > 0) println("split the shared parts out of $split batches of provenances")
+            val droppedProvenances = store.plans.dropUnusedProvenances(idle = { !stopping && store.active(withCommands = false).none { it.status == Status.RUNNING } })
+            if (droppedProvenances > 0) println("dropped $droppedProvenances provenances no kept case names")
+            val droppedParts = store.plans.dropUnusedProvenanceParts()
+            if (droppedParts > 0) println("dropped $droppedParts provenance parts no kept provenance names")
             val manifests = drainCursor { store.executionMaintenance.splitManifests(it) }
             if (manifests > 0) println("split the shared parts out of $manifests batches of session manifests")
             val preparations = drainCursor { store.executionMaintenance.splitPreparationResults(it) }

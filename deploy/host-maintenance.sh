@@ -3,7 +3,7 @@
 # DNS settings file is present, follow the connection's public address with public-address.sh beside this script.
 #
 # host-maintenance.sh --data DIR [--gradle-home DIR]... [--cache-gib N] [--log-mib N] [--copies N]
-#   [--log-age-days N] [--dns-settings FILE] [--quiet]
+#   [--log-age-days N] [--prune-interval-sec N] [--dns-settings FILE] [--quiet]
 #
 # Run periodically as the lab user: launchd's com.eignex.lab.gradle-maintenance runs a copy in $LAB_DATA/maintenance
 # every five minutes. The report goes to $LAB_DATA/maintenance/gradle-maintenance.json and, on errors or without
@@ -84,11 +84,11 @@ json_format() {
     }'
 }
 
-# The process IDs of running Gradle daemons, as " 12 34 ".
+# The process IDs of running Gradle daemons and wrappers, as " 12 34 ".
 active_daemons() {
   local output
   output="$(ps -axo pid=,command=)" || return 1
-  awk '$1 ~ /^[0-9]+$/ && index($0, "org.gradle.launcher.daemon.bootstrap.GradleDaemon") { printf " %s", $1 + 0 }
+  awk '$1 ~ /^[0-9]+$/ && (index($0, "org.gradle.launcher.daemon.bootstrap.GradleDaemon") || index($0, "gradle-wrapper.jar")) { printf " %s", $1 + 0 }
     END { print " " }' <<< "$output"
 }
 
@@ -142,10 +142,42 @@ evict() {
     "$(awk -v t="$total" -v r="$removed" 'BEGIN { printf "%.0f", t - r }')" "$limit"
 }
 
+# evict_transforms <transforms> <limit bytes>: remove the least recently modified 32-hex Gradle transform directories
+# until the transforms cache fits under <limit bytes>. Never touches .internal, metadata files or symlinks.
+# Prints the bytes removed, a space and the transforms report.
+evict_transforms() {
+  local dir="$1" limit="$2" listing="" entry name mtime kb bytes total=0 victims removed=0
+  local hex32='^[0-9a-f]{32}$'
+  cd "$dir" || fail "cannot enter $dir"
+  for entry in "$dir"/*; do
+    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    name="${entry##*/}"
+    [[ "$name" =~ $hex32 ]] || continue
+    mtime="$(mtime_of "$entry")" || fail "cannot read the age of $entry"
+    kb="$(du -sk "$entry" 2>/dev/null | awk 'NR == 1 { print $1 + 0 }')" || fail "cannot measure $entry"
+    bytes=$((kb * 1024))
+    listing+="$mtime $bytes $name"$'\n'
+    total=$((total + bytes))
+  done
+  if [[ -n "$listing" ]]; then
+    victims="$(sort -n -k1,1 <<< "${listing%$'\n'}" |
+      awk -v total="$total" -v limit="$limit" 'total + 0 <= limit + 0 { exit } { print $3, $2; total -= $2 }')"
+    if [[ -n "$victims" ]]; then
+      while read -r name bytes; do
+        [[ -n "$name" ]] || continue
+        rm -rf -- "${dir:?}/${name:?}" || fail "cannot remove transform $dir/$name"
+        removed=$((removed + bytes))
+      done <<< "$victims"
+    fi
+  fi
+  printf '%s {"path":%s,"bytes":%s,"limitBytes":%s}\n' "$removed" "$(json_string "$dir")" "$((total - removed))" "$limit"
+}
+
 # clean_home <home> <active daemons> <cache bytes> <log bytes> <copies> <age days> <now>: prints the home's report.
 clean_home() {
   local home="$1" active="$2" cache_bytes="$3" log_bytes="$4" copies="$5" age_days="$6" now="$7"
-  local rotated=0 expired=0 skipped=0 removed=0 caches="" version path name pid mtime cache lock out status
+  local rotated=0 expired=0 skipped=0 removed=0 caches="" transforms_removed=0 transforms=""
+  local version path name pid mtime cache lock out status transforms_dir version_name journal_lock
   local daemon_log='^daemon-([0-9]+)\.out\.log(\.[1-9][0-9]*\.gz)?$'
   if [[ -d "$home/daemon" && ! -L "$home/daemon" ]]; then
     for version in "$home/daemon"/*; do
@@ -185,9 +217,37 @@ clean_home() {
       *) exit 1 ;;  # the reason is on stderr
       esac
     done
+    for version in "$home/caches"/*; do
+      [[ -d "$version" && ! -L "$version" ]] || continue
+      version_name="${version##*/}"
+      [[ "$version_name" == [0-9]* ]] || continue
+      transforms_dir="$version/transforms"
+      [[ -d "$transforms_dir" && ! -L "$transforms_dir" ]] || continue
+      if [[ "$active" != " " ]]; then
+        transforms+=",{\"path\":$(json_string "$transforms_dir"),\"skipped\":\"gradle daemon active\"}"
+        continue
+      fi
+      if [[ -d "$home/caches/journal-1" && ! -L "$home/caches/journal-1" ]]; then
+        journal_lock="$home/caches/journal-1/journal-1.lock"
+        if [[ ! -f "$journal_lock" || -L "$journal_lock" ]]; then
+          transforms+=",{\"path\":$(json_string "$transforms_dir"),\"skipped\":\"missing regular Gradle lock\"}"
+          continue
+        fi
+        out="$(with_lock "$journal_lock" "$BASH" "$self" __evict_transforms "$transforms_dir" "$cache_bytes")"
+        status=$?
+      else
+        out="$("$BASH" "$self" __evict_transforms "$transforms_dir" "$cache_bytes")"
+        status=$?
+      fi
+      case "$status" in
+      0) transforms_removed=$((transforms_removed + ${out%% *})); transforms+=",${out#* }" ;;
+      "$locked_status") transforms+=",{\"path\":$(json_string "$transforms_dir"),\"skipped\":\"in use\"}" ;;
+      *) exit 1 ;;  # the reason is on stderr
+      esac
+    done
   fi
-  printf '{"home":%s,"rotated":%s,"expiredLogs":%s,"activeLogsSkipped":%s,"cacheBytesRemoved":%s,"caches":[%s]}\n' \
-    "$(json_string "$home")" "$rotated" "$expired" "$skipped" "$removed" "${caches#,}"
+  printf '{"home":%s,"rotated":%s,"expiredLogs":%s,"activeLogsSkipped":%s,"cacheBytesRemoved":%s,"caches":[%s],"transformsBytesRemoved":%s,"transforms":[%s]}\n' \
+    "$(json_string "$home")" "$rotated" "$expired" "$skipped" "$removed" "${caches#,}" "$transforms_removed" "${transforms#,}"
 }
 
 # clean_service_logs <logs> <log bytes> <copies> <age days> <now>: the lab services' logs under <logs>. launchd appends
@@ -250,21 +310,21 @@ integer() {
 
 usage() {
   echo "usage: host-maintenance.sh --data DIR [--gradle-home DIR]... [--cache-gib N] [--log-mib N] [--copies N]" >&2
-  echo "  [--log-age-days N] [--dns-settings FILE] [--quiet]" >&2
+  echo "  [--log-age-days N] [--prune-interval-sec N] [--dns-settings FILE] [--quiet]" >&2
   [[ -z "${1:-}" ]] || echo "host-maintenance.sh: error: $1" >&2
   exit 2
 }
 
-# Sets data, homes (newline-separated), cache_bytes, log_bytes, copies, age_days, dns_settings and quiet.
+# Sets data, homes (newline-separated), cache_bytes, log_bytes, copies, age_days, prune_interval, dns_settings and quiet.
 parse() {
   local cache_gib=2 log_mib=20 option value number='^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$'
-  data="" homes="" copies=3 age_days=7 quiet="" dns_settings="$HOME/.config/eignex-lab/dynamic-dns.json"
+  data="" homes="" copies=3 age_days=7 prune_interval=21600 quiet="" dns_settings="$HOME/.config/eignex-lab/dynamic-dns.json"
   while (( $# )); do
     option="$1"
     case "$option" in
     --quiet) quiet=1; shift; continue ;;
     --*=*) value="${option#*=}"; option="${option%%=*}"; shift ;;
-    --data | --gradle-home | --cache-gib | --log-mib | --copies | --log-age-days | --dns-settings)
+    --data | --gradle-home | --cache-gib | --log-mib | --copies | --log-age-days | --prune-interval-sec | --dns-settings)
       (( $# >= 2 )) || usage "argument $option: expected one argument"
       value="$2"; shift 2 ;;
     *) usage "unrecognized arguments: $option" ;;
@@ -277,13 +337,15 @@ parse() {
     --copies) [[ "$value" =~ ^[+-]?[0-9]+$ ]] || usage "argument --copies: invalid int value: '$value'"; copies="$value" ;;
     --log-age-days) [[ "$value" =~ ^[+-]?[0-9]+$ ]] || usage "argument --log-age-days: invalid int value: '$value'"
       age_days="$value" ;;
+    --prune-interval-sec) [[ "$value" =~ ^[+-]?[0-9]+$ ]] || usage "argument --prune-interval-sec: invalid int value: '$value'"
+      prune_interval="$value" ;;
     --dns-settings) dns_settings="$value" ;;
     *) usage "unrecognized arguments: $option" ;;
     esac
   done
   [[ -n "$data" ]] || usage "the following arguments are required: --data"
-  copies="$(integer "$copies")" age_days="$(integer "$age_days")"
-  if ! awk -v a="$cache_gib" -v b="$log_mib" 'BEGIN { exit !(a + 0 > 0 && b + 0 > 0) }' || (( copies <= 0 || age_days <= 0 )); then
+  copies="$(integer "$copies")" age_days="$(integer "$age_days")" prune_interval="$(integer "$prune_interval")"
+  if ! awk -v a="$cache_gib" -v b="$log_mib" 'BEGIN { exit !(a + 0 > 0 && b + 0 > 0) }' || (( copies <= 0 || age_days <= 0 || prune_interval < 0 )); then
     usage "retention limits must be positive"
   fi
   cache_bytes="$(awk -v g="$cache_gib" 'BEGIN { printf "%.0f", int(g * 1073741824) }')"
@@ -295,8 +357,8 @@ parse() {
 # The run itself, while holding the maintenance lock.
 maintain() {
   parse "$@"
-  local directory="$data/maintenance" errors="" homes_report="" logs_report="" address_report="" rollout_report="" report
-  local active now home seen=$'\n' out temporary volume
+  local directory="$data/maintenance" errors="" homes_report="" logs_report="" address_report="" rollout_report="" prune_report="" report
+  local active now home seen=$'\n' out temporary volume prune_script prune_stamp prune_mtime spotlight_cmd
   reason="$(mktemp "${TMPDIR:-/tmp}/host-maintenance.XXXXXX")" || exit 1
   trap 'rm -f "$reason"' EXIT
   active="$(active_daemons)" || fail "cannot read the process inventory"  # fail closed
@@ -334,13 +396,36 @@ maintain() {
       errors+=",{\"workerRollout\":$(json_string "$(failure "$reason")")}"
     fi
   fi
+  # Periodically prune unreferenced release directories and deployment leftovers so old releases do not fill the SSD.
+  prune_script="$(dirname "$self")/prune-runtime.sh"
+  [[ -f "$prune_script" ]] || prune_script="$(dirname "$self")/nomad/prune-runtime.sh"
+  if (( prune_interval > 0 )) && [[ -f "$prune_script" && -d "$data/releases" ]] &&
+    command -v jq >/dev/null && command -v sqlite3 >/dev/null; then
+    prune_stamp="$directory/prune-runtime.timestamp"
+    prune_mtime=0
+    if [[ -f "$prune_stamp" ]]; then prune_mtime="$(mtime_of "$prune_stamp" 2>/dev/null || echo 0)"; fi
+    if (( now - prune_mtime >= prune_interval )); then
+      if out="$("$BASH" "$prune_script" --data "$data" --apply 2> "$reason")"; then
+        : > "$prune_stamp"
+        prune_report="$(jq -c '{deleted: .deleted, kept: (.keptReleases | length)}' <<< "$out")"
+      else
+        errors+=",{\"runtimePrune\":$(json_string "$(failure "$reason")")}"
+      fi
+    fi
+  fi
   # Spotlight indexing the lab's churning job files grew its index on the data volume to 67 GB and filled it
-  # (2026-12-04). install.sh turns indexing off; this reports a lab volume it has come back to, as after an OS update.
+  # (2026-12-04). install.sh turns indexing off and installs a root guard daemon; this reports a lab volume it has come
+  # back to. mdutil -X removes .Spotlight-V100 (including VolumeConfiguration.plist), so -i off and -d must run after -X.
   if command -v mdutil >/dev/null; then
     while IFS= read -r volume; do
       [[ -n "$volume" ]] || continue
+      if [[ "$volume" == / ]]; then
+        spotlight_cmd="sudo mdutil -i off '/'"
+      else
+        spotlight_cmd="sudo mdutil -i off '$volume' && sudo mdutil -X '$volume' && sudo mdutil -i off '$volume' && sudo mdutil -d '$volume'"
+      fi
       errors+=",{\"spotlight\":$(json_string "$volume"),\"error\":$(json_string "Spotlight indexes this lab volume; \
-turn it off and drop its index: sudo mdutil -i off '$volume' && sudo mdutil -X '$volume'")}"
+turn it off and drop its index: $spotlight_cmd")}"
     done <<< "$(indexed_volumes "$data" "${LAB_JOBS:-}" "${LAB_CORPUS:-}" "${LAB_JOBS_ARCHIVE:-}" \
       "${LAB_ARTIFACT_ARCHIVE:-}")"
   fi
@@ -348,6 +433,7 @@ turn it off and drop its index: sudo mdutil -i off '$volume' && sudo mdutil -X '
   [[ -z "$logs_report" ]] || report+=",\"logs\":$logs_report"
   [[ -z "$address_report" ]] || report+=",\"publicAddress\":$address_report"
   [[ -z "$rollout_report" ]] || report+=",\"workerRollout\":$rollout_report"
+  [[ -z "$prune_report" ]] || report+=",\"runtimePrune\":$prune_report"
   report+="}"
   temporary="$(mktemp "$directory/tmpXXXXXXXX")" || fail "cannot write the report in $directory"
   json_format indent <<< "$report" > "$temporary" || { rm -f "$temporary"; fail "cannot write the report"; }
@@ -403,6 +489,7 @@ main() {
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
   __evict) shift; evict "$@" ;;
+  __evict_transforms) shift; evict_transforms "$@" ;;
   __maintain) shift; maintain "$@" ;;
   *) main "$@" ;;
   esac

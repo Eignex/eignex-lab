@@ -421,7 +421,7 @@ internal fun recordOf(text: String): kotlinx.serialization.json.JsonElement? = r
  */
 internal fun withLabCheck(record: JsonElement?, check: String?): JsonElement? {
     if (check == null || record !is JsonObject) return record
-    val verdict = runCatching { Json.parseToJsonElement(check) }.getOrNull() as? JsonObject ?: return record
+    val verdict = runCatching { Json.parseToJsonElement(StoredChecks.inflate(check)) }.getOrNull() as? JsonObject ?: return record
     val policy = verdict["policy"] as? JsonPrimitive ?: return record
     return JsonObject(record + mapOf("labCheck" to verdict, "validationPolicy" to policy,
         "benchValidationPolicy" to (record["validationPolicy"] ?: JsonNull)))
@@ -447,7 +447,7 @@ internal val OPTIMUM_EVIDENCE_RECORD = scoringRecord(withWitness = true)
 
 // Keep the intermediate record in SQLite's parsed form; json_set emits the final text once.
 private fun scoringRecord(withWitness: Boolean) = """CASE WHEN c.record IS NULL OR NOT json_valid(c.record) THEN c.record ELSE
-    json_set(jsonb_remove(c.record, '$.buildProvenance', '$.buildProvenanceRef', '$.attribution', '$.labBench.details'${if (withWitness) "" else ", '$.finalWitness'"}), '$.stats',
+    json_set(jsonb_remove(c.record, '$.buildProvenance', '$.buildProvenanceRef', '$.attribution', '$.labBench.details', '$.${StoredRecords.EXTRA_STATS}'${if (withWitness) "" else ", '$.finalWitness'"}), '$.stats',
         json((SELECT json_group_object(key, CASE WHEN key = '$PRODUCER_RECORD'
                   THEN '' || json_object('timeToBestMs', json_extract(value, '$.timeToBestMs')) ELSE value END)
               FROM json_each(c.record, '$.stats')

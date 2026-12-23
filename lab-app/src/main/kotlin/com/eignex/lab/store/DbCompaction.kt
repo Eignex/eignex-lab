@@ -3,12 +3,16 @@ package com.eignex.lab.store
 import com.eignex.lab.domain.*
 import com.eignex.lab.util.*
 
+import com.github.luben.zstd.ZstdCompressCtx
+import com.github.luben.zstd.ZstdInputStreamNoFinalizer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.Base64
 
 /**
  * How a case record is kept in the database, as against how every reader sees it. A record's build provenance, tens of
@@ -30,18 +34,27 @@ internal object StoredRecords {
     private const val DETAILS = "details"
     /** Stored in place of an envelope's `details`: the top-level keys the lab added after the bench wrote them. */
     const val DETAILS_OMITTED = "detailsOmitted"
+    /** Top-level key holding base64-encoded zstd of the non-scoring `stats` keys, restored transparently on [inflate]. */
+    const val EXTRA_STATS = "labStatsZstd"
+    /** Stats keys SQL queries read directly from `cases.record`; kept plain inside `stats`. */
+    private val INLINE_STATS = SCORING_STATS.toSet() + setOf("labDebug", "labMeasurement", PRODUCER_RECORD)
+    private const val EXTRA_STATS_MIN_BYTES = 1024
     /** The version of [compact] a stored record has been through; [Compaction.version] runs the pass again below it. */
-    const val VERSION = 2
+    const val VERSION = 3
+
+    /** Whether stored [text] carries any compacted field that [inflate] expands back. */
+    fun needsInflate(text: String): Boolean = PROVENANCE_REF in text || DETAILS_OMITTED in text || EXTRA_STATS in text
 
     /** A record as stored, and the provenance it refers to as its sha256 and compact JSON, when it has one. */
     data class Compacted(val text: String, val provenance: Pair<String, String>?)
 
     /**
      * Record [text] as it is to be stored, or null when it is stored as it is: one already compacted, one with neither
-     * a provenance nor a producer record to cut, or one that is not a JSON object. Each key keeps its place. Without
-     * [trimProducer] the producer record stays whole, so [inflate] gives back the record itself: what a worker sends.
+     * a provenance nor a producer record nor compressible extra stats to cut, or one that is not a JSON object. Each
+     * key keeps its place. Without [trimProducer] the producer record stays whole and extra stats stay plain, so
+     * [inflate] gives back the record itself and wire-transfer records stay compatible with older coordinators.
      */
-    fun compact(text: String, trimProducer: Boolean = true): Compacted? {
+    fun compact(text: String, trimProducer: Boolean = true, compressStats: Boolean = trimProducer): Compacted? {
         val record = recordOf(text) as? JsonObject ?: return null
         var provenance: Pair<String, String>? = null
         var changed = false
@@ -65,7 +78,26 @@ internal object StoredRecords {
         }
         // A solver record's envelope repeats the whole domain record as its details, often most of the record's bytes.
         // Kept once: the envelope names the top-level keys the lab added since, and [inflate] puts the details back.
+        // Run before compressing extra stats so `details.stats` still matches `stored["stats"]`.
         (stored[BENCH] as? JsonObject)?.let { bench -> withoutDetails(bench, stored, trimProducer)?.let { stored[BENCH] = it; changed = true } }
+        if (compressStats && EXTRA_STATS !in stored) {
+            (stored["stats"] as? JsonObject)?.let { stats ->
+                val inline = LinkedHashMap<String, JsonElement>()
+                val extra = LinkedHashMap<String, JsonElement>()
+                for ((k, v) in stats) if (k in INLINE_STATS) inline[k] = v else extra[k] = v
+                if (extra.isNotEmpty()) {
+                    val raw = Json.encodeToString(JsonElement.serializer(), JsonObject(extra)).toByteArray(Charsets.UTF_8)
+                    if (raw.size >= EXTRA_STATS_MIN_BYTES) {
+                        val encoded = compressZstdBase64(raw)
+                        if (encoded.length + EXTRA_STATS.length + 6 < raw.size) {
+                            stored["stats"] = JsonObject(inline)
+                            stored[EXTRA_STATS] = JsonPrimitive(encoded)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
         if (!changed) return null
         return Compacted(Json.encodeToString(JsonElement.serializer(), JsonObject(stored)), provenance)
     }
@@ -105,21 +137,80 @@ internal object StoredRecords {
 
     /**
      * [record] as it was written: its provenance back in place of its `buildProvenanceRef`, by [provenance] (kept as the
-     * reference when not found), and its bench envelope's details back, the top-level record without the keys it names.
+     * reference when not found), its compressed extra stats merged back into `stats`, and its bench envelope's details
+     * back, the top-level record without the keys it names.
      */
     fun inflate(record: JsonElement?, provenance: (String) -> JsonElement?): JsonElement? {
         if (record !is JsonObject) return record
-        val withProvenance = (record[PROVENANCE_REF] as? JsonPrimitive)?.content?.let(provenance)?.let { value ->
+        val extraStats = (record[EXTRA_STATS] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { encoded ->
+            runCatching { recordOf(String(decompressZstdBase64(encoded), Charsets.UTF_8)) as? JsonObject }.getOrNull()
+        }
+        val withProvenance = if (PROVENANCE_REF in record || extraStats != null) {
             val inflated = LinkedHashMap<String, JsonElement>(record.size)
-            for ((key, element) in record) if (key == PROVENANCE_REF) inflated[PROVENANCE] = value else inflated[key] = element
+            for ((key, element) in record) when {
+                key == PROVENANCE_REF -> {
+                    val resolved = (element as? JsonPrimitive)?.content?.let(provenance)
+                    if (resolved != null) inflated[PROVENANCE] = resolved else inflated[key] = element
+                }
+                key == EXTRA_STATS && extraStats != null -> {}
+                key == "stats" && element is JsonObject && extraStats != null -> {
+                    val merged = LinkedHashMap<String, JsonElement>(element.size + extraStats.size)
+                    merged.putAll(element)
+                    for ((k, v) in extraStats) merged.putIfAbsent(k, v)
+                    inflated[key] = JsonObject(merged)
+                }
+                else -> inflated[key] = element
+            }
+            if (extraStats != null && "stats" !in inflated) inflated["stats"] = extraStats
             JsonObject(inflated)
-        } ?: record
+        } else record
         val bench = withProvenance[BENCH] as? JsonObject ?: return withProvenance
         val omitted = (bench[DETAILS_OMITTED] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.toSet() ?: return withProvenance
         val details = JsonObject(withProvenance.filterKeys { it != BENCH && it !in omitted })
         val restored = LinkedHashMap<String, JsonElement>(bench.size)
         for ((key, value) in bench) if (key == DETAILS_OMITTED) restored[DETAILS] = details else restored[key] = value
         return JsonObject(withProvenance + (BENCH to JsonObject(restored)))
+    }
+}
+
+/**
+ * Lossless zstd storage for large `cases.lab_check` verdicts (e.g., VeriPB proof inputs of hundreds of KiB), kept as
+ * plain text under [PREFIX] so existing rows remain readable and every reader sees the original JSON via [inflate].
+ */
+internal object StoredChecks {
+    const val PREFIX = "zstd:"
+    private const val MIN_BYTES = 2048
+
+    /** [text] compressed under [PREFIX], or null when already compressed, small, or not smaller. */
+    fun compact(text: String): String? {
+        if (text.startsWith(PREFIX)) return null
+        val raw = text.toByteArray(Charsets.UTF_8)
+        if (raw.size < MIN_BYTES) return null
+        val encoded = PREFIX + compressZstdBase64(raw)
+        return encoded.takeIf { it.length < raw.size }
+    }
+
+    /** [text] decompressed when prefixed with [PREFIX], or [text] itself otherwise. */
+    fun inflate(text: String): String =
+        if (!text.startsWith(PREFIX)) text
+        else runCatching { String(decompressZstdBase64(text.removePrefix(PREFIX)), Charsets.UTF_8) }.getOrDefault(text)
+}
+
+private const val ZSTD_LEVEL = 3
+private const val ZSTD_MAX_DECODED_BYTES = 64 * 1024 * 1024
+
+private fun compressZstdBase64(raw: ByteArray): String {
+    val ctx = ZstdCompressCtx().setLevel(ZSTD_LEVEL)
+    val compressed = try { ctx.compress(raw) } finally { ctx.close() }
+    return Base64.getEncoder().encodeToString(compressed)
+}
+
+private fun decompressZstdBase64(encoded: String): ByteArray {
+    val compressed = Base64.getDecoder().decode(encoded)
+    return ZstdInputStreamNoFinalizer(compressed.inputStream()).use { input ->
+        val out = input.readNBytes(ZSTD_MAX_DECODED_BYTES + 1)
+        require(out.size <= ZSTD_MAX_DECODED_BYTES) { "decompressed database payload exceeds limit" }
+        out
     }
 }
 

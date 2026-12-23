@@ -109,7 +109,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
     /** Case [index]'s whole record, final witness and provenance and all: what a source check reads. */
     fun caseRecordText(jobId: Long, index: Int): String? = synchronized(lock) {
         rows("SELECT record FROM cases WHERE job_id = ? AND idx = ?", jobId, index) { it.getString(1) }.firstOrNull()?.let { text ->
-            if (StoredRecords.PROVENANCE_REF !in text) text
+            if (!StoredRecords.needsInflate(text)) text
             else StoredRecords.inflate(recordOf(text), ::provenance)?.toString() ?: text
         }
     }
@@ -180,11 +180,86 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
     }
 
     /**
+     * Drop orphaned build provenances no kept case record names any more, returning how many went. Scans `cases` in
+     * read-only chunks outside the write lock and only deletes while [idle] holds and no job or live execution session
+     * is active, so an in-flight worker's `GET`/`PUT provenances/<sha>` cannot race with deletion across processes.
+     */
+    fun dropUnusedProvenances(idle: () -> Boolean, batch: Int = 500): Int {
+        if (!idle()) return 0
+        val watermark = reading { rows("SELECT COALESCE(MAX(rowid), 0) FROM provenances") { it.getLong(1) }.firstOrNull() ?: 0L }
+        if (watermark == 0L) return 0
+        val referenced = HashSet<String>()
+        var cursor = 0L
+        while (true) {
+            if (!idle()) return 0
+            val chunk = reading {
+                rows(
+                    "SELECT rowid, json_extract(record, '$.buildProvenanceRef') FROM cases WHERE rowid > ? AND record IS NOT NULL ORDER BY rowid LIMIT ?",
+                    cursor, PROVENANCE_SCAN_BATCH,
+                ) { r -> r.getLong(1) to r.getString(2) }
+            }
+            if (chunk.isEmpty()) break
+            for ((_, sha) in chunk) if (sha != null) referenced += sha
+            cursor = chunk.last().first
+        }
+        val orphans = mutableListOf<String>()
+        cursor = 0L
+        while (true) {
+            if (!idle()) return 0
+            val chunk = reading {
+                rows(
+                    "SELECT rowid, sha FROM provenances WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?",
+                    cursor, watermark, PROVENANCE_SCAN_BATCH,
+                ) { r -> r.getLong(1) to r.getString(2) }
+            }
+            if (chunk.isEmpty()) break
+            for ((_, sha) in chunk) if (sha !in referenced) orphans += sha
+            cursor = chunk.last().first
+        }
+        var dropped = 0
+        for (group in orphans.chunked(batch)) {
+            if (!idle()) break
+            val deleted = synchronized(lock) {
+                transaction {
+                    val active = rows("SELECT 1 FROM jobs WHERE status = 'RUNNING' LIMIT 1") { 1 }.isNotEmpty() ||
+                        rows("SELECT 1 FROM execution_sessions WHERE desired != 'stop' LIMIT 1") { 1 }.isNotEmpty()
+                    if (active) return@transaction -1
+                    var count = 0
+                    for (sha in group) {
+                        if (update("DELETE FROM provenances WHERE sha = ?", sha) > 0) {
+                            provenances.remove(sha)
+                            count++
+                        }
+                    }
+                    count
+                }
+            }
+            if (deleted < 0) break
+            dropped += deleted
+        }
+        return dropped
+    }
+
+    /** Drop provenance parts no kept provenance names any more; how many went. */
+    fun dropUnusedProvenanceParts(): Int = synchronized(lock) {
+        transaction {
+            val dropped = update(
+                """DELETE FROM provenance_parts WHERE sha NOT IN (
+                    SELECT value FROM provenances p, json_each(p.provenance)
+                    WHERE json_valid(p.provenance) AND key LIKE '%$PART_REF')""",
+            )
+            if (dropped > 0) parts.clear()
+            dropped
+        }
+    }
+
+    /**
      * Keep the lab's verdict on case [index]'s solution claim ([com.eignex.lab.checker.LabCheck]), as JSON, replacing
      * any earlier one. Every reader of the case sees it as its record's `labCheck` ([withLabCheck]).
      */
     fun caseCheck(jobId: Long, index: Int, check: String) {
-        val updated = synchronized(lock) { update("UPDATE cases SET lab_check = ? WHERE job_id = ? AND idx = ?", check, jobId, index) }
+        val stored = StoredChecks.compact(check) ?: check
+        val updated = synchronized(lock) { update("UPDATE cases SET lab_check = ? WHERE job_id = ? AND idx = ?", stored, jobId, index) }
         if (updated != 0) {
             synchronized(scoring) { scoring.remove(jobId) }
         }
@@ -321,8 +396,9 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
 }
 
 /** Provenance keys whose values repeat across thousands of provenances, kept once each ([PlanRepository.keepProvenance]). */
-private val SHARED_PARTS = setOf("harness", "runtime")
+private val SHARED_PARTS = setOf("harness", "runtime", "distribution")
 private const val PART_REF = "PartRef"
+private const val PROVENANCE_SCAN_BATCH = 2000
 
 private const val PAGE_JOBS = 8
 private const val PAGE_CHARACTERS = 16L * 1024 * 1024

@@ -243,4 +243,13 @@ class DiskUsageTest {
         assertFalse(dir.resolve(DuRunner.PID_DIR).exists())
     }
 
+    @Test
+    fun `corpus inside the data directory is listed once rather than twice`() {
+        val dir = testDir("disk-corpus-in-data")
+        val corpus = dir.resolve("corpus").createDirectories()
+        val config = Config(dataDir = dir, corpusDir = corpus, auth = Auth.Disabled)
+        val places = DiskUsage(config.paths, config.docker).places()
+        assertEquals(listOf("corpus cache" to corpus), places.filter { it.second == corpus })
+    }
+
 }

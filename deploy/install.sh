@@ -183,6 +183,11 @@ Darwin)
       chmod 700 "$LAB_DATA/maintenance/$script.new"
       mv "$LAB_DATA/maintenance/$script.new" "$LAB_DATA/maintenance/$script"
     done
+    if [[ -f "$here/deploy/nomad/prune-runtime.sh" ]]; then
+      cp "$here/deploy/nomad/prune-runtime.sh" "$LAB_DATA/maintenance/prune-runtime.sh.new"
+      chmod 700 "$LAB_DATA/maintenance/prune-runtime.sh.new"
+      mv "$LAB_DATA/maintenance/prune-runtime.sh.new" "$LAB_DATA/maintenance/prune-runtime.sh"
+    fi
     maintenance="$LAB_DATA/maintenance/host-maintenance.sh"
   fi
   if [[ -f "$HOME/.config/eignex-lab/dynamic-dns.json" ]] && ! PATH="$path" command -v jq >/dev/null; then
@@ -202,6 +207,41 @@ Darwin)
     esac > "$stage/$label.plist"
     plutil -lint -s "$stage/$label.plist"
   done
+  # Keep Spotlight off on every lab volume across reboots and macOS updates. The plist is root-owned (0644 root:wheel)
+  # and runs an inline script so a root daemon never executes user-writable files under $LAB_DATA.
+  # shellcheck disable=SC2016 # literal inline shell script for /bin/sh -c
+  spotlight_guard='seen="
+"
+for dir in "$@"; do
+  [ -n "$dir" ] && [ -d "$dir" ] || continue
+  volume="$(df -P "$dir" 2>/dev/null | awk '\''NR == 2 { line = $0; for (i = 1; i < 6; i++) sub(/^[^ ]+ +/, "", line); print line }'\'')" || continue
+  case "$seen" in
+    *"
+$volume
+"*) continue ;;
+  esac
+  seen="${seen}${volume}
+"
+  state="$(mdutil -s "$volume" 2>/dev/null | awk '\''NR > 1 && NF { sub(/^[ \t]+/, ""); print; exit }'\'')" || state=""
+  case "$state" in
+    "Indexing enabled"*)
+      if [ "$volume" = / ]; then
+        mdutil -i off "$volume" >/dev/null
+      else
+        # -X removes .Spotlight-V100 (including VolumeConfiguration.plist), so -i off and -d must run after -X to persist across reboots.
+        mdutil -i off "$volume" >/dev/null && mdutil -X "$volume" >/dev/null && mdutil -i off "$volume" >/dev/null && mdutil -d "$volume" >/dev/null
+      fi
+      ;;
+  esac
+done'
+  spotlight_dirs=(/)
+  for dir in "$LAB_DATA" "${LAB_JOBS:-}" "${LAB_CORPUS:-}" "${LAB_JOBS_ARCHIVE:-}" "${LAB_ARTIFACT_ARCHIVE:-}"; do
+    [[ -n "$dir" ]] && spotlight_dirs+=("$dir")
+  done
+  printf 'PATH=/usr/bin:/bin:/usr/sbin:/sbin\n' |
+    launchd_plist "com.eignex.lab.spotlight-off" root / /var/log/eignex-lab-spotlight-off.log false 3600 \
+      /bin/sh -c "$spotlight_guard" spotlight-off "${spotlight_dirs[@]}" > "$stage/com.eignex.lab.spotlight-off.plist"
+  plutil -lint -s "$stage/com.eignex.lab.spotlight-off.plist"
   [[ -n "$dry" ]] && { echo "dry run: service files in $stage"; exit 0; }
   # Login agents under the same labels, or brew's own colima agent, would run a second copy once someone logs in.
   for agent in "$HOME"/Library/LaunchAgents/com.eignex.lab.*.plist "$HOME/Library/LaunchAgents/sh.brew.colima.plist"; do
@@ -210,14 +250,16 @@ Darwin)
     mv "$agent" "$agent.disabled"
     echo "disabled login agent $agent"
   done
-  for role in "${roles[@]}"; do
+  for role in "${roles[@]}" spotlight-off; do
     label="com.eignex.lab.$role"
     reload_daemon "$label" "$stage/$label.plist"
   done
   rm -rf "$stage"
   sudo pmset -a sleep 0 disksleep 0
   # Spotlight indexing the lab's churning job files grew its index on the data volume to 67 GB and filled it
-  # (2026-12-04): keep indexing off on every volume the lab writes to, and drop an index that was being kept. The
+  # (2026-12-04): keep indexing off on every volume the lab writes to, and drop an index that was being kept.
+  # mdutil -X removes .Spotlight-V100 (including VolumeConfiguration.plist), so -i off and -d must run after -X
+  # to persist across reboots. The spotlight-off daemon enforces the same rule at boot and hourly, and the
   # maintenance job reports a lab volume it comes back to.
   seen=$'\n'
   for dir in / "$LAB_DATA" "${LAB_JOBS:-}" "${LAB_CORPUS:-}" "${LAB_JOBS_ARCHIVE:-}" "${LAB_ARTIFACT_ARCHIVE:-}"; do
@@ -229,10 +271,17 @@ Darwin)
     seen+="$volume"$'\n'
     state="$(mdutil -s "$volume" 2>/dev/null | awk 'NR > 1 && NF { sub(/^[ \t]+/, ""); print; exit }')" || state=""
     [[ "$state" == "Indexing enabled"* ]] || continue
-    if sudo mdutil -i off "$volume" >/dev/null && { [[ "$volume" == / ]] || sudo mdutil -X "$volume" >/dev/null; }; then
+    if [[ "$volume" == / ]]; then
+      if sudo mdutil -i off "$volume" >/dev/null; then
+        echo "turned Spotlight indexing off on $volume"
+      else
+        echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume'" >&2
+      fi
+    elif sudo mdutil -i off "$volume" >/dev/null && sudo mdutil -X "$volume" >/dev/null &&
+      sudo mdutil -i off "$volume" >/dev/null && sudo mdutil -d "$volume" >/dev/null; then
       echo "turned Spotlight indexing off on $volume"
     else
-      echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume'" >&2
+      echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume' && sudo mdutil -X '$volume' && sudo mdutil -i off '$volume' && sudo mdutil -d '$volume'" >&2
     fi
   done
   ;;
