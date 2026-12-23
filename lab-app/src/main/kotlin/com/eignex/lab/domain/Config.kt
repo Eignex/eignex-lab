@@ -118,7 +118,8 @@ data class Config(
     /** The local machine as the lab schedules work on it. */
     val local: LocalNode get() = LocalNode(cores, maxParallel, defaultParallel, localNodeTags)
     /** What the status pages and the queue's read side show of the settings. */
-    val status: StatusSettings get() = StatusSettings(repoUrl, paths, local, minFreeBytes, nomadCapacitySettings)
+    val status: StatusSettings get() = StatusSettings(repoUrl, paths, local, minFreeBytes, nomadCapacitySettings,
+        runCatching { nomadQueue }.getOrNull(), buildCores)
     /** The workers the lab places experiments on ([Placement]). */
     val workers: Workers get() = Workers(local, nomadQueue)
     /** How the lab keeps its disks from filling. */
@@ -290,6 +291,10 @@ data class StatusSettings(
     val minFreeBytes: Long,
     /** The capacity pools' settings file, when the lab has cloud pools. */
     val capacitySettings: Path?,
+    /** The Nomad queue settings, when configured, for read-side placement diagnostics. */
+    val queueSettings: NomadQueueSettings? = null,
+    /** Dedicated native preparation cores (`LAB_BUILD_CORES`), when separated from solve cores. */
+    val buildCores: Int = 0,
 )
 
 /** The workers the lab can place an experiment on ([Config.workers]): the local machine, and the queue's cloud targets when it has one. */

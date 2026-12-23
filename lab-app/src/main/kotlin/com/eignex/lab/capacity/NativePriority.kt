@@ -38,6 +38,13 @@ internal class NativePriority(
     private val queueSettings: NomadQueueSettings? = null,
     private val nativeBuildsApart: Boolean = false,
 ) {
+    /** Outcome of evaluating native admission for one job: allowed headroom (null if blocked), blocking higher-ranked jobs, and other jobs currently holding native sessions. */
+    internal data class Assessment(
+        val headroomMillis: Long?,
+        val blockers: List<Job> = emptyList(),
+        val nativeHolders: List<Job> = emptyList(),
+    )
+
     /** Whether job [id] may start native work now on a worker with [tags] (every native worker when null). */
     fun allows(id: Long, tags: Set<String>? = null): Boolean = headroom(id, tags) != null
 
@@ -47,22 +54,28 @@ internal class NativePriority(
      * for a confirmation, [headroomCores] for another schedule's run), else 0. Null when a job ranked above it needs the
      * native worker, so it may not start native work at all.
      */
-    fun headroom(id: Long, tags: Set<String>? = null): Long? {
+    fun headroom(id: Long, tags: Set<String>? = null): Long? = assess(id, tags).headroomMillis
+
+    /** Full native-priority assessment for [id], naming any higher-ranked jobs that block it and any other jobs holding native sessions. */
+    fun assess(id: Long, tags: Set<String>? = null): Assessment {
         val active = store.active(withCommands = false)
-        val job = active.firstOrNull { it.id == id } ?: store.jobsByIds(listOf(id)).singleOrNull() ?: return null
+        val job = active.firstOrNull { it.id == id } ?: store.jobsByIds(listOf(id)).singleOrNull()
+            ?: return Assessment(null)
         val schedules = store.schedules.all()
         fun reserved(job: Job): Boolean = Placement.localOnly(job.experiment, job.origin, Placement.cloudSchedule(job.origin, schedules))
         fun ranksAbove(higher: Job, lower: Job): Boolean =
             higher.priority > lower.priority || (higher.priority == lower.priority && !reserved(lower) && reserved(higher))
+        val native = store.execution.nativeWork()
+        val nativeHolders = active.filter { it.id != id && it.id in native }
+            .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })
         val above = active.filter {
             val spec = it.experiment
             it.id != id && !it.paused && !it.cancelRequested &&
                 spec.host != Experiments.AWS_HOST && (tags == null || NodeTags.matches(spec.nodeTags, tags)) &&
                 ranksAbove(it, job)
         }
-        if (above.isEmpty()) return 0L
+        if (above.isEmpty()) return Assessment(0L, emptyList(), nativeHolders)
         val cloud by lazy { store.execution.cloudWork() }
-        val native = store.execution.nativeWork()
         val pendingCloudPrepare by lazy {
             store.execution.pendingCloudSessions().filter { it.executionClass != ExecutionClass.SOLVE }.groupBy { it.jobId }
         }
@@ -85,7 +98,7 @@ internal class NativePriority(
                     (eligible != null && eligible.none { it.template.budget.memoryMiB >= memoryFloor })
             }
         }
-        val needed = above.any {
+        val blockers = above.filter {
             when {
                 it.experiment.isAnalysis -> true
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
@@ -202,12 +215,13 @@ internal class NativePriority(
                     }
                 }
             }
-        }
-        if (needed) return null
-        return above.filter { it.id in native }.maxOfOrNull { when (it.origin) {
+        }.sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })
+        if (blockers.isNotEmpty()) return Assessment(null, blockers, nativeHolders)
+        val headroomMillis = above.filter { it.id in native }.maxOfOrNull { when (it.origin) {
             is JobOrigin.Confirmation -> confirmationHeadroomCores
             is JobOrigin.Scheduled -> headroomCores
             is JobOrigin.Submitted -> 0
         } * 1000L } ?: 0L
+        return Assessment(headroomMillis, emptyList(), nativeHolders)
     }
 }

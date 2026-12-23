@@ -332,6 +332,7 @@ placement)
         + (if .localPosition then ", #\(.localPosition) in the local queue" else "" end),
       (if .estimate then "estimate: \(est)" else empty end),
       "sessionVcpus: \(.sessionVcpus // "-"); cases: \(.executingParallel // 0) executing / \(.requestedParallel // 1) requested; \(.pendingParallel // 0) awaiting allocation",
+      (if .preparedBinding then "prepared: \(.preparedBinding)" else empty end),
       (if .parallelismReason then "slots: \(.parallelismReason)" else empty end),
       (if .waiting then "waiting: \(.waiting)" else empty end),
       (if .doing then "doing: \(.doing)" else empty end),
