@@ -70,8 +70,9 @@ fun Application.workerApi(
             call.application.log.warn("regional result refused: ${cause.message}")
             call.respond(HttpStatusCode.UnprocessableEntity, "regional result refused") }
         exception<IllegalArgumentException> { call, cause ->
-            call.application.log.warn("worker request rejected: ${cause.javaClass.simpleName} at ${cause.stackTrace.firstOrNull { it.className.startsWith("com.eignex.lab.") }}")
-            call.respond(HttpStatusCode.BadRequest, "invalid worker request") }
+            val detail = cause.message?.replace(Regex("\\s+"), " ")?.trim()?.take(512)?.ifEmpty { null }
+            call.application.log.warn("worker request rejected: ${cause.javaClass.simpleName}${detail?.let { ": $it" } ?: ""} at ${cause.stackTrace.firstOrNull { it.className.startsWith("com.eignex.lab.") }}")
+            call.respond(HttpStatusCode.BadRequest, detail ?: "invalid worker request") }
         exception<WorkerStorageHeld> { call, _ ->
             call.response.header(STORAGE_HELD_HEADER, "true")
             call.respond(HttpStatusCode.ServiceUnavailable, "worker storage admission held")

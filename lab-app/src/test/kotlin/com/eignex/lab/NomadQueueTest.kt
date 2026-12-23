@@ -3397,6 +3397,8 @@ class NomadQueueTest {
         store.setPriority(blocker, 10)
         q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
         val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        val suppManifest = store.execution.manifest(suppPrep.id)
+        assertEquals(corpusBundle, suppManifest.inputCorpus, "supplemental preparation manifest must carry primary frozen corpus")
         val token = solveToken(suppPrep)
         store.execution.bind(suppPrep.id, token, "alloc-supp-val", "hetzner-1", policy.release)
         val claim = store.execution.claim(suppPrep.id, token, "alloc-supp-val")!!

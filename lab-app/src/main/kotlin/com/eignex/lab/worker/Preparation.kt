@@ -85,8 +85,11 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
             if (remainingRunMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded()
         }
         val replay = manifest.benchReplay
+        // A supplemental platform preparation carries the primary preparation's frozen corpus so undeclared include
+        // directories resolve the exact same files across machines regardless of persistent local corpus contents.
+        val frozenCorpus = replay == null && (manifest.inputCorpus != null || manifest.sharedInputs.isNotEmpty())
         val sharing = if (replay == null) shared else null
-        val corpus = Files.createDirectories(sharing?.root ?: directory.resolve("corpus"))
+        val corpus = Files.createDirectories(if (frozenCorpus || sharing == null) directory.resolve("corpus") else sharing.root)
         fun restoreCorpus(source: Path) {
             Files.walk(source).use { paths -> paths.forEach { file ->
                 checkActive(); val target = corpus.resolve(source.relativize(file))
@@ -96,6 +99,14 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         replay?.corpus?.let { bundle -> restoreCorpus(cache.stage(bundle, ::checkActive) { download(bundle) }) }
         if (!replay?.sharedInputs.isNullOrEmpty()) {
             requireNotNull(shared) { "replay shared inputs require configured transport" }.acquire(replay.sharedInputs, ::checkActive).use { restoreCorpus(it.directory) }
+        }
+        if (frozenCorpus) {
+            trace.step("shared-inputs") {
+                manifest.inputCorpus?.let { bundle -> restoreCorpus(cache.stage(bundle, ::checkActive) { download(bundle) }) }
+                if (manifest.sharedInputs.isNotEmpty()) {
+                    requireNotNull(shared) { "frozen shared inputs require configured transport" }.acquire(manifest.sharedInputs, ::checkActive).use { restoreCorpus(it.directory) }
+                }
+            }
         }
         val env = workerEnvironment(os == "mac") + (inputSigner?.let { mapOf("LAB_INPUT_SIGNER" to it) } ?: emptyMap())
         // Shared inputs are published by content hash and verified on every fetch, so the bench may plan from a corpus
@@ -348,6 +359,10 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         // Aligned arms resolved identical input digests, so any arm that did plan left every selected input resolvable.
         val sharedInputs = trace.step("shared-inputs") { when {
             sharing == null -> emptyList()
+            frozenCorpus && manifest.sharedInputs.isNotEmpty() -> requireNotNull(
+                BenchSelections.covering(manifest.sharedInputs, inputPaths)
+            ) { "frozen primary shared inputs omitted a selected input" }
+            frozenCorpus -> sharing.forRoot(corpus).publish(inputPaths, ::checkActive, declared)
             reusedSelections.isNotEmpty() && !planned -> requireNotNull(BenchSelections.covering(
                 reusedSelections.values.flatMap { it.sharedInputs }, inputPaths)) { "accepted selection omitted a selected input" }
             else -> try { sharing.publish(inputPaths, ::checkActive, declared) }

@@ -466,7 +466,7 @@ class NomadQueue(
                 if (((!admittedSolve && liveSolvesNow.size < limit) || hasUnplacedWaitingSolve) &&
                     spec.isBench && buildTarget == null && recipe.benchReplay == null &&
                     spec.host != Experiments.LAB_HOST && !Placement.localOnly(spec, current.origin, Placement.cloudSchedule(current.origin, schedules))) {
-                    admitSupplementalPreparation(current, spec, recipe, settings, specSolveTargets, ::preparationForTarget,
+                    admitSupplementalPreparation(current, spec, recipe, preparation, settings, specSolveTargets, ::preparationForTarget,
                         sessions, liveSolvesNow, targets, activeJobs, backlog, boundJobs, ::preparationBudget, ::preparationAvailable)
                 }
             } catch (failure: Exception) {
@@ -685,7 +685,7 @@ class NomadQueue(
      * cannot take more work and another compatible platform is ready or eligible.
      */
     private fun admitSupplementalPreparation(
-        job: Job, spec: ExperimentSpec, recipe: WorkManifest, settings: NomadQueueSettings,
+        job: Job, spec: ExperimentSpec, recipe: WorkManifest, primary: PreparationResult, settings: NomadQueueSettings,
         specSolveTargets: List<NomadQueueTarget>, preparationForTarget: (NomadQueueTarget) -> PreparationResult?,
         sessions: List<ExecutionSession>, liveSolves: List<ExecutionSession>, readyTargets: List<NomadQueueTarget>,
         active: List<Job>, backlog: List<Job>, boundJobs: Set<Long>,
@@ -756,6 +756,7 @@ class NomadQueue(
         val prepIter = ExecutionStore.platformPreparation(target.os, target.arch)
         val manifest = WorkManifest(session, settings.release, spec, recipe.arms, emptyList(), recipe.bundles, budget,
             preparationTimeoutSec = settings.preparationTimeoutSec,
+            inputCorpus = primary.corpus, sharedInputs = primary.sharedInputs,
             reusableBuilds = reusable, selectionSources = recipe.selectionSources)
         backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target, ExecutionClass.PREPARE),
             nativeBuildsApart = target.native && config.buildCores > 0,

@@ -88,4 +88,22 @@ class WorkerDiagnosticsTest {
             assertEquals(200, response.statusCode())
         } finally { server.stop(0); deleteTree(root) }
     }
+
+    @Test fun `coordinator client includes HTTP 400 response detail in its failure message`() {
+        val root = testDir("bad-request-client")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/commit") { exchange ->
+            exchange.requestBody.readAllBytes()
+            val body = "supplemental preparation resolved different corpus bytes\n".toByteArray()
+            exchange.sendResponseHeaders(400, body.size.toLong()); exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val identity = root.resolve("identity").also { Files.writeString(it, "identity") }
+            val coordinator = CoordinatorClient(URI("http://127.0.0.1:${server.address.port}"), "session", "token", "allocation",
+                identity, HttpClient.newHttpClient(), { 10_000 }, { 10_000 }, { }, { null })
+            val failure = assertFailsWith<IllegalStateException> { coordinator.json("commit", "{}") }
+            assertEquals("worker API HTTP 400: supplemental preparation resolved different corpus bytes", failure.message)
+        } finally { server.stop(0); deleteTree(root) }
+    }
 }
