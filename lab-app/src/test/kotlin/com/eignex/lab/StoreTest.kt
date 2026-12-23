@@ -39,7 +39,7 @@ class StoreTest {
     }
 
     @Test
-    fun `latest scheduled run updates changed problem features and invalidates trend points without letting older retries revert them`() {
+    fun `scheduled runs update changed problem features globally without letting older runs from any schedule revert them`() {
         val store = store()
         val key = ProblemKey("miplib2017", "beavma")
         fun problemWith(themes: String, logic: String) = BenchRuns.problem(
@@ -52,22 +52,31 @@ class StoreTest {
             ),
         )
         val spec = ExperimentSpec("sweep", bench = BenchSpec("bench.json"))
-        val oldId = store.create("sweep@old", "old", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep"))
-        val newId = store.create("sweep@new", "new", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep"))
+        val scheduleAOldId = store.create("sweep-a@old", "old", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep-a"))
+        val scheduleBNewId = store.create("sweep-b@new", "new", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep-b"))
+        val scheduleBNextId = store.create("sweep-b@next", "next", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep-b"))
         store.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("linear-real", "mip"), "arithmetic", "MIP")))
-        store.trendPoints.save(oldId, StoredTrendPoint("fixture", null, 1, null, setOf(key)))
+        store.trendPoints.save(scheduleAOldId, StoredTrendPoint("fixture", null, 1, null, setOf(key)))
         val revBefore = store.references.featureRevision()
 
-        recordScheduledFeatures(store, store.job(newId)!!, listOf(problemWith("mip", "MIP")))
+        recordScheduledFeatures(store, store.job(scheduleBNewId)!!, listOf(problemWith("mip", "MIP")))
+
+        val revAfterUpdate = store.references.featureRevision()
+        assertEquals(listOf("mip"), store.references.features(listOf(key))[key]?.themes)
+        assertTrue(revAfterUpdate > revBefore)
+        assertTrue(store.trendPoints.load(listOf(scheduleAOldId)).isEmpty())
+
+        // An unchanged newer run advances provenance without bumping the revision or invalidating trend points.
+        store.trendPoints.save(scheduleBNewId, StoredTrendPoint("fixture", null, 1, null, setOf(key)))
+        recordScheduledFeatures(store, store.job(scheduleBNextId)!!, listOf(problemWith("mip", "MIP")))
+        assertEquals(revAfterUpdate, store.references.featureRevision())
+        assertEquals(setOf(scheduleBNewId), store.trendPoints.load(listOf(scheduleBNewId)).keys)
+
+        // An older run from another schedule must not revert the newer classification.
+        recordScheduledFeatures(store, store.job(scheduleAOldId)!!, listOf(problemWith("linear-real,mip", "MIP")))
 
         assertEquals(listOf("mip"), store.references.features(listOf(key))[key]?.themes)
-        assertTrue(store.references.featureRevision() > revBefore)
-        assertTrue(store.trendPoints.load(listOf(oldId)).isEmpty())
-
-        // Retrying an older scheduled run must not revert the newer classification.
-        recordScheduledFeatures(store, store.job(oldId)!!, listOf(problemWith("linear-real,mip", "MIP")))
-
-        assertEquals(listOf("mip"), store.references.features(listOf(key))[key]?.themes)
+        assertEquals(revAfterUpdate, store.references.featureRevision())
     }
 
     @Test

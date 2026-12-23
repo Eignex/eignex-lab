@@ -10,10 +10,10 @@ import com.eignex.lab.analysis.References
 
 /** The reference solvers' rows (`reference_rows`) and the classifier's problem features (`problem_features`). */
 class ReferenceRepository internal constructor(db: Database, lock: Any) : Repository(db, lock) {
-    private var featureRev = 0L
-
-    /** Monotonic revision incremented whenever [putFeatures] writes updated classifications. */
-    fun featureRevision(): Long = synchronized(lock) { featureRev }
+    /** Monotonic revision persisted in SQLite whenever stored problem classifications change. */
+    fun featureRevision(): Long = reading {
+        rows("SELECT COALESCE(MAX(updated_at), 0) FROM problem_features") { it.getLong(1) }.firstOrNull() ?: 0L
+    }
     /** Mark stale the rows whose solver version the lab no longer trusts ([References.stale]). The runner does this
      *  when it starts; opening a store writes nothing. */
     fun retireStale(): Int = synchronized(lock) {
@@ -157,22 +157,85 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     fun putFeatures(features: List<ProblemFeatures>) = synchronized(lock) {
         if (features.isEmpty()) return@synchronized
         transaction {
+            val rev = nextFeatureRevision()
             connection.sqlPrepared(
-                "INSERT OR REPLACE INTO problem_features (collection, problem, themes, structure, logic) VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO problem_features (collection, problem, themes, structure, logic, source_job_id, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
             ) { upsert ->
                 for (f in features) {
-                    upsert.update(f.collection, f.problem, Json.encodeToString(f.themes), f.structure, f.logic)
+                    upsert.update(f.collection, f.problem, Json.encodeToString(f.themes), f.structure, f.logic, rev)
                 }
             }
-            val updated = features.map { ProblemKey(it.collection, it.problem) }.toSet()
-            val affected = connection.sqlRows("SELECT job_id, problems FROM trend_points") { row ->
-                row.getLong("job_id").takeIf {
-                    Json.decodeFromString<List<ProblemKey>>(row.getString("problems")).any { it in updated }
-                }
-            }.filterNotNull()
-            for (job in affected) update("DELETE FROM trend_points WHERE job_id = ?", job)
+            invalidateTrendPointsFor(features.map { ProblemKey(it.collection, it.problem) }.toSet())
         }
-        featureRev++
+    }
+
+    /**
+     * Persist classifications from scheduled run [jobId], keyed globally by (collection, problem). Entries already
+     * recorded by a newer job from any schedule are left intact; unchanged entries advance [source_job_id] without
+     * bumping [featureRevision] or invalidating trend points.
+     */
+    fun putScheduledFeatures(features: List<ProblemFeatures>, jobId: Long) = synchronized(lock) {
+        if (features.isEmpty()) return@synchronized
+        transaction {
+            val rev = nextFeatureRevision()
+            val changed = mutableSetOf<ProblemKey>()
+            connection.sqlPrepared(
+                "SELECT themes, structure, logic, source_job_id FROM problem_features WHERE collection = ? AND problem = ?",
+            ) { select ->
+                connection.sqlPrepared(
+                    "INSERT OR REPLACE INTO problem_features (collection, problem, themes, structure, logic, source_job_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ) { upsert ->
+                    connection.sqlPrepared(
+                        "UPDATE problem_features SET source_job_id = ? WHERE collection = ? AND problem = ?",
+                    ) { stampJob ->
+                        for (f in features) {
+                            val key = ProblemKey(f.collection, f.problem)
+                            val existing = select.rows(f.collection, f.problem) { r ->
+                                val storedJob = r.getLong("source_job_id").takeUnless { r.wasNull() }
+                                ProblemFeatures(
+                                    f.collection,
+                                    f.problem,
+                                    Json.decodeFromString(r.getString("themes")),
+                                    r.getString("structure"),
+                                    r.getString("logic"),
+                                ) to storedJob
+                            }.firstOrNull()
+                            when {
+                                existing == null -> {
+                                    upsert.update(f.collection, f.problem, Json.encodeToString(f.themes), f.structure, f.logic, jobId, rev)
+                                    changed += key
+                                }
+                                existing.second != null && jobId < existing.second!! -> Unit
+                                existing.first == f -> {
+                                    if (existing.second == null || jobId > existing.second!!) {
+                                        stampJob.update(jobId, f.collection, f.problem)
+                                    }
+                                }
+                                else -> {
+                                    upsert.update(f.collection, f.problem, Json.encodeToString(f.themes), f.structure, f.logic, jobId, rev)
+                                    changed += key
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (changed.isNotEmpty()) invalidateTrendPointsFor(changed)
+        }
+    }
+
+    private fun nextFeatureRevision(): Long {
+        val current = rows("SELECT COALESCE(MAX(updated_at), 0) FROM problem_features") { it.getLong(1) }.firstOrNull() ?: 0L
+        return maxOf(now(), current + 1L)
+    }
+
+    private fun invalidateTrendPointsFor(updated: Set<ProblemKey>) {
+        val affected = connection.sqlRows("SELECT job_id, problems FROM trend_points") { row ->
+            row.getLong("job_id").takeIf {
+                Json.decodeFromString<List<ProblemKey>>(row.getString("problems")).any { it in updated }
+            }
+        }.filterNotNull()
+        for (job in affected) update("DELETE FROM trend_points WHERE job_id = ?", job)
     }
 
     /** The classifier's features of each of [keys] that has them, keyed by (collection, problem). */

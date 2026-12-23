@@ -186,14 +186,6 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         ) { it.getLong(1) }.firstOrNull()
     }
 
-    /** The newest non-cancelled run of schedule [series] ([JobOrigin.Scheduled]), null when none exists. */
-    fun latestOfSeries(series: String): Long? = reading {
-        rows(
-            "SELECT id FROM jobs WHERE status != ? AND origin = ? AND series = ? ORDER BY id DESC LIMIT 1",
-            Status.CANCELLED.name, JobOrigin.SCHEDULED, series,
-        ) { it.getLong(1) }.firstOrNull()
-    }
-
     /** The jobs [ids], without their commands, with their [Job.counts]. */
     fun jobsByIds(ids: Collection<Long>): List<Job> = reading {
         if (ids.isEmpty()) emptyList() else jobsWhere("id IN (${ids.joinToString(",") { "?" }}) ORDER BY id", *ids.toTypedArray(), withCommands = false)

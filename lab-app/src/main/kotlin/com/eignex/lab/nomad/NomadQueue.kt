@@ -1130,22 +1130,14 @@ class NomadQueue(
 }
 
 /**
- * Persists source classifications declared on a scheduled run's planned problems. The newest run of a schedule updates
- * changed entries so re-classifications propagate across trends and scoreboards; an older retried run only fills
- * missing entries so it never reverts newer classifications.
+ * Persists source classifications declared on a scheduled run's planned problems. Freshness is tracked globally per
+ * problem by producing job id, so newer scheduled runs update changed classifications across schedules while older
+ * delayed or retried runs never revert newer classifications.
  */
 internal fun recordScheduledFeatures(store: Store, job: Job, problems: List<Problem>) {
-    val scheduled = job.origin as? JobOrigin.Scheduled ?: return
+    if (job.origin !is JobOrigin.Scheduled) return
     val features = problems.mapNotNull(ProblemFeatures::from).distinctBy { it.collection to it.problem }
-    if (features.isEmpty()) return
-    val known = store.references.features(features.map { ProblemKey(it.collection, it.problem) })
-    val latest = store.latestOfSeries(scheduled.schedule)
-    val isLatest = latest == null || job.id >= latest
-    val updates = features.filter { f ->
-        val key = ProblemKey(f.collection, f.problem)
-        if (isLatest) known[key] != f else key !in known
-    }
-    store.references.putFeatures(updates)
+    store.references.putScheduledFeatures(features, job.id)
 }
 
 /**

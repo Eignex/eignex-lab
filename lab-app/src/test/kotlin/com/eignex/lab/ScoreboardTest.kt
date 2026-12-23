@@ -289,23 +289,25 @@ class ScoreboardTest {
     }
 
     @Test
-    fun `cached scoreboard refreshes themes after problem features are updated`() {
-        val store = Store(testDir("ref-cache-features").resolve("lab.db"))
+    fun `cached scoreboard refreshes themes when another store instance updates problem features`() {
+        val db = testDir("ref-cache-features").resolve("lab.db")
+        val apiStore = Store(db)
+        val coordinatorStore = Store(db)
         val p1 = Problem("miplib2017", "beavma", collection = "miplib2017", format = "MPS")
-        store.references.put(listOf(p1.referenceKey to Reference("cp-sat", false, null, true, true, 500, 10_000)), "test")
-        store.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("linear-real", "mip"), "arithmetic", "MIP")))
-        val jobId = store.create("sweep", "main", emptyList(), experiment = ExperimentSpec("sweep", listOf(mapOf("suite" to "miplib2017"))))
-        store.plan(jobId, listOf(PlannedArm(shortArm, "abc")), listOf(p1), Experiments.cases(1, 1, emptyList()), listOf("true" to 10L))
-        store.caseRecord(jobId, 0, """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":100,"budgetMs":10000}""")
-        store.commandFinished(jobId, 0, 0)
-        store.finish(jobId, Status.DONE, null)
+        coordinatorStore.references.put(listOf(p1.referenceKey to Reference("cp-sat", false, null, true, true, 500, 10_000)), "test")
+        coordinatorStore.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("linear-real", "mip"), "arithmetic", "MIP")))
+        val jobId = coordinatorStore.create("sweep", "main", emptyList(), experiment = ExperimentSpec("sweep", listOf(mapOf("suite" to "miplib2017"))))
+        coordinatorStore.plan(jobId, listOf(PlannedArm(shortArm, "abc")), listOf(p1), Experiments.cases(1, 1, emptyList()), listOf("true" to 10L))
+        coordinatorStore.caseRecord(jobId, 0, """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":100,"budgetMs":10000}""")
+        coordinatorStore.commandFinished(jobId, 0, 0)
+        coordinatorStore.finish(jobId, Status.DONE, null)
 
-        ReferenceCache(store).use { cache ->
+        ReferenceCache(apiStore).use { cache ->
             val params = io.ktor.http.parametersOf("job" to listOf(jobId.toString()), "by" to listOf("theme"))
             val before = cache.scoreboard(params)
             assertEquals(listOf("linear-real", "mip"), before.board?.rows?.map { it.group }?.sorted())
 
-            store.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("mip"), "arithmetic", "MIP")))
+            coordinatorStore.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("mip"), "arithmetic", "MIP")))
 
             val deadline = System.currentTimeMillis() + 5_000
             var groups = cache.scoreboard(params).board?.rows?.map { it.group }.orEmpty()
