@@ -1125,12 +1125,19 @@ class NomadQueue(
             CaseCommand(command, execution?.resources?.timeoutSeconds ?: Experiments.profileTimeoutSec(arm), execution?.resources?.cpus ?: arm.cores)
         }
         store.prepareNomad(job.id, recipe.arms, problems, cases, commands)
-        if (job.origin is JobOrigin.Scheduled) {
-            val features = problems.mapNotNull(ProblemFeatures::from).distinctBy { it.collection to it.problem }
-            val known = store.references.features(features.map { ProblemKey(it.collection, it.problem) }).keys
-            store.references.putFeatures(features.filter { ProblemKey(it.collection, it.problem) !in known })
-        }
+        recordScheduledFeatures(store, job, problems)
     }
+}
+
+/**
+ * Persists source classifications declared on a scheduled run's planned problems. Freshness is tracked globally per
+ * problem by producing job id, so newer scheduled runs update changed classifications across schedules while older
+ * delayed or retried runs never revert newer classifications.
+ */
+internal fun recordScheduledFeatures(store: Store, job: Job, problems: List<Problem>) {
+    if (job.origin !is JobOrigin.Scheduled) return
+    val features = problems.mapNotNull(ProblemFeatures::from).distinctBy { it.collection to it.problem }
+    store.references.putScheduledFeatures(features, job.id)
 }
 
 /**

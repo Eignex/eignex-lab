@@ -149,13 +149,24 @@ class ScoreboardTest {
             """{"kind":"satisfy","maximize":false,"feasible":true,"objective":null,"proven":true,"timeToBestMs":5,"budgetMs":60000,"stats":{$stats}}"""
         val cases = listOf(
             case("nra", record(""""solvePipeline":"refuted"""")),
+            case("qp", record(""""solvePipeline":"refuted"""")),
+            case("lp", record(""""solvePipeline":"refuted"""")),
+            case("mip", record(""""solvePipeline":"refuted"""")),
             case("bad", record(""""loadError":"no such file"""")),
         )
-        val features = mapOf(ProblemKey("c", "nra") to ProblemFeatures("c", "nra", logic = "QF_NRA"))
+        val features = mapOf(
+            ProblemKey("c", "nra") to ProblemFeatures("c", "nra", logic = "QF_NRA"),
+            ProblemKey("c", "qp") to ProblemFeatures("c", "qp", logic = "QP"),
+            ProblemKey("c", "lp") to ProblemFeatures("c", "lp", logic = "LP"),
+            ProblemKey("c", "mip") to ProblemFeatures("c", "mip", logic = "MIP"),
+        )
 
         val profiles = Scoreboard.profiles(cases, features).mapKeys { it.key.problem }
 
-        assertEquals(mapOf("nra" to "Nonlinear", "bad" to "did not load"), profiles.mapValues { it.value.problemClass })
+        assertEquals(
+            mapOf("nra" to "Nonlinear", "qp" to "Nonlinear", "lp" to "Continuous", "mip" to "MixedInteger", "bad" to "did not load"),
+            profiles.mapValues { it.value.problemClass },
+        )
         assertEquals(listOf("unknown"), Scoreboard.values(Dimension.TRAIT, cases[0].problem, null, emptyList(), profiles["nra"]))
     }
 
@@ -274,6 +285,37 @@ class ScoreboardTest {
             val duringRetry = cache.scoreboard(params)
             assertEquals(Status.QUEUED, duringRetry.job?.status)
             assertTrue((duringRetry.board?.total?.cells?.get("cp-sat")?.candidate ?: 0.0) > 0.5)
+        }
+    }
+
+    @Test
+    fun `cached scoreboard refreshes themes when another store instance updates problem features`() {
+        val db = testDir("ref-cache-features").resolve("lab.db")
+        val apiStore = Store(db)
+        val coordinatorStore = Store(db)
+        val p1 = Problem("miplib2017", "beavma", collection = "miplib2017", format = "MPS")
+        coordinatorStore.references.put(listOf(p1.referenceKey to Reference("cp-sat", false, null, true, true, 500, 10_000)), "test")
+        coordinatorStore.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("linear-real", "mip"), "arithmetic", "MIP")))
+        val jobId = coordinatorStore.create("sweep", "main", emptyList(), experiment = ExperimentSpec("sweep", listOf(mapOf("suite" to "miplib2017"))))
+        coordinatorStore.plan(jobId, listOf(PlannedArm(shortArm, "abc")), listOf(p1), Experiments.cases(1, 1, emptyList()), listOf("true" to 10L))
+        coordinatorStore.caseRecord(jobId, 0, """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":100,"budgetMs":10000}""")
+        coordinatorStore.commandFinished(jobId, 0, 0)
+        coordinatorStore.finish(jobId, Status.DONE, null)
+
+        ReferenceCache(apiStore).use { cache ->
+            val params = io.ktor.http.parametersOf("job" to listOf(jobId.toString()), "by" to listOf("theme"))
+            val before = cache.scoreboard(params)
+            assertEquals(listOf("linear-real", "mip"), before.board?.rows?.map { it.group }?.sorted())
+
+            coordinatorStore.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("mip"), "arithmetic", "MIP")))
+
+            val deadline = System.currentTimeMillis() + 5_000
+            var groups = cache.scoreboard(params).board?.rows?.map { it.group }.orEmpty()
+            while (groups != listOf("mip") && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+                groups = cache.scoreboard(params).board?.rows?.map { it.group }.orEmpty()
+            }
+            assertEquals(listOf("mip"), groups)
         }
     }
 

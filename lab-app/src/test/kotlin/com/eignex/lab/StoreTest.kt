@@ -39,6 +39,47 @@ class StoreTest {
     }
 
     @Test
+    fun `scheduled runs update changed problem features globally without letting older runs from any schedule revert them`() {
+        val store = store()
+        val key = ProblemKey("miplib2017", "beavma")
+        fun problemWith(themes: String, logic: String) = BenchRuns.problem(
+            com.eignex.lab.bench.BenchCase(
+                "miplib2017/beavma/default/1/0",
+                attributes = mapOf(
+                    "suite" to "miplib2017", "collection" to "miplib2017", "problem" to "beavma",
+                    "themes" to themes, "structure" to "arithmetic", "logic" to logic,
+                ),
+            ),
+        )
+        val spec = ExperimentSpec("sweep", bench = BenchSpec("bench.json"))
+        val scheduleAOldId = store.create("sweep-a@old", "old", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep-a"))
+        val scheduleBNewId = store.create("sweep-b@new", "new", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep-b"))
+        val scheduleBNextId = store.create("sweep-b@next", "next", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep-b"))
+        store.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("linear-real", "mip"), "arithmetic", "MIP")))
+        store.trendPoints.save(scheduleAOldId, StoredTrendPoint("fixture", null, 1, null, setOf(key)))
+        val revBefore = store.references.featureRevision()
+
+        recordScheduledFeatures(store, store.job(scheduleBNewId)!!, listOf(problemWith("mip", "MIP")))
+
+        val revAfterUpdate = store.references.featureRevision()
+        assertEquals(listOf("mip"), store.references.features(listOf(key))[key]?.themes)
+        assertTrue(revAfterUpdate > revBefore)
+        assertTrue(store.trendPoints.load(listOf(scheduleAOldId)).isEmpty())
+
+        // An unchanged newer run advances provenance without bumping the revision or invalidating trend points.
+        store.trendPoints.save(scheduleBNewId, StoredTrendPoint("fixture", null, 1, null, setOf(key)))
+        recordScheduledFeatures(store, store.job(scheduleBNextId)!!, listOf(problemWith("mip", "MIP")))
+        assertEquals(revAfterUpdate, store.references.featureRevision())
+        assertEquals(setOf(scheduleBNewId), store.trendPoints.load(listOf(scheduleBNewId)).keys)
+
+        // An older run from another schedule must not revert the newer classification.
+        recordScheduledFeatures(store, store.job(scheduleAOldId)!!, listOf(problemWith("linear-real,mip", "MIP")))
+
+        assertEquals(listOf("mip"), store.references.features(listOf(key))[key]?.themes)
+        assertEquals(revAfterUpdate, store.references.featureRevision())
+    }
+
+    @Test
     fun `activity guards ignore paused work without decoding recipes or commands`() {
         val file = testDir("activity-store").resolve("lab.db")
         val store = Store(file)

@@ -72,6 +72,17 @@ internal object Schema {
                     prepared_admission_hold = NULL
                 WHERE prepared_admission_hold IS NOT NULL AND json_valid(prepared_admission_hold) AND json_extract(prepared_admission_hold, '${'$'}.type') = 'hours'""")
         } },
+        // 27: persist per-problem feature provenance (`source_job_id`) and monotonic update revision (`updated_at`) so
+        // cross-schedule freshness holds globally and separate API/coordinator Store instances observe feature updates.
+        { db -> db.createStatement().use { s ->
+            val columns = buildSet {
+                s.executeQuery("PRAGMA table_info(problem_features)").use { r ->
+                    while (r.next()) add(r.getString("name"))
+                }
+            }
+            if ("source_job_id" !in columns) s.execute("ALTER TABLE problem_features ADD COLUMN source_job_id INTEGER")
+            if ("updated_at" !in columns) s.execute("ALTER TABLE problem_features ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */
