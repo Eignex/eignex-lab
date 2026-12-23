@@ -725,13 +725,15 @@ internal fun referenceVerdict(r: Reference?): Html {
         }
     val word =
         when {
+            r.transcript != null -> r.transcript.label()
             r.feasible == false -> "infeasible"
             r.feasible == null -> "unknown"
             r.objective != null -> number(r.objective) + if (r.proven) "*" else ""
             else -> "sat"
         }
+    val detail = r.transcript?.let { "; ${it.detail()}" }.orEmpty()
     val title =
-        "${r.solver}: ${fixed(2, r.elapsedMs / 1000.0)}s of a ${r.budgetMs / 1000}s budget"
+        "${r.solver}: ${fixed(2, r.elapsedMs / 1000.0)}s of a ${r.budgetMs / 1000}s budget$detail"
     return buildHtml {
         span {
             attributes["title"] = (title)
@@ -785,6 +787,13 @@ private fun outcomeWord(outcome: Outcome?, status: Status): Html =
                 span(classes = "FAILED") {
                     attributes["title"] = (outcome.sourceValidationReason.orEmpty())
                     text("invalid solution")
+                }
+            }
+        outcome.transcript != null ->
+            buildHtml {
+                span(classes = if (outcome.transcript.solvedQueries == 0) "muted" else null) {
+                    attributes["title"] = outcome.transcript.detail()
+                    emit(outcome.transcript.label())
                 }
             }
         outcome.feasible == false -> buildHtml { text("infeasible") }

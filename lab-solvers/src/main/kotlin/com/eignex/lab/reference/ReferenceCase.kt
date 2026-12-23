@@ -1,6 +1,7 @@
 package com.eignex.lab.reference
 
 import com.eignex.lab.checker.*
+import com.eignex.lab.domain.IncrementalTranscript
 import com.eignex.lab.util.sha256Hex
 
 import kotlinx.serialization.json.JsonNull
@@ -38,13 +39,18 @@ class ReferenceCase(
                 modelSha256 = hashes.getValue("model"))
             check(hashes == CorpusFiles.sourceHashes(instance)) { "reference source changed during solve" }
             val r = run.result
+            val incrementalSmt = instance.format == Format.SMTLIB && r.stats[IncrementalTranscript.STAT_INCREMENTAL] == "true"
             r.assignment?.let { File(out, "$name.sol").writeText(it) }
             File(out, "$name.out").writeText(r.rawOutput)
             record(
                 solverId = run.solver, timestamp = timestamp, hashes = hashes,
                 kind = if (run.optimize) "optimize" else "satisfy", maximize = run.maximize, result = r,
-                finalWitness = if (instance.format.usesScipSourceReader) r.assignment
-                    else if (r.feasible == true) Witness.final(instance.format, r.rawOutput) else null,
+                finalWitness = when {
+                    instance.format.usesScipSourceReader -> r.assignment
+                    incrementalSmt -> null
+                    r.feasible == true -> Witness.final(instance.format, r.rawOutput)
+                    else -> null
+                },
                 outputSha256 = sha256Hex(r.rawOutput.toByteArray()),
             )
         }.getOrElse { failure ->
@@ -88,10 +94,18 @@ class ReferenceCase(
         put("timeToBestMs", result.timeToBestMs)
         put("timeToFirstFeasibleMs", result.timeToFirstFeasibleMs)
         put("proven", result.proven)
-        val checking = if (instance.format.usesScipSourceReader) mapOf(
-            "sourceValidation" to LabCheck.UNSUPPORTED,
-            "sourceValidationReason" to "no independent source checker is registered for format ${instance.format}",
-        ) else emptyMap()
+        val incrementalSmt = instance.format == Format.SMTLIB && result.stats[IncrementalTranscript.STAT_INCREMENTAL] == "true"
+        val checking = when {
+            instance.format.usesScipSourceReader -> mapOf(
+                "sourceValidation" to LabCheck.UNSUPPORTED,
+                "sourceValidationReason" to "no independent source checker is registered for format ${instance.format}",
+            )
+            incrementalSmt -> mapOf(
+                "sourceValidation" to LabCheck.UNSUPPORTED,
+                "sourceValidationReason" to SmtChecker.INCREMENTAL_UNSUPPORTED_REASON,
+            )
+            else -> emptyMap()
+        }
         put("stats", JsonObject((result.stats + checking).mapValues { JsonPrimitive(it.value) }))
         put("attribution", buildJsonArray { })
         put("timestamp", timestamp)

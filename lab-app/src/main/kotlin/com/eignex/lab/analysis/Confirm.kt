@@ -117,6 +117,15 @@ object Confirm {
                 val x = Outcome.of(ca.record) ?: continue
                 val y = Outcome.of(cb.record) ?: continue
                 if (listOf(x, y).any { it.optimumAssessment?.state == OptimumAssessment.CONTRADICTED }) continue
+                if (x.transcript != null && y.transcript != null) {
+                    if (x.transcript.solvedQueries > 0 && y.transcript.solvedQueries == 0) fl++
+                    if (x.transcript.solvedQueries == 0 && y.transcript.solvedQueries > 0) fg++
+                    if (x.transcript.complete && !y.transcript.complete) pl++
+                    if (!x.transcript.complete && y.transcript.complete) pg++
+                    if (x.transcript.solvedQueries > y.transcript.solvedQueries) ol++
+                    if (x.transcript.solvedQueries < y.transcript.solvedQueries) og++
+                    continue
+                }
                 if (x.rank > 0 && y.rank == 0) fl++
                 if (x.rank == 0 && y.rank > 0) fg++
                 if (x.rank == 0 || y.rank == 0 || x.feasible != y.feasible ||
@@ -147,6 +156,15 @@ object Confirm {
 
     private fun contradictory(cases: List<CaseResult>): Boolean {
         val valid = cases.mapNotNull { c -> Outcome.of(c.record)?.takeIf { it.rank > 0 }?.let { Triple(c, it, objective(c)) } }
+        val transcripts = valid.mapNotNull { it.second.transcript }
+        if (transcripts.isNotEmpty()) {
+            for (i in transcripts.indices) {
+                for (j in i + 1 until transcripts.size) {
+                    if (transcripts[i].disagreements(transcripts[j]).isNotEmpty()) return true
+                }
+            }
+            return false
+        }
         if (valid.any { it.second.feasible == false } && valid.any { it.second.feasible == true }) return true
         if (valid.map { it.second.optimize to it.second.maximize }.distinct().size > 1) return true
         val optima = valid.filter { it.second.optimize && it.second.proven && it.third != null }

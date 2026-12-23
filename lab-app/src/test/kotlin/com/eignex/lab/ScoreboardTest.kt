@@ -311,7 +311,11 @@ class ScoreboardTest {
     fun `scoreboard defaults to theme when problems have themes and falls back to format otherwise`() {
         val store = Store(testDir("ref-default-dim").resolve("lab.db"))
         val p1 = Problem("smt", "p1", collection = "smtlib-qf_lra", format = "SMTLIB")
-        store.references.put(listOf(p1.referenceKey to Reference("z3", false, null, true, true, 50, 10_000)), "test")
+        store.references.put(
+            listOf(p1.referenceKey to Reference("z3", false, null, true, true, 50, 10_000,
+                version = "Z3 version 5.5.0 - 64 bit|sha256=${"a".repeat(64)}|smt-reference-v4")),
+            "test",
+        )
         val jobId = store.create("sweep", "main", emptyList(), experiment = ExperimentSpec("sweep", listOf(mapOf("suite" to "smt"))))
         store.plan(jobId, listOf(PlannedArm(shortArm, "abc")), listOf(p1), Experiments.cases(1, 1, emptyList()), listOf("true" to 10L))
         store.caseRecord(

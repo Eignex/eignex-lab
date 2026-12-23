@@ -47,6 +47,10 @@ interface FormatChecker {
     /** Check [case] with scratch directory [work], which is deleted afterwards. Anything thrown is a check that could
      *  not run ([LabCheck.NOT_RUN]), with what was thrown as the reason; a checker that hangs past its time is too. */
     fun check(case: CheckCase, work: File): Verdict
+
+    /** Optional verdict for a record that intentionally carries no final witness (e.g. an incremental SMT-LIB
+     *  transcript), or null to fall back to the default missing-witness `not-run` verdict. */
+    fun checkWithoutWitness(record: JsonObject): Verdict? = null
 }
 
 /**
@@ -105,6 +109,7 @@ class SourceChecker(
     private fun run(adapter: FormatChecker, problem: Problem, record: JsonObject, witness: String?, hashes: Map<String, String>,
                     revision: Revision?): Verdict {
         if (witness.isNullOrBlank()) {
+            adapter.checkWithoutWitness(record)?.let { return it }
             return Verdict(LabCheck.NOT_RUN, "the record kept no final witness (the bench keeps one of at most 8 MiB)")
         }
         workRoot.mkdirs()

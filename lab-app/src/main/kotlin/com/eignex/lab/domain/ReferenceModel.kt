@@ -28,6 +28,8 @@ data class Reference(
     /** Which source files the verdict is on, as [References.identity] digests a record's `sourceHashes`: null for an
      *  unbound row, from before the lab kept it, which only counts where the source is unknown too. */
     val sourceIdentity: String? = null,
+    /** Per-query response sequence for an incremental (multi-query) SMT-LIB benchmark, or null for single-query problems. */
+    val transcript: IncrementalTranscript? = null,
 ) {
     init {
         requireConsistent(feasible, objective, proven)
@@ -139,5 +141,6 @@ enum class ReferenceVerdict(val label: String) {
     UNPROVEN("solved, not proven"),
     SATISFIED("satisfied"),
     INFEASIBLE("proven infeasible"),
+    INCREMENTAL("incremental"),
     UNKNOWN("unknown"),
 }

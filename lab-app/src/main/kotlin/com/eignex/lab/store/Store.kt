@@ -432,6 +432,8 @@ internal val SCORING_STATS = listOf(
     "sourceValidation", "sourceValidationReason", "referenceError", "unsupported", "loadError",
     "solveTime", "profile", "solvePipeline", "referenceVersion", "validation", "dualBound",
     "reportedFeasible", "reportedObjective", "reportedExactObjective", "reportedProven",
+    IncrementalTranscript.STAT_INCREMENTAL, IncrementalTranscript.STAT_RESPONSES,
+    IncrementalTranscript.STAT_TOTAL_QUERIES, IncrementalTranscript.STAT_SOLVED_QUERIES,
 )
 
 /**

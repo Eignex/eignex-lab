@@ -49,8 +49,9 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
             connection.sqlPrepared("SELECT * FROM reference_rows WHERE collection = ? AND problem = ? AND solver = ?") { select ->
                 connection.sqlPrepared(
                     "INSERT OR REPLACE INTO reference_rows (collection, problem, solver, maximize, objective, feasible, proven, " +
-                        "elapsed_ms, budget_ms, source, updated_at, version, validation, dual_bound, stale, source_identity) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "elapsed_ms, budget_ms, source, updated_at, version, validation, dual_bound, stale, source_identity, " +
+                        "incremental_responses, incremental_total_queries) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ) { upsert ->
                     for ((key, captured) in rows) {
                         val row = captured.copy(stale = captured.stale ||
@@ -61,6 +62,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
                             key.collection, key.problem, row.solver, if (row.maximize) 1 else 0, row.objective,
                             row.feasible?.let { if (it) 1 else 0 }, if (row.proven) 1 else 0, row.elapsedMs, row.budgetMs,
                             source, at, row.version, row.validation, row.dualBound, if (row.stale) 1 else 0, row.sourceIdentity,
+                            row.transcript?.responses, row.transcript?.totalQueries,
                         )
                         changed++
                     }
@@ -315,27 +317,34 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
         return found to total
     }
 
-    private fun reference(r: ResultSet) = Reference(
-        solver = r.getString("solver"),
-        maximize = r.getInt("maximize") == 1,
-        objective = r.getDouble("objective").takeUnless { r.wasNull() },
-        feasible = r.getInt("feasible").takeUnless { r.wasNull() }?.let { it == 1 },
-        proven = r.getInt("proven") == 1,
-        elapsedMs = r.getLong("elapsed_ms"),
-        budgetMs = r.getLong("budget_ms"),
-        version = r.getString("version"),
-        validation = r.getString("validation"),
-        dualBound = r.getDouble("dual_bound").takeUnless { r.wasNull() },
-        stale = r.getInt("stale") == 1,
-        sourceIdentity = r.getString("source_identity"),
-    )
+    private fun reference(r: ResultSet): Reference {
+        val responses = r.getString("incremental_responses")
+        val totalQueries = r.getInt("incremental_total_queries").takeUnless { r.wasNull() }
+        val transcript = responses?.let { IncrementalTranscript(it, totalQueries) }
+        return Reference(
+            solver = r.getString("solver"),
+            maximize = r.getInt("maximize") == 1,
+            objective = r.getDouble("objective").takeUnless { r.wasNull() },
+            feasible = r.getInt("feasible").takeUnless { r.wasNull() }?.let { it == 1 },
+            proven = r.getInt("proven") == 1,
+            elapsedMs = r.getLong("elapsed_ms"),
+            budgetMs = r.getLong("budget_ms"),
+            version = r.getString("version"),
+            validation = r.getString("validation"),
+            dualBound = r.getDouble("dual_bound").takeUnless { r.wasNull() },
+            stale = r.getInt("stale") == 1,
+            sourceIdentity = r.getString("source_identity"),
+            transcript = transcript,
+        )
+    }
 }
 
 /** The condition on a `reference_rows` row that selects [this] verdict. */
 internal val ReferenceVerdict.sql: String get() = when (this) {
     ReferenceVerdict.OPTIMUM -> "proven = 1 AND feasible = 1 AND objective IS NOT NULL"
-    ReferenceVerdict.UNPROVEN -> "feasible = 1 AND proven = 0"
-    ReferenceVerdict.SATISFIED -> "feasible = 1 AND objective IS NULL"
+    ReferenceVerdict.UNPROVEN -> "feasible = 1 AND proven = 0 AND incremental_responses IS NULL"
+    ReferenceVerdict.SATISFIED -> "feasible = 1 AND objective IS NULL AND incremental_responses IS NULL"
     ReferenceVerdict.INFEASIBLE -> "feasible = 0"
-    ReferenceVerdict.UNKNOWN -> "feasible IS NULL"
+    ReferenceVerdict.INCREMENTAL -> "incremental_responses IS NOT NULL"
+    ReferenceVerdict.UNKNOWN -> "feasible IS NULL AND incremental_responses IS NULL"
 }

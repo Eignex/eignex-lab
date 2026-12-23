@@ -67,6 +67,8 @@ internal fun problemPage(report: ProblemReport, repoUrl: String): Html =
                         val trust =
                             when {
                                 r.stale -> "stale: unregistered importer or unchecked legacy policy"
+                                trusted[r] != r && r.transcript != null ->
+                                    "disputed query verdict(s) set aside: another solver contradicts it"
                                 trusted[r] != r ->
                                     "proof set aside: another solver's solution contradicts it"
                                 else -> r.validation?.let { "solution ${it}" } ?: ""
@@ -202,6 +204,13 @@ internal fun problemPage(report: ProblemReport, repoUrl: String): Html =
 /** A reference verdict in a word, without the solver beside it. */
 private fun verdictWord(r: Reference): Html =
     when {
+        r.transcript != null -> buildHtml {
+            val cls = if (r.transcript.solvedQueries == 0) "muted" else null
+            span(classes = cls) {
+                attributes["title"] = r.transcript.detail()
+                emit(r.transcript.label())
+            }
+        }
         r.feasible == false -> htmlText("infeasible${if (r.proven) " (proven)" else ""}")
         r.feasible == null ->
             buildHtml {

@@ -1,15 +1,19 @@
 package com.eignex.lab.checker
 
+import com.eignex.lab.domain.IncrementalTranscript
 import com.eignex.lab.reference.*
 
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 
 /**
  * SMT-LIB witnesses, checked by Dolmen's model checking: the original problem with the response `sat` and the model
  * the record kept (its last `( … )` block) on standard input, `--check-model=true --strict=false --time=30s
  * --size=4G`. Exit 0 with no output is a valid model, exit 6 with `E:bad-model` an invalid one, anything else
- * undecided. Only a satisfiable claim without an objective has a model to check: an optimisation claim is unsupported,
- * and an unsat claim has no witness at all; UNSAT claims are compared with stored reference verdicts instead.
+ * undecided. Only a single-query satisfiable claim without an objective has a model to check: an optimisation claim
+ * is unsupported, an incremental (multi-query) script is verdict-compared against reference transcripts only, and an
+ * unsat claim has no witness at all; UNSAT and incremental claims are compared with stored reference verdicts instead.
  *
  * Dolmen cannot read algebraic numbers, Z3's `(root-obj p i)`, and leaves such a model undecided (`E:unbound-id`).
  * There is no solver fallback: a checker may evaluate an assignment, but must never solve the source again.
@@ -22,12 +26,33 @@ class SmtChecker(
     override val policy = Policies.SMTLIB
     override val checker = "dolmen"
 
+    override fun checkWithoutWitness(record: JsonObject): Verdict? {
+        if (isIncrementalRecord(record)) {
+            return Verdict(LabCheck.UNSUPPORTED, INCREMENTAL_UNSUPPORTED_REASON)
+        }
+        return null
+    }
+
     override fun check(case: CheckCase, work: File): Verdict {
+        if (isIncrementalRecord(case.record)) {
+            return Verdict(LabCheck.UNSUPPORTED, INCREMENTAL_UNSUPPORTED_REASON)
+        }
         if (case.optimize || case.field("objective") != null || case.field("exactObjective") != null) {
             return Verdict(LabCheck.UNSUPPORTED, "Dolmen checks a satisfiable claim's model, not an objective; " +
                 "UNSAT claims are compared with stored reference verdicts")
         }
+        val incrementalSource = CorpusFiles.withPlainFile(case.sources.model) { SmtLibScript.isIncremental(it) }
+        if (incrementalSource) {
+            return Verdict(LabCheck.UNSUPPORTED, INCREMENTAL_UNSUPPORTED_REASON)
+        }
         return dolmen(case, work)
+    }
+
+    private fun isIncrementalRecord(record: JsonObject): Boolean {
+        val stats = record["stats"] as? JsonObject ?: return false
+        fun stat(name: String): String? = (stats[name] as? JsonPrimitive)?.content
+        return stat(IncrementalTranscript.STAT_INCREMENTAL) == "true" ||
+            IncrementalTranscript.fromStats(::stat) != null
     }
 
     private fun dolmen(case: CheckCase, work: File): Verdict {
@@ -55,5 +80,7 @@ class SmtChecker(
     companion object {
         /** Dolmen's own `--time=30s`, and room to start and stop. */
         const val TIMEOUT_MS = 35_000L
+        const val INCREMENTAL_UNSUPPORTED_REASON =
+            "Incremental (multi-query) SMT-LIB scripts are verdict-compared against reference transcripts; Dolmen model checking applies to single-query SAT models only"
     }
 }
