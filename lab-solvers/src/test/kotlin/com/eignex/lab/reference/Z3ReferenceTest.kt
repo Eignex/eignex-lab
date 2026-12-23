@@ -191,4 +191,35 @@ class Z3ReferenceTest {
         assertEquals("2", withModel.stats["smtIncrementalSolvedQueries"])
         assertTrue(withModel.proven)
     }
+
+    @Test
+    fun `incremental watchdog timeout qualifies prefix receipt while rejecting exceeded memory or bad cleanup`() {
+        val work = java.nio.file.Files.createTempDirectory("z3-inc-prefix").toFile()
+        try {
+            val script = java.io.File(work, "slow-inc.sh").apply {
+                writeText("#!/bin/sh\necho sat\necho unsat\nexec sleep 10\n")
+                setExecutable(true)
+            }
+            val run = com.eignex.lab.checker.BoundedToolProcess.run(
+                listOf(script.absolutePath), work, com.eignex.lab.checker.ToolLimits(cpuSeconds = 2, timeoutMs = 300),
+            )
+            val receipt = requireNotNull(run.resources)
+            assertTrue(run.timedOut)
+            assertFalse(receipt.qualified(), "completed-run qualified() must still reject timed-out runs")
+            assertTrue(receipt.qualifiedPrefix(), "qualifiedPrefix() must permit watchdog timeout with clean envelope")
+            assertFalse(receipt.copy(cleanupComplete = false).qualifiedPrefix())
+            assertFalse(receipt.copy(memory = receipt.memory.copy(exceeded = true)).qualifiedPrefix())
+
+            val parsed = Z3Reference.parse(
+                run.stdout, run.elapsedMs, receipt.command, run.stderr, run.exit ?: 137, run.timedOut,
+                resourcesQualified = receipt.qualifiedPrefix(), expectedQueries = 4,
+            )
+            assertEquals("timeout", parsed.stats["referenceStatus"])
+            assertEquals("su", parsed.stats["smtIncrementalResponses"])
+            assertEquals("2", parsed.stats["smtIncrementalSolvedQueries"])
+            assertNull(parsed.stats["referenceError"])
+        } finally {
+            work.deleteRecursively()
+        }
+    }
 }

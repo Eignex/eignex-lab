@@ -157,4 +157,19 @@ class IncrementalSmtTest {
         assertContains(expHtml, "4/4 queries")
         assertContains(expHtml, "2/4 queries")
     }
+
+    @Test
+    fun `rejected labCheck preserves claimedSolution and invalid witness counts without reportedFeasible`() {
+        val problem = Problem("smtlib-qf_lia", "p1", collection = "smtlib-qf_lia", format = "SMTLIB")
+        val rejected = Json.parseToJsonElement(
+            """{"solver":"klause","kind":"satisfy","maximize":false,"feasible":true,"proven":true,"budgetMs":10000,"elapsedMs":50,"labCheck":{"policy":"lab-smtlib-dolmen-0.10-v1","state":"invalid","reason":"E:bad-model","checker":"dolmen"}}""",
+        )
+        val outcome = requireNotNull(Outcome.of(rejected))
+        assertNull(outcome.feasible)
+        assertTrue(outcome.claimedSolution)
+        assertEquals(WitnessCheck.INVALID, outcome.witness)
+
+        val comp = Compare.compare(listOf("cand"), listOf(CaseResult(index = 0, status = Status.DONE, arm = "cand", problem = problem, record = rejected)))
+        assertEquals(mapOf(WitnessCheck.INVALID to 1), comp.arms.single().witnesses)
+    }
 }

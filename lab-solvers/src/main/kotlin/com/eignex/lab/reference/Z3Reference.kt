@@ -41,15 +41,16 @@ object Z3Reference {
                     Math.addExact(budget.timeoutMillis, 5_000L))
                 val run = BoundedToolProcess.run(cmd, work, limits, inputs = listOf(file))
                 val receipt = checkNotNull(run.resources)
+                val qualified = if (incremental) receipt.qualifiedPrefix() else receipt.qualified()
                 parse(run.stdout, run.elapsedMs, receipt.command, run.stderr, run.exit ?: 137, run.timedOut,
-                    resourcesQualified = receipt.qualified(), expectedQueries = expectedQueries).let { result ->
+                    resourcesQualified = qualified, expectedQueries = expectedQueries).let { result ->
                     result.copy(stats = result.stats + mapOf(
                         "referenceVersion" to identity,
                         "referenceBinary" to binary.path,
                         "referenceModelFormat" to if (incremental) "none" else "root-obj-requested",
                         "referenceValidation" to "solver-reported",
                         "referenceResourceReceipt" to resourceJson.encodeToString(ToolResourceReceipt.serializer(), receipt),
-                        "referenceResourceQualified" to receipt.qualified().toString(),
+                        "referenceResourceQualified" to qualified.toString(),
                     ))
                 }
             } finally {

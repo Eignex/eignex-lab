@@ -121,6 +121,7 @@ data class Outcome(
                 transcript != null -> transcript.complete
                 else -> proven && effectiveFeasible != null && optimum?.state != OptimumAssessment.CONTRADICTED
             }
+            val rawClaimed = if (transcript != null) transcript.solvedQueries > 0 else reportedFeasible == true
             return Outcome(
                 optimize = field("kind")?.content == "optimize",
                 maximize = field("maximize")?.booleanOrNull ?: false,
@@ -138,7 +139,7 @@ data class Outcome(
                 sourceValidationReason = reason,
                 validationPolicy = policy,
                 witness = if (lab != null) SourceValidation.labCheck(validation) else if (policy != null || fields.containsKey("finalWitness")) SourceValidation.check(validation, policy, reason) else null,
-                claimedSolution = effectiveFeasible == true || stat(fields, "reportedFeasible") == "true",
+                claimedSolution = rawClaimed || stat(fields, "reportedFeasible") == "true",
                 reportedObjective = stat(fields, "reportedObjective")?.takeUnless { it == "null" },
                 reportedProven = stat(fields, "reportedProven") == "true",
                 solveTimeMs = stat(fields, "solveTime")?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
