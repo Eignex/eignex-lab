@@ -33,7 +33,7 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
     /** Start the compaction: count the cases it has to go over. */
     fun startCompaction(): Compaction = synchronized(lock) {
         transaction {
-            val total = connection.prepareStatement("SELECT count(*) FROM cases WHERE record IS NOT NULL").use { s ->
+            val total = connection.prepareStatement("SELECT count(*) FROM cases WHERE record IS NOT NULL OR lab_check IS NOT NULL").use { s ->
                 s.executeQuery().use { r -> r.next(); r.getInt(1) }
             }
             compaction().copy(total = total, startedAt = now()).also(::saveCompaction)
@@ -41,32 +41,54 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
     }
 
     /**
-     * Compact the next [limit] stored case records after the compaction's cursor ([StoredRecords.compact]) and move the
-     * cursor past them, in one transaction. The records are read and compacted outside the store's lock, and a record
-     * that changed meanwhile is left as its writer stored it, compacted. Once a batch finds fewer than [limit], the
-     * compaction is done: every record written since it started was written compacted.
+     * Compact the next [limit] stored case records and checks after the compaction's cursor ([StoredRecords.compact],
+     * [StoredChecks.compact]) and move the cursor past them, in one transaction. The rows are read and compacted outside
+     * the store's lock, and a row that changed meanwhile is left as its writer stored it, compacted. Once a batch finds
+     * fewer than [limit], the compaction is done: every record written since it started was written compacted.
      */
     fun compactBatch(limit: Int): Compaction {
         val cursor = compaction().cursor
         val rows = synchronized(lock) {
             connection.prepareStatement(
-                "SELECT rowid, record FROM cases WHERE rowid > ? AND record IS NOT NULL ORDER BY rowid LIMIT ?",
+                "SELECT rowid, record, lab_check FROM cases WHERE rowid > ? AND (record IS NOT NULL OR lab_check IS NOT NULL) ORDER BY rowid LIMIT ?",
             ).use { s ->
                 s.setLong(1, cursor)
                 s.setInt(2, limit)
-                s.executeQuery().use { r -> generateSequence { if (r.next()) r.getLong(1) to r.getString(2) else null }.toList() }
+                s.executeQuery().use { r ->
+                    generateSequence { if (r.next()) Triple(r.getLong(1), r.getString(2), r.getString(3)) else null }.toList()
+                }
             }
         }
-        val compacted = rows.map { (rowid, text) -> Triple(rowid, text, StoredRecords.compact(text)) }
+        val compacted = rows.map { (rowid, text, check) ->
+            val rec = text?.let { StoredRecords.compact(it) }
+            val chk = check?.let { StoredChecks.compact(it) }
+            CompactedRow(rowid, text, check, rec, chk)
+        }
         return synchronized(lock) {
             transaction {
                 var state = compaction()
-                for ((rowid, text, record) in compacted) {
-                    if (record == null) continue
-                    record.provenance?.let { (sha, json) -> plans.keepProvenance(sha, json) }
-                    if (update("UPDATE cases SET record = ? WHERE rowid = ? AND record = ?", record.text, rowid, text) == 1) {
-                        state = state.copy(changed = state.changed + 1, bytesBefore = state.bytesBefore + utf8Length(text),
-                            bytesAfter = state.bytesAfter + utf8Length(record.text))
+                for (row in compacted) {
+                    if (row.record == null && row.check == null) continue
+                    row.record?.provenance?.let { (sha, json) -> plans.keepProvenance(sha, json) }
+                    val newRecord = row.record?.text ?: row.oldRecord
+                    val newCheck = row.check ?: row.oldCheck
+                    val updated = update(
+                        "UPDATE cases SET record = ?, lab_check = ? WHERE rowid = ? AND record IS ? AND lab_check IS ?",
+                        newRecord, newCheck, row.rowid, row.oldRecord, row.oldCheck,
+                    )
+                    if (updated == 1) {
+                        var before = 0L
+                        var after = 0L
+                        if (row.record != null && row.oldRecord != null) {
+                            before += utf8Length(row.oldRecord)
+                            after += utf8Length(row.record.text)
+                        }
+                        if (row.check != null && row.oldCheck != null) {
+                            before += utf8Length(row.oldCheck)
+                            after += utf8Length(row.check)
+                        }
+                        state = state.copy(changed = state.changed + 1, bytesBefore = state.bytesBefore + before,
+                            bytesAfter = state.bytesAfter + after)
                     }
                 }
                 state = state.copy(cursor = rows.lastOrNull()?.first ?: state.cursor, scanned = state.scanned + rows.size,
@@ -76,6 +98,14 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
             }
         }
     }
+
+    private data class CompactedRow(
+        val rowid: Long,
+        val oldRecord: String?,
+        val oldCheck: String?,
+        val record: StoredRecords.Compacted?,
+        val check: String?,
+    )
 
     private fun utf8Length(text: String): Long = text.toByteArray(Charsets.UTF_8).size.toLong()
 

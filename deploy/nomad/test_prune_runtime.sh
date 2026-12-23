@@ -89,4 +89,16 @@ test_a_failed_plan_leaves_no_reference_copies() {
   check "keeps the release" test -d "$root/releases/old"
 }
 
+test_preserves_in_progress_staged_release_until_stager_exits() {
+  setup
+  mkdir -p "$root/releases/staging-live" "$root/releases/staging-dead" "$root/nomad"
+  printf '%s\n' "$$" > "$root/releases/staging-live/.staging"
+  printf '99999999\n' > "$root/releases/staging-dead/.staging"
+  check "applies" prune "" "" --apply
+  equal "[\"$root/releases/staging-dead\"]" "$(jq -c .deleted "$root/report")" "deletes abandoned staging"
+  equal '["staging in progress"]' "$(jq -c '.keptReleases["staging-live"]' "$root/report")" "keeps active staging"
+  check "keeps live staged release" test -d "$root/releases/staging-live"
+  check "removes dead staged release" test ! -e "$root/releases/staging-dead"
+}
+
 run_tests "$@"

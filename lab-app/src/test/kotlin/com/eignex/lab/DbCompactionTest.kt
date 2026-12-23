@@ -448,4 +448,124 @@ class DbCompactionTest {
         assertContains(page, "50 of 200 case records (25%)")
         assertContains(page, "3 distinct build provenances")
     }
+
+    @Test
+    fun `verbose non-scoring stats compress losslessly while keeping SQL-read stats inline`() {
+        val file = testDir("lab").resolve("lab.db")
+        val store = Store(file)
+        val id = experiment(store, problems = 1, arms = 1)
+        val extraStats = (0 until 200).joinToString(",") { "\"presolveInvocation_pass_$it\":\"sig-${"a".repeat(48)}-$it\"" }
+        val inner = """{"problem":"p0","kind":"satisfy","feasible":true,"stats":{"solveTime":123,"labDebug":"false","labMeasurement":"compilation",$extraStats}}"""
+        val raw = """{"problem":"p0","kind":"satisfy","feasible":true,"stats":{"solveTime":123,"labDebug":"false","labMeasurement":"compilation",$extraStats},"labBench":{"schema":"lab-bench-v1","details":$inner}}"""
+        store.caseRecord(id, 0, raw)
+
+        val stored = storedText(file, id, 0)
+        assertTrue(stored.length < raw.length / 4, "expected >4x shrinkage: ${raw.length} -> ${stored.length}")
+        assertContains(stored, StoredRecords.EXTRA_STATS)
+        assertContains(stored, "\"labDebug\":\"false\"")
+        assertContains(stored, "\"labMeasurement\":\"compilation\"")
+        assertFalse("presolveInvocation_pass_0" in stored, "verbose stats should not stay inline")
+
+        val scoring = store.plans.scoringCases(id).single()
+        assertEquals(true, scoring.instrumented)
+        assertEquals("123", scoring.record?.jsonObject?.get("stats")?.jsonObject?.get("solveTime")?.jsonPrimitive?.content)
+        assertFalse(StoredRecords.EXTRA_STATS in scoring.record!!.jsonObject)
+
+        val full = store.plans.cases(id).single().record!!
+        assertEquals(Json.parseToJsonElement(raw), full)
+        assertEquals(Json.parseToJsonElement(raw), Json.parseToJsonElement(assertNotNull(store.plans.caseRecordText(id, 0))))
+        assertFalse(StoredRecords.EXTRA_STATS in (com.eignex.lab.worker.RecordTransfer.compact(raw)?.text.orEmpty()),
+            "wire transfer compaction must not emit labStatsZstd for older coordinators")
+    }
+
+    @Test
+    fun `large lab_check verdicts compress losslessly and migrate through DbCompaction`() {
+        val file = testDir("lab").resolve("lab.db")
+        val store = Store(file)
+        val id = experiment(store, problems = 2, arms = 1)
+        store.caseRecord(id, 0, """{"problem":"p0","kind":"satisfy","feasible":true}""")
+        store.caseRecord(id, 1, """{"problem":"p1","kind":"satisfy","feasible":true}""")
+        val proof = (1..2000).joinToString(" ") { if (it % 2 == 0) "x$it" else "~x$it" }
+        val check = com.eignex.lab.checker.LabCheck(
+            policy = com.eignex.lab.checker.Policies.OPB,
+            state = com.eignex.lab.checker.LabCheck.VALID,
+            reason = "VeriPB accepted the assignment",
+            checker = "veripb",
+            inputs = listOf(com.eignex.lab.checker.CheckedInput("/tmp/point.pbp", "a".repeat(64), "sol $proof;\n")),
+        ).json()
+        // Case 0 stored uncompressed as an earlier release did; case 1 written through caseCheck.
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.prepareStatement("UPDATE cases SET lab_check = ? WHERE job_id = ? AND idx = 0").use {
+                it.setString(1, check); it.setLong(2, id); it.executeUpdate()
+            }
+        }
+        store.plans.caseCheck(id, 1, check)
+
+        fun rawCheck(idx: Int): String = DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.prepareStatement("SELECT lab_check FROM cases WHERE job_id = ? AND idx = ?").use { s ->
+                s.setLong(1, id); s.setInt(2, idx)
+                s.executeQuery().use { r -> r.next(); r.getString(1) }
+            }
+        }
+        assertTrue(rawCheck(1).startsWith(StoredChecks.PREFIX))
+        assertTrue(rawCheck(1).length < check.length / 4, "${check.length} -> ${rawCheck(1).length}")
+
+        store.maintenance.restartCompaction(StoredRecords.VERSION)
+        DbCompaction(store, { Long.MAX_VALUE }, { false }, log = {}, pauseMs = 0).migrate()
+        assertTrue(rawCheck(0).startsWith(StoredChecks.PREFIX))
+
+        for (case in store.plans.cases(id)) {
+            assertEquals(Json.parseToJsonElement(check), case.record?.jsonObject?.get("labCheck"))
+        }
+        for (case in store.plans.scoringCases(id)) {
+            assertEquals(Json.parseToJsonElement(check), case.record?.jsonObject?.get("labCheck"))
+        }
+    }
+
+    @Test
+    fun `provenances split distribution and drop orphans only when idle`() {
+        val file = testDir("lab").resolve("lab.db")
+        val store = Store(file)
+        val keptJob = experiment(store, problems = 1, arms = 1)
+        val goneJob = experiment(store, problems = 1, arms = 1)
+        val dist = """{"lib/a.jar":"${"1".repeat(64)}","lib/b.jar":"${"2".repeat(64)}"}"""
+        val keptProv = """{"distribution":$dist,"runtime":{"vm":"v1"},"runtimeOptions":{"case":"kept"}}"""
+        val goneProv = """{"distribution":$dist,"runtime":{"vm":"v2"},"runtimeOptions":{"case":"gone"}}"""
+        store.caseRecord(keptJob, 0, """{"kind":"satisfy","feasible":true,"buildProvenance":$keptProv}""")
+        store.caseRecord(goneJob, 0, """{"kind":"satisfy","feasible":true,"buildProvenance":$goneProv}""")
+        store.finish(keptJob, Status.DONE)
+        store.finish(goneJob, Status.DONE)
+
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().executeQuery("SELECT provenance FROM provenances").use { r ->
+                while (r.next()) assertContains(r.getString(1), "distributionPartRef")
+            }
+        }
+        assertEquals(Json.parseToJsonElement(keptProv), store.plans.cases(keptJob).single().record?.jsonObject?.get("buildProvenance"))
+
+        assertTrue(store.deleteJob(goneJob))
+        assertEquals(0, store.plans.dropUnusedProvenances(idle = { false }), "never drops while busy")
+        assertEquals(1, store.plans.dropUnusedProvenances(idle = { true }), "drops the deleted job's provenance")
+        assertEquals(1, store.plans.dropUnusedProvenanceParts(), "drops the unreferenced runtime part while keeping shared distribution")
+        assertEquals(Json.parseToJsonElement(keptProv), store.plans.cases(keptJob).single().record?.jsonObject?.get("buildProvenance"))
+
+        // Skips orphan deletion while any case still has an inline buildProvenance awaiting compaction.
+        val unmigrated = experiment(store, problems = 1, arms = 1)
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.prepareStatement("UPDATE cases SET record = ? WHERE job_id = ? AND idx = 0").use {
+                it.setString(1, """{"kind":"satisfy","feasible":true,"buildProvenance":$goneProv}""")
+                it.setLong(2, unmigrated)
+                it.executeUpdate()
+            }
+        }
+        store.plans.putProvenance(sha256Hex(goneProv), goneProv)
+        assertEquals(0, store.plans.dropUnusedProvenances(idle = { true }), "waits until inline provenances are migrated")
+    }
+
+    @Test
+    fun `checks above the decoding limit stay uncompressed`() {
+        val payload = "{\"v\":\"${"a".repeat(5000)}\"}"
+        assertNotNull(StoredChecks.compact(payload, maxBytes = 10_000))
+        assertNull(StoredChecks.compact(payload, maxBytes = 4096))
+    }
 }

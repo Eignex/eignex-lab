@@ -69,8 +69,42 @@ install() {
     equal "$(jq -cn --arg script "$project/deploy/host-maintenance.sh" --arg data "$expected" \
       '["/bin/bash", $script, "--data", $data, "--quiet", "--cache-gib", "2", "--log-mib", "20"]')" \
       "$(jq -c .ProgramArguments <<< "$plist")" "maintenance command"
+    plist="$(plist_json "$units/com.eignex.lab.spotlight-off.plist")"
+    equal "root" "$(jq -r .UserName <<< "$plist")" "spotlight guard runs as root"
+    equal "/" "$(jq -r .WorkingDirectory <<< "$plist")" "spotlight guard working directory"
+    equal 3600 "$(jq .StartInterval <<< "$plist")" "spotlight guard interval"
+    equal false "$(jq .KeepAlive <<< "$plist")" "spotlight guard is not kept alive"
+    equal true "$(jq .RunAtLoad <<< "$plist")" "spotlight guard runs at load"
+    equal "$expected" "$(jq -r '.ProgramArguments[-1]' <<< "$plist")" "spotlight guard includes LAB_DATA"
   fi
   rm -rf "$units"
+}
+
+test_spotlight_guard_persists_disabled_state_after_drop() {
+  setup
+  mkdir -p "$root/bin" "$root/data"
+  cat > "$root/bin/df" <<EOF
+#!/bin/sh
+case "\$2" in
+  /) printf 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 1 1 1 1%% /\n' ;;
+  *) printf 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1 1 1 1%% /System/Volumes/Data\n' ;;
+esac
+EOF
+  cat > "$root/bin/mdutil" <<EOF
+#!/bin/sh
+if [ "\$1" = "-s" ]; then
+  printf '%s:\n\tIndexing enabled.\n' "\$2"
+else
+  printf '%s\n' "\$*" >> "$root/mdutil.calls"
+fi
+EOF
+  chmod 755 "$root/bin/df" "$root/bin/mdutil"
+  local guard
+  guard="$(awk "/<<'SPOTLIGHT_GUARD'/ { on=1; next } on { if (/^SPOTLIGHT_GUARD\$/) exit; print }" "$deploy/install.sh")"
+  PATH="$root/bin:/usr/bin:/bin" /bin/sh -c "$guard" spotlight-off / "$root/data" "$root/data"
+  equal 0 "$?" "guard exits cleanly"
+  equal $'-i off /\n-i off /System/Volumes/Data\n-X /System/Volumes/Data\n-i off /System/Volumes/Data\n-d /System/Volumes/Data' \
+    "$(cat "$root/mdutil.calls")" "mdutil order persists disabled state after -X"
 }
 
 test_default_data_is_exported_to_host_check_and_services() { install no; }

@@ -34,6 +34,10 @@ if [[ -f "$LAB_DATA/maintenance/host-maintenance.sh" ]]; then
     install -m 700 "$here/deploy/$script" "$LAB_DATA/maintenance/$script.new"
     mv "$LAB_DATA/maintenance/$script.new" "$LAB_DATA/maintenance/$script"
   done
+  if [[ -f "$here/deploy/nomad/prune-runtime.sh" ]]; then
+    install -m 700 "$here/deploy/nomad/prune-runtime.sh" "$LAB_DATA/maintenance/prune-runtime.sh.new"
+    mv "$LAB_DATA/maintenance/prune-runtime.sh.new" "$LAB_DATA/maintenance/prune-runtime.sh"
+  fi
 fi
 # Nomad agents and its supervisor stay on their pinned binaries; accepted remote work survives this restart.
 restart_services

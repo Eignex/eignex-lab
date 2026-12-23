@@ -106,8 +106,11 @@ class DiskUsage internal constructor(
     internal fun places(): List<Pair<String, Path>> {
         val data = paths.dataDir
         // A `jobs` directory left in the data directory once LAB_JOBS points elsewhere is shown on its own.
-        val known = listOfNotNull("jobs".takeIf { paths.jobsDir == data.resolve("jobs") }, "work", "shared", "releases", "repo.git", "logs",
-            "lab.db", "lab.db-wal")
+        val known = listOfNotNull(
+            "jobs".takeIf { paths.jobsDir == data.resolve("jobs") },
+            "corpus".takeIf { paths.corpusDir == data.resolve("corpus") },
+            "work", "shared", "releases", "repo.git", "logs", "lab.db", "lab.db-wal",
+        )
         val rest = data.toFile().listFiles().orEmpty().map { it.name }
             .filter { it !in known && it != "lab.db-shm" && it != DuRunner.PID_DIR && !it.startsWith(STATE_FILE) }.sorted()
         return listOf(

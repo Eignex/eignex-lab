@@ -94,6 +94,13 @@ plan() {
         if grep -qaF -e "$path/" -e "$path\"" "${file%.reason}"; then reasons="$reasons$(cat "$file")"$'\n'; fi
       done
       grep -qxF "$(cd "$path" && pwd -P)" <<< "$links" && reasons="${reasons}release symlink"$'\n'
+      if [[ -f "$path/.staging" && ! -L "$path/.staging" ]]; then
+        local staging_pid
+        staging_pid="$(cat "$path/.staging" 2>/dev/null)"
+        if [[ "$staging_pid" =~ ^[0-9]+$ ]] && kill -0 "$staging_pid" 2>/dev/null; then
+          reasons="${reasons}staging in progress"$'\n'
+        fi
+      fi
       if [[ -n "$reasons" ]]; then
         kept="$(printf %s "$reasons" | sort -u | jq -R . | jq -s --argjson kept "$kept" --arg name "$(basename "$path")" \
           '$kept + {($name): .}')"

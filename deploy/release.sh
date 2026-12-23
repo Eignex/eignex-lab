@@ -3,16 +3,21 @@
 # that nothing rewrites: a rebuild changes the jars a running JVM still loads classes from, and breaks it until it restarts.
 
 # stage_release <repo dir> <data dir>: copy the built distribution into a fresh immutable release directory.
+# Copies inside a dot-prefixed temporary directory (ignored by prune-runtime.sh) and writes a .staging marker with
+# the caller's PID before publishing the release directory so periodic pruning never deletes an in-progress deploy.
 stage_release() {
-  local here="$1" releases="$2/releases" commit staged
+  local here="$1" releases="$2/releases" commit tmp staged name
   # Explicit returns: this runs inside $(...), where bash 3.2 does not carry set -e.
   commit="$(git -C "$here" rev-parse HEAD)" || return 1
   mkdir -p "$releases" || return 1
-  staged="$(mktemp -d "$releases/${commit:0:8}-$(date +%Y%m%d%H%M%S)-XXXXXX")" || return 1
+  tmp="$(mktemp -d "$releases/.staging-${commit:0:8}-$(date +%Y%m%d%H%M%S)-XXXXXX")" || return 1
+  name="${tmp##*/.staging-}"
+  staged="$releases/$name"
   # The services report this commit in /health (RunningRelease), so a deploy can be checked without a host shell.
-  if ! cp -R "$here/lab-app/build/install/eignex-lab/." "$staged" || ! chmod 755 "$staged" ||
-    ! printf '%s\n' "$commit" > "$staged/COMMIT"; then
-    rm -rf -- "$staged"
+  if ! cp -R "$here/lab-app/build/install/eignex-lab/." "$tmp" || ! chmod 755 "$tmp" ||
+    ! printf '%s\n' "$commit" > "$tmp/COMMIT" || ! printf '%s\n' "$$" > "$tmp/.staging" ||
+    ! mv "$tmp" "$staged"; then
+    rm -rf -- "$tmp"
     return 1
   fi
   printf '%s\n' "$staged"
@@ -31,6 +36,7 @@ activate_release() {
     return 1
   fi
   rmdir "$switch"
+  rm -f -- "$1/.staging"
 }
 
 # restart_services: stop both services so their service manager starts them again on releases/current. A command

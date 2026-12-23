@@ -110,19 +110,22 @@ each rollout keeps the old settings and a receipt in `$LAB_DATA/operations/worke
 
 On macOS, installation registers that maintenance job (`deploy/host-maintenance.sh`, run every five minutes from a
 copy in `$LAB_DATA/maintenance` that updates refresh). Besides the public address and worker rollout, it bounds
-`$LAB_DATA/gradle` and `~/.gradle`: each local build cache has a `LAB_GRADLE_CACHE_GIB` (default 2) GiB target,
-evicting older outputs once Gradle's cache lock is free, and stopped daemons' logs rotate above `LAB_GRADLE_LOG_MIB`
-(default 20) MiB, keeping three compressed tails and expiring after seven days. The lab services' own logs under
-`$LAB_DATA/logs` are bounded the same way in place, and logs of removed services go after seven days without writes.
-These are periodic limits; active logs and busy caches may temporarily exceed them. Other caches, dependencies and
-JDKs are preserved. The latest report is `$LAB_DATA/maintenance/gradle-maintenance.json`.
+`$LAB_DATA/gradle` and `~/.gradle`: each local build cache and versioned `transforms` cache has a `LAB_GRADLE_CACHE_GIB`
+(default 2) GiB target, evicting older outputs once Gradle's cache lock is free (and when no Gradle daemon is active
+for `transforms`), and stopped daemons' logs rotate above `LAB_GRADLE_LOG_MIB` (default 20) MiB, keeping three
+compressed tails and expiring after seven days. Every six hours it also runs `prune-runtime.sh --apply` to remove
+unreferenced release directories and deployment leftovers. The lab services' own logs under `$LAB_DATA/logs` are bounded
+the same way in place, and logs of removed services go after seven days without writes. These are periodic limits; active
+logs and busy caches may temporarily exceed them. Other caches, dependencies and JDKs are preserved. The latest report
+is `$LAB_DATA/maintenance/gradle-maintenance.json`.
 
 Installation also turns Spotlight indexing off on every volume the lab writes to (`/`, and those holding `LAB_DATA`,
-`LAB_JOBS`, `LAB_CORPUS`, `LAB_JOBS_ARCHIVE` and `LAB_ARTIFACT_ARCHIVE`) and drops an index that was being kept: the
-lab's job files change constantly, and on 2026-12-04 an index on the data volume had grown to 67 GB and filled it. The
-index sits in a root-only directory that a user's `du` does not count. A reboot or an OS update can turn indexing
-back on, so the maintenance job reports a `spotlight` error naming any lab volume it indexes again, with the commands
-that turn it off.
+`LAB_JOBS`, `LAB_CORPUS`, `LAB_JOBS_ARCHIVE` and `LAB_ARTIFACT_ARCHIVE`), drops any existing index with `mdutil -X` and
+then runs `mdutil -i off` and `mdutil -d` again so the disabled `VolumeConfiguration.plist` persists across reboots
+(`mdutil -X` removes `.Spotlight-V100`, which otherwise lets macOS re-enable indexing on reboot). It also installs a
+root launchd daemon (`com.eignex.lab.spotlight-off`, run at boot and hourly) to re-enforce the same setting if an OS
+update turns indexing back on, and the maintenance job reports a `spotlight` error naming any lab volume it still sees
+indexed.
 
 ## Native and cloud execution with Nomad
 
