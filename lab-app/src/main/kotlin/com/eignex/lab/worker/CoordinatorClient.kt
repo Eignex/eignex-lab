@@ -90,8 +90,9 @@ internal class CoordinatorClient(
         if (method == "GET" && path.startsWith("provenances/") && response.statusCode() == 404) return response
         if (response.statusCode() == 503 && response.headers().firstValue(STORAGE_HELD_HEADER).orElse("") == "true") throw WorkerStorageHeld()
         if (response.statusCode() in setOf(408, 429, 500, 502, 503, 504)) throw WorkerUnavailable(response.statusCode())
-        val detail = String(response.body(), Charsets.UTF_8).replace(Regex("\\s+"), " ").trim().take(512)
         check(response.statusCode() in 200..299) {
+            val raw = response.body()
+            val detail = String(raw, 0, minOf(raw.size, 2048), Charsets.UTF_8).replace(Regex("\\s+"), " ").trim().take(512)
             if (detail.isEmpty()) "worker API HTTP ${response.statusCode()}"
             else "worker API HTTP ${response.statusCode()}: $detail"
         }
