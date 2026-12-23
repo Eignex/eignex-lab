@@ -19,12 +19,10 @@ enum class Scoring { COMPLETE, INCOMPLETE }
 
 /** A way to split problems into groups on the scoreboard, and to filter them. */
 enum class Dimension(val label: String) {
-    /** Klause's own profile of the model it built ([Scoreboard.Profile]): its problem class. */
-    CLASS("class"),
-    /** The profile's cross-cutting traits: resource or placement constraints, values past 32 bits. */
-    TRAIT("trait"),
     /** The source-text classifier's themes, which match the named sets. */
     THEME("theme"),
+    /** Klause's cross-cutting profile traits: resource or placement constraints, values past 32 bits. */
+    TRAIT("trait"),
     FORMAT("format"),
     KIND("kind"),
     SUITE("suite"),
@@ -107,17 +105,14 @@ data class Board(val solvers: List<String>, val rows: List<ScoreRow>, val total:
 object Scoreboard {
     const val BEST = "best"
 
-    /**
-     * Klause's profile of a model, as its `profile` statistic reports it: `<class> optimizing=… wide=… scheduling=…`,
-     * the class one of Sat, PseudoBoolean, FiniteCp, MixedInteger, Continuous and Open. A [derived] profile is the lab's
-     * guess for a run that reported none, from how Klause solved it or the source's logic; its traits are unknown.
-     */
-    data class Profile(val problemClass: String, val wide: Boolean, val scheduling: Boolean, val derived: Boolean = false) {
+    /** Klause's profile traits for a model, as its `profile` statistic reports them: `<class> optimizing=… wide=… scheduling=…`. */
+    data class Profile(val wide: Boolean, val scheduling: Boolean) {
         companion object {
             fun of(text: String?): Profile? {
                 val words = text?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: return null
+                if (words.isEmpty()) return null
                 val flags = words.drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
-                return words.firstOrNull()?.let { Profile(it, flags["wide"] == "true", flags["scheduling"] == "true") }
+                return Profile(flags["wide"] == "true", flags["scheduling"] == "true")
             }
         }
     }
@@ -143,26 +138,13 @@ object Scoreboard {
         }
     }
 
-    /**
-     * Each problem's profile, from the first of its runs that reports one. Klause profiles the model only on its main
-     * pipelines: a run on another (the polynomial theory solver for nonlinear reals, an early refutation) or one that
-     * failed to load reports none, and gets a [Profile.derived] class from its pipeline or [features]' logic instead.
-     */
-    fun profiles(cases: List<CaseResult>, features: Map<ProblemKey, ProblemFeatures> = emptyMap()): Map<ProblemKey, Profile> {
-        val allFeatures = mergedFeatures(cases, features)
-        return cases.groupBy { it.problem.referenceKey }.mapNotNull { (key, runs) ->
+    /** Each problem's reported solver profile traits, from the first of its runs that reports one. */
+    fun profiles(cases: List<CaseResult>): Map<ProblemKey, Profile> =
+        cases.groupBy { it.problem.referenceKey }.mapNotNull { (key, runs) ->
             val stats = runs.map { ((it.record as? JsonObject)?.get("stats") as? JsonObject).orEmpty() }
-            fun stat(name: String) = stats.firstNotNullOfOrNull { (it[name] as? JsonPrimitive)?.content }
-            val profile = stat("profile")?.let(Profile::of)
-                ?: derivedClass(stat("solvePipeline"), allFeatures[key]?.logic, stat("loadError") != null)
-                    ?.let { Profile(it, wide = false, scheduling = false, derived = true) }
+            val profile = stats.firstNotNullOfOrNull { (it["profile"] as? JsonPrimitive)?.content }?.let(Profile::of)
             profile?.let { key to it }
         }.toMap()
-    }
-
-    /** The class of a run Klause did not profile: by its logic, else that it did not load. */
-    private fun derivedClass(pipeline: String?, logic: String?, loadFailed: Boolean): String? =
-        LOGIC_CLASSES[logic?.uppercase()] ?: LOAD_FAILED.takeIf { loadFailed }
 
     private data class ScoredRun(val outcome: Outcome, val instrumented: Boolean)
 
@@ -182,11 +164,10 @@ object Scoreboard {
         references: List<Reference>,
         profile: Profile? = null,
     ): List<String> = when (dimension) {
-        Dimension.CLASS -> listOf(profile?.problemClass?.let { CLASS_LABELS[it] ?: it } ?: UNPROFILED)
-        Dimension.TRAIT -> profile?.takeUnless { it.derived }?.let { p ->
+        Dimension.THEME -> features?.themes?.takeIf { it.isNotEmpty() } ?: listOf(UNCLASSIFIED)
+        Dimension.TRAIT -> profile?.let { p ->
             listOfNotNull("scheduling".takeIf { p.scheduling }, "wide domains".takeIf { p.wide }).ifEmpty { listOf("neither") }
         } ?: listOf(UNKNOWN)
-        Dimension.THEME -> features?.themes?.takeIf { it.isNotEmpty() } ?: listOf(UNCLASSIFIED)
         Dimension.FORMAT -> listOf(problem.format.ifEmpty { UNKNOWN }.lowercase())
         Dimension.KIND -> listOf(problem.category.ifEmpty { UNKNOWN }.lowercase())
         Dimension.SUITE -> listOf(problem.suite.ifEmpty { problem.collection })
@@ -219,7 +200,7 @@ object Scoreboard {
         val allFeatures = mergedFeatures(cases, features)
         val matched = References.matching(references, cases)
         val scored = scoredProblems(cases, arm, matched, allFeatures, filters, scoring)
-        val profiles = profiles(cases, allFeatures)
+        val profiles = profiles(cases)
         val named = scored.flatMap { it.second.keys }.filter { it != BEST }.distinct().sorted()
         val solvers = listOfNotNull(BEST.takeIf { scored.any { BEST in it.second } }) + named
         fun row(group: String, members: List<Pair<Problem, Map<String, ScoreProblem>>>) = ScoreRow(
@@ -261,7 +242,7 @@ object Scoreboard {
         scoring: Scoring = Scoring.COMPLETE,
     ): List<ScoreProblem> {
         val allFeatures = mergedFeatures(cases, features)
-        val profiles = profiles(cases, allFeatures)
+        val profiles = profiles(cases)
         val matched = References.matching(references, cases)
         return scoredProblems(cases, arm, matched, allFeatures, filters, scoring)
             .filter { (problem, _) ->
@@ -281,7 +262,7 @@ object Scoreboard {
         filters: Map<Dimension, String>,
         scoring: Scoring,
     ): List<Pair<Problem, Map<String, ScoreProblem>>> {
-        val profiles = profiles(cases, features)
+        val profiles = profiles(cases)
         return outcomes(cases).mapNotNull { (problem, runs) ->
             val key = problem.referenceKey
             val rows = References.trusted(references[key].orEmpty())
@@ -435,26 +416,10 @@ object Scoreboard {
     private fun strongest(rows: List<Reference>): Reference? = rows.reduceOrNull { a, b -> if (References.stronger(b, a)) b else a }
 
     private const val UNCLASSIFIED = "unclassified"
-    private const val UNPROFILED = "unknown class"
     private const val UNKNOWN = "unknown"
-    private const val LOAD_FAILED = "did not load"
-
-    /** Klause's class names as the scoreboard shows them. */
-    private val CLASS_LABELS = mapOf(
-        "Sat" to "SAT", "PseudoBoolean" to "pseudo-Boolean", "FiniteCp" to "finite-domain CP", "MixedInteger" to "mixed integer",
-        "Continuous" to "continuous", "Open" to "open-domain integer", "Nonlinear" to "nonlinear real",
-    )
-
-    /** The class a logic's problems take when Klause did not profile them. */
-    private val LOGIC_CLASSES = mapOf(
-        "QF_NRA" to "Nonlinear", "QF_LRA" to "Continuous", "QF_RDL" to "Continuous",
-        "QF_LIA" to "Open", "QF_IDL" to "Open", "QF_LIRA" to "Open",
-        "LP" to "Continuous", "MIP" to "MixedInteger",
-        "QP" to "Nonlinear", "MIQP" to "Nonlinear", "NLP" to "Nonlinear", "MINLP" to "Nonlinear",
-    )
 
     /** Groups that hold what could not be placed: listed after the real ones. */
-    private val CATCH_ALL = setOf(UNPROFILED, UNCLASSIFIED, UNKNOWN, LOAD_FAILED, "no reference", "undecided by reference")
+    private val CATCH_ALL = setOf(UNCLASSIFIED, UNKNOWN, "no reference", "undecided by reference")
     private const val SECOND = 1_000L
     private const val TEN_SECONDS = 10_000L
     private const val HALF = 0.5
