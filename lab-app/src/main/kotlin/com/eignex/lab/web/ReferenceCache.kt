@@ -36,7 +36,8 @@ internal class ReferenceCache(private val store: Store) : AutoCloseable {
 
     private fun tableVersion() = store.references.stamp().toString()
 
-    private fun boardVersion() = "${store.references.stamp()}/${store.lastFinished()}/${store.plans.checkRevision()}"
+    private fun boardVersion() =
+        "${store.references.stamp()}/${store.references.featureRevision()}/${store.lastFinished()}/${store.plans.checkRevision()}"
 
     private fun later(key: String, work: () -> Unit) {
         if (!refreshing.add(key)) return

@@ -39,6 +39,38 @@ class StoreTest {
     }
 
     @Test
+    fun `latest scheduled run updates changed problem features and invalidates trend points without letting older retries revert them`() {
+        val store = store()
+        val key = ProblemKey("miplib2017", "beavma")
+        fun problemWith(themes: String, logic: String) = BenchRuns.problem(
+            com.eignex.lab.bench.BenchCase(
+                "miplib2017/beavma/default/1/0",
+                attributes = mapOf(
+                    "suite" to "miplib2017", "collection" to "miplib2017", "problem" to "beavma",
+                    "themes" to themes, "structure" to "arithmetic", "logic" to logic,
+                ),
+            ),
+        )
+        val spec = ExperimentSpec("sweep", bench = BenchSpec("bench.json"))
+        val oldId = store.create("sweep@old", "old", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep"))
+        val newId = store.create("sweep@new", "new", emptyList(), experiment = spec, origin = JobOrigin.Scheduled("sweep"))
+        store.references.putFeatures(listOf(ProblemFeatures("miplib2017", "beavma", listOf("linear-real", "mip"), "arithmetic", "MIP")))
+        store.trendPoints.save(oldId, StoredTrendPoint("fixture", null, 1, null, setOf(key)))
+        val revBefore = store.references.featureRevision()
+
+        recordScheduledFeatures(store, store.job(newId)!!, listOf(problemWith("mip", "MIP")))
+
+        assertEquals(listOf("mip"), store.references.features(listOf(key))[key]?.themes)
+        assertTrue(store.references.featureRevision() > revBefore)
+        assertTrue(store.trendPoints.load(listOf(oldId)).isEmpty())
+
+        // Retrying an older scheduled run must not revert the newer classification.
+        recordScheduledFeatures(store, store.job(oldId)!!, listOf(problemWith("linear-real,mip", "MIP")))
+
+        assertEquals(listOf("mip"), store.references.features(listOf(key))[key]?.themes)
+    }
+
+    @Test
     fun `activity guards ignore paused work without decoding recipes or commands`() {
         val file = testDir("activity-store").resolve("lab.db")
         val store = Store(file)

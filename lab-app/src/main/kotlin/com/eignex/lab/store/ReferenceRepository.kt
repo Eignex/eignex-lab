@@ -10,6 +10,10 @@ import com.eignex.lab.analysis.References
 
 /** The reference solvers' rows (`reference_rows`) and the classifier's problem features (`problem_features`). */
 class ReferenceRepository internal constructor(db: Database, lock: Any) : Repository(db, lock) {
+    private var featureRev = 0L
+
+    /** Monotonic revision incremented whenever [putFeatures] writes updated classifications. */
+    fun featureRevision(): Long = synchronized(lock) { featureRev }
     /** Mark stale the rows whose solver version the lab no longer trusts ([References.stale]). The runner does this
      *  when it starts; opening a store writes nothing. */
     fun retireStale(): Int = synchronized(lock) {
@@ -168,6 +172,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
             }.filterNotNull()
             for (job in affected) update("DELETE FROM trend_points WHERE job_id = ?", job)
         }
+        featureRev++
     }
 
     /** The classifier's features of each of [keys] that has them, keyed by (collection, problem). */

@@ -445,10 +445,12 @@ object Scoreboard {
         "Continuous" to "continuous", "Open" to "open-domain integer", "Nonlinear" to "nonlinear real",
     )
 
-    /** The class an SMT logic's problems take when Klause did not profile them. */
+    /** The class a logic's problems take when Klause did not profile them. */
     private val LOGIC_CLASSES = mapOf(
         "QF_NRA" to "Nonlinear", "QF_LRA" to "Continuous", "QF_RDL" to "Continuous",
         "QF_LIA" to "Open", "QF_IDL" to "Open", "QF_LIRA" to "Open",
+        "LP" to "Continuous", "MIP" to "MixedInteger",
+        "QP" to "Nonlinear", "MIQP" to "Nonlinear", "NLP" to "Nonlinear", "MINLP" to "Nonlinear",
     )
 
     /** Groups that hold what could not be placed: listed after the real ones. */

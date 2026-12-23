@@ -1125,12 +1125,27 @@ class NomadQueue(
             CaseCommand(command, execution?.resources?.timeoutSeconds ?: Experiments.profileTimeoutSec(arm), execution?.resources?.cpus ?: arm.cores)
         }
         store.prepareNomad(job.id, recipe.arms, problems, cases, commands)
-        if (job.origin is JobOrigin.Scheduled) {
-            val features = problems.mapNotNull(ProblemFeatures::from).distinctBy { it.collection to it.problem }
-            val known = store.references.features(features.map { ProblemKey(it.collection, it.problem) }).keys
-            store.references.putFeatures(features.filter { ProblemKey(it.collection, it.problem) !in known })
-        }
+        recordScheduledFeatures(store, job, problems)
     }
+}
+
+/**
+ * Persists source classifications declared on a scheduled run's planned problems. The newest run of a schedule updates
+ * changed entries so re-classifications propagate across trends and scoreboards; an older retried run only fills
+ * missing entries so it never reverts newer classifications.
+ */
+internal fun recordScheduledFeatures(store: Store, job: Job, problems: List<Problem>) {
+    val scheduled = job.origin as? JobOrigin.Scheduled ?: return
+    val features = problems.mapNotNull(ProblemFeatures::from).distinctBy { it.collection to it.problem }
+    if (features.isEmpty()) return
+    val known = store.references.features(features.map { ProblemKey(it.collection, it.problem) })
+    val latest = store.latestOfSeries(scheduled.schedule)
+    val isLatest = latest == null || job.id >= latest
+    val updates = features.filter { f ->
+        val key = ProblemKey(f.collection, f.problem)
+        if (isLatest) known[key] != f else key !in known
+    }
+    store.references.putFeatures(updates)
 }
 
 /**
