@@ -44,7 +44,9 @@ class Runner(
         config.dataDir.createDirectories()
         disk.allowsWork()
         thread(isDaemon = true, name = "bind-references") {
-            runCatching { store.references.retireStale() }.onFailure { println("references: ${describeFailure(it)}") }
+            runCatching { store.references.retireStale() }
+                .onSuccess { if (it > 0) println("references: retired $it stale rows") }
+                .onFailure { println("references: ${describeFailure(it)}") }
             runCatching { store.references.bindLabSources(store.plans::scoringCases) }
         }
         // Ended jobs live on the archive volume once archived; that is the space trimming keeps free.
