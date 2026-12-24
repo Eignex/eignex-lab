@@ -1216,7 +1216,7 @@ class NomadBackendTest {
     @Test fun `cloud workers continue claiming while a local reference waits`() {
         setup(); register()
         store.create("reference", "main", emptyList(), experiment = ExperimentSpec("reference",
-            problems = listOf(mapOf("suite" to "s")), base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "highs")))
+            problems = listOf(mapOf("suite" to "s")), base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "gurobi")))
         assertNotNull(backend().claim(session.id, token, "allocation"))
         assertEquals(Desired.RUN, store.execution.session(session.id)!!.desired)
     }
@@ -2510,7 +2510,7 @@ class NomadBackendTest {
     @Test fun `cloud admission refuses local placement exceptions and respects schedule cloud opt in`() {
         val spec = ExperimentSpec("test", problems = listOf(mapOf("suite" to "s")), host = HostPlacement.AUTO)
         for ((candidate, name) in listOf(spec.copy(host = HostPlacement.LOCAL) to "test", spec to "test${JobOrigin.CONFIRM_SUFFIX}", spec to "schedule@sha",
-            spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "scip")) to "test")) {
+            spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "gurobi")) to "test")) {
             assertFailsWith<IllegalArgumentException>(name) { setup(1, candidate, name) }
         }
         store.schedules.create("schedule", "main", spec, 3600)
