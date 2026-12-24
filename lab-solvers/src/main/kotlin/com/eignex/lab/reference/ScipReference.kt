@@ -33,30 +33,64 @@ object ScipReference {
     /** What a cached result depends on: the image, options and native result interpretation. */
     fun identity(build: String = image): String = "$IMAGE@$build|$OPTIONS|${MpsReference.VERSION}"
 
-    /** Solve [instance] (an MPS instance) with SCIP under [budget], single-threaded. The instance is piped on
+    /** Solve [instance] (an MPS instance) with SCIP under [budget], single-threaded. Uses a native `scip`
+     *  binary when present (or configured via `LAB_SCIP`), else the [IMAGE] container. The instance is piped on
      *  stdin and read as MPS; SCIP's objective sense (from the model's `OBJSENSE`) orients the reported
      *  bound. Its native solution and completion claims are retained unchecked. */
-    fun run(instance: Instance, budget: Budget): ReferenceResult {
+    fun run(instance: Instance, budget: Budget, binary: String? = null): ReferenceResult {
+        val started = System.nanoTime()
+        val native = resolveNative(binary)
         val text = CorpusFiles.readText(instance.model)
         val maximize = MpsReference.maximize(text)
-        val timeoutSec = (budget.timeoutMillis / 1000).coerceAtLeast(1)
-        val name = containerName()
-        val cmd = docker.command(name, arguments = listOf(
-            "-c", "set limits time $timeoutSec",
-            "-c", "set limits memory $MEMORY_LIMIT_MB",
-            "-c", "read /dev/stdin mps",
-            "-c", "optimize",
-            "-c", "display solution",
-            "-c", "quit",
-        ), interactive = true)
-        val run = docker.exec(cmd, name, budget.timeoutMillis) { it.write(text) }
-        val stdout = run.stdout
+        val (stdout, elapsedMs, cmd, version, extraStats) = if (native != null) {
+            val identity = ReferenceIdentity.native(native.path, budget.timeoutMillis)
+            val remaining = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
+            check(remaining > 0) { "SCIP identity exhausted the reference case budget" }
+            val timeoutSec = (remaining / 1000).coerceAtLeast(1)
+            val cmd = listOf(
+                identity.executable,
+                "-c", "set limits time $timeoutSec",
+                "-c", "set limits memory $MEMORY_LIMIT_MB",
+                "-c", "read /dev/stdin mps",
+                "-c", "optimize",
+                "-c", "display solution",
+                "-c", "quit",
+            )
+            val (out, elapsed) = NativeReference.exec(cmd, remaining) { it.write(text) }
+            NativeRun(out, elapsed, cmd, "${identity.stats.getValue("referenceVersion")}|$OPTIONS|${MpsReference.VERSION}", identity.stats)
+        } else {
+            val timeoutSec = (budget.timeoutMillis / 1000).coerceAtLeast(1)
+            val name = containerName()
+            val cmd = docker.command(name, arguments = listOf(
+                "-c", "set limits time $timeoutSec",
+                "-c", "set limits memory $MEMORY_LIMIT_MB",
+                "-c", "read /dev/stdin mps",
+                "-c", "optimize",
+                "-c", "display solution",
+                "-c", "quit",
+            ), interactive = true)
+            val run = docker.exec(cmd, name, budget.timeoutMillis) { it.write(text) }
+            NativeRun(run.stdout, run.elapsedMs, cmd, identity(), emptyMap())
+        }
         val claim = parseClaim(stdout)
         val reported = lines(stdout).lastOrNull { it.startsWith("SCIP Status") }
             ?.let { mapOf("solverStatus" to it.substringAfter(':').trim()) }.orEmpty()
-        return MpsReference.result(claim, maximize, run.elapsedMs, stdout, cmd.joinToString(" "),
-            identity(), OPTIONS, reported)
+        return MpsReference.result(claim, maximize, elapsedMs, stdout, cmd.joinToString(" "),
+            version, OPTIONS, extraStats + reported)
     }
+
+    internal fun resolveNative(override: String? = null): java.io.File? {
+        val explicit = override ?: System.getenv("LAB_SCIP")?.takeIf { it.isNotBlank() }
+        return if (explicit != null) ReferenceIdentity.executable(explicit) else ReferenceIdentity.findExecutable("scip")
+    }
+
+    private data class NativeRun(
+        val stdout: String,
+        val elapsedMs: Long,
+        val cmd: List<String>,
+        val version: String,
+        val stats: Map<String, String>,
+    )
 
     /**
      * SCIP's `optimize` summary reports `SCIP Status : … [optimal solution found] / [infeasible] / …`, a `Primal Bound`

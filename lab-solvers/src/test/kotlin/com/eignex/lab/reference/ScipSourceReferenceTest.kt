@@ -106,6 +106,38 @@ class ScipSourceReferenceTest {
         assertFalse(run.result.proven)
     }
 
+    @Test
+    fun `native scip binary stages LP cleanly and records pinned solver identity`() {
+        val dir = com.eignex.lab.testDir("scip-source-native").toFile()
+        val fake = File(dir, "scip").apply {
+            writeText(
+                """#!/bin/sh
+                |if [ "${'$'}1" = "--version" ]; then
+                |  printf 'SCIP version 10.1.0 [precision: 8 byte]\n'
+                |  exit 0
+                |fi
+                |printf 'Sense : maximize\n'
+                |printf 'SCIP Status        : problem is solved [optimal solution found]\n'
+                |printf 'Primal Bound       : +2.00000000000000e+00 (1 solutions)\n'
+                |printf 'Dual Bound         : +2.00000000000000e+00\nGap                : 0.00 %%\n'
+                |printf 'objective value: 2\nx 2 (obj:1)\n'
+                |""".trimMargin(),
+            )
+            setExecutable(true)
+        }
+        val lp = File(dir, "m.lp").apply { writeText("maximize\n x\nsubject to\n c1: x <= 2\nend\n") }
+        val run = ScipSourceReference.run(Instance("m", Format.LP, lp), Budget(5_000), processors = 1, seed = 3,
+            modelSha256 = null, binary = fake.path)
+
+        assertTrue(run.optimize)
+        assertTrue(run.maximize)
+        assertTrue(run.result.proven)
+        assertEquals(2.0, run.result.objective)
+        assertEquals("x 2.0\n", run.result.assignment)
+        assertTrue(run.result.stats["referenceVersion"].orEmpty().startsWith("SCIP version 10.1.0 [precision: 8 byte]|sha256="))
+        assertTrue(run.result.stats["referenceVersion"].orEmpty().endsWith("|scip-lp-nl-native-report-1"))
+    }
+
     private fun report(stdout: String, nlVariables: Int? = null, stderr: String = "") = ScipSourceReference.reported(
         DockerReference.Run(stdout, stderr, 0, 3, timedOut = false), "scip", optimize = true, nlVariables, emptyMap(),
     )

@@ -94,4 +94,32 @@ class Xcsp3CpSatReferenceTest {
         assertEquals(false, result.proven)
         assertEquals("true", result.stats["referenceTimeout"])
     }
+
+    @Test
+    fun `native xcsp3 runtime solves without Docker and records a trusted source-preserving identity`() {
+        val dir = com.eignex.lab.testDir("xcsp3-native").toFile()
+        val script = java.io.File(dir, "solve.py").apply { writeText("# fake solve.py\n") }
+        val fakePython = java.io.File(dir, "python").apply {
+            writeText(
+                """#!/bin/sh
+                |if [ "${'$'}1" = "-c" ]; then
+                |  printf 'cpmpy=1.1.1,ortools=9.15.6755,pycsp3=2.6.1\n'
+                |  exit 0
+                |fi
+                |printf 'v <instantiation><list>x</list><values>4</values></instantiation>\n'
+                |printf '{"exit":"OPTIMAL","version":"${Xcsp3CpSatReference.VERSION}","objective":4,"exactObjective":"4","maximize":true,"cpModelPresolve":true,"seed":3,"workers":1}\n'
+                |""".trimMargin(),
+            )
+            setExecutable(true)
+        }
+        val xml = java.io.File(dir, "m.xml").apply { writeText("<instance format=\"XCSP3\" type=\"COP\"/>") }
+        val result = Xcsp3CpSatReference.run(Instance("m", Format.XCSP3, xml), Budget(5_000), workers = 1, seed = 3,
+            nativePython = fakePython.path, nativeSolve = script.path)
+
+        assertEquals(true, result.feasible)
+        assertEquals(true, result.proven)
+        assertEquals("4", result.exactObjective)
+        val version = result.stats["referenceVersion"].orEmpty()
+        kotlin.test.assertTrue(com.eignex.lab.checker.sourcePreservingXcspIdentity(Xcsp3CpSatReference.VERSION).matches(version), version)
+    }
 }

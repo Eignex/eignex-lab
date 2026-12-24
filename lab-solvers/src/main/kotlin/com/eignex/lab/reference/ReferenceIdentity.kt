@@ -12,7 +12,8 @@ data class ReferenceIdentity(val executable: String, val stats: Map<String, Stri
             val started = System.nanoTime()
             val binary = executable(requested)
             val hash = sha256(binary)
-            val version = query(listOf(binary.path, "--version"), remaining(started, timeoutMs)).trim()
+            val version = query(listOf(binary.path, "--version"), remaining(started, timeoutMs))
+                .lineSequence().map(String::trim).firstOrNull { it.isNotEmpty() }.orEmpty()
             check(version.isNotBlank() && version.lowercase() !in setOf("unknown", "null", "unavailable")) {
                 "$requested did not report its version"
             }
@@ -33,6 +34,14 @@ data class ReferenceIdentity(val executable: String, val stats: Map<String, Stri
                 "referenceVersion" to "$requested@$id",
                 "referenceImageId" to id,
             ))
+        }
+
+        internal fun findExecutable(requested: String): File? {
+            val candidate = File(requested).takeIf { it.isAbsolute || it.parent != null }
+                ?: System.getenv("PATH").orEmpty().split(File.pathSeparator)
+                    .map { File(it, requested) }.firstOrNull { it.isFile && it.canExecute() }
+                ?: return null
+            return candidate.canonicalFile.takeIf { it.isFile && it.canExecute() }
         }
 
         internal fun executable(requested: String): File {
