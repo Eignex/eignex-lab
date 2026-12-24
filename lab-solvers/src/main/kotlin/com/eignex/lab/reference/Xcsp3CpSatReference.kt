@@ -96,14 +96,25 @@ object Xcsp3CpSatReference {
         val envPy = pythonOverride ?: System.getenv("LAB_XCSP3_PYTHON")?.takeIf { it.isNotBlank() }
         val envSolve = solveOverride ?: System.getenv("LAB_XCSP3_SOLVE")?.takeIf { it.isNotBlank() }
         if (envPy != null || envSolve != null) {
-            val py = ReferenceIdentity.executable(envPy ?: DEFAULT_NATIVE_PYTHON)
+            val py = resolvePython(envPy ?: DEFAULT_NATIVE_PYTHON, required = true)!!
             val script = File(envSolve ?: DEFAULT_NATIVE_SOLVE).canonicalFile
             check(script.isFile) { "xcsp3 solve script not found: $script" }
             return py to script
         }
-        val py = ReferenceIdentity.findExecutable(DEFAULT_NATIVE_PYTHON) ?: return null
+        val py = resolvePython(DEFAULT_NATIVE_PYTHON, required = false) ?: return null
         val script = File(DEFAULT_NATIVE_SOLVE).canonicalFile.takeIf { it.isFile } ?: return null
         return py to script
+    }
+
+    /** Preserve a virtualenv's Python symlink path instead of dereferencing it to the system interpreter. */
+    private fun resolvePython(requested: String, required: Boolean): File? {
+        val candidate = File(requested).takeIf { it.isAbsolute || it.parent != null }
+            ?: System.getenv("PATH").orEmpty().split(File.pathSeparator)
+                .map { File(it, requested) }.firstOrNull { it.isFile && it.canExecute() }
+        val normalized = candidate?.toPath()?.toAbsolutePath()?.normalize()?.toFile()
+        if (normalized != null && normalized.isFile && normalized.canExecute()) return normalized
+        if (required) error("xcsp3 python executable not found or not executable: $requested")
+        return null
     }
 
     internal fun nativeIdentity(python: File, script: File, timeoutMs: Long): String {

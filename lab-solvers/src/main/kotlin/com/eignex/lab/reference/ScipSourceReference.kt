@@ -43,12 +43,12 @@ internal object ScipSourceReference {
             else ReferenceIdentity.image(ScipReference.IMAGE, remaining)
         val solveMillis = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
         check(solveMillis > 0) { "SCIP identity lookup exhausted the reference case budget" }
-        val options = controls + mapOf(
+        val baseOptions = controls + mapOf(
             "randomization/randomseedshift" to Math.floorMod(seed, Int.MAX_VALUE.toLong()).toString(),
-            "limits/time" to (solveMillis / 1000.0).toString(),
             "limits/memory" to "6000",
             "write/printzeros" to "TRUE",
         )
+        val options: Map<String, String>
         val (command, run) = if (native != null) {
             val stageDir = Files.createTempDirectory("scip-source").toFile()
             val staged = File(stageDir, if (nl) "model.nl" else "model.lp")
@@ -61,10 +61,13 @@ internal object ScipSourceReference {
                     }
                 }
                 check(HexFormat.of().formatHex(hash.digest()) == digest) { "SCIP staged source SHA-256 mismatch" }
+                val afterStageMillis = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
+                check(afterStageMillis > 0) { "SCIP source staging exhausted the reference case budget" }
+                options = baseOptions + ("limits/time" to (afterStageMillis / 1000.0).toString())
                 val commands = options.map { (key, value) -> "set ${key.replace('/', ' ')} $value" } +
                     listOf("read ${staged.absolutePath}", "display problem", "optimize", "display solution", "quit")
                 val cmd = listOf(identity.executable) + commands.flatMap { listOf("-c", it) }
-                val proc = NativeReference.execProcess(cmd, solveMillis)
+                val proc = NativeReference.execProcess(cmd, afterStageMillis)
                 cmd to DockerReference.Run(proc.stdout, proc.stderr, proc.exitCode, proc.elapsedMs, proc.timedOut)
             } finally {
                 stageDir.deleteRecursively()
@@ -73,6 +76,7 @@ internal object ScipSourceReference {
             val docker = DockerReference(identity.executable, ScipReference.CONTAINER_LABEL, "scip")
             val name = ScipReference.containerName()
             val path = if (nl) "/tmp/model.nl" else "/tmp/model.lp"
+            options = baseOptions + ("limits/time" to (solveMillis / 1000.0).toString())
             val commands = options.map { (key, value) -> "set ${key.replace('/', ' ')} $value" } +
                 listOf("read $path", "display problem", "optimize", "display solution", "quit")
             // AMPL/MP needs a seekable file. Stage only the exact bytes supplied by the lab and no .col/.row sidecars.
