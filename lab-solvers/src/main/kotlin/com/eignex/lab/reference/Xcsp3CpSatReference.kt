@@ -6,9 +6,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
 
 /**
- * XCSP3 reference adapter for CPMpy and OR-Tools cp-sat in the [IMAGE] container.
+ * XCSP3 reference adapter for CPMpy and OR-Tools cp-sat, using the bundled Python runtime when present
+ * (`/opt/xcsp3-cpsat`, or `LAB_XCSP3_PYTHON` + `LAB_XCSP3_SOLVE`) and otherwise the [IMAGE] container.
  * Returns a [ReferenceResult] scored like any other reference.
  */
 object Xcsp3CpSatReference {
@@ -18,6 +20,8 @@ object Xcsp3CpSatReference {
     /** Label on every reference container, so stragglers can be reaped (`docker kill --filter label`). */
     const val CONTAINER_LABEL = "eignex-lab-xcsp3-ref"
 
+    private const val DEFAULT_NATIVE_PYTHON = "/opt/xcsp3-cpsat/bin/python"
+    private const val DEFAULT_NATIVE_SOLVE = "/opt/xcsp3-cpsat/solve.py"
     private const val DOCKER_INSPECT_WAIT_MS = 5_000L
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -43,15 +47,39 @@ object Xcsp3CpSatReference {
 
     fun identity(build: String = image): String = "$IMAGE@$build|$VERSION"
 
-    /** Solve [instance]'s XCSP3 `.xml` with cp-sat in the container under [budget], pinning cp-sat to
-     *  [workers] search workers (the sweep parallelizes across instances, so 1 keeps a container from
-     *  fanning out to every core). The objective sense (`maximize`), unknowable without parsing the
-     *  model, is carried back in `stats["maximize"]`. A compressed instance is mounted as a decompressed
-     *  staged copy, since the container reads a plain file. */
-    fun run(instance: Instance, budget: Budget, workers: Int, seed: Long): ReferenceResult =
-        CorpusFiles.withPlainFile(instance.model) { run(it, budget, workers, seed) }
+    /** Solve [instance]'s XCSP3 `.xml` with cp-sat under [budget], pinning cp-sat to [workers] search workers
+     *  (the sweep parallelizes across instances, so 1 keeps each solve from fanning out to every core).
+     *  The objective sense (`maximize`), unknowable without parsing the model, is carried back in `stats["maximize"]`.
+     *  A compressed instance is staged as a decompressed copy, since `solve.py` reads a plain file. */
+    fun run(
+        instance: Instance,
+        budget: Budget,
+        workers: Int,
+        seed: Long,
+        nativePython: String? = null,
+        nativeSolve: String? = null,
+    ): ReferenceResult = CorpusFiles.withPlainFile(instance.model) { run(it, budget, workers, seed, nativePython, nativeSolve) }
 
-    private fun run(xml: File, budget: Budget, workers: Int, seed: Long): ReferenceResult {
+    private fun run(
+        xml: File,
+        budget: Budget,
+        workers: Int,
+        seed: Long,
+        nativePython: String?,
+        nativeSolve: String?,
+    ): ReferenceResult {
+        val native = resolveNative(nativePython, nativeSolve)
+        if (native != null) {
+            val started = System.nanoTime()
+            val (python, script) = native
+            val id = nativeIdentity(python, script, budget.timeoutMillis)
+            val remaining = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
+            check(remaining > 0) { "xcsp3 cp-sat identity exhausted the reference case budget" }
+            val timeoutSec = (remaining / 1000).coerceAtLeast(1)
+            val cmd = listOf(python.path, script.path, xml.absolutePath, timeoutSec.toString(), workers.toString(), seed.toString())
+            val proc = NativeReference.execProcess(cmd, remaining)
+            return parse(cmd, proc.stdout, id, proc.stderr, proc.exitCode, proc.timedOut).copy(elapsedMs = proc.elapsedMs)
+        }
         val timeoutSec = (budget.timeoutMillis / 1000).coerceAtLeast(1)
         val name = docker.containerName()
         val cmd = docker.command(name, arguments = listOf(
@@ -62,6 +90,47 @@ object Xcsp3CpSatReference {
         ), cpus = workers, mounts = listOf("${xml.parentFile.absolutePath}:/in:ro"))
         val run = docker.exec(cmd, name, budget.timeoutMillis)
         return parse(cmd, run.stdout, identity(), run.stderr, run.exit, run.timedOut).copy(elapsedMs = run.elapsedMs)
+    }
+
+    private fun resolveNative(pythonOverride: String?, solveOverride: String?): Pair<File, File>? {
+        val envPy = pythonOverride ?: System.getenv("LAB_XCSP3_PYTHON")?.takeIf { it.isNotBlank() }
+        val envSolve = solveOverride ?: System.getenv("LAB_XCSP3_SOLVE")?.takeIf { it.isNotBlank() }
+        if (envPy != null || envSolve != null) {
+            val py = resolvePython(envPy ?: DEFAULT_NATIVE_PYTHON, required = true)!!
+            val script = File(envSolve ?: DEFAULT_NATIVE_SOLVE).canonicalFile
+            check(script.isFile) { "xcsp3 solve script not found: $script" }
+            return py to script
+        }
+        val py = resolvePython(DEFAULT_NATIVE_PYTHON, required = false) ?: return null
+        val script = File(DEFAULT_NATIVE_SOLVE).canonicalFile.takeIf { it.isFile } ?: return null
+        return py to script
+    }
+
+    /** Preserve a virtualenv's Python symlink path instead of dereferencing it to the system interpreter. */
+    private fun resolvePython(requested: String, required: Boolean): File? {
+        val candidate = File(requested).takeIf { it.isAbsolute || it.parent != null }
+            ?: System.getenv("PATH").orEmpty().split(File.pathSeparator)
+                .map { File(it, requested) }.firstOrNull { it.isFile && it.canExecute() }
+        val normalized = candidate?.toPath()?.toAbsolutePath()?.normalize()?.toFile()
+        if (normalized != null && normalized.isFile && normalized.canExecute()) return normalized
+        if (required) error("xcsp3 python executable not found or not executable: $requested")
+        return null
+    }
+
+    internal fun nativeIdentity(python: File, script: File, timeoutMs: Long): String {
+        val hash = sha256(script)
+        val work = Files.createTempDirectory("xcsp3-identity").toFile()
+        val versions = try {
+            val query = "import importlib.metadata as m; print(','.join(f'{p}={m.version(p)}' for p in ('cpmpy','ortools','pycsp3')))"
+            val run = ToolProcess.run(listOf(python.path, "-c", query), work, minOf(timeoutMs, DOCKER_INSPECT_WAIT_MS))
+            check(run.exit == 0 && !run.timedOut) { "xcsp3 cp-sat identity query failed: ${run.tail()}" }
+            run.stdout.lineSequence().map(String::trim).firstOrNull { it.isNotEmpty() }.orEmpty()
+        } finally {
+            work.deleteRecursively()
+        }
+        check(versions.isNotBlank() && '|' !in versions) { "xcsp3 cp-sat did not report valid package versions" }
+        check(hash == sha256(script)) { "$script changed during identity capture" }
+        return "eignex-lab-xcsp3-cpsat:native|sha256=$hash|$versions|$VERSION"
     }
 
     fun parse(

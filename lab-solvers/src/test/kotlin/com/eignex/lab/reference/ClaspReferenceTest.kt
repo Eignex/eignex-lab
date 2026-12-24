@@ -122,6 +122,33 @@ class ClaspReferenceTest {
     }
 
     @Test
+    fun `native clasp binary solves stdin and records pinned solver identity`() {
+        val dir = testDir("clasp-native").toFile()
+        val fake = java.io.File(dir, "clasp").apply {
+            writeText(
+                """#!/bin/sh
+                |if [ "${'$'}1" = "--version" ]; then
+                |  printf 'clasp version 3.4.2\nAddress model: 64-bit\n'
+                |  exit 0
+                |fi
+                |cat > /dev/null
+                |printf 'o 7\ns OPTIMUM FOUND\n'
+                |""".trimMargin(),
+            )
+            setExecutable(true)
+        }
+        val opb = java.io.File(dir, "m.opb").apply { writeText("* #variable= 1 #constraint= 1\nmin: +7 x1 ;\n+1 x1 >= 1 ;\n") }
+        val result = ClaspReference.run(Instance("m", Format.OPB, opb), Budget(5_000), binary = fake.path)
+
+        assertEquals(true, result.feasible)
+        assertTrue(result.proven)
+        assertEquals("7", result.exactObjective)
+        assertEquals("clasp version 3.4.2", result.stats["referenceSolverVersion"])
+        assertTrue(result.stats["referenceVersion"].orEmpty().startsWith("clasp version 3.4.2|sha256="))
+        assertTrue(result.stats["referenceVersion"].orEmpty().endsWith("|--parallel-mode=1,--quiet=2,0|clasp-reference-v1"))
+    }
+
+    @Test
     fun `a new-format wcnf should get a problem line and hard clauses at the top weight`() {
         val wcnf = "c two soft, one hard\nh 1 2 0\n3 -1 0\n4 -2 0\n"
 

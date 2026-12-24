@@ -263,6 +263,15 @@ class ReferencesTest {
     }
 
     @Test
+    fun `native XCSP identities with a pinned script digest are trusted`() {
+        val sha = "b".repeat(64)
+        val trusted = "eignex-lab-xcsp3-cpsat:native|sha256=$sha|cpmpy=1.1.1,ortools=9.15.6755,pycsp3=2.6.1|${References.XCSP_POLICY}"
+        assertEquals(false, References.stale("cp-sat", trusted, "xcsp3-cop-22to25"))
+        assertEquals(true, References.stale("cp-sat", "eignex-lab-xcsp3-cpsat:native|${References.XCSP_POLICY}", "xcsp3-cop-22to25"))
+        assertEquals(true, References.stale("cp-sat", "eignex-lab-xcsp3-cpsat:native|sha256=$sha|xcsp3-matrix-row-major-v1", "xcsp3-cop-22to25"))
+    }
+
+    @Test
     fun `Z3 references before 5_5_0 or without a pinned binary digest arrive stale`() {
         val sha = "a".repeat(64)
         for (staleVersion in listOf(

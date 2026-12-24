@@ -20,31 +20,45 @@ object ClaspReference {
 
     private val docker = DockerReference(IMAGE, CONTAINER_LABEL, "clasp")
 
-    /** Solve [instance] (DIMACS, OPB or WCNF) with clasp under [budget], single-threaded. The instance is streamed
+    /** Solve [instance] (DIMACS, OPB or WCNF) with clasp under [budget], single-threaded. Uses a native `clasp`
+     *  binary when present (or configured via `LAB_CLASP`), else the [IMAGE] container. The instance is streamed
      *  on stdin (OPB and WCNF get their problem line synthesized first). Objective sense is always minimise for
      *  OPB (clasp's only PB mode); DIMACS has none — both report `maximize=false`. */
-    fun run(instance: Instance, budget: Budget): ReferenceResult {
+    fun run(instance: Instance, budget: Budget, binary: String? = null): ReferenceResult {
         val started = System.nanoTime()
-        val identity = ReferenceIdentity.image(IMAGE, budget.timeoutMillis)
-        val pinned = DockerReference(identity.executable, CONTAINER_LABEL, "clasp")
+        val native = resolveNative(binary)
+        val identity = if (native != null) ReferenceIdentity.native(native.path, budget.timeoutMillis)
+            else ReferenceIdentity.image(IMAGE, budget.timeoutMillis)
         val file = instance.model
         // Streamed, never held: a MaxSAT instance can be gigabytes of text, and several run at once.
         val input = ClaspInput.of(instance.format) { CorpusFiles.open(file).bufferedReader() }
         val remaining = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
         check(remaining > 0) { "clasp identity exhausted the reference case budget" }
         val timeoutSec = (remaining / 1000).coerceAtLeast(1)
-        val name = docker.containerName()
-        val cmd = pinned.command(name, arguments = listOf(
+        val arguments = listOf(
             "--time-limit=$timeoutSec",
             "--parallel-mode=1",
             // No models: on a large MaxSAT instance every improving model is gigabytes of `v` lines, and the
             // reference reads only the status and `o` lines.
             "--quiet=2,0",
-        ), interactive = true)
-        val run = pinned.exec(cmd, name, remaining, input::writeTo)
-        val result = parse(run.stdout, (System.nanoTime() - started) / 1_000_000, cmd)
+        )
+        val (stdout, cmd) = if (native != null) {
+            val cmd = listOf(identity.executable) + arguments
+            NativeReference.exec(cmd, remaining, input::writeTo).first to cmd
+        } else {
+            val pinned = DockerReference(identity.executable, CONTAINER_LABEL, "clasp")
+            val name = docker.containerName()
+            val cmd = pinned.command(name, arguments = arguments, interactive = true)
+            pinned.exec(cmd, name, remaining, input::writeTo).stdout to cmd
+        }
+        val result = parse(stdout, (System.nanoTime() - started) / 1_000_000, cmd)
         return result.copy(stats = result.stats + identity.stats +
             ("referenceVersion" to "${identity.stats.getValue("referenceVersion")}|--parallel-mode=1,--quiet=2,0|clasp-reference-v1"))
+    }
+
+    private fun resolveNative(override: String?): java.io.File? {
+        val explicit = override ?: System.getenv("LAB_CLASP")?.takeIf { it.isNotBlank() }
+        return if (explicit != null) ReferenceIdentity.executable(explicit) else ReferenceIdentity.findExecutable("clasp")
     }
 
     /** clasp's status is a `s <STATUS>` line; a PB optimisation streams incumbents as `o <cost>` lines

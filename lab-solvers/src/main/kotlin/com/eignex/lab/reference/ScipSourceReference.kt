@@ -3,7 +3,9 @@ package com.eignex.lab.reference
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
 import java.security.DigestInputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.concurrent.atomic.AtomicReference
@@ -21,7 +23,14 @@ internal object ScipSourceReference {
         "limits/gap" to "0",
     )
 
-    fun run(instance: Instance, budget: Budget, processors: Int, seed: Long, modelSha256: String?): ReferenceSolve.Run {
+    fun run(
+        instance: Instance,
+        budget: Budget,
+        processors: Int,
+        seed: Long,
+        modelSha256: String?,
+        binary: String? = null,
+    ): ReferenceSolve.Run {
         val started = System.nanoTime()
         require(instance.data == null && instance.includeDirs.isEmpty()) { "SCIP LP and NL take a single model file" }
         val nl = instance.format == Format.AMPL_NL
@@ -29,29 +38,58 @@ internal object ScipSourceReference {
         val nlShape = AtomicReference<NlHeader>()
         val remaining = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
         check(remaining > 0) { "SCIP source preparation exhausted the reference case budget" }
-        val identity = ReferenceIdentity.image(ScipReference.IMAGE, remaining)
-        val docker = DockerReference(identity.executable, ScipReference.CONTAINER_LABEL, "scip")
-        val name = ScipReference.containerName()
-        val path = if (nl) "/tmp/model.nl" else "/tmp/model.lp"
+        val native = ScipReference.resolveNative(binary)
+        val identity = if (native != null) ReferenceIdentity.native(native.path, remaining)
+            else ReferenceIdentity.image(ScipReference.IMAGE, remaining)
         val solveMillis = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
-        check(solveMillis > 0) { "SCIP image lookup exhausted the reference case budget" }
-        val options = controls + mapOf(
+        check(solveMillis > 0) { "SCIP identity lookup exhausted the reference case budget" }
+        val baseOptions = controls + mapOf(
             "randomization/randomseedshift" to Math.floorMod(seed, Int.MAX_VALUE.toLong()).toString(),
-            "limits/time" to (solveMillis / 1000.0).toString(),
             "limits/memory" to "6000",
             "write/printzeros" to "TRUE",
         )
-        val commands = options.map { (key, value) -> "set ${key.replace('/', ' ')} $value" } +
-            listOf("read $path", "display problem", "optimize", "display solution", "quit")
-        // AMPL/MP needs a seekable file. Stage only the exact bytes supplied by the lab and no .col/.row sidecars.
-        val command = docker.command(name, interactive = true, cpus = processors, entrypoint = "/bin/sh",
-            arguments = listOf("-ec", STAGE_MODEL, "scip", path, digest) + commands.flatMap { listOf("-c", it) })
-        val run = docker.execBytes(command, name, solveMillis, errorTailChars = 2_000) { output ->
-            CorpusFiles.open(instance.model).use { input ->
-                if (nl) {
-                    output.buffered().use { buffered -> nlShape.set(copyNl(input.buffered(), buffered)) }
-                } else input.copyTo(output)
+        val options: Map<String, String>
+        val (command, run) = if (native != null) {
+            val stageDir = Files.createTempDirectory("scip-source").toFile()
+            val staged = File(stageDir, if (nl) "model.nl" else "model.lp")
+            try {
+                val hash = MessageDigest.getInstance("SHA-256")
+                DigestOutputStream(staged.outputStream().buffered(), hash).use { output ->
+                    CorpusFiles.open(instance.model).use { input ->
+                        if (nl) nlShape.set(copyNl(input.buffered(), output))
+                        else input.copyTo(output)
+                    }
+                }
+                check(HexFormat.of().formatHex(hash.digest()) == digest) { "SCIP staged source SHA-256 mismatch" }
+                val afterStageMillis = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
+                check(afterStageMillis > 0) { "SCIP source staging exhausted the reference case budget" }
+                options = baseOptions + ("limits/time" to (afterStageMillis / 1000.0).toString())
+                val commands = options.map { (key, value) -> "set ${key.replace('/', ' ')} $value" } +
+                    listOf("read ${staged.absolutePath}", "display problem", "optimize", "display solution", "quit")
+                val cmd = listOf(identity.executable) + commands.flatMap { listOf("-c", it) }
+                val proc = NativeReference.execProcess(cmd, afterStageMillis)
+                cmd to DockerReference.Run(proc.stdout, proc.stderr, proc.exitCode, proc.elapsedMs, proc.timedOut)
+            } finally {
+                stageDir.deleteRecursively()
             }
+        } else {
+            val docker = DockerReference(identity.executable, ScipReference.CONTAINER_LABEL, "scip")
+            val name = ScipReference.containerName()
+            val path = if (nl) "/tmp/model.nl" else "/tmp/model.lp"
+            options = baseOptions + ("limits/time" to (solveMillis / 1000.0).toString())
+            val commands = options.map { (key, value) -> "set ${key.replace('/', ' ')} $value" } +
+                listOf("read $path", "display problem", "optimize", "display solution", "quit")
+            // AMPL/MP needs a seekable file. Stage only the exact bytes supplied by the lab and no .col/.row sidecars.
+            val cmd = docker.command(name, interactive = true, cpus = processors, entrypoint = "/bin/sh",
+                arguments = listOf("-ec", STAGE_MODEL, "scip", path, digest) + commands.flatMap { listOf("-c", it) })
+            val exec = docker.execBytes(cmd, name, solveMillis, errorTailChars = 2_000) { output ->
+                CorpusFiles.open(instance.model).use { input ->
+                    if (nl) {
+                        output.buffered().use { buffered -> nlShape.set(copyNl(input.buffered(), buffered)) }
+                    } else input.copyTo(output)
+                }
+            }
+            cmd to exec
         }
         val header = nlShape.get()
         val optimize = !nl || (header?.objectives ?: 0) > 0

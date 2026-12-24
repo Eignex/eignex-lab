@@ -33,4 +33,34 @@ class ScipReferenceTest {
         assertEquals(MpsReference.Claim(MpsReference.Status.INFEASIBLE, null, null, null, null), infeasible)
         assertEquals(MpsReference.Claim(MpsReference.Status.LIMIT, null, 4.0, null, null), limited)
     }
+
+    @Test
+    fun `native scip binary solves MPS on stdin and records pinned solver identity`() {
+        val dir = com.eignex.lab.testDir("scip-native").toFile()
+        val fake = java.io.File(dir, "scip").apply {
+            writeText(
+                """#!/bin/sh
+                |if [ "${'$'}1" = "--version" ]; then
+                |  printf 'SCIP version 10.1.0 [precision: 8 byte]\nCopyright\n'
+                |  exit 0
+                |fi
+                |cat > /dev/null
+                |printf 'SCIP Status        : problem is solved [optimal solution found]\n'
+                |printf 'Primal Bound       : +5.00000000000000e+00 (1 solutions)\n'
+                |printf 'Dual Bound         : +5.00000000000000e+00\nGap                : 0.00 %%\n'
+                |printf 'objective value: 5\nx1 1 (obj:5)\n'
+                |""".trimMargin(),
+            )
+            setExecutable(true)
+        }
+        val mps = java.io.File(dir, "m.mps").apply { writeText("NAME m\nROWS\n N obj\nENDATA\n") }
+        val result = ScipReference.run(Instance("m", Format.MPS, mps), Budget(5_000), binary = fake.path)
+
+        assertEquals(true, result.feasible)
+        assertEquals(true, result.proven)
+        assertEquals(5.0, result.objective)
+        assertEquals("SCIP version 10.1.0 [precision: 8 byte]", result.stats["referenceSolverVersion"])
+        kotlin.test.assertTrue(result.stats["referenceVersion"].orEmpty().startsWith("SCIP version 10.1.0 [precision: 8 byte]|sha256="))
+        kotlin.test.assertTrue(result.stats["referenceVersion"].orEmpty().endsWith("|${ScipReference.OPTIONS}|${MpsReference.VERSION}"))
+    }
 }
