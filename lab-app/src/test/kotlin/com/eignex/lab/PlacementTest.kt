@@ -31,7 +31,7 @@ class PlacementTest {
 
     @Test
     fun `schedules confirmations and reference runs stay local while Nomad handles exact lists and deadlines`() {
-        val reference = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "highs"))
+        val reference = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "gurobi"))
         val bounded = ExperimentSpec("p", profile = ProfileMain("com.eignex.tools.profile.T", runTimeoutSec = 60, classpath = listOf("tools/lib/*")))
 
         assertEquals(listOf(true, true, true, false, false, false), listOf(
@@ -55,26 +55,28 @@ class PlacementTest {
         val targets = config().nomadQueue!!.matching(spec, name)
         assertTrue(targets.isNotEmpty() && targets.all { it.os == "linux" })
         assertTrue(Placement.localOnly(spec.copy(host = Experiments.LAB_HOST), name))
-        assertTrue(Placement.localOnly(spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "highs")), name))
+        assertTrue(Placement.localOnly(spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "gurobi")), name))
         assertFalse(Placement.localOnly(spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "z3")), name))
     }
 
     @Test
-    fun `z3 reference runs use cloud auto placement while unbundled or mixed reference solvers stay local`() {
+    fun `bundled reference solvers use cloud auto placement while unbundled or mixed reference solvers stay local`() {
         val config = config()
-        val z3 = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "z3"))
+        for (solver in Placement.CLOUD_REFERENCE_SOLVERS) {
+            val run = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to solver))
+            assertFalse(Placement.localOnly(run, "reference-$solver"), solver)
+            assertEquals(Experiments.AUTO_HOST, Placement.host(run, "reference-$solver", config.workers), solver)
+        }
         val unspecified = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND))
         val mixed = spec.copy(
             base = mapOf("backend" to REFERENCE_BACKEND),
-            configs = listOf(mapOf("label" to "z3", "solver" to "z3"), mapOf("label" to "cvc5", "solver" to "cvc5")),
+            configs = listOf(mapOf("label" to "z3", "solver" to "z3"), mapOf("label" to "gurobi", "solver" to "gurobi")),
         )
 
-        assertFalse(Placement.localOnly(z3, "reference-smtlib-qf-lia-z3"))
-        assertEquals(Experiments.AUTO_HOST, Placement.host(z3, "reference-smtlib-qf-lia-z3", config.workers))
         assertTrue(Placement.localOnly(unspecified, "reference"))
         assertEquals(Experiments.LAB_HOST, Placement.host(unspecified, "reference", config.workers))
-        assertTrue(Placement.localOnly(mixed, "reference-smtlib"))
-        assertEquals(Experiments.LAB_HOST, Placement.host(mixed, "reference-smtlib", config.workers))
+        assertTrue(Placement.localOnly(mixed, "reference-mixed"))
+        assertEquals(Experiments.LAB_HOST, Placement.host(mixed, "reference-mixed", config.workers))
     }
 
     @Test
@@ -111,7 +113,7 @@ class PlacementTest {
         }
         val pinned = spec.copy(nodeTags = NodeSelector(require = setOf("local")))
         assertEquals(Experiments.LAB_HOST, Placement.host(pinned, "status-sweep@abc", config.workers))
-        assertEquals(Experiments.LAB_HOST, Placement.host(pinned.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "highs")), "reference", config.workers))
+        assertEquals(Experiments.LAB_HOST, Placement.host(pinned.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "gurobi")), "reference", config.workers))
         assertEquals(Experiments.AUTO_HOST, Placement.host(pinned.copy(nodeTags = null), spec.name, config.workers))
     }
 
@@ -158,9 +160,9 @@ class PlacementTest {
         store.schedules.create("status-sweep", "main", spec.copy(name = "status-sweep"), 3600)
         store.schedules.create("pinned", "main", spec.copy(name = "pinned", host = HostPlacement.LOCAL), 3600)
         store.schedules.create("refs", "main", spec.copy(name = "refs", host = Experiments.AUTO_HOST,
-            base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "highs")), 3600)
+            base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "gurobi")), 3600)
         val schedules = store.schedules.all()
-        val reference = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "highs"))
+        val reference = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "gurobi"))
 
         assertEquals(Experiments.AUTO_HOST, Placement.host(spec, "ref@abc123", config.workers, schedules))
         assertEquals(Experiments.AUTO_HOST, Placement.host(spec, "aliased@abc123", config.workers, schedules))

@@ -16,7 +16,17 @@ object Placement {
     const val LOCAL_RESERVED = "local-only placement is reserved for sweeps and local-only reference runs; use auto placement"
 
     /** Reference solvers bundled in the Linux cloud worker image (`deploy/nomad/worker-base.Dockerfile`). */
-    val CLOUD_REFERENCE_SOLVERS = setOf("z3")
+    val CLOUD_REFERENCE_SOLVERS = setOf(
+        "z3",
+        "cvc5",
+        "kissat",
+        "clasp",
+        "highs",
+        "scip",
+        "cp-sat",
+        "chuffed",
+        "gecode",
+    )
 
     /** Ordinary jobs may borrow idle native capacity, but cannot pin themselves to it. */
     fun requireAutomatic(spec: ExperimentSpec, origin: JobOrigin) {
