@@ -1,4 +1,4 @@
-# The worker image's toolchain base: JDK, system libraries, oneMKL (amd64) and MiniZinc. It changes only when this file
+# The worker image's toolchain base: JDK, system libraries, oneMKL (amd64), MiniZinc and Z3 5.5.0. It changes only when this file
 # does, so worker releases reuse its layers and a node that already holds them downloads only the release layer.
 # .github/workflows/worker-base.yml publishes it as one multi-architecture image, tag base-<hash of this file>, and
 # worker.Dockerfile starts FROM that image by digest.
@@ -21,3 +21,20 @@ RUN ldconfig -p | grep -q 'libopenblas.so '
 COPY --from=ghcr.io/minizinc/minizinc:2.10.1-dist@sha256:2c4fb9a528a194d78558b28edf7471f5a32752b87741abf8bc16cb1e85a04254 /opt/minizinc /opt/minizinc
 ENV PATH=/opt/minizinc/bin:$PATH LD_LIBRARY_PATH=/opt/minizinc/lib
 RUN minizinc --version && minizinc --solvers
+# Z3 5.5.0 reference solver, for both amd64 and arm64 (manylinux wheels carry the standalone z3 binary).
+# Pin each architecture's wheel by SHA-256 so an upstream change fails the build rather than being trusted.
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) wheel="z3_solver-5.5.0.0-py3-none-manylinux_2_27_x86_64.whl"; sha="fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060" ;; \
+      arm64) wheel="z3_solver-5.5.0.0-py3-none-manylinux_2_38_aarch64.whl"; sha="c5b8e9128dc835a341ab603541e8439af2c8643ee90900f77dc37e8edd6442f4" ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    apt-get update && apt-get install -y --no-install-recommends curl unzip; \
+    curl -fsSL -o /tmp/z3.whl "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/$wheel"; \
+    echo "$sha  /tmp/z3.whl" | sha256sum -c -; \
+    unzip -p /tmp/z3.whl "z3_solver-5.5.0.0.data/data/bin/z3" > /usr/local/bin/z3; \
+    chmod 0755 /usr/local/bin/z3; \
+    rm -f /tmp/z3.whl; \
+    apt-get purge -y --auto-remove curl unzip && rm -rf /var/lib/apt/lists/*; \
+    z3 --version | grep -q '^Z3 version 5\.5\.0'

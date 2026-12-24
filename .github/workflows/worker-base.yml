@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --network none "$REPOSITORY:$TAG-$ARCH" sh -c '
-            java -version && minizinc --version && test -x /usr/bin/perl && ldconfig -p | grep -q "libopenblas.so " &&
+            java -version && minizinc --version && z3 --version | grep -q "^Z3 version 5\.5\.0" && test -x /usr/bin/perl && ldconfig -p | grep -q "libopenblas.so " &&
             { [ "$(dpkg --print-architecture)" != amd64 ] || ldconfig -p | grep -q libmkl_rt.so; }'
       - id: gcp-auth
         uses: google-github-actions/auth@v2
