@@ -2736,4 +2736,88 @@ class NomadBackendTest {
         val late = client.post("/worker/v1/sessions/session/renew") { credentials(); setBody(Json.encodeToString(claim.owner)) }
         assertEquals(HttpStatusCode.Conflict, late.status)
     }
+
+    @Test fun `artifact-backed preparation commits validate ownership, accept zstd manifests, and stay idempotent`() = testApplication {
+        val id = setup(preparation = true)
+        val backend = backend()
+        application { workerApi(store, backend, artifacts) { true } }
+        client.post("/worker/v1/sessions/session/register") { credentials(); setBody(Json.encodeToString(WorkerRegistration("release"))) }
+        val claim = Json.decodeFromString<IterationClaim>(client.post("/worker/v1/sessions/session/claim") { credentials() }.bodyAsText())
+        val bundleBytes = "prepared source".toByteArray()
+        val bundleSha = sha256Hex(bundleBytes)
+        artifacts.put(id, bundleSha, bundleBytes.size.toLong(), 0, ByteArrayInputStream(bundleBytes))
+        val bundle = manifest.bundles.single().copy(sha256 = bundleSha)
+        val outputs = mapOf("preparation/${bundle.commit}.zip" to bundleSha)
+        store.execution.phase(claim.owner, "preparing")
+        // Verify zstd-encoded streaming /selection also works end-to-end.
+        val selectionPayload = Json.encodeToString(WorkerSelection(claim.owner, listOf(listOf(benchProblem("p"))))).toByteArray()
+        val encodedSelection = RequestEncoding.encode(selectionPayload)
+        val selectionReply = client.post("/worker/v1/sessions/session/selection") {
+            credentials()
+            if (encodedSelection != null) header(HttpHeaders.ContentEncoding, RequestEncoding.ZSTD)
+            setBody(encodedSelection ?: selectionPayload)
+        }
+        assertEquals(HttpStatusCode.OK, selectionReply.status)
+        val selections = Json.decodeFromString<List<List<Problem>>>(selectionReply.bodyAsText())
+        val preparation = benchPreparation(selections, listOf(bundle), artifacts = outputs)
+        val commitJson = Json.encodeToString(WorkerCommit(claim.owner, IterationResult(emptyList(), outputs, preparation = preparation))).toByteArray()
+        val compressed = java.io.ByteArrayOutputStream().also { out ->
+            RequestEncoding.encoding(out).use { it.write(commitJson) }
+        }.toByteArray()
+        val commitSha = sha256Hex(compressed)
+        val uploadReply = client.put("/worker/v1/sessions/session/uploads/$commitSha?bytes=${compressed.size}&offset=0") {
+            credentials(); header("X-Lab-Attempt", Json.encodeToString(claim.owner)); setBody(compressed)
+        }
+        assertEquals(HttpStatusCode.OK, uploadReply.status)
+
+        val ref = WorkerArtifactCommit(claim.owner, commitSha, compressed.size.toLong(), RequestEncoding.ZSTD)
+        // Refused before uploading phase.
+        assertEquals(HttpStatusCode.BadRequest, client.post("/worker/v1/sessions/session/commit-preparation") {
+            credentials(); setBody(Json.encodeToString(ref))
+        }.status)
+
+        store.execution.phase(claim.owner, "uploading")
+        // Refused when declared size mismatches stored artifact.
+        assertEquals(HttpStatusCode.BadRequest, client.post("/worker/v1/sessions/session/commit-preparation") {
+            credentials(); setBody(Json.encodeToString(ref.copy(bytes = ref.bytes + 1)))
+        }.status)
+        // Refused when owner token is wrong.
+        assertEquals(HttpStatusCode.Conflict, client.post("/worker/v1/sessions/session/commit-preparation") {
+            credentials(); setBody(Json.encodeToString(ref.copy(owner = claim.owner.copy(token = "wrong"))))
+        }.status)
+        // Accepted on valid request and idempotent on retry.
+        assertEquals(HttpStatusCode.NoContent, client.post("/worker/v1/sessions/session/commit-preparation") {
+            credentials(); setBody(Json.encodeToString(ref))
+        }.status)
+        assertEquals(preparation, store.execution.acceptedPreparation(id))
+        assertEquals(HttpStatusCode.NoContent, client.post("/worker/v1/sessions/session/commit-preparation") {
+            credentials(); setBody(Json.encodeToString(ref))
+        }.status)
+    }
+
+    @Test fun `build-failed accepts terminal preparation failures during uploading but still rejects solves`() = testApplication {
+        val prepId = setup(preparation = true)
+        application { workerApi(store, backend(), artifacts) { true } }
+        client.post("/worker/v1/sessions/session/register") { credentials(); setBody(Json.encodeToString(WorkerRegistration("release"))) }
+        val claim = Json.decodeFromString<IterationClaim>(client.post("/worker/v1/sessions/session/claim") { credentials() }.bodyAsText())
+        store.execution.phase(claim.owner, "preparing")
+        store.execution.phase(claim.owner, "uploading")
+        val reply = client.post("/worker/v1/sessions/session/build-failed") {
+            credentials()
+            setBody(Json.encodeToString(WorkerBuildError(claim.owner, "preparation manifest exceeds the 512 MiB transport limit")))
+        }
+        assertEquals(HttpStatusCode.NoContent, reply.status)
+        assertEquals(Status.FAILED, store.job(prepId)!!.status)
+        assertEquals("source-build: preparation manifest exceeds the 512 MiB transport limit", store.job(prepId)!!.error)
+        assertTrue(store.execution.sessions(prepId).all { it.desired == Desired.STOP })
+
+        val solveId = setup(1, sessionId = "solve-session")
+        val solveSession = session
+        register()
+        val solveClaim = backend().claim(solveSession.id, token, "allocation")!!
+        store.execution.phase(solveClaim.owner, "executing")
+        store.execution.phase(solveClaim.owner, "uploading")
+        assertFailsWith<IllegalArgumentException> { store.execution.rejectBuild(solveClaim.owner, "not a preparation") }
+        assertEquals(Status.RUNNING, store.job(solveId)!!.status)
+    }
 }

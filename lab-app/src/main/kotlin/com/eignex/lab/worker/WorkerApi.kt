@@ -21,8 +21,10 @@ import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.coroutines.withContext
 import io.ktor.util.AttributeKey
 import java.net.URI
@@ -38,6 +40,15 @@ import java.net.URI
 @Serializable data class WorkerSelection(val owner: AttemptOwner, val selections: List<List<Problem>>)
 @Serializable data class WorkerBenchSelections(val owner: AttemptOwner, val keys: List<String>)
 @Serializable data class WorkerCommit(val owner: AttemptOwner, val result: IterationResult)
+/** Preparation commit whose serialized [WorkerCommit] was uploaded to the job's artifact store under [sha256]. */
+@Serializable data class WorkerArtifactCommit(val owner: AttemptOwner, val sha256: String, val bytes: Long, val encoding: String = "identity") {
+    init {
+        require(SHA256.matches(sha256)) { "invalid preparation commit digest" }
+        require(encoding in setOf("identity", RequestEncoding.ZSTD)) { "unsupported preparation commit encoding" }
+        val limit = if (encoding == RequestEncoding.ZSTD) RequestEncoding.encodedLimit(PREPARATION_COMMIT_BYTES) else PREPARATION_COMMIT_BYTES
+        require(bytes in 1..limit) { "preparation commit artifact exceeds transport limit" }
+    }
+}
 @Serializable data class WorkerPhase(val owner: AttemptOwner, val phase: String)
 @Serializable data class WorkerPreparationProgress(val owner: AttemptOwner, val progress: PreparationProgress)
 @Serializable data class WorkerPreparationDiagnostics(val owner: AttemptOwner, val diagnostics: PreparationDiagnostics)
@@ -211,7 +222,8 @@ fun Application.workerApi(
             post("/selection") {
                 withContext(CoordinatorIo.artifacts) {
                     requireWritableStorage(); val session = call.session
-                    val body = Json.decodeFromString<WorkerSelection>(call.bodyText(64 * 1024 * 1024))
+                    @OptIn(ExperimentalSerializationApi::class)
+                    val body = call.bodyStream(PREPARATION_SELECTION_BYTES).use { Json.decodeFromStream<WorkerSelection>(it) }
                     require(body.owner.session == session.id && body.owner.allocation == session.allocation)
                     call.respond(backend.selectPreparation(body.owner, body.selections))
                 }
@@ -266,6 +278,25 @@ fun Application.workerApi(
                     requireWritableStorage(); val s = call.session
                     val body = Json.decodeFromString<WorkerCommit>(call.bodyText(if (s.executionClass == ExecutionClass.PREPARE) 64 * 1024 * 1024 else 4 * 1024 * 1024)); s.requireOwns(body.owner)
                     backend.commit(body.owner, body.result); call.respond(HttpStatusCode.NoContent)
+                }
+            }
+            post("/commit-preparation") {
+                withContext(CoordinatorIo.artifacts) {
+                    requireWritableStorage(); val s = call.session
+                    require(s.executionClass == ExecutionClass.PREPARE) { "only preparations may commit by artifact" }
+                    val ref = Json.decodeFromString<WorkerArtifactCommit>(call.bodyText(4096))
+                    s.requireOwns(ref.owner)
+                    store.execution.authorizePreparationCommit(ref.owner)
+                    require(artifacts.size(s.jobId, ref.sha256) == ref.bytes) { "preparation commit artifact size mismatch" }
+                    val body = artifacts.open(s.jobId, ref.sha256).use { raw ->
+                        @OptIn(ExperimentalSerializationApi::class)
+                        RequestEncoding.decodeStream(raw, PREPARATION_COMMIT_BYTES, ref.encoding == RequestEncoding.ZSTD).use {
+                            Json.decodeFromStream<WorkerCommit>(it)
+                        }
+                    }
+                    require(body.owner == ref.owner) { "preparation commit owner differs from artifact reference" }
+                    backend.commit(body.owner, body.result)
+                    call.respond(HttpStatusCode.NoContent)
                 }
             }
             post("/commit-large") {
@@ -432,12 +463,9 @@ private suspend fun ApplicationCall.bodyBytes(limit: Int): ByteArray {
 
 private suspend fun ApplicationCall.bodyText(limit: Int = 4 * 1024 * 1024): String = String(bodyBytes(limit))
 
-/** The request's decoded body as a stream whose reader reads at most [limit] decoded bytes, which bounds an encoded one too. */
-private suspend fun ApplicationCall.bodyStream(limit: Long): java.io.InputStream {
-    val encoded = encodedBody()
-    val raw = receiveChannel().toInputStream()
-    return if (encoded) RequestEncoding.decoding(raw, limit) else raw
-}
+/** The request's decoded body as a stream bounded to [limit] decoded bytes (and encoded bytes when zstd-encoded). */
+private suspend fun ApplicationCall.bodyStream(limit: Long): java.io.InputStream =
+    RequestEncoding.decodeStream(receiveChannel().toInputStream(), limit, encodedBody())
 
 /** The most a registration's body, a release name, may be. */
 private const val REGISTRATION_BYTES = 8 * 1024

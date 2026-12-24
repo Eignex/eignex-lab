@@ -544,7 +544,8 @@ class ExecutionStore internal constructor(private val store: Store) {
         val prior = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
         if (store.job(prior.jobId)?.let { it.status == Status.FAILED && it.error == reason } == true) return@executionTransaction
         val attempt = db.attempt(owner, at)
-        require(attempt.state in setOf(AttemptState.CLAIMED, AttemptState.PREPARING)) { "build failure outside preparation" }
+        require(attempt.state in setOf(AttemptState.CLAIMED, AttemptState.PREPARING) ||
+            (isPreparationIteration(attempt.iteration) && attempt.state == AttemptState.UPLOADING)) { "build failure outside preparation" }
         if (isSupplementalPreparation(attempt.iteration)) {
             db.rejectSupplementalPreparation(attempt.jobId, owner.session, attempt.iteration, detail, at)
             return@executionTransaction
@@ -646,8 +647,9 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
         // The case records went to `cases` above: the attempt keeps the rest of the result and the digest of all it was offered.
         val whole = Json.encodeToString(offered)
+        val stored = if (result === offered && result.cases.none { it.record != null }) whole else Json.encodeToString(slim(result))
         db.sqlUpdate("UPDATE iteration_attempts SET state = 'committed', result = ?, result_sha256 = ?, finished_at = ? WHERE job_id = ? AND iteration_id = ? AND generation = ?",
-            db.splitResult(Json.encodeToString(slim(result))), digest(whole), at, a.jobId, owner.iteration, owner.generation)
+            db.splitResult(stored), digest(whole), at, a.jobId, owner.iteration, owner.generation)
         db.event(a.jobId, owner.session, "committed:${owner.iteration}:${owner.generation}", at)
         // The newest acceptance owns a key: its inputs are the likeliest to remain, and the older job may be deleted.
         for (entry in benchSelections) db.sqlUpdate("INSERT OR REPLACE INTO bench_selections (selection_key, job_id, entry, created_at) VALUES (?, ?, ?, ?)",
@@ -803,6 +805,15 @@ class ExecutionStore internal constructor(private val store: Store) {
         if (attempt.state == AttemptState.COMMITTED) {
             if (!attempt.accepts(result)) throw ExecutionFenced("result differs from accepted manifest")
         } else db.attempt(owner, at)
+        attempt.jobId
+    }
+    internal fun authorizePreparationCommit(owner: AttemptOwner, at: Long = now()): Long = store.executionRead { db ->
+        val attempt = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
+        require(isPreparationIteration(attempt.iteration)) { "artifact commit is only for preparation attempts" }
+        if (attempt.state != AttemptState.COMMITTED) {
+            db.attempt(owner, at)
+            require(attempt.state == AttemptState.UPLOADING) { "attempt is not uploading" }
+        }
         attempt.jobId
     }
     fun manifest(id: String): WorkManifest = store.executionRead { db ->
