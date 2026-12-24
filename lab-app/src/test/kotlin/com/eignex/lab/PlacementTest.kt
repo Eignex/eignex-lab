@@ -55,7 +55,26 @@ class PlacementTest {
         val targets = config().nomadQueue!!.matching(spec, name)
         assertTrue(targets.isNotEmpty() && targets.all { it.os == "linux" })
         assertTrue(Placement.localOnly(spec.copy(host = Experiments.LAB_HOST), name))
-        assertTrue(Placement.localOnly(spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "z3")), name))
+        assertTrue(Placement.localOnly(spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "highs")), name))
+        assertFalse(Placement.localOnly(spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "z3")), name))
+    }
+
+    @Test
+    fun `z3 reference runs use cloud auto placement while unbundled or mixed reference solvers stay local`() {
+        val config = config()
+        val z3 = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND, "solver" to "z3"))
+        val unspecified = spec.copy(base = mapOf("backend" to REFERENCE_BACKEND))
+        val mixed = spec.copy(
+            base = mapOf("backend" to REFERENCE_BACKEND),
+            configs = listOf(mapOf("label" to "z3", "solver" to "z3"), mapOf("label" to "cvc5", "solver" to "cvc5")),
+        )
+
+        assertFalse(Placement.localOnly(z3, "reference-smtlib-qf-lia-z3"))
+        assertEquals(Experiments.AUTO_HOST, Placement.host(z3, "reference-smtlib-qf-lia-z3", config.workers))
+        assertTrue(Placement.localOnly(unspecified, "reference"))
+        assertEquals(Experiments.LAB_HOST, Placement.host(unspecified, "reference", config.workers))
+        assertTrue(Placement.localOnly(mixed, "reference-smtlib"))
+        assertEquals(Experiments.LAB_HOST, Placement.host(mixed, "reference-smtlib", config.workers))
     }
 
     @Test
