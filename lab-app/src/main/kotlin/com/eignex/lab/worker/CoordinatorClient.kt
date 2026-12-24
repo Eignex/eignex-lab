@@ -59,7 +59,8 @@ internal class CoordinatorClient(
                 checkRun()
                 val remaining = transferRemainingMs?.invoke() ?: leaseRemainingMs()
                 if (remaining <= 0) throw ExecutionFenced("worker transfer allowance ended")
-                minOf(30_000, runRemainingMs() ?: 30_000, remaining).coerceAtLeast(1)
+                val cap = if (path == "commit-preparation") 60_000L else 30_000L
+                minOf(cap, runRemainingMs() ?: cap, remaining).coerceAtLeast(1)
             }
         }
         val builder = HttpRequest.newBuilder(URI.create(api.toString().trimEnd('/') + "/worker/v1/sessions/${NomadClient.encode(id)}/$path"))
@@ -85,7 +86,7 @@ internal class CoordinatorClient(
         if (elapsed > 250) println("worker request timing: path=$path status=${response.statusCode()} elapsedMs=$elapsed bytes=${body.contentLength()}")
         if (response.statusCode() in setOf(401, 403, 409)) throw ExecutionFenced("worker allocation fenced")
         if (response.statusCode() == 422) throw RegionalResultRefused("coordinator refused regional results on $path")
-        if (path in setOf("commit-inline", "commit-packed", "commit-packed-large", "uploads-packed") && response.statusCode() in setOf(404, 405)) return response
+        if (path in setOf("commit-inline", "commit-packed", "commit-packed-large", "commit-preparation", "uploads-packed") && response.statusCode() in setOf(404, 405)) return response
         // A provenance the coordinator does not keep yet ([RecordTransfer]).
         if (method == "GET" && path.startsWith("provenances/") && response.statusCode() == 404) return response
         if (response.statusCode() == 503 && response.headers().firstValue(STORAGE_HELD_HEADER).orElse("") == "true") throw WorkerStorageHeld()

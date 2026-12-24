@@ -10,8 +10,10 @@ import com.eignex.lab.reference.*
 import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -45,6 +47,10 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     @Volatile internal var compactRecords = false
     /** Whether the coordinator takes cases' peak memory, as its registration reply said ([RecordTransfer.PEAK_MEMORY]). */
     @Volatile internal var peakMemory = false
+    /** Largest decoded preparation commit sent directly to `/commit`; larger ones upload to `/commit-preparation`. */
+    internal var preparationDirectLimit: Long = LARGE_RESULT_BYTES.toLong()
+    /** Hard ceiling on decoded preparation commit manifests before failing the preparation terminally. */
+    internal var preparationCommitLimit: Long = PREPARATION_COMMIT_BYTES
     /** The build provenances this session's coordinator is known to keep, so that each is sent at most once. */
     private val keptProvenances: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private fun leaseRemainingMs(): Long = minOf(interruption.remainingMs(), retryLeaseDeadlines.values.maxOrNull()
@@ -263,7 +269,8 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                                 .run(manifest, directory, ::runRemainingMs, ::remaining, selectProblems = { selected ->
                                     retry(transferRemainingMs = preparationRemaining) {
                                         val body = Json.encodeToString(WorkerSelection(claim.owner, selected))
-                                        Json.decodeFromString<List<List<Problem>>>(String(coordinator.json("selection", body, transferRemainingMs = preparationRemaining).body()))
+                                        Json.decodeFromString<List<List<Problem>>>(String(coordinator.json("selection", body,
+                                            transferRemainingMs = preparationRemaining, encode = encodeResults).body()))
                                     }
                                 }, cachedSelections = { keys ->
                                     retry(transferRemainingMs = preparationRemaining) {
@@ -337,6 +344,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                 throw failure
             } catch (failure: WorkerBuildFailure) {
                 lifecycle.reason = WorkerLifecycle.Reason.WORKER_FAILURE
+                System.err.println("worker: WorkerBuildFailure: ${failure.detail.replace(Regex("\\s+"), " ").trim().take(PreparationDiagnostics.ERROR_CHARS)}")
                 if (interruption.requested()) return false
                 retry { coordinator.json("build-failed", Json.encodeToString(WorkerBuildError(claim.owner, failure.detail))) }
                 return false
@@ -704,16 +712,76 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             if (supported) flushBatch()
             // Deduplicate fallback requests too, including when the coordinator lacks the packed upload route.
             for ((sha, file) in remaining) uploadVerified(file, owner, sha, Files.size(file), 0, publication = true)
-        } else for ((name, file) in files) outputs[name] = upload(file, owner, transferRemainingMs = preparationRemaining)
+        } else {
+            for ((name, file) in files) outputs[name] = upload(file, owner, transferRemainingMs = preparationRemaining)
+            return commitPreparation(owner, WorkerCommit(owner, result.copy(artifacts = outputs)), preparationRemaining)
+        }
         val body = Json.encodeToString(WorkerCommit(owner, result.copy(artifacts = outputs)))
         val bytes = body.toByteArray().size
         require(bytes <= LARGE_RESULT_BYTES) { "result manifest exceeds the 64 MiB transport limit" }
-        val path = if (result.preparation == null && bytes > PACKED_HEADER_BYTES) "commit-large" else "commit"
-        if (result.preparation == null) publicationRetry { coordinator.json(path, body, encode = encodeResults) }
-        else retry(transferRemainingMs = preparationRemaining) {
-            coordinator.json(path, body, transferRemainingMs = preparationRemaining, encode = encodeResults)
-        }
+        val path = if (bytes > PACKED_HEADER_BYTES) "commit-large" else "commit"
+        publicationRetry { coordinator.json(path, body, encode = encodeResults) }
         return mode
+    }
+
+    /**
+     * Stream a preparation commit through zstd into a temp file without materializing large JSON strings in heap.
+     * Manifests within [preparationDirectLimit] keep `/commit` for compatibility with older coordinators; larger ones
+     * up to [preparationCommitLimit] upload via resumable `/uploads/{sha}` and commit via `/commit-preparation`.
+     * Manifests past [preparationCommitLimit] fail terminally rather than retrying doomed preparation attempts.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun commitPreparation(owner: AttemptOwner, commit: WorkerCommit, preparationRemaining: (() -> Long)?): String {
+        Files.createDirectories(root)
+        val compressed = Files.createTempFile(root, ".preparation-commit-", ".json.zst")
+        try {
+            var rawBytes = 0L
+            val limit = preparationCommitLimit
+            val ceiling = if (limit >= 1024 * 1024) "${limit / (1024 * 1024)} MiB" else "$limit B"
+            RequestEncoding.encoding(Files.newOutputStream(compressed)).use { zstd ->
+                val counted = object : java.io.OutputStream() {
+                    private fun add(n: Int) {
+                        rawBytes += n
+                        if (rawBytes > limit) throw WorkerBuildFailure("preparation manifest exceeds the $ceiling transport limit")
+                    }
+                    override fun write(b: Int) { add(1); zstd.write(b) }
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (len <= 0) return
+                        add(len); zstd.write(b, off, len)
+                    }
+                    override fun flush() = zstd.flush()
+                }
+                Json.encodeToStream(WorkerCommit.serializer(), commit, counted)
+            }
+            val compressedBytes = Files.size(compressed)
+            if (rawBytes <= preparationDirectLimit) {
+                if (encodeResults && compressedBytes < rawBytes) {
+                    retry(transferRemainingMs = preparationRemaining) {
+                        coordinator.request("commit", "POST", HttpRequest.BodyPublishers.ofFile(compressed),
+                            transferRemainingMs = preparationRemaining, encoding = RequestEncoding.ZSTD)
+                    }
+                } else {
+                    val raw = RequestEncoding.decode(Files.readAllBytes(compressed), rawBytes.toInt())
+                    retry(transferRemainingMs = preparationRemaining) {
+                        coordinator.request("commit", "POST", HttpRequest.BodyPublishers.ofByteArray(raw),
+                            transferRemainingMs = preparationRemaining)
+                    }
+                }
+                return "resumable"
+            }
+            val sha = upload(compressed, owner, transferRemainingMs = preparationRemaining)
+            val ref = Json.encodeToString(WorkerArtifactCommit(owner, sha, compressedBytes, RequestEncoding.ZSTD))
+            val reply = retry(transferRemainingMs = preparationRemaining) {
+                coordinator.json("commit-preparation", ref, transferRemainingMs = preparationRemaining)
+            }
+            if (reply.statusCode() in setOf(404, 405)) {
+                val mib = (rawBytes + 1024 * 1024 - 1) / (1024 * 1024)
+                throw WorkerBuildFailure("preparation manifest ($mib MiB) exceeds the 64 MiB transport limit and coordinator lacks /commit-preparation")
+            }
+            return "artifact"
+        } finally {
+            Files.deleteIfExists(compressed)
+        }
     }
 
     /** The length-prefixed [header] and the [sources]' bytes, encoded once into a file under [root] when the coordinator decodes it. */
@@ -803,9 +871,25 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             0
         }.getOrElse { error -> workerProcessExit(generateSequence(error) { it.cause }.last()) }
 
+        internal fun formatFailure(error: Throwable): String {
+            val cause = generateSequence(error) { it.cause }.last()
+            val detail = when (cause) {
+                is java.nio.file.NoSuchFileException -> "missing file ${cause.file}"
+                is ExecutionFenced -> "allocation fenced"
+                is WorkerInfrastructureFailure -> cause.message?.take(PreparationDiagnostics.ERROR_CHARS)
+                is IllegalStateException -> cause.message?.take(160)
+                is kotlinx.serialization.SerializationException -> cause.message?.substringBefore("\nJSON input:")
+                    ?.replace(Regex("\\s+"), " ")?.trim()?.take(160)?.ifEmpty { null } ?: "serialization error"
+                is IllegalArgumentException -> cause.message
+                    ?.replace(Regex("\\s+"), " ")?.trim()?.take(160)?.ifEmpty { null } ?: "invalid argument"
+                else -> "session ended"
+            }
+            return "worker: ${cause.javaClass.simpleName}: $detail"
+        }
+
         private fun printFailure(error: Throwable) {
             val cause = generateSequence(error) { it.cause }.last()
-            System.err.println("worker: ${cause.javaClass.simpleName}: ${when (cause) { is java.nio.file.NoSuchFileException -> "missing file ${cause.file}"; is ExecutionFenced -> "allocation fenced"; is WorkerInfrastructureFailure -> cause.message?.take(PreparationDiagnostics.ERROR_CHARS); is IllegalStateException -> cause.message?.take(160); else -> "session ended" }}")
+            System.err.println(formatFailure(error))
             // Frames identify failed runtime checks without logging manifests, environment, or credentials.
             cause.stackTrace.take(12).forEach { frame -> System.err.println("worker: at $frame") }
         }

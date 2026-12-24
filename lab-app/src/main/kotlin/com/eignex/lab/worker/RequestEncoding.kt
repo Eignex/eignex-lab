@@ -7,6 +7,7 @@ import com.github.luben.zstd.ZstdOutputStreamNoFinalizer
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.http.HttpRequest
 import java.nio.file.Files
 import java.nio.file.Path
@@ -78,6 +79,20 @@ internal object RequestEncoding {
         }
     }
 
+    /** Stream zstd compression using the shared level and window bounds. */
+    fun encoding(output: OutputStream): OutputStream = ZstdOutputStreamNoFinalizer(output, LEVEL).setWindowLog(WINDOW_LOG)
+
+    /** Bound [input] to at most [limit] bytes, throwing [IllegalArgumentException] with [message] once exceeded. */
+    fun bounded(input: InputStream, limit: Long, message: String = "decoded request exceeds its limit"): InputStream =
+        Bounded(input, limit, message)
+
+    /**
+     * [raw], a request body (zstd-encoded when [encoded] is true), decoded as it is read and bounded to at most
+     * [limit] decoded bytes. When encoded, [decoding] also bounds encoded bytes, window size, and frame validity.
+     */
+    fun decodeStream(raw: InputStream, limit: Long, encoded: Boolean): InputStream =
+        bounded(if (encoded) decoding(raw, limit) else raw, limit, "decoded request exceeds its limit")
+
     /**
      * [raw], a request's encoded body, decoded as it is read. The caller bounds the decoded bytes it reads to [limit];
      * this refuses more than [encodedLimit] encoded bytes for them, a window past 16 MiB, and invalid data, each as an
@@ -86,13 +101,35 @@ internal object RequestEncoding {
     fun decoding(raw: InputStream, limit: Long): InputStream =
         Refusing(ZstdInputStreamNoFinalizer(Bounded(raw, encodedLimit(limit))).setLongMax(WINDOW_LOG))
 
-    private class Bounded(input: InputStream, private var remaining: Long) : FilterInputStream(input) {
-        override fun read(): Int = super.read().also { if (it >= 0) take(1) }
-        override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) take(it.toLong()) }
-        override fun skip(n: Long): Long = super.skip(n).also { if (it > 0) take(it) }
+    private class Bounded(
+        input: InputStream,
+        private var remaining: Long,
+        private val message: String = "encoded request exceeds its limit",
+    ) : FilterInputStream(input) {
+        override fun read(): Int {
+            require(remaining >= 0) { message }
+            val value = super.read()
+            if (value >= 0) take(1)
+            return value
+        }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            require(remaining >= 0) { message }
+            if (len == 0) return 0
+            val allowed = minOf(len.toLong(), remaining + 1).toInt()
+            val count = super.read(b, off, allowed)
+            if (count > 0) take(count.toLong())
+            return count
+        }
+        override fun skip(n: Long): Long {
+            require(remaining >= 0) { message }
+            if (n <= 0) return 0
+            val count = super.skip(minOf(n, remaining + 1))
+            if (count > 0) take(count)
+            return count
+        }
         private fun take(count: Long) {
             remaining -= count
-            require(remaining >= 0) { "encoded request exceeds its limit" }
+            require(remaining >= 0) { message }
         }
     }
 

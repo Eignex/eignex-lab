@@ -11,6 +11,10 @@ internal const val PACKED_BYTES = 64 * 1024 * 1024
 internal const val PACKED_HEADER_BYTES = 4 * 1024 * 1024
 /** Large solver records have a separate, bounded acceptance path; ordinary requests keep their small limit. */
 internal const val LARGE_RESULT_BYTES = 64 * 1024 * 1024
+/** Streaming selection requests scale to tens of thousands of planned bench cases. */
+internal const val PREPARATION_SELECTION_BYTES = 256L * 1024 * 1024
+/** Artifact-backed preparation commits stream compressed manifests up to this decoded ceiling. */
+internal const val PREPARATION_COMMIT_BYTES = 512L * 1024 * 1024
 
 @Serializable data class ResultBlob(val sha: String, val bytes: Long)
 

@@ -106,4 +106,21 @@ class WorkerDiagnosticsTest {
             assertEquals("worker API HTTP 400: supplemental preparation resolved different corpus bytes", failure.message)
         } finally { server.stop(0); deleteTree(root) }
     }
+
+    @Test fun `formatFailure surfaces IllegalArgumentException details without leaking serialization input`() {
+        assertEquals(
+            "worker: IllegalArgumentException: result manifest exceeds the 64 MiB transport limit",
+            WorkerSession.formatFailure(IllegalArgumentException("result manifest exceeds the 64 MiB transport limit")),
+        )
+        assertEquals(
+            "worker: IllegalArgumentException: invalid argument",
+            WorkerSession.formatFailure(IllegalArgumentException()),
+        )
+        val serialized = WorkerSession.formatFailure(
+            kotlinx.serialization.SerializationException("Unexpected JSON token at offset 4\nJSON input: {\"token\":\"secret\"}"),
+        )
+        assertEquals("worker: SerializationException: Unexpected JSON token at offset 4", serialized)
+        assertFalse(serialized.contains("secret"))
+        assertEquals("worker: ExecutionFenced: allocation fenced", WorkerSession.formatFailure(ExecutionFenced("fenced")))
+    }
 }

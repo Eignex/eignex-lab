@@ -667,4 +667,110 @@ class WorkerTransferTest {
         } finally { server.stop(0); deleteTree(root) }
     }
 
+    @Test fun `large preparation commits upload a zstd manifest artifact and commit via commit-preparation`() {
+        val root = testDir("worker-large-prep-commit")
+        val artifacts = LocalArtifactStore(root.resolve("artifacts"))
+        val directCalls = AtomicInteger()
+        val artifactCommits = AtomicInteger()
+        var decoded: WorkerCommit? = null
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/commit") { exchange ->
+            directCalls.incrementAndGet(); exchange.sendResponseHeaders(500, -1); exchange.close()
+        }
+        server.createContext("/worker/v1/sessions/session/uploads/") { exchange ->
+            try {
+                val sha = exchange.requestURI.path.substringAfterLast('/')
+                val offset = if (exchange.requestMethod == "GET") artifacts.offset(1, sha) else {
+                    val query = exchange.requestURI.rawQuery.split('&').associate { it.substringBefore('=') to it.substringAfter('=') }
+                    artifacts.put(1, sha, query.getValue("bytes").toLong(), query.getValue("offset").toLong(), exchange.requestBody)
+                }
+                val reply = """{"offset":$offset}""".toByteArray()
+                exchange.sendResponseHeaders(200, reply.size.toLong()); exchange.responseBody.write(reply)
+            } finally { exchange.close() }
+        }
+        server.createContext("/worker/v1/sessions/session/commit-preparation") { exchange ->
+            try {
+                val ref = Json.decodeFromString<WorkerArtifactCommit>(String(exchange.requestBody.readAllBytes()))
+                assertEquals(RequestEncoding.ZSTD, ref.encoding)
+                assertEquals(artifacts.size(1, ref.sha256), ref.bytes)
+                val commit = artifacts.open(1, ref.sha256).use { raw ->
+                    RequestEncoding.decodeStream(raw, PREPARATION_COMMIT_BYTES, encoded = true).use { stream ->
+                        Json.decodeFromString<WorkerCommit>(String(stream.readAllBytes()))
+                    }
+                }
+                decoded = commit
+                assertEquals(ref.owner, commit.owner)
+                artifactCommits.incrementAndGet()
+                exchange.sendResponseHeaders(204, -1)
+            } finally { exchange.close() }
+        }
+        server.start()
+        try {
+            val worker = worker(server, root)
+            worker.preparationDirectLimit = 1024
+            val owner = AttemptOwner("session", "allocation", "preparation", 1, "attempt-token")
+            val problems = (0 until 40).map { Problem("smtlib", "case-$it", "smtlib-qfnia", "fam-$it") }
+            val result = IterationResult(emptyList(), preparation = PreparationResult(listOf(problems), emptyList()))
+            assertEquals("artifact", worker.commitResult(owner, result, emptyMap()))
+            assertEquals(0, directCalls.get())
+            assertEquals(1, artifactCommits.get())
+            assertEquals(result, decoded!!.result)
+            assertTrue(Files.list(root).use { paths -> paths.noneMatch { it.fileName.toString().startsWith(".preparation-commit-") } })
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
+    @Test fun `oversized preparation commits and unsupported coordinators fail terminally as WorkerBuildFailure`() {
+        val root = testDir("worker-oversized-prep-commit")
+        val artifacts = LocalArtifactStore(root.resolve("artifacts"))
+        val calls = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/worker/v1/sessions/session/uploads/") { exchange ->
+            try {
+                val sha = exchange.requestURI.path.substringAfterLast('/')
+                val offset = if (exchange.requestMethod == "GET") artifacts.offset(1, sha) else {
+                    val query = exchange.requestURI.rawQuery.split('&').associate { it.substringBefore('=') to it.substringAfter('=') }
+                    artifacts.put(1, sha, query.getValue("bytes").toLong(), query.getValue("offset").toLong(), exchange.requestBody)
+                }
+                val reply = """{"offset":$offset}""".toByteArray()
+                exchange.sendResponseHeaders(200, reply.size.toLong()); exchange.responseBody.write(reply)
+            } finally { exchange.close() }
+        }
+        server.createContext("/worker/v1/sessions/session/commit-preparation") { exchange ->
+            calls.incrementAndGet(); exchange.sendResponseHeaders(404, -1); exchange.close()
+        }
+        server.start()
+        try {
+            val owner = AttemptOwner("session", "allocation", "preparation", 1, "attempt-token")
+            val problems = (0 until 40).map { Problem("smtlib", "case-$it", "smtlib-qfnia", "fam-$it") }
+            val result = IterationResult(emptyList(), preparation = PreparationResult(listOf(problems), emptyList()))
+
+            val capped = worker(server, root)
+            capped.preparationDirectLimit = 512
+            capped.preparationCommitLimit = 1024
+            val tooLarge = assertFailsWith<WorkerBuildFailure> { capped.commitResult(owner, result, emptyMap()) }
+            assertContains(tooLarge.detail, "exceeds the 1024 B transport limit")
+            assertEquals(0, calls.get())
+
+            val unsupported = worker(server, root)
+            unsupported.preparationDirectLimit = 512
+            val missingRoute = assertFailsWith<WorkerBuildFailure> { unsupported.commitResult(owner, result, emptyMap()) }
+            assertContains(missingRoute.detail, "lacks /commit-preparation")
+            assertEquals(1, calls.get())
+            assertTrue(Files.list(root).use { paths -> paths.noneMatch { it.fileName.toString().startsWith(".preparation-commit-") } })
+        } finally { server.stop(0); deleteTree(root) }
+    }
+
+    @Test fun `bounded decodeStream rejects payloads past the decoded ceiling even when zstd shrinks them`() {
+        val raw = "a".repeat(200_000).toByteArray()
+        val compressed = requireNotNull(RequestEncoding.encode(raw))
+        assertTrue(compressed.size < 1024)
+        assertFailsWith<IllegalArgumentException> {
+            RequestEncoding.decodeStream(compressed.inputStream(), limit = 64 * 1024, encoded = true).use { it.readAllBytes() }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            RequestEncoding.decodeStream(raw.inputStream(), limit = 64 * 1024, encoded = false).use { it.readAllBytes() }
+        }
+        assertContentEquals(raw, RequestEncoding.decodeStream(compressed.inputStream(), limit = raw.size.toLong(), encoded = true).use { it.readAllBytes() })
+    }
+
 }
