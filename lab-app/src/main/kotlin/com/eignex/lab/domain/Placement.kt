@@ -13,7 +13,10 @@ import com.eignex.lab.domain.NomadPlatform
  * Nomad replacements retain the frozen recipe and render case commands for their own worker platform.
  */
 object Placement {
-    const val LOCAL_RESERVED = "local-only placement is reserved for sweeps and reference runs; use auto placement"
+    const val LOCAL_RESERVED = "local-only placement is reserved for sweeps and local-only reference runs; use auto placement"
+
+    /** Reference solvers bundled in the Linux cloud worker image (`deploy/nomad/worker-base.Dockerfile`). */
+    val CLOUD_REFERENCE_SOLVERS = setOf("z3")
 
     /** Ordinary jobs may borrow idle native capacity, but cannot pin themselves to it. */
     fun requireAutomatic(spec: ExperimentSpec, origin: JobOrigin) {
@@ -52,7 +55,8 @@ object Placement {
             confirmation && (!benchConfirmation || pinnedLocal) -> "a confirmation"
             origin is JobOrigin.Scheduled && !cloudSchedule -> "a scheduled run whose schedule stays local"
             spec.isAnalysis -> "an analysis of captures kept on the local machine"
-            runCatching { Experiments.arms(spec) }.getOrDefault(emptyList()).any { it.values["backend"] == REFERENCE_BACKEND } ->
+            runCatching { Experiments.arms(spec) }.getOrDefault(emptyList())
+                .any { it.values["backend"] == REFERENCE_BACKEND && it.values["solver"] !in CLOUD_REFERENCE_SOLVERS } ->
                 "a reference run, which needs the local machine's reference solvers"
             else -> null
         }
