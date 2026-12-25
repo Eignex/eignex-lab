@@ -99,7 +99,7 @@ internal object Schema {
         { db -> db.createStatement().use { s ->
             s.execute("CREATE INDEX IF NOT EXISTS outbox_unacknowledged ON execution_outbox (acknowledged) WHERE acknowledged = 0")
             s.execute("CREATE INDEX IF NOT EXISTS cases_problem ON cases (job_id, problem_idx)")
-            s.execute("CREATE INDEX IF NOT EXISTS commands_job_status ON commands (job_id, status, host, started_at, finished_at)")
+            s.execute("CREATE INDEX IF NOT EXISTS commands_job_status ON commands (job_id, status, host, idx, started_at, finished_at)")
         } },
     )
 

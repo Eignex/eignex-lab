@@ -182,9 +182,11 @@ internal class NomadCoordinator(
         val spotFallback = NomadSpotFallback(cluster, snapshot,
             { store.job(it)?.experiment }, store.execution::preparationInterruptions)
         val billingAffinity = NomadBillingAffinity(snapshot)
+        val placedPending = java.util.concurrent.atomic.AtomicReference<Set<String>>(emptySet())
         val cloudPriority = CloudPriority(store, queueSettings.targets,
             cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass },
-            yieldGraceMs = CLOUD_YIELD_GRACE_MS, cacheMs = CLOUD_YIELD_CACHE_MS)
+            yieldGraceMs = CLOUD_YIELD_GRACE_MS, cacheMs = CLOUD_YIELD_CACHE_MS,
+            isPlaced = { it in placedPending.get() })
         return NomadBackend(store, nomad, artifacts, config::createJobDir, disk::allowsWork,
             pendingPlacement = { job, budget -> billingAffinity.apply(spotFallback.apply(job, budget)) },
             changed = { admissionSignal.wake(); reconcileSignal.wake() }, solveAllowed = artifacts::allowsNewSolve,
@@ -202,6 +204,7 @@ internal class NomadCoordinator(
             confirmationHeadroomCores = queueSettings.confirmationHeadroomCores,
             cloudPriority = cloudPriority::allows,
             cloudMayClaim = cloudPriority::allowsRow,
+            onPlacedPending = placedPending::set,
             nativeMaxParallel = config.maxParallel, maxVcpusPerJob = queueSettings.maxVcpusPerJob,
             perHostParallel = queueSettings.perHostParallel, maxSessionsPerJob = queueSettings.maxSessionsPerJob,
             nativeCaseMemoryMiB = queueSettings.caseMemoryMiB, nativeSessionMemoryMiB = queueSettings.sessionMemoryMiB,

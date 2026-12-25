@@ -1078,6 +1078,23 @@ class NomadBackendTest {
         assertEquals(0, store.execution.failureCount(id))
     }
 
+    @Test fun `reconcile tracks placed unallocated cloud solve sessions without mutating node_id`() {
+        val spec = ExperimentSpec("cloud-placed", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("a")),
+            seeds = listOf(1), host = Experiments.AUTO_HOST)
+        var placed = emptySet<String>()
+        val tracking = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            onPlacedPending = { placed = it })
+        setup(problems = 2, spec = spec, platform = NomadPlatform.LINUX, admitting = tracking)
+        control.allocations["allocation"] = control.allocations.getValue("allocation").copy(client = "pending", node = "node-1")
+        tracking.reconcile()
+        assertEquals(setOf(session.id), placed, "pending allocation assigned to a node is reported as placed")
+        assertNull(store.execution.session(session.id)!!.node, "node_id semantics for unallocated solves remain unchanged")
+
+        control.allocations["allocation"] = control.allocations.getValue("allocation").copy(client = "pending", node = "")
+        tracking.reconcile()
+        assertTrue(placed.isEmpty(), "unplaced pending allocation clears placed set")
+    }
+
     private fun nativePreemption(name: String, waitingName: String) {
         val spec = ExperimentSpec(name, problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("a", "b")),
             seeds = listOf(1), host = if ('@' in name) Experiments.LAB_HOST else Experiments.AUTO_HOST)

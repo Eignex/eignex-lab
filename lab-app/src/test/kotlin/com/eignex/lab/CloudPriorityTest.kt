@@ -265,15 +265,25 @@ class CloudPriorityTest {
     }
 
     @Test fun `allowsRow ignores pending sessions that Nomad already assigned to a node`() {
-        val rowPriority = CloudPriority(store, targets, setOf("arm-spot", "amd-spot"), yieldGraceMs = 0L)
+        val placed = HashSet<String>()
+        val rowPriority = CloudPriority(store, targets, setOf("arm-spot", "amd-spot"), yieldGraceMs = 0L, isPlaced = { it in placed })
         val low = job("low-placed", 0)
         val high = job("high-placed", 20)
+        markPreparedWithUnclaimed(high)
         val (prep, _) = pendingSession(high, arm, ExecutionClass.PREPARE, ResourceBudget(2000, 4096, 1))
         assertFalse(rowPriority.allows(low, "arm-spot"))
         assertFalse(rowPriority.allowsRow(low, "arm-spot"))
 
         store.execution.preparationNode(prep.id, "node-arm-1")
         assertFalse(rowPriority.allows(low, "arm-spot"), "admission still respects placed pending preparation")
-        assertTrue(rowPriority.allowsRow(low, "arm-spot"), "bound worker does not yield for an already-placed session")
+        assertTrue(rowPriority.allowsRow(low, "arm-spot"), "bound worker does not yield for an already-placed preparation")
+
+        // Pending cloud SOLVE sessions keep node_id NULL until bind(); NomadReconciler supplies placed session IDs.
+        store.execution.loseUnallocatedSession(prep.id, "drained")
+        val (solve, _) = pendingSession(high, arm, ExecutionClass.SOLVE)
+        assertFalse(rowPriority.allowsRow(low, "arm-spot"))
+        placed += solve.id
+        assertFalse(rowPriority.allows(low, "arm-spot"), "admission still respects placed pending solve")
+        assertTrue(rowPriority.allowsRow(low, "arm-spot"), "bound worker does not yield for an already-placed solve")
     }
 }

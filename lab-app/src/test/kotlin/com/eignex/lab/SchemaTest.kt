@@ -311,6 +311,23 @@ class SchemaTest {
         assertTrue("cases_problem" in indexes)
         assertTrue("commands_job_status" in indexes)
 
+        val plans = DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().use { s ->
+                listOf(
+                    "SELECT * FROM execution_outbox WHERE acknowledged = 0 ORDER BY rowid",
+                    "SELECT 1 FROM commands c WHERE c.job_id = 1 AND c.status IN ('DONE', 'FAILED') AND NOT EXISTS (SELECT 1 FROM execution_checks e WHERE e.job_id = c.job_id AND e.idx = c.idx)",
+                    "SELECT COUNT(*) FROM commands WHERE job_id = 1 AND status = 'QUEUED' AND host IS NULL",
+                ).map { sql ->
+                    s.executeQuery("EXPLAIN QUERY PLAN $sql").use { r ->
+                        buildList { while (r.next()) add(r.getString("detail")) }.joinToString(" | ")
+                    }
+                }
+            }
+        }
+        assertTrue("outbox_unacknowledged" in plans[0], plans[0])
+        assertTrue("COVERING INDEX commands_job_status" in plans[1], plans[1])
+        assertTrue("COVERING INDEX commands_job_status (job_id=? AND status=? AND host=?)" in plans[2], plans[2])
+
         val id = store.create("e", "main", listOf("true" to 1L, "false" to 1L), experiment = ExperimentSpec("e"))
         val withCounts = store.active(withCommands = false).single { it.id == id }
         val withoutCounts = store.activeJobs().single { it.id == id }

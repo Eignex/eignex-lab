@@ -22,6 +22,7 @@ internal class CloudPriority(
     private val yieldGraceMs: Long = 0L,
     private val cacheMs: Long = 0L,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val isPlaced: (String) -> Boolean = { false },
 ) {
     private val fallbackSettings by lazy {
         targets.takeIf { it.isNotEmpty() }?.let { NomadQueueSettings("default", "http://127.0.0.1", it) }
@@ -61,8 +62,9 @@ internal class CloudPriority(
     /**
      * Whether a bound cloud solve session of job [id] on [nodeClass] may claim a new row now.
      *
-     * Only unplaced competing sessions (`node == null`) that have waited at least [yieldGraceMs] trigger yielding,
-     * so sessions that Nomad already placed or that bind quickly to warm nodes do not churn running workers.
+     * Only unplaced competing sessions (`node == null` and not [isPlaced] by Nomad reconciliation) that have waited
+     * at least [yieldGraceMs] trigger yielding, so sessions that Nomad already placed or that bind quickly to warm
+     * nodes do not churn running workers.
      */
     fun allowsRow(id: Long, nodeClass: String?): Boolean {
         if (nodeClass == null) return true
@@ -74,7 +76,7 @@ internal class CloudPriority(
         val now = clock()
         fun load(): Snapshot? {
             val pending = store.execution.pendingCloudSessions().filter {
-                it.node == null && now - it.createdAt >= yieldGraceMs
+                it.node == null && !isPlaced(it.id) && now - it.createdAt >= yieldGraceMs
             }
             if (pending.isEmpty()) return null
             return Snapshot(pending, store.activeJobs(), store.schedules::all)

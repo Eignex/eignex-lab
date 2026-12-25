@@ -43,6 +43,7 @@ class NomadBackend(
     private val pendingPlacement: (JsonObject, ResourceBudget) -> JsonObject = { job, _ -> job },
     private val cloudPriority: (Long, String?) -> Boolean = { id, nodeClass -> CloudPriority(store).allows(id, nodeClass) },
     private val cloudMayClaim: (Long, String?) -> Boolean = cloudPriority,
+    private val onPlacedPending: (Set<String>) -> Unit = {},
     private val nativeMaxParallel: Int? = null,
     private val maxVcpusPerJob: Int? = null,
     private val perHostParallel: Int? = null,
@@ -63,7 +64,7 @@ class NomadBackend(
         nativeCaseMemoryMiB, nativeSessionMemoryMiB, queueSettings, nativeBuildCores > 0)
     private val reconciler = NomadReconciler(
         store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, { nativePriority.allows(it, nativeNodeTags) },
-        ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority,
+        ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority, onPlacedPending,
     )
 
     /** Separate from volume/acceptance health: a hold never revokes already-owned work. */

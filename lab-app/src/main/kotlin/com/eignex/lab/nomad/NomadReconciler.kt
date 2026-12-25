@@ -28,6 +28,7 @@ internal class NomadReconciler(
     private val project: (Long, String, IterationResult) -> Unit,
     private val replace: (ExecutionSession) -> Unit,
     private val cloudPriority: (Long, String?) -> Boolean = { _, _ -> true },
+    private val onPlacedPending: (Set<String>) -> Unit = {},
 ) {
     private val pendingLogs = mutableSetOf<Long>()
     /** What each job.log last projected: its newest event, status and error. Unchanged jobs skip the event read and
@@ -72,10 +73,12 @@ internal class NomadReconciler(
         val full = at - fullProjectionScanAt >= FULL_PROJECTION_SCAN_MS
         logJobs += store.execution.pendingProjectionJobs(if (full) null else at - FULL_PROJECTION_SCAN_MS)
         if (full) fullProjectionScanAt = at
+        val placedPending = HashSet<String>()
         for (job in store.jobsByIds(logJobs.toList()).filter { it.runsOnNomad }) {
-            try { observe(job) }
+            try { observe(job, placedPending) }
             catch (failure: Exception) { println("nomad job ${job.id} observation failed: ${describeFailure(failure)}") }
         }
+        onPlacedPending(placedPending)
         pendingLogs += logJobs
         pendingLogs.removeAll { job -> writeLog(job) { projectLog(job) } }
     }
@@ -107,7 +110,7 @@ internal class NomadReconciler(
         store.execution.acknowledge(intent.id)
     }
 
-    private fun observe(job: Job) {
+    private fun observe(job: Job, placedPending: MutableSet<String>) {
         val checked = store.execution.checksComplete(job.id)
         val ingested = store.execution.ingested(job.id)
         val acceptedIndices = store.execution.acceptedIndices(job.id)
@@ -198,7 +201,10 @@ internal class NomadReconciler(
                 // Persist a bounded, credential-free receipt before retiring the attempt, including old worker releases.
                 val evidence = (s.allocation ?: exited?.id)?.let { runCatching { nomad.allocation(it) }.getOrNull() } ?: exited
                 // A list stub can lag the full allocation or omit a still-running bound worker.
-                if (evidence?.retained == true) continue
+                if (evidence?.retained == true) {
+                    if (s.allocation == null && evidence.node.isNotBlank()) placedPending += s.id
+                    continue
+                }
                 if (s.executionClass == ExecutionClass.PREPARE) {
                     val detail = evidence?.termination?.let { Json.encodeToString(it) } ?: "unavailable"
                     store.execution.note(job.id, s.id, "preparation-termination:$detail")
@@ -218,6 +224,8 @@ internal class NomadReconciler(
                     else -> "infrastructure:${evidence?.client ?: "failed"}"
                 }, termination = AllocationTerminationReceipt(s.allocation ?: evidence?.id, s.node ?: evidence?.node,
                     System.currentTimeMillis(), evidence?.termination))
+            } else if (s.allocation == null && allocations.any { it.retained && it.node.isNotBlank() }) {
+                placedPending += s.id
             }
         }
         if (store.job(job.id)?.status?.isActive != true) return
