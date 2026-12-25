@@ -1028,6 +1028,73 @@ class NomadBackendTest {
         assertEquals(0, store.execution.failureCount(id))
     }
 
+    @Test fun `a yielding cloud solve session keeps its active row, drains with priority once idle, and does not thrash in reconcile`() {
+        val spec = ExperimentSpec("cloud-low", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("a")),
+            seeds = listOf(1), host = Experiments.AUTO_HOST)
+        var allowRow = true
+        val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            cloudPriority = { _, _ -> allowRow }, cloudMayClaim = { _, _ -> allowRow })
+        val id = setup(problems = 3, spec = spec, platform = NomadPlatform.LINUX, admitting = cloudBackend)
+        store.setup(id, "a".repeat(40))
+        register()
+        val first = "1".repeat(32); val second = "2".repeat(32)
+        val claim = cloudBackend.claim(session.id, token, "allocation", claimId = first)!!
+        assertEquals(first, claim.claim)
+
+        // Higher-priority cloud work arrives while row `first` is still in flight.
+        allowRow = false
+        assertEquals(claim, cloudBackend.claim(session.id, token, "allocation", claimId = first), "a retried claim keeps its row")
+        assertNull(cloudBackend.claim(session.id, token, "allocation", claimId = second), "no new row is issued while yielding")
+        assertEquals(Desired.RUN, store.execution.session(session.id)!!.desired, "in-flight row is never drained or killed")
+
+        // If the higher-priority session binds before `first` ends, yielding clears without draining.
+        allowRow = true
+        val resumedRow = cloudBackend.claim(session.id, token, "allocation", claimId = second)!!
+        assertTrue(resumedRow.indices.none { it in claim.indices })
+
+        // Now yield again and let both active rows finish: only the idle transition drains with observation "priority".
+        allowRow = false
+        store.execution.phase(claim.owner, "uploading")
+        assertTrue(cloudBackend.commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) })))
+        assertNull(cloudBackend.claim(session.id, token, "allocation", claimId = "3".repeat(32)))
+        assertEquals(Desired.RUN, store.execution.session(session.id)!!.desired, "still holds second row")
+
+        store.execution.phase(resumedRow.owner, "uploading")
+        assertTrue(cloudBackend.commit(resumedRow.owner, IterationResult(resumedRow.indices.map { ExecutionCaseResult(it, 0, 1, 2) })))
+        assertNull(cloudBackend.claim(session.id, token, "allocation", claimId = "3".repeat(32)))
+        assertEquals(Desired.DRAIN, store.execution.session(session.id)!!.desired)
+        assertEquals("priority", store.execution.observation(session.id))
+        assertTrue(store.execution.events(id).any { it.detail == "yield:priority" })
+
+        // Even if reconcile runs while the drained allocation is still exiting (overwriting `observation`),
+        // completing it preserves "priority" and leaves re-admission to NomadQueue.
+        cloudBackend.reconcile()
+        assertEquals(Desired.DRAIN, store.execution.session(session.id)!!.desired)
+        control.allocations["allocation"] = control.allocations.getValue("allocation").copy(client = "complete")
+        cloudBackend.reconcile()
+        assertEquals(Desired.STOP, store.execution.session(session.id)!!.desired)
+        assertEquals("priority", store.execution.observation(session.id))
+        assertEquals(1, store.execution.sessions(id).size, "reconcile must not race NomadQueue to recreate a priority-yielded cloud session")
+        assertEquals(0, store.execution.failureCount(id))
+    }
+
+    @Test fun `reconcile tracks placed unallocated cloud solve sessions without mutating node_id`() {
+        val spec = ExperimentSpec("cloud-placed", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("a")),
+            seeds = listOf(1), host = Experiments.AUTO_HOST)
+        var placed = emptySet<String>()
+        val tracking = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            onPlacedPending = { placed = it })
+        setup(problems = 2, spec = spec, platform = NomadPlatform.LINUX, admitting = tracking)
+        control.allocations["allocation"] = control.allocations.getValue("allocation").copy(client = "pending", node = "node-1")
+        tracking.reconcile()
+        assertEquals(setOf(session.id), placed, "pending allocation assigned to a node is reported as placed")
+        assertNull(store.execution.session(session.id)!!.node, "node_id semantics for unallocated solves remain unchanged")
+
+        control.allocations["allocation"] = control.allocations.getValue("allocation").copy(client = "pending", node = "")
+        tracking.reconcile()
+        assertTrue(placed.isEmpty(), "unplaced pending allocation clears placed set")
+    }
+
     private fun nativePreemption(name: String, waitingName: String) {
         val spec = ExperimentSpec(name, problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("a", "b")),
             seeds = listOf(1), host = if ('@' in name) Experiments.LAB_HOST else Experiments.AUTO_HOST)

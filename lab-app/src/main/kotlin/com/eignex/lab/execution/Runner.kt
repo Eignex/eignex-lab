@@ -60,7 +60,7 @@ class Runner(
             held = { store.holds.active().mapTo(HashSet()) { it.job } },
             forget = { id -> store.deleteJob(id).also { if (it) storage.deleteFiles(id, log = ::println) } }).start()
         ArchiveOrphanCleanup(config.paths, store::referencedJobIds, store::isJobReferenced, storage).start()
-        DbCompaction(store, { freeBytes(config.dataDir) }, { store.active(withCommands = false).any { it.status == Status.RUNNING } }).start()
+        DbCompaction(store, { freeBytes(config.dataDir) }, { store.activeJobs().any { it.status == Status.RUNNING } }).start()
         periodic("schedules", SCHEDULE_POLL_MS) { if (!stopping) enqueueScheduled() }
         periodic("session-manifests", MS_PER_HOUR) {
             val moved = drain(200) { store.executionMaintenance.moveManifests() }
@@ -82,7 +82,7 @@ class Runner(
             // Provenances stored whole before their shared parts were kept once.
             val split = drainCursor { store.plans.splitProvenances(it) }
             if (split > 0) println("split the shared parts out of $split batches of provenances")
-            val droppedProvenances = store.plans.dropUnusedProvenances(idle = { !stopping && store.active(withCommands = false).none { it.status == Status.RUNNING } })
+            val droppedProvenances = store.plans.dropUnusedProvenances(idle = { !stopping && store.activeJobs().none { it.status == Status.RUNNING } })
             if (droppedProvenances > 0) println("dropped $droppedProvenances provenances no kept case names")
             val droppedParts = store.plans.dropUnusedProvenanceParts()
             if (droppedParts > 0) println("dropped $droppedParts provenance parts no kept provenance names")
@@ -125,7 +125,7 @@ class Runner(
     internal fun recover(): Boolean {
         if (recovered) return true
         if (Volumes.jobFiles(config.paths) != null) return false
-        for (job in store.active(withCommands = false).filter { it.experiment.isAnalysis == true }) {
+        for (job in store.activeJobs().filter { it.experiment.isAnalysis == true }) {
             if (job.cancelRequested) cancel(job.id)
             else if (job.status == Status.RUNNING) store.requeue(job.id)
         }

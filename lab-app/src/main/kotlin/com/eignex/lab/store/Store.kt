@@ -145,6 +145,11 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         jobsWhere("status IN (?, ?) ORDER BY id", Status.QUEUED.name, Status.RUNNING.name, withCommands = withCommands)
     }
 
+    /** Every queued or running job, oldest first, without loading commands or scanning them for [Job.counts]. */
+    fun activeJobs(): List<Job> = reading {
+        rows("SELECT * FROM jobs WHERE status IN (?, ?) ORDER BY id", Status.QUEUED.name, Status.RUNNING.name) { job(it) }
+    }
+
     /** Activity guards read ids alone, without recipes or per-command progress. */
     fun activeJobIds(): Set<Long> = reading {
         rows("SELECT id FROM jobs WHERE status IN ('QUEUED', 'RUNNING')") { it.getLong(1) }.toSet()
@@ -285,26 +290,27 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
     }
 
     /** The cases of one problem across every job, newest job first; with [limit], only that many. */
-    @Synchronized
-    fun problemRuns(collection: String, problem: String, limit: Int? = null, withWitness: Boolean = false): List<ProblemRun> = rows(
-        // The record as scoring reads it: the page shows each run's outcome and time, not its witness or provenance,
-        // which can make one problem's runs tens of megabytes.
-        """SELECT j.id, j.name, j.created_at, a.label, a.sha, c.idx, c.seed, c.repeat, m.status, ${if (withWitness) OPTIMUM_EVIDENCE_RECORD else SCORING_RECORD}, c.lab_check
-           FROM problems p
-           JOIN cases c ON c.job_id = p.job_id AND c.problem_idx = p.idx
-           JOIN commands m ON m.job_id = c.job_id AND m.idx = c.idx
-           JOIN arms a ON a.job_id = c.job_id AND a.idx = c.arm_idx
-           JOIN jobs j ON j.id = c.job_id
-           WHERE json_extract(p.problem, '$.collection') = ? AND COALESCE(json_extract(p.problem, '$.benchCase.attributes.problem'), json_extract(p.problem, '$.problem')) = ?
-           ORDER BY j.id DESC, a.idx, c.seed, c.repeat
-           LIMIT ?""",
-        collection, problem, limit ?: -1,
-    ) { r ->
-        ProblemRun(
-            job = r.getLong(1), jobName = r.getString(2), createdAt = r.getLong(3), arm = r.getString(4),
-            sha = r.getString(5), case = r.getInt(6), seed = r.getLong(7).takeUnless { r.wasNull() }, repeat = r.getInt(8),
-            status = Status.valueOf(r.getString(9)), record = withLabCheck(r.getString(10)?.let(::recordOf), r.getString(11)),
-        )
+    fun problemRuns(collection: String, problem: String, limit: Int? = null, withWitness: Boolean = false): List<ProblemRun> = reading {
+        rows(
+            // The record as scoring reads it: the page shows each run's outcome and time, not its witness or provenance,
+            // which can make one problem's runs tens of megabytes.
+            """SELECT j.id, j.name, j.created_at, a.label, a.sha, c.idx, c.seed, c.repeat, m.status, ${if (withWitness) OPTIMUM_EVIDENCE_RECORD else SCORING_RECORD}, c.lab_check
+               FROM problems p
+               JOIN cases c ON c.job_id = p.job_id AND c.problem_idx = p.idx
+               JOIN commands m ON m.job_id = c.job_id AND m.idx = c.idx
+               JOIN arms a ON a.job_id = c.job_id AND a.idx = c.arm_idx
+               JOIN jobs j ON j.id = c.job_id
+               WHERE json_extract(p.problem, '$.collection') = ? AND COALESCE(json_extract(p.problem, '$.benchCase.attributes.problem'), json_extract(p.problem, '$.problem')) = ?
+               ORDER BY j.id DESC, a.idx, c.seed, c.repeat
+               LIMIT ?""",
+            collection, problem, limit ?: -1,
+        ) { r ->
+            ProblemRun(
+                job = r.getLong(1), jobName = r.getString(2), createdAt = r.getLong(3), arm = r.getString(4),
+                sha = r.getString(5), case = r.getInt(6), seed = r.getLong(7).takeUnless { r.wasNull() }, repeat = r.getInt(8),
+                status = Status.valueOf(r.getString(9)), record = withLabCheck(r.getString(10)?.let(::recordOf), r.getString(11)),
+            )
+        }
     }
 
     /** When a job last finished: what tells a cached view of finished runs that a newer one may belong in it. */

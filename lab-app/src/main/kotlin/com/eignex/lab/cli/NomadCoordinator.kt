@@ -182,6 +182,11 @@ internal class NomadCoordinator(
         val spotFallback = NomadSpotFallback(cluster, snapshot,
             { store.job(it)?.experiment }, store.execution::preparationInterruptions)
         val billingAffinity = NomadBillingAffinity(snapshot)
+        val placedPending = java.util.concurrent.atomic.AtomicReference<Set<String>>(emptySet())
+        val cloudPriority = CloudPriority(store, queueSettings.targets,
+            cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass },
+            yieldGraceMs = CLOUD_YIELD_GRACE_MS, cacheMs = CLOUD_YIELD_CACHE_MS,
+            isPlaced = { it in placedPending.get() })
         return NomadBackend(store, nomad, artifacts, config::createJobDir, disk::allowsWork,
             pendingPlacement = { job, budget -> billingAffinity.apply(spotFallback.apply(job, budget)) },
             changed = { admissionSignal.wake(); reconcileSignal.wake() }, solveAllowed = artifacts::allowsNewSolve,
@@ -197,7 +202,9 @@ internal class NomadCoordinator(
             nativeNodeTags = queueSettings.targets.firstOrNull { it.native }?.capabilities ?: config.localNodeTags,
             nativeHeadroomCores = queueSettings.nativeHeadroomCores,
             confirmationHeadroomCores = queueSettings.confirmationHeadroomCores,
-            cloudPriority = CloudPriority(store, queueSettings.targets, cluster.capacity?.pools?.mapTo(hashSetOf()) { it.nodeClass })::allows,
+            cloudPriority = cloudPriority::allows,
+            cloudMayClaim = cloudPriority::allowsRow,
+            onPlacedPending = placedPending::set,
             nativeMaxParallel = config.maxParallel, maxVcpusPerJob = queueSettings.maxVcpusPerJob,
             perHostParallel = queueSettings.perHostParallel, maxSessionsPerJob = queueSettings.maxSessionsPerJob,
             nativeCaseMemoryMiB = queueSettings.caseMemoryMiB, nativeSessionMemoryMiB = queueSettings.sessionMemoryMiB,
@@ -207,7 +214,7 @@ internal class NomadCoordinator(
     /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */
     private fun admit() {
         queue.reconcile()
-        val active = store.active(withCommands = false)
+        val active = store.activeJobs()
         sources.retain(active)
         planWork.retain(active.filter { !it.setupDone }.map { it.id }.toSet())
     }
@@ -238,6 +245,8 @@ internal class NomadCoordinator(
 
     private companion object {
         const val STOP_TIMEOUT_NS = 10_000_000_000L
+        const val CLOUD_YIELD_GRACE_MS = 15_000L
+        const val CLOUD_YIELD_CACHE_MS = 2_000L
     }
 }
 

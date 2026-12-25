@@ -42,6 +42,8 @@ class NomadBackend(
     private val solveAllowed: () -> Boolean = { true },
     private val pendingPlacement: (JsonObject, ResourceBudget) -> JsonObject = { job, _ -> job },
     private val cloudPriority: (Long, String?) -> Boolean = { id, nodeClass -> CloudPriority(store).allows(id, nodeClass) },
+    private val cloudMayClaim: (Long, String?) -> Boolean = cloudPriority,
+    private val onPlacedPending: (Set<String>) -> Unit = {},
     private val nativeMaxParallel: Int? = null,
     private val maxVcpusPerJob: Int? = null,
     private val perHostParallel: Int? = null,
@@ -62,7 +64,7 @@ class NomadBackend(
         nativeCaseMemoryMiB, nativeSessionMemoryMiB, queueSettings, nativeBuildCores > 0)
     private val reconciler = NomadReconciler(
         store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, { nativePriority.allows(it, nativeNodeTags) },
-        ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority,
+        ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority, onPlacedPending,
     )
 
     /** Separate from volume/acceptance health: a hold never revokes already-owned work. */
@@ -167,17 +169,18 @@ class NomadBackend(
 
     fun claim(id: String, token: String, allocation: String, waitWhenHeld: Boolean = false, claimId: String? = null): IterationClaim? {
         val session = store.execution.session(id) ?: throw ExecutionFenced("unknown session")
-        // A retried claim must retain its current iteration even if priorities changed meanwhile. A native session that
-        // must yield takes no new row; it drains once its last attempt has ended.
-        val yielding = store.execution.placement(id).native && !nativeMayClaimRow(session.jobId)
-        if (yielding && !store.execution.hasActiveAttempt(id)) {
-            store.execution.drain(id)
-            return null
-        }
+        // A retried claim must retain its current iteration even if priorities changed meanwhile. A solve session that
+        // must yield (native or bound cloud) takes no new row and drains atomically once its last attempt has ended.
+        val placement = store.execution.placement(id)
+        val nativeYielding = placement.native && !nativeMayClaimRow(session.jobId)
+        val cloudYielding = !placement.native && session.executionClass == ExecutionClass.SOLVE &&
+            !cloudMayClaim(session.jobId, placement.nodeClass)
+        val yielding = nativeYielding || cloudYielding
         // Read the cached pressure bit at claim allocation, after replaying any existing owner.
         // Production's callback takes no journal monitor and performs no filesystem IO.
         return store.execution.claim(id, token, allocation, allowNewSolve = ::mayStartSolve, waitWhenHeld = waitWhenHeld,
-            claimId = claimId, newRows = !yielding)
+            claimId = claimId, newRows = !yielding, drainWhenIdle = yielding,
+            drainReason = if (cloudYielding) "priority" else null)
     }
 
     fun selectPreparation(owner: AttemptOwner, requested: List<List<Problem>>): List<List<Problem>> {
