@@ -89,8 +89,8 @@ class NomadQueue(
                 val spec = checkNotNull(job.experiment)
                 // Persisted jobs predate submission validation; refuse retired recipes before publishing or allocating.
                 Experiments.requireExecutable(spec)
-                val acceptedPreparations = store.execution.acceptedPreparations(job.id)
-                val acceptedPreparation = acceptedPreparations.firstOrNull { it.first == ExecutionStore.PREPARATION }?.second
+                val acceptedPreparations = store.execution.acceptedPreparationSummaries(job.id)
+                val acceptedPreparation = acceptedPreparations.firstOrNull { it.iteration == ExecutionStore.PREPARATION }
                 var sessions = store.execution.sessions(job.id)
                 val runtime = NomadWorkerRuntime(this.settings)
                 if (acceptedPreparation == null && spec.host != Experiments.LAB_HOST) {
@@ -106,44 +106,37 @@ class NomadQueue(
                 val retry = if (sessions.isNotEmpty() && acceptedPreparation == null)
                     store.execution.pendingPreparationRetry(job.id) else null
                 val frozen = retry?.let { store.execution.manifest(it.session) }
-                val acceptedRecipe = if (acceptedPreparation != null) store.execution.acceptedPreparationManifest(job.id) else null
-                val preparationQueue = (frozen ?: acceptedRecipe)?.let { runtime.preparationQueue(queueRecipe, it.release) }
+                val acceptedRecipeSummary = if (acceptedPreparation != null) store.execution.acceptedPreparationManifestSummary(job.id) else null
+                val preparationQueue = (frozen?.release ?: acceptedRecipeSummary?.first?.release)?.let { runtime.preparationQueue(queueRecipe, it) }
                 if (retry != null && preparationQueue == null) {
                     backend.retryPreparationOnPriorTarget(retry)
                     continue
                 }
                 val settings = preparationQueue ?: runtime.queue(queueRecipe)
-                val benchPlans = java.util.IdentityHashMap<PreparationResult, BenchPlan?>()
-                fun benchPlanOf(prep: PreparationResult): BenchPlan? = benchPlans.computeIfAbsent(prep) {
-                    val plans = it.armPlans.values.ifEmpty { listOfNotNull(it.benchPlan) }
-                    plans.takeIf { list -> list.isNotEmpty() }?.let { list ->
-                        BenchPlan(list.flatMap { plan -> plan.cases }.mapIndexed { index, case -> case.copy(id = index.toString()) })
-                    }
-                }
-                fun preparationForTarget(target: NomadQueueTarget): PreparationResult? {
+                fun preparationForTarget(target: NomadQueueTarget): PreparationSummary? {
                     if (acceptedPreparations.isEmpty()) return null
                     val expectedIter = ExecutionStore.platformPreparation(target.os, target.arch)
-                    fun matches(prep: PreparationResult): Boolean =
-                        benchPlanOf(prep)?.let { NodeTags.matches(NodeSelector(require = BenchCases.resources(it).requiredTags), target.capabilities) } != false
-                    return acceptedPreparations.firstOrNull { (iter, prep) ->
-                        (iter == expectedIter || prep.bundles.any { it.os == target.os && it.arch == target.arch }) && matches(prep)
-                    }?.second ?: acceptedPreparations.firstOrNull { (_, prep) -> matches(prep) }?.second
+                    fun matches(prep: PreparationSummary): Boolean =
+                        prep.caseResources?.let { NodeTags.matches(NodeSelector(require = it.requiredTags), target.capabilities) } != false
+                    return acceptedPreparations.firstOrNull { prep ->
+                        (prep.iteration == expectedIter || prep.bundles.any { it.os == target.os && it.arch == target.arch }) && matches(prep)
+                    } ?: acceptedPreparations.firstOrNull(::matches)
                 }
-                val preparedBench = acceptedPreparation?.let(::benchPlanOf)
+                val preparedResources = acceptedPreparation?.caseResources
                 // The native worker shares the local machine: its sessions run at most the cases its memory allows
                 // ([Config.maxParallel]), and neither they nor its preparation hold more than its cores.
                 fun solveBudget(target: NomadQueueTarget, of: Job, minMemoryMiB: Int = 0,
-                                bench: BenchPlan? = preparationForTarget(target)?.let(::benchPlanOf) ?: preparedBench) = if (target.native)
-                    settings.solveBudget(target, of, bench, config.maxParallel, config.cores * 1000, minMemoryMiB = minMemoryMiB)
-                else settings.solveBudget(target, of, bench, minMemoryMiB = minMemoryMiB)
+                                resources: com.eignex.lab.bench.BenchResources? = preparationForTarget(target)?.caseResources ?: preparedResources) = if (target.native)
+                    settings.solveBudgetForResources(target, of, resources, config.maxParallel, config.cores * 1000, minMemoryMiB = minMemoryMiB)
+                else settings.solveBudgetForResources(target, of, resources, minMemoryMiB = minMemoryMiB)
                 // Count still-pending reservations before growing a cloud preparation into idle capacity.
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
                 fun preparationBudget(target: NomadQueueTarget, minMemoryMiB: Int = 0,
-                                      platformBundles: List<WorkerBundle> = emptyList()): ResourceBudget =
+                                      platformBundles: List<BundleDescriptor> = emptyList()): ResourceBudget =
                     preparationBudgetFor(settings, target, idle,
                         maxOf(minMemoryMiB, settings.cloudBuildMemoryFloorMiB(target, platformBundles)))
                 fun preparationAvailable(target: NomadQueueTarget, localCandidate: Boolean, minMemoryMiB: Int = 0,
-                                         platformBundles: List<WorkerBundle> = emptyList()): Boolean {
+                                         platformBundles: List<BundleDescriptor> = emptyList()): Boolean {
                     val budget = preparationBudget(target, minMemoryMiB, platformBundles)
                     val canPrepare = backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
                         (!target.native && preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
@@ -252,23 +245,31 @@ class NomadQueue(
                 }
                 publishedSources.forget(job.id)
                 val preparation = acceptedPreparation ?: continue
-                val recipe = checkNotNull(acceptedRecipe)
-                for ((prepIter, prepResult) in acceptedPreparations) {
-                    if (prepResult.builds.isNotEmpty() && recordedBuilds.add(job.id to prepIter)) try {
-                        acceptedBuilds.remember(job.id, recipe, prepResult, { artifacts.regional(job.id, it) }, clock.now())
+                val (recipeSummary, recipeBundles) = checkNotNull(acceptedRecipeSummary)
+                val fullRecipeLazy = lazy { store.execution.acceptedPreparationManifest(job.id) }
+                val fullPreparations = HashMap<String, PreparationResult>()
+                fun fullPreparation(iteration: String): PreparationResult = fullPreparations.getOrPut(iteration) {
+                    requireNotNull(store.execution.accepted(job.id, iteration)?.preparation) {
+                        "missing committed preparation $iteration for job ${job.id}"
+                    }
+                }
+                for (prepSummary in acceptedPreparations) {
+                    val prepIter = prepSummary.iteration
+                    if (prepSummary.builds.isNotEmpty() && recordedBuilds.add(job.id to prepIter)) try {
+                        acceptedBuilds.remember(job.id, fullRecipeLazy.value, fullPreparation(prepIter), { artifacts.regional(job.id, it) }, clock.now())
                     } catch (failure: Exception) {
                         // Only a hint for later jobs: this job's admission does not depend on it.
                         System.err.println("nomad accepted builds of job ${job.id} ($prepIter) not recorded: ${describeFailure(failure)}")
                     }
                 }
-                val buildTarget = recipe.bundles.firstOrNull()?.build?.preparation?.target
+                val buildTarget = recipeBundles.firstOrNull()?.build?.preparation?.target
                 if (buildTarget != null) {
-                    targets = targets.filter { target -> recipe.arms.all { arm ->
+                    targets = targets.filter { target -> recipeSummary.arms.all { arm ->
                         preparation.bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch }
                     } }
                     if (!preparedSimultaneous) require(targets.isNotEmpty()) { "accepted cross build has no compatible execution worker" }
                 }
-                if (!job.setupDone && !preparationPlan(job.id) { plan(job, recipe, preparation) }) continue
+                if (!job.setupDone && !preparationPlan(job.id) { plan(job, fullRecipeLazy.value, fullPreparation(ExecutionStore.PREPARATION)) }) continue
                 val current = store.job(job.id) ?: continue
                 evaluatedSessionVcpus = current.sessionVcpus
                 if (!current.setupDone || current.cancelRequested || current.paused || current.status.isTerminal) continue
@@ -277,9 +278,11 @@ class NomadQueue(
                 val mayStartSolve = backend.mayStartSolve()
                 if (!firstSolve && !mayStartSolve) continue
                 // Built only when a session is created; indexed per preparation so an 800-case job is linear per pass.
-                val casesByPrep = java.util.IdentityHashMap<PreparationResult, List<WorkCase>>()
-                fun casesFor(prep: PreparationResult): List<WorkCase> = casesByPrep.computeIfAbsent(prep) { sourcePrep ->
-                    val arms = recipe.arms.withIndex().associate { (index, arm) -> arm.arm.label to index }
+                val casesByPrep = HashMap<String, List<WorkCase>>()
+                fun casesFor(prepIter: String): List<WorkCase> = casesByPrep.computeIfAbsent(prepIter) {
+                    val sourcePrep = fullPreparation(prepIter)
+                    val fullRecipe = fullRecipeLazy.value
+                    val arms = fullRecipe.arms.withIndex().associate { (index, arm) -> arm.arm.label to index }
                     val timeouts = current.commands.associate { it.index to it.timeoutSec }
                     val executions = sourcePrep.armPlans.mapValues { (_, plan) -> plan.cases.groupBy { BenchCases.key(it) } }
                     val fallbackExecutions = if (sourcePrep.armPlans.isEmpty()) sourcePrep.benchPlan?.cases?.groupBy { BenchCases.key(it) } else null
@@ -289,10 +292,8 @@ class NomadQueue(
                             requireNotNull(timeouts[row.index]) { "case ${row.index} has no command" }, execution)
                     }
                 }
-                val cases by lazy { casesFor(preparation) }
-                val pending = store.plans.casePlan(job.id).filter { it.status.isActive }
-                    .map { Triple(it.problem, it.seed, it.repeat) }.distinct().size
-                val caseCpus = cases.maxOf { it.executionCase?.resources?.cpus ?: recipe.arms[it.arm].arm.cores }
+                val pending = store.plans.pendingRowCount(job.id)
+                val caseCpus = preparedResources?.cpus ?: recipeSummary.arms.maxOf { it.arm.cores }
                 val minimumCpu = maxOf(MIN_SOLVE_CPU_MILLIS, Math.multiplyExact(caseCpus, 1000))
                 // The job's vCPUs are the width of each of its sessions ([NomadQueueSettings.solveBudget]); the live
                 // maxVcpusPerJob caps all of them together, so a job wider than one worker spreads over several nodes.
@@ -303,18 +304,29 @@ class NomadQueue(
                 val sessionCpuLimit = maxOf(Math.multiplyExact(current.sessionVcpus, 1000), minimumCpu)
                 val nativeLimit = if (current.nativeWidthCapped) sessionCpuLimit else cpuLimit
                 // Simultaneous arms: every session holds a slot per arm of the widest row, or waits for one that does.
-                val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.casePlan(job.id)
-                    .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
+                val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.maxRowWidth(job.id) ?: 1
                 val perHostParallel = this.settings.perHostParallel
-                val preparedBundles = acceptedPreparations.flatMap { it.second.bundles }
-                val bundles = if (buildTarget != null) preparation.bundles else
-                    recipe.bundles.map { original -> preparedBundles.lastOrNull {
+                val preparedBundles = acceptedPreparations.flatMap { it.bundles }
+                val summaryBundles: List<BundleDescriptor> = if (buildTarget != null) preparation.bundles else
+                    recipeBundles.map { original -> preparedBundles.lastOrNull {
                         it.commit == original.commit && it.os == original.os && it.arch == original.arch
                     } ?: original }
+                val fullBundlesLazy = lazy {
+                    val fullRecipe = fullRecipeLazy.value
+                    val primary = fullPreparation(ExecutionStore.PREPARATION)
+                    if (buildTarget != null) primary.bundles else {
+                        val allPrepared = acceptedPreparations.flatMap { fullPreparation(it.iteration).bundles }
+                        fullRecipe.bundles.map { original ->
+                            allPrepared.lastOrNull {
+                                it.commit == original.commit && it.os == original.os && it.arch == original.arch
+                            } ?: original
+                        }
+                    }
+                }
                 fun buildMemory(target: NomadQueueTarget): Int = settings.solveBuildMemoryMiB(
-                    target, current, bundles, cpuCeiling = if (target.native) config.cores * 1000 else Int.MAX_VALUE)
+                    target, current, summaryBundles, cpuCeiling = if (target.native) config.cores * 1000 else Int.MAX_VALUE)
                 if (rowWidth > 1) {
-                    val resources = preparedBench?.let(BenchCases::resources)
+                    val resources = preparedResources
                     val resizeLimit = if (firstSolve) Placement.resizeLimit(spec, config.workers) else 0
                     requirePairedRowFits(config, settings, targets, current.sessionVcpus, resources,
                         resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true,
@@ -331,7 +343,7 @@ class NomadQueue(
                                   jobNativeCpu: Long, jobNativeParallel: Int): ResourceBudget? {
                     val maxNativeParallel = perHostParallel?.let { minOf(config.maxParallel, it) } ?: config.maxParallel
                     val remainingParallel = (maxNativeParallel - jobNativeParallel).coerceAtLeast(0)
-                    return settings.solveBudget(target, current, preparationForTarget(target)?.let(::benchPlanOf) ?: preparedBench, remainingParallel,
+                    return settings.solveBudgetForResources(target, current, preparationForTarget(target)?.caseResources ?: preparedResources, remainingParallel,
                         cpuCeiling = minOf(remainingCpu.toLong(), ceiling - reservedCpu, nativeLimit - jobNativeCpu)
                             .coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
                         memoryCeiling = (target.template.budget.memoryMiB - reservedMemory).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
@@ -408,7 +420,7 @@ class NomadQueue(
                         val jobNativeParallel = nativeSessions.sumOf { it.budget.parallel }
                         val ceilings = ordered.filter { it.native }.associateWith { nativeCeiling(job.id, it) }
                         fun fitting(target: NomadQueueTarget): ResourceBudget? = if (!target.native)
-                            settings.solveBudget(target, current, preparationForTarget(target)?.let(::benchPlanOf) ?: preparedBench,
+                            settings.solveBudgetForResources(target, current, preparationForTarget(target)?.caseResources ?: preparedResources,
                                 cpuCeiling = remainingCpu, minCases = rowWidth, minMemoryMiB = buildMemory(target))
                         else
                             ceilings[target]?.let { fittingNative(target, it, remainingCpu, reserved.first, reserved.second, jobNativeCpu, jobNativeParallel) }
@@ -425,8 +437,10 @@ class NomadQueue(
                                     reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                             }
                         } ?: break
-                        val targetPrep = preparationForTarget(target) ?: preparation
-                        val targetCases = casesFor(targetPrep)
+                        val targetPrepSummary = preparationForTarget(target) ?: preparation
+                        val targetPrep = fullPreparation(targetPrepSummary.iteration)
+                        val targetCases = casesFor(targetPrepSummary.iteration)
+                        val bundles = fullBundlesLazy.value
                         val needsSourceInputs = (targetPrep.sharedSourceInputs.isNotEmpty() || targetPrep.sourceInputs != null) &&
                             bundles.filter { it.os == target.os && it.arch == target.arch }.any { bundle ->
                                 if (bundle.build != null) true else {
@@ -435,7 +449,7 @@ class NomadQueue(
                                     required.any { file -> held[file.path] != file.sha256 }
                                 }
                             }
-                        val manifest = WorkManifest(UUID.randomUUID().toString(), settings.release, spec, recipe.arms, targetCases, bundles, budget,
+                        val manifest = WorkManifest(UUID.randomUUID().toString(), settings.release, spec, recipeSummary.arms, targetCases, bundles, budget,
                             inputCorpus = targetPrep.corpus, sharedInputs = targetPrep.sharedInputs,
                             sharedSourceInputs = if (needsSourceInputs) targetPrep.sharedSourceInputs else emptyList(),
                             sourceInputs = if (needsSourceInputs) targetPrep.sourceInputs else null)
@@ -464,9 +478,10 @@ class NomadQueue(
                     }
                 }
                 if (((!admittedSolve && liveSolvesNow.size < limit) || hasUnplacedWaitingSolve) &&
-                    spec.isBench && buildTarget == null && recipe.benchReplay == null &&
+                    spec.isBench && buildTarget == null && !recipeSummary.hasBenchReplay &&
                     spec.host != Experiments.LAB_HOST && !Placement.localOnly(spec, current.origin, Placement.cloudSchedule(current.origin, schedules))) {
-                    admitSupplementalPreparation(current, spec, recipe, preparation, settings, specSolveTargets, ::preparationForTarget,
+                    admitSupplementalPreparation(current, spec, recipeSummary, recipeBundles, { fullRecipeLazy.value },
+                        { fullPreparation(ExecutionStore.PREPARATION) }, settings, specSolveTargets, ::preparationForTarget,
                         sessions, liveSolvesNow, targets, activeJobs, backlog, boundJobs, ::preparationBudget, ::preparationAvailable)
                 }
             } catch (failure: Exception) {
@@ -685,29 +700,30 @@ class NomadQueue(
      * cannot take more work and another compatible platform is ready or eligible.
      */
     private fun admitSupplementalPreparation(
-        job: Job, spec: ExperimentSpec, recipe: WorkManifest, primary: PreparationResult, settings: NomadQueueSettings,
-        specSolveTargets: List<NomadQueueTarget>, preparationForTarget: (NomadQueueTarget) -> PreparationResult?,
+        job: Job, spec: ExperimentSpec, recipeSummary: ManifestSummary, recipeBundles: List<BundleSummary>,
+        fullRecipe: () -> WorkManifest, fullPrimary: () -> PreparationResult, settings: NomadQueueSettings,
+        specSolveTargets: List<NomadQueueTarget>, preparationForTarget: (NomadQueueTarget) -> PreparationSummary?,
         sessions: List<ExecutionSession>, liveSolves: List<ExecutionSession>, readyTargets: List<NomadQueueTarget>,
         active: List<Job>, backlog: List<Job>, boundJobs: Set<Long>,
-        preparationBudget: (NomadQueueTarget, Int, List<WorkerBundle>) -> ResourceBudget,
-        preparationAvailable: (NomadQueueTarget, Boolean, Int, List<WorkerBundle>) -> Boolean,
+        preparationBudget: (NomadQueueTarget, Int, List<BundleDescriptor>) -> ResourceBudget,
+        preparationAvailable: (NomadQueueTarget, Boolean, Int, List<BundleDescriptor>) -> Boolean,
     ) {
         if (sessions.any { it.executionClass == ExecutionClass.PREPARE && it.desired != Desired.STOP }) return
         val rejected = store.execution.rejectedSupplementalPreparations(job.id)
-        val committedRequired = recipe.bundles.flatMap { it.build?.requiredTags.orEmpty() }.toSet()
+        val committedRequired = recipeBundles.flatMap { it.build?.requiredTags.orEmpty() }.toSet()
         val unprepared = specSolveTargets.filter { target ->
             preparationForTarget(target) == null &&
                 fitsPreparation(settings, target) &&
                 NodeTags.matches(spec.nodeTags, target.capabilities) &&
                 (committedRequired.isEmpty() || NodeTags.matches(NodeSelector(require = committedRequired), target.capabilities)) &&
                 ExecutionStore.platformPreparation(target.os, target.arch) !in rejected &&
-                recipe.arms.all { arm ->
-                    recipe.bundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch && it.build != null }
+                recipeSummary.arms.all { arm ->
+                    recipeBundles.any { it.commit == arm.sha && it.os == target.os && it.arch == target.arch && it.build != null }
                 }
         }
         if (unprepared.isEmpty()) return
-        val prepMemoryFloor = settings.preparationMemoryFloorMiB(recipe.bundles)
-        val sized = settings.sizedPreparationTargets(unprepared, prepMemoryFloor, recipe.bundles)
+        val prepMemoryFloor = settings.preparationMemoryFloorMiB(recipeBundles)
+        val sized = settings.sizedPreparationTargets(unprepared, prepMemoryFloor, recipeBundles)
         if (sized.isEmpty()) return
         val short = shortClasses()
         val limited = quotaLimitedClasses()
@@ -722,8 +738,9 @@ class NomadQueue(
                 placement.native || (placement.nodeClass !in short && placement.nodeClass !in limited)
             }
         }
-        fun targetBundles(target: NomadQueueTarget) = recipe.bundles.filter { it.os == target.os && it.arch == target.arch }
-        val reuseEnabled = settings.reuseAcceptedBuilds && spec.isBench && recipe.schemaVersion >= 9
+        fun targetBundles(target: NomadQueueTarget) = recipeBundles.filter { it.os == target.os && it.arch == target.arch }
+        val reuseEnabled = settings.reuseAcceptedBuilds && spec.isBench && recipeSummary.schemaVersion >= 9
+        val recipe by lazy(fullRecipe)
         val acceptedHits = if (!reuseEnabled) emptyMap() else sized.filterNot { it.native }
             .map { it.os to it.arch }.distinct().associateWith { (os, arch) ->
                 recipe.arms.map { it.sha }.distinct().count { sha ->
@@ -752,6 +769,7 @@ class NomadQueue(
             if (!store.execution.loseUnallocatedSession(victim.id, "priority") ||
                 !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) return
         }
+        val primary = fullPrimary()
         val session = UUID.randomUUID().toString()
         val prepIter = ExecutionStore.platformPreparation(target.os, target.arch)
         val manifest = WorkManifest(session, settings.release, spec, recipe.arms, emptyList(), recipe.bundles, budget,

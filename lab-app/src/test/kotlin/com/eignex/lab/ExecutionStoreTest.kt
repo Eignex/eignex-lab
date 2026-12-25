@@ -451,6 +451,76 @@ class ExecutionStoreTest {
         assertEquals(emptyList(), Store(file).execution.acceptedPreparation(id)!!.bundles)
     }
 
+    @Test fun `lightweight manifest and preparation summaries skip large cases parts and cache immutable reads`() {
+        val id = job(problems = 3, simultaneousArms = true)
+        val spec = store.job(id)!!.experiment
+        val arms = store.plans.arms(id).map { it.copy(sha = "d".repeat(40)) }
+        val cases = store.plans.casePlan(id).map { WorkCase(it.index, arms.indexOfFirst { a -> a.arm.label == it.arm }, it.problem, it.seed, it.repeat, 60) }
+        val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("fixture", "c".repeat(64), 0)), spec.repository, "d".repeat(40), "linux", "amd64", "test")
+        val solveManifest = WorkManifest("solve-1", "release-1", spec, arms, cases, listOf(bundle), ResourceBudget(1500, 3584))
+        store.execution.createSession("solve-1", id, ExecutionClass.SOLVE, "release-1", solveManifest.budget, token, "{}", 1000,
+            manifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(), solveManifest))
+
+        // Delete the cases part from manifest_parts to prove manifestDemand / manifestSummary / isBenchSession / sessionBundle never read it.
+        val casesSha = store.execution.manifestSummary("solve-1").casesPartRef!!
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+            db.prepareStatement("DELETE FROM manifest_parts WHERE sha = ?").use { it.setString(1, casesSha); it.executeUpdate() }
+        }
+        val fresh = Store(file)
+        assertEquals(solveManifest.budget to solveManifest.placementTags, fresh.execution.manifestDemand("solve-1"))
+        assertEquals(spec.isBench, fresh.execution.isBenchSession("solve-1"))
+        assertEquals(bundle, fresh.execution.sessionBundle("solve-1", bundle.sha256))
+        assertEquals(3, fresh.plans.pendingRowCount(id))
+        assertEquals(2, fresh.plans.maxRowWidth(id))
+
+        // Commit a preparation with benchPlan resources and sharedInputs and verify summaries + sharedInputs match.
+        val prepSession = "prep-1"
+        val prepManifest = WorkManifest(prepSession, "release-1", spec, arms, emptyList(), listOf(bundle), ResourceBudget(2000, 4096), preparationTimeoutSec = 60)
+        store.execution.createSession(prepSession, id, ExecutionClass.PREPARE, "release-1", prepManifest.budget, token, "{}", 1001,
+            manifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(), prepManifest))
+        store.execution.bind(prepSession, token, "alloc-prep", "node-prep", "release-1", 1002)
+        val claim = store.execution.claim(prepSession, token, "alloc-prep", 1003)!!
+        store.execution.phase(claim.owner, "uploading", 1004)
+        val sharedInput = SharedInput(InputFile("s/p0.smt2", "e".repeat(64), 42), "input-blobs/${"e".repeat(64)}")
+        val benchCase = com.eignex.lab.bench.BenchCase(
+            id = "c0",
+            resources = com.eignex.lab.bench.BenchResources(cpus = 2, memoryMiB = 4096, timeoutSeconds = 120, requiredTags = setOf("simd:avx2")),
+        )
+        val defaultBenchCase = com.eignex.lab.bench.BenchCase(id = "c1")
+        val prep = PreparationResult(
+            selections = emptyList(),
+            bundles = listOf(bundle),
+            artifacts = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256),
+            sharedInputs = listOf(sharedInput),
+            benchPlan = com.eignex.lab.bench.BenchPlan(listOf(benchCase, defaultBenchCase)),
+        )
+        assertTrue(store.execution.commit(claim.owner, IterationResult(emptyList(), artifacts = prep.artifacts, preparation = prep), 1005))
+
+        val summaries = fresh.execution.acceptedPreparationSummaries(id)
+        assertEquals(1, summaries.size)
+        assertEquals(ExecutionStore.PREPARATION, summaries.single().iteration)
+        assertEquals(listOf(bundle.commit), summaries.single().bundles.map { it.commit })
+        assertEquals(BenchCases.resources(prep.benchPlan!!), summaries.single().caseResources)
+        assertEquals(prep.artifacts, summaries.single().artifacts)
+        assertEquals(listOf(sharedInput), fresh.execution.acceptedPreparationSharedInputs(id))
+        // Repeated read returns the cached list identity so SharedInputs.view can reuse its cached digest key.
+        assertTrue(fresh.execution.acceptedPreparationSharedInputs(id) === fresh.execution.acceptedPreparationSharedInputs(id))
+    }
+
+    @Test fun `part ref scanner handles escaped strings and ignores nested preparation keys`() {
+        val sha = "a".repeat(64)
+        val json = """{"note":"\"preparation\":{\"bundlesPartRef\":\"$sha\"}","cases":[],"preparation":{"selections":[{"note":"bundlesPartRef"}],"bundlesPartRef":"$sha"}}"""
+        val spans = com.eignex.lab.store.findPreparationPartRefs(json)
+        assertEquals(1, spans.size)
+        assertEquals("bundles", spans.single().name)
+        assertEquals(sha, spans.single().sha)
+        val spliced = com.eignex.lab.store.splicePartRefs(json, spans, mapOf(sha to "[1,2]")) { _, _ -> "[]" }
+        assertEquals(
+            """{"note":"\"preparation\":{\"bundlesPartRef\":\"$sha\"}","cases":[],"preparation":{"selections":[{"note":"bundlesPartRef"}],"bundles":[1,2]}}""",
+            spliced,
+        )
+    }
+
     @Test fun `done jobs lose their stopped sessions' manifests while failed jobs keep theirs for a retry`() {
         val done = job(); val failed = job()
         store.execution.createSession("done", done, ExecutionClass.SOLVE, "release-1", budget, token, "{}", 1000, manifest = "{}")

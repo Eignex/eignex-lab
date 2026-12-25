@@ -126,8 +126,13 @@ data class NomadQueueSettings(
      */
     fun solveBudget(target: NomadQueueTarget, job: Job, plan: com.eignex.lab.bench.BenchPlan? = null, maxCases: Int = Int.MAX_VALUE,
                     cpuCeiling: Int = Int.MAX_VALUE, memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1,
-                    minMemoryMiB: Int = 0): ResourceBudget? {
-        val resources = plan?.let(BenchCases::resources)
+                    minMemoryMiB: Int = 0): ResourceBudget? =
+        solveBudgetForResources(target, job, plan?.let(BenchCases::resources), maxCases, cpuCeiling, memoryCeiling, minCases, minMemoryMiB)
+
+    internal fun solveBudgetForResources(target: NomadQueueTarget, job: Job, resources: com.eignex.lab.bench.BenchResources?,
+                                         maxCases: Int = Int.MAX_VALUE, cpuCeiling: Int = Int.MAX_VALUE,
+                                         memoryCeiling: Int = Int.MAX_VALUE, minCases: Int = 1,
+                                         minMemoryMiB: Int = 0): ResourceBudget? {
         val caseCpus = resources?.cpus ?: Experiments.caseCpus(job.experiment)
         return solveBudget(target, job.sessionVcpus, resources, caseCpus, maxCases, cpuCeiling, memoryCeiling, minCases, minMemoryMiB)
     }
@@ -159,7 +164,7 @@ data class NomadQueueSettings(
      * [NATIVE_LINK_MEMORY_MIB] when any bundle runs a Kotlin/Native link task, whose LLVM linker exceeds 4 GiB
      * alongside Gradle.
      */
-    fun preparationMemoryFloorMiB(bundles: List<WorkerBundle>): Int =
+    fun preparationMemoryFloorMiB(bundles: List<BundleDescriptor>): Int =
         if (bundles.any { it.build?.tasks.orEmpty().any(::isNativeLinkTask) })
             maxOf(preparationBudget.memoryMiB, NATIVE_LINK_MEMORY_MIB)
         else preparationBudget.memoryMiB
@@ -175,14 +180,14 @@ data class NomadQueueSettings(
      * Hard-quota cloud Gradle builds (Kotlin in-process compilation plus child JVMs) thrash the cgroup memory ceiling
      * at 6 GiB; raise the floor to [CLOUD_SOURCE_BUILD_MEMORY_MIB] whenever [target] fits it.
      */
-    internal fun cloudBuildMemoryFloorMiB(target: NomadQueueTarget, bundles: List<WorkerBundle>): Int =
+    internal fun cloudBuildMemoryFloorMiB(target: NomadQueueTarget, bundles: List<BundleDescriptor>): Int =
         if (!target.native && target.template.budget.memoryMiB >= CLOUD_SOURCE_BUILD_MEMORY_MIB &&
-            bundles.any { it.build != null && (it.build.tasks.isNotEmpty() || it.build.benchManifest != null) })
+            bundles.any { it.build != null && (it.build!!.tasks.isNotEmpty() || it.build!!.benchManifest != null) })
             CLOUD_SOURCE_BUILD_MEMORY_MIB
         else 0
 
     fun sizedPreparationTargets(compatible: List<NomadQueueTarget>, minMemoryMiB: Int,
-                                bundles: List<WorkerBundle>): List<NomadQueueTarget> {
+                                bundles: List<BundleDescriptor>): List<NomadQueueTarget> {
         val sized = compatible.filter { fitsPreparation(it) && it.template.budget.memoryMiB >= minMemoryMiB }
         val cloudMemory = sized.filterNot { it.native }.associateWith { target ->
             val platform = bundles.filter { it.os == target.os && it.arch == target.arch }
@@ -197,7 +202,7 @@ data class NomadQueueSettings(
      * for that build ([preparationBudget]) independently of how many solve slots remain. 0 when [bundles] already
      * supply prebuilt archives for [target].
      */
-    fun solveBuildMemoryMiB(target: NomadQueueTarget, job: Job, bundles: List<WorkerBundle>, cpuCeiling: Int = Int.MAX_VALUE): Int {
+    fun solveBuildMemoryMiB(target: NomadQueueTarget, job: Job, bundles: List<BundleDescriptor>, cpuCeiling: Int = Int.MAX_VALUE): Int {
         val platform = bundles.filter { it.os == target.os && it.arch == target.arch && it.build != null }
         if (platform.isEmpty()) return 0
         val floor = maxOf(preparationMemoryFloorMiB(platform), cloudBuildMemoryFloorMiB(target, platform))

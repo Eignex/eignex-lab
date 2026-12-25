@@ -163,15 +163,23 @@ internal object BenchRuns {
             timeoutSeconds = Experiments.caseTimeoutSec(arm)))
     })
 
-    fun invocation(tree: Path, spec: BenchSpec, vararg args: String): String {
+    private val OFFLINE_JVM_ARGS = listOf(
+        "-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=1",
+        "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=1",
+        "-Dhttp.nonProxyHosts=",
+        "-DsocksProxyHost=127.0.0.1", "-DsocksProxyPort=1",
+    )
+
+    fun invocation(tree: Path, spec: BenchSpec, vararg args: String, offline: Boolean = false): String {
         val entry = entry(tree, spec)
         val cp = entry.classpath.joinToString(":") { tree.resolve(it).toString() }
         val runtime = runtime(tree, spec)
         val preflight = runtime.tools.joinToString("") { "test -x \"$(type -P -- ${quote(it)})\" || exit 69; " } +
             (runtime.java?.let { "actual=\"$(\"${'$'}{JAVA_HOME:+${'$'}JAVA_HOME/bin/}java\" -XshowSettings:properties -version 2>&1 | sed -n 's/^[[:space:]]*java.specification.version = //p')\"; test \"${'$'}actual\" = ${quote(it.toString())} || { echo 'bench requires Java $it' >&2; exit 69; }; " } ?: "") +
             if (runtime.environment.isEmpty()) "" else "export " + runtime.environment.entries.joinToString(" ") { "${it.key}=${quote(it.value)}" } + " && "
+        val jvmArgs = if (offline) entry.jvmArgs + OFFLINE_JVM_ARGS else entry.jvmArgs
         return preflight + "exec \"\${JAVA_HOME:+\$JAVA_HOME/bin/}java\" " +
-            (entry.jvmArgs + listOf("-cp", cp, entry.main) + args).joinToString(" ", transform = ::quote)
+            (jvmArgs + listOf("-cp", cp, entry.main) + args).joinToString(" ", transform = ::quote)
     }
 
     fun writeCase(directory: Path, index: Int, case: BenchCase): Path {
