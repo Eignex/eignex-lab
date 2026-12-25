@@ -95,15 +95,17 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         return compacted?.text ?: record
     }
 
-    /** Whether a build provenance is kept under [sha]; refreshes `touched_at` when stale so concurrent pruning keeps it. */
+    /**
+     * Whether a build provenance is kept under [sha]. When its `touched_at` is stale, re-verifies presence and
+     * refreshes `touched_at` atomically inside one `IMMEDIATE` transaction so a concurrent prune in another process
+     * cannot delete the row between the check and the touch.
+     */
     fun hasProvenance(sha: String): Boolean = synchronized(lock) {
         val touchedAt = rows("SELECT touched_at FROM provenances WHERE sha = ?", sha) { it.getLong(1) }.firstOrNull()
             ?: return@synchronized false
         val at = now()
-        if (touchedAt < at - PROVENANCE_TOUCH_INTERVAL_MS) {
-            transaction { touchProvenance(sha, at) }
-        }
-        true
+        if (touchedAt >= at - PROVENANCE_TOUCH_INTERVAL_MS) return@synchronized true
+        transaction { update("UPDATE provenances SET touched_at = ? WHERE sha = ?", at, sha) > 0 }
     }
 
     /** The build provenance kept under [sha], as a record's `buildProvenanceRef` names it; null when none is. */
