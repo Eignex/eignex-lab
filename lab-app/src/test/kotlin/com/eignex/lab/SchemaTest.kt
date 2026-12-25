@@ -296,6 +296,31 @@ class SchemaTest {
     }
 
     @Test
+    fun `migration 29 creates hot-path indexes for outbox, cases and commands and activeJobs skips command counts`() {
+        val file = file()
+        val store = Store(file)
+        assertEquals(Schema.version, version(file))
+        val indexes = DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().use { s ->
+                s.executeQuery("SELECT name FROM sqlite_master WHERE type = 'index'").use { r ->
+                    buildSet { while (r.next()) add(r.getString(1)) }
+                }
+            }
+        }
+        assertTrue("outbox_unacknowledged" in indexes)
+        assertTrue("cases_problem" in indexes)
+        assertTrue("commands_job_status" in indexes)
+
+        val id = store.create("e", "main", listOf("true" to 1L, "false" to 1L), experiment = ExperimentSpec("e"))
+        val withCounts = store.active(withCommands = false).single { it.id == id }
+        val withoutCounts = store.activeJobs().single { it.id == id }
+        assertEquals(2, withCounts.total)
+        assertEquals(0, withoutCounts.total)
+        assertEquals(withCounts.priority, withoutCounts.priority)
+        assertEquals(withCounts.experiment, withoutCounts.experiment)
+    }
+
+    @Test
     fun `a write inside a write joins it, and a read sees one committed snapshot`() {
         val store = Store(file())
         val id = store.create("e", "main", listOf("true" to 1L), experiment = ExperimentSpec("e"))

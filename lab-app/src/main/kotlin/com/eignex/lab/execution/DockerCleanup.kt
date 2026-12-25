@@ -298,7 +298,7 @@ internal fun dockerCleanup(
     paths.dockerCleanupState,
     paths.dockerCleanupRequest,
     needed = {
-        referencedImages(store.active(withCommands = false), store.plans::arms, docker.keep.map(DockerCleanup::repository).toSet(), grep)
+        referencedImages(store.activeJobs(), store.plans::arms, docker.keep.map(DockerCleanup::repository).toSet(), grep)
     },
     freeBytes = { freeBytes(paths.dataDir) },
     lowFreeBytes = lowFreeBytes,

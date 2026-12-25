@@ -112,13 +112,17 @@ object Waiting {
         pendingCloud: List<ExecutionStore.PendingCloudSession>,
         snapshot: CapacitySnapshot?,
         readyCloudNodes: Int,
+        nativeSnapshot: NativePriority.Snapshot? = null,
+        priorityByPolicy: MutableMap<NomadQueueSettings?, NativePriority> = HashMap(),
     ): NomadWaitDiagnosis {
         if (job.backend != Backend.NOMAD || job.experiment.isAnalysis == true) {
             return NomadWaitDiagnosis("Nomad: waiting for session admission or compatible capacity; lab execution ${job.id} shows allocations")
         }
-        val policy = status.queueSettings ?: store.execution.storedQueueRecipe(job.id)
-        val acceptedPreps = if (job.setupDone) store.execution.acceptedPreparationSummaries(job.id) else emptyList()
-        val prepManifest = if (acceptedPreps.isNotEmpty()) runCatching { store.execution.acceptedPreparationManifestSummary(job.id) }.getOrNull() else null
+        val policy = status.queueSettings ?: nativeSnapshot?.recipe(job.id) ?: store.execution.storedQueueRecipe(job.id)
+        val acceptedPreps = if (job.setupDone) (nativeSnapshot?.acceptedPreps(job.id) ?: store.execution.acceptedPreparationSummaries(job.id)) else emptyList()
+        val prepManifest = if (acceptedPreps.isNotEmpty()) runCatching {
+            nativeSnapshot?.prepManifest(job.id) ?: store.execution.acceptedPreparationManifestSummary(job.id)
+        }.getOrNull() else null
         val buildTarget = prepManifest?.second?.firstOrNull()?.build?.preparation?.target
 
         fun requiredTagsOf(prep: PreparationSummary): Set<String> =
@@ -168,23 +172,25 @@ object Waiting {
             if ("local" in t && t.none { it.startsWith("platform:") }) t + "platform:mac" else t
         }
         val nativePrepCores = if (status.buildCores > 0) status.buildCores else status.local.cores
-        val nativePriority = NativePriority(
-            store = store,
-            headroomCores = policy?.nativeHeadroomCores ?: 0,
-            confirmationHeadroomCores = policy?.confirmationHeadroomCores ?: 0,
-            preparationCpuCeiling = nativePrepCores * 1000,
-            nativeMaxParallel = status.local.maxParallel,
-            maxVcpusPerJob = policy?.maxVcpusPerJob,
-            perHostParallel = policy?.perHostParallel,
-            maxSessionsPerJob = policy?.maxSessionsPerJob,
-            nativeSolveCpuCapacity = status.local.cores * 1000L,
-            nativeMemoryCapacityMiB = nativeTarget?.template?.budget?.memoryMiB?.toLong(),
-            defaultCaseMemoryMiB = policy?.caseMemoryMiB,
-            defaultSessionMemoryMiB = policy?.sessionMemoryMiB,
-            queueSettings = policy,
-            nativeBuildsApart = status.buildCores > 0,
-        )
-        val assessment = nativePriority.assess(job.id, nativeTags)
+        val nativePriority = priorityByPolicy.getOrPut(policy) {
+            NativePriority(
+                store = store,
+                headroomCores = policy?.nativeHeadroomCores ?: 0,
+                confirmationHeadroomCores = policy?.confirmationHeadroomCores ?: 0,
+                preparationCpuCeiling = nativePrepCores * 1000,
+                nativeMaxParallel = status.local.maxParallel,
+                maxVcpusPerJob = policy?.maxVcpusPerJob,
+                perHostParallel = policy?.perHostParallel,
+                maxSessionsPerJob = policy?.maxSessionsPerJob,
+                nativeSolveCpuCapacity = status.local.cores * 1000L,
+                nativeMemoryCapacityMiB = nativeTarget?.template?.budget?.memoryMiB?.toLong(),
+                defaultCaseMemoryMiB = policy?.caseMemoryMiB,
+                defaultSessionMemoryMiB = policy?.sessionMemoryMiB,
+                queueSettings = policy,
+                nativeBuildsApart = status.buildCores > 0,
+            )
+        }
+        val assessment = nativePriority.assess(job.id, nativeTags, nativeSnapshot)
 
         fun formatJob(other: Job): String {
             val otherLocalOnly = Placement.localOnly(other.experiment, other.origin, Placement.cloudSchedule(other.origin, view.schedules))
@@ -253,13 +259,18 @@ object Waiting {
         return NomadWaitDiagnosis("Nomad: waiting for session admission or compatible capacity; lab execution ${job.id} shows allocations")
     }
 
-    fun view(status: StatusSettings, store: Store, at: Long = now()): QueueView {
-        val active = store.active(withCommands = false)
+    fun view(
+        status: StatusSettings,
+        store: Store,
+        at: Long = now(),
+        active: List<Job> = store.active(withCommands = false),
+        schedules: List<Schedule> = store.schedules.all(),
+    ): QueueView {
         val analysis = active.filter { it.experiment.isAnalysis == true && !it.paused && !it.cancelRequested }
             .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })
         val running = analysis.firstOrNull { it.status == Status.RUNNING }
         return QueueView(analysis.filter { it.status == Status.QUEUED }.map { it.id }, analysis.firstOrNull()?.id,
-            running?.let { localWork(it, null) }, status.local.cores, store.schedules.all(),
+            running?.let { localWork(it, null) }, status.local.cores, schedules,
             runCatching { Volumes.hold(status.paths, status.minFreeBytes) }.getOrNull(), at,
             readResultJournalReport(status.paths.dataDir, at)?.let(::journalHold),
             nativeUpdatePending = Files.exists(status.paths.nativeYield))
@@ -274,9 +285,10 @@ object Waiting {
     }
 
     fun report(status: StatusSettings, store: Store, history: (Job) -> CaseHistory?, at: Long = now()): PlacementReport {
-        val view = view(status, store, at)
-        val positions = store.queue().withIndex().associate { (index, id) -> id to index + 1 }
         val active = store.active(withCommands = false)
+        val schedules = store.schedules.all()
+        val view = view(status, store, at, active, schedules)
+        val positions = store.queue().withIndex().associate { (index, id) -> id to index + 1 }
         val progress = store.hostProgress(active.map { it.id })
         val assignments = jobNodes(status, store, active.filter { it.backend == Backend.NOMAD }.map { it.id })
         val parallelism = store.execution.parallelism(active.map { it.id }, at)
@@ -292,6 +304,8 @@ object Waiting {
         val ready = snapshot?.takeIf { it.healthy && it.ageMs <= CapacityCollector.FRESH_MS }?.nodes.orEmpty().count { it.state == CapacityNodeState.READY }
         val activePreps by lazy { store.execution.activePreparations() }
         val pendingCloud by lazy { store.execution.pendingCloudSessions() }
+        val nativeSnapshot by lazy { NativePriority.Snapshot(active, schedules, store, pendingCloud) }
+        val priorityByPolicy = HashMap<NomadQueueSettings?, NativePriority>()
         val jobs = active.sortedWith(
             compareBy<Job> { bucket(it) == 2 }
                 .thenByDescending { it.priority }
@@ -304,7 +318,7 @@ object Waiting {
                 val activity = jobActivity(job, jobNodes)
                 val needsDiagnosis = !job.paused && !job.cancelRequested && job.preparedAdmissionHold == null &&
                     (job.status == Status.QUEUED || activity == "WAITING")
-                val nomad = if (needsDiagnosis) diagnoseNomadWait(status, store, job, view, activePreps, pendingCloud, snapshot, ready) else null
+                val nomad = if (needsDiagnosis) diagnoseNomadWait(status, store, job, view, activePreps, pendingCloud, snapshot, ready, nativeSnapshot, priorityByPolicy) else null
                 placement(status, job, view, positions[job.id], history, progress[job.id].orEmpty(), jobNodes, parallelism[job.id] ?: JobParallelism(), nomad)
             }
         val failing = snapshot?.takeIf { it.ageMs <= CapacityCollector.FRESH_MS }?.failures.orEmpty().keys.sorted()

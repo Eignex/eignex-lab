@@ -301,7 +301,7 @@ class CapacityCollector(
             waitingJobs.filterValues { it > 0 }.keys + leases.map { it.pool }, at)
         val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince, reclaimed).filterValues { it !in stalePools }
         val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
-            else CapacityObservation.unqueued(settings, store.active(withCommands = false), store.schedules.all(),
+            else CapacityObservation.unqueued(settings, store.activeJobs(), store.schedules.all(),
                 unclaimed = store::unclaimed, poolCompatible = ::preparedMatchesPool)
         fun ready(pool: String) = observations.count { it.pool == pool && it.state == CapacityNodeState.READY }
         val effective = settings.copy(pools = settings.pools.map { pool -> when {

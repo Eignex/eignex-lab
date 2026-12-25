@@ -93,6 +93,14 @@ internal object Schema {
             if ("incremental_responses" !in columns) s.execute("ALTER TABLE reference_rows ADD COLUMN incremental_responses TEXT")
             if ("incremental_total_queries" !in columns) s.execute("ALTER TABLE reference_rows ADD COLUMN incremental_total_queries INTEGER")
         } },
+        // 29: index unacknowledged outbox rows (reconcile probes an empty partial index instead of scanning every
+        // historical submission payload), cases by (job_id, problem_idx) for problemRuns lookups, and commands covering
+        // status/host/timing columns read by commandCounts, unclaimed, hostProgress and pendingProjectionJobs.
+        { db -> db.createStatement().use { s ->
+            s.execute("CREATE INDEX IF NOT EXISTS outbox_unacknowledged ON execution_outbox (acknowledged) WHERE acknowledged = 0")
+            s.execute("CREATE INDEX IF NOT EXISTS cases_problem ON cases (job_id, problem_idx)")
+            s.execute("CREATE INDEX IF NOT EXISTS commands_job_status ON commands (job_id, status, host, started_at, finished_at)")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */

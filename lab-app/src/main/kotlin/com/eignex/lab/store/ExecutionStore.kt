@@ -174,6 +174,17 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     fun session(id: String): ExecutionSession? = store.executionRead { it.session(id) }
 
+    internal fun observation(id: String): String? = store.executionRead { db ->
+        db.sqlRows("SELECT observation FROM execution_sessions WHERE id = ?", id) { it.getString(1) }.singleOrNull()
+    }
+
+    internal fun yieldedForPriority(job: Long, id: String): Boolean = store.executionRead { db ->
+        db.sqlRows(
+            "SELECT 1 FROM execution_events WHERE job_id = ? AND detail = 'yield:priority' AND session_id = ? LIMIT 1",
+            job, id,
+        ) { true }.isNotEmpty()
+    }
+
     /** Where session [id]'s worker was placed ([SessionPlacement]), as kept when it was created. */
     fun placement(id: String): SessionPlacement = store.executionRead { it.sessionPlacement(id) }
 
@@ -272,11 +283,12 @@ class ExecutionStore internal constructor(private val store: Store) {
         val budget: ResourceBudget,
         val nodeClass: String?,
         val node: String? = null,
+        val createdAt: Long = 0L,
     )
 
     /** Unallocated cloud sessions still awaiting placement, through the partial index on live sessions. */
     internal fun pendingCloudSessions(): List<PendingCloudSession> = store.executionRead { db ->
-        db.sqlRows("""SELECT s.id, s.job_id, s.execution_class, s.budget, s.placement, s.node_id, o.payload
+        db.sqlRows("""SELECT s.id, s.job_id, s.execution_class, s.budget, s.placement, s.node_id, s.created_at, o.payload
             FROM execution_sessions s INDEXED BY session_live
             JOIN execution_outbox o ON o.id = s.id || ':submit'
             WHERE s.desired != 'stop' AND s.desired = 'run' AND s.allocation_id IS NULL AND s.cpu_enforcement = ?
@@ -289,6 +301,7 @@ class ExecutionStore internal constructor(private val store: Store) {
                 Json.decodeFromString(row.getString("budget")),
                 placement.nodeClass,
                 row.getString("node_id"),
+                row.getLong("created_at"),
             )
         }
     }
@@ -519,10 +532,12 @@ class ExecutionStore internal constructor(private val store: Store) {
      * whole row when its free case slots hold all of that row's arms (any row when nothing else runs), so a slot that
      * one row frees is refilled without waiting for the others; a repeated name returns the attempt it took. Without a
      * name the session runs one attempt at a time, of whole rows that fill its slots, as older workers expect.
-     * [newRows] false only replays existing attempts.
+     * [newRows] false only replays existing attempts. With [drainWhenIdle], an idle yielding session drains atomically
+     * inside the claim transaction (recording [drainReason] when given) so no concurrent claim can take a row first.
      */
     fun claim(id: String, token: String, allocation: String, at: Long = now(), leaseMs: Long = LEASE_MS, allowNewSolve: () -> Boolean = { true },
-              waitWhenHeld: Boolean = false, claimId: String? = null, newRows: Boolean = true): IterationClaim? {
+              waitWhenHeld: Boolean = false, claimId: String? = null, newRows: Boolean = true,
+              drainWhenIdle: Boolean = false, drainReason: String? = null): IterationClaim? {
         require(claimId == null || CLAIM_ID.matches(claimId)) { "invalid claim name" }
         expire(at)
         return store.executionTransaction { db ->
@@ -541,7 +556,16 @@ class ExecutionStore internal constructor(private val store: Store) {
                 val claimToken = claimToken(token, replay.iteration, replay.generation)
                 return@executionTransaction IterationClaim(AttemptOwner(id, allocation, replay.iteration, replay.generation, claimToken), replay.indices, replay.leaseUntil, replay.parallel, claimId)
             }
-            if (!newRows) return@executionTransaction null
+            if (!newRows) {
+                if (drainWhenIdle && running.isEmpty()) {
+                    val updated = db.sqlUpdate(
+                        "UPDATE execution_sessions SET desired = 'drain', observation = COALESCE(?, observation) WHERE id = ? AND desired = 'run'",
+                        drainReason, id,
+                    )
+                    if (updated == 1 && drainReason != null) db.event(session.jobId, id, "yield:$drainReason", at)
+                }
+                return@executionTransaction null
+            }
             // Replay above keeps ownership valid even if pressure arrived after the claim response was lost.
             // The decision and idle retirement share the claim transaction: no concurrent request can own a row
             // between an external hasActiveAttempt check and a drain. The callback must read a cached hint only,
@@ -626,7 +650,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
 
     fun expireRunDeadlines(at: Long = now()) = store.executionTransaction { db ->
-        store.active(withCommands = false).filter { it.backend == Backend.NOMAD }.forEach { job ->
+        store.activeJobs().filter { it.backend == Backend.NOMAD }.forEach { job ->
             val remaining = job.runRemainingMs(at)
             // A timed-out receipt fails its job atomically in commit(). Retained receipts cannot
             // exhaust the fresh allowance granted by an explicit retry.

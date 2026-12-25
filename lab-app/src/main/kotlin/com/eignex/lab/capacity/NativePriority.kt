@@ -56,16 +56,51 @@ internal class NativePriority(
      */
     fun headroom(id: Long, tags: Set<String>? = null): Long? = assess(id, tags).headroomMillis
 
+    /** Per-pass read snapshot shared across repeated [assess] calls (e.g. `GET /placement`). */
+    internal class Snapshot(
+        val active: List<Job>,
+        val schedules: List<Schedule>,
+        private val store: Store,
+        pendingCloud: List<ExecutionStore.PendingCloudSession>? = null,
+    ) {
+        val native: Map<Long, ExecutionStore.NativeJobWork> by lazy { store.execution.nativeWork() }
+        val cloud: Pair<Set<Long>, Set<Long>> by lazy { store.execution.cloudWork() }
+        val pendingCloudPrepare: Map<Long, List<ExecutionStore.PendingCloudSession>> by lazy {
+            (pendingCloud ?: store.execution.pendingCloudSessions())
+                .filter { it.executionClass != ExecutionClass.SOLVE }
+                .groupBy { it.jobId }
+        }
+        private val unclaimedCache = HashMap<Long, Int>()
+        private val recipeCache = HashMap<Long, NomadQueueSettings?>()
+        private val acceptedPrepsCache = HashMap<Long, List<PreparationSummary>>()
+        private val prepManifestCache = HashMap<Long, Result<Pair<ManifestSummary, List<BundleSummary>>>>()
+        private val maxRowWidthCache = HashMap<Long, Int?>()
+        private val pendingRetryCache = HashMap<Long, PreparationRetry?>()
+
+        fun unclaimed(jobId: Long): Int = unclaimedCache.getOrPut(jobId) { store.unclaimed(jobId) }
+        fun recipe(jobId: Long): NomadQueueSettings? = recipeCache.getOrPut(jobId) { store.execution.storedQueueRecipe(jobId) }
+        fun acceptedPreps(jobId: Long): List<PreparationSummary> = acceptedPrepsCache.getOrPut(jobId) {
+            store.execution.acceptedPreparationSummaries(jobId)
+        }
+        fun prepManifest(jobId: Long): Pair<ManifestSummary, List<BundleSummary>> = prepManifestCache.getOrPut(jobId) {
+            runCatching { store.execution.acceptedPreparationManifestSummary(jobId) }
+        }.getOrThrow()
+        fun maxRowWidth(jobId: Long): Int? = maxRowWidthCache.getOrPut(jobId) { store.plans.maxRowWidth(jobId) }
+        fun pendingPrepRetry(jobId: Long): PreparationRetry? = pendingRetryCache.getOrPut(jobId) {
+            store.execution.pendingPreparationRetry(jobId)
+        }
+    }
+
     /** Full native-priority assessment for [id], naming any higher-ranked jobs that block it and any other jobs holding native sessions. */
-    fun assess(id: Long, tags: Set<String>? = null): Assessment {
-        val active = store.active(withCommands = false)
+    fun assess(id: Long, tags: Set<String>? = null, snapshot: Snapshot? = null): Assessment {
+        val active = snapshot?.active ?: store.activeJobs()
         val job = active.firstOrNull { it.id == id } ?: store.jobsByIds(listOf(id)).singleOrNull()
             ?: return Assessment(null)
-        val schedules = store.schedules.all()
+        val schedules = snapshot?.schedules ?: store.schedules.all()
         fun reserved(job: Job): Boolean = Placement.localOnly(job.experiment, job.origin, Placement.cloudSchedule(job.origin, schedules))
         fun ranksAbove(higher: Job, lower: Job): Boolean =
             higher.priority > lower.priority || (higher.priority == lower.priority && !reserved(lower) && reserved(higher))
-        val native = store.execution.nativeWork()
+        val native = snapshot?.native ?: store.execution.nativeWork()
         val nativeHolders = active.filter { it.id != id && it.id in native }
             .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })
         val above = active.filter {
@@ -75,17 +110,18 @@ internal class NativePriority(
                 ranksAbove(it, job)
         }
         if (above.isEmpty()) return Assessment(0L, emptyList(), nativeHolders)
-        val cloud by lazy { store.execution.cloudWork() }
+        val cloud by lazy { snapshot?.cloud ?: store.execution.cloudWork() }
         val pendingCloudPrepare by lazy {
-            store.execution.pendingCloudSessions().filter { it.executionClass != ExecutionClass.SOLVE }.groupBy { it.jobId }
+            snapshot?.pendingCloudPrepare
+                ?: store.execution.pendingCloudSessions().filter { it.executionClass != ExecutionClass.SOLVE }.groupBy { it.jobId }
         }
         // A job whose pending or retired cloud preparation's committed contract or frozen recipe excludes this native worker cannot hand off here.
         fun cloudOnlyPreparation(jobId: Long): Boolean {
             val sessionIds = pendingCloudPrepare[jobId].orEmpty().map { it.id }.ifEmpty {
-                listOfNotNull(store.execution.pendingPreparationRetry(jobId)?.session)
+                listOfNotNull(snapshot?.pendingPrepRetry(jobId)?.session ?: store.execution.pendingPreparationRetry(jobId)?.session)
             }
             if (sessionIds.isEmpty()) return false
-            val recipe = store.execution.storedQueueRecipe(jobId)
+            val recipe = if (snapshot != null) snapshot.recipe(jobId) else store.execution.storedQueueRecipe(jobId)
             val eligible = recipe?.targets?.filter { it.native && recipe.fitsPreparation(it, preparationCpuCeiling) }
             if (eligible != null && eligible.isEmpty()) return true
             if (tags == null) return false
@@ -105,21 +141,21 @@ internal class NativePriority(
             when {
                 it.experiment.isAnalysis -> true
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
-                it.id in cloud.second || store.unclaimed(it.id) == 0 -> false
+                it.id in cloud.second || (snapshot?.unclaimed(it.id) ?: store.unclaimed(it.id)) == 0 -> false
                 // A scheduled run or confirmation caps its native solve width at sessionVcpus, while submitted jobs
                 // scale across free native cores; either stops blocking backfill once its own cap is met or another
                 // minimum session cannot fit beside non-preemptible native work (e.g. a peer local-only job holding
                 // cores a 4-CPU scheduled run cannot fit alongside).
                 else -> {
                     val held = native[it.id] ?: ExecutionStore.NativeJobWork()
-                    val recipe by lazy { store.execution.storedQueueRecipe(it.id) }
+                    val recipe by lazy { if (snapshot != null) snapshot.recipe(it.id) else store.execution.storedQueueRecipe(it.id) }
                     val policy = recipe ?: queueSettings
                     val sessionsCap = maxSessionsPerJob ?: queueSettings?.maxSessionsPerJob ?: recipe?.maxSessionsPerJob
                     if (sessionsCap != null && held.solveSessions >= sessionsCap) false
                     else {
                         val parallelCap = listOfNotNull(nativeMaxParallel, perHostParallel ?: queueSettings?.perHostParallel ?: recipe?.perHostParallel).minOrNull()
                         val minCases = if (it.experiment.simultaneousArms) {
-                            store.plans.maxRowWidth(it.id)
+                            (if (snapshot != null) snapshot.maxRowWidth(it.id) else store.plans.maxRowWidth(it.id))
                                 ?: runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
                         } else 1
                         val jobMaxVcpus = maxVcpusPerJob ?: queueSettings?.maxVcpusPerJob ?: recipe?.maxVcpusPerJob
@@ -132,7 +168,7 @@ internal class NativePriority(
                         val effectiveTags = tags?.let { t ->
                             if ("local" in t && t.none { tag -> tag.startsWith("platform:") }) t + "platform:${nativeTarget?.os ?: "mac"}" else t
                         }
-                        val acceptedPreps = store.execution.acceptedPreparationSummaries(it.id)
+                        val acceptedPreps = snapshot?.acceptedPreps(it.id) ?: store.execution.acceptedPreparationSummaries(it.id)
                         fun matchesTags(accepted: PreparationSummary): Boolean {
                             val req = accepted.caseResources?.requiredTags.orEmpty()
                             return effectiveTags == null || req.isEmpty() || NodeTags.matches(NodeSelector(require = req), effectiveTags)
@@ -168,7 +204,9 @@ internal class NativePriority(
                                 (cap - headroomAboveIt - nonPreemptibleCpu).coerceAtLeast(0L)
                             } ?: Long.MAX_VALUE
                             if (nativeTarget != null && policy != null) {
-                                val prepManifest = prep?.let { _ -> store.execution.acceptedPreparationManifestSummary(it.id) }
+                                val prepManifest = prep?.let { _ ->
+                                    snapshot?.prepManifest(it.id) ?: store.execution.acceptedPreparationManifestSummary(it.id)
+                                }
                                 val buildTarget = prepManifest?.second?.firstOrNull()?.build?.preparation?.target
                                 if (buildTarget != null &&
                                     !prepManifest.first.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == nativeTarget.os && b.arch == nativeTarget.arch } }) {

@@ -232,4 +232,48 @@ class CloudPriorityTest {
         assertFalse(priorityWithPeer.allows(low, "amd-other-spot"))
         assertFalse(priorityWithPeer.allows(low, "amd-spot"), "compatible amd64 pool should block")
     }
+
+    @Test fun `allowsRow ignores already-placed sessions and honors yieldGraceMs and cacheMs`() {
+        var nowMs = 100_000L
+        val timed = CloudPriority(store, targets, setOf("arm-spot", "amd-spot"),
+            yieldGraceMs = 15_000L, cacheMs = 2_000L, clock = { nowMs })
+        val low = job("low-row", 0)
+        val high = job("high-row", 20)
+        markPreparedWithUnclaimed(high)
+        val (session, token) = pendingSession(high, arm)
+
+        // Backdate created_at so we control elapsed wait time deterministically.
+        store.executionTransaction { db ->
+            db.sqlUpdate("UPDATE execution_sessions SET created_at = ? WHERE id = ?", nowMs, session.id)
+        }
+        assertFalse(timed.allows(low, "arm-spot"), "admission still blocks immediately")
+        assertTrue(timed.allowsRow(low, "arm-spot"), "bound worker does not yield before yieldGraceMs")
+
+        // Advance past grace, but still within the cached 2s window from the first allowsRow call.
+        nowMs = 115_000L
+        // Wait: 115_000 - 100_000 >= cacheMs, so cache refreshes now and sees the aged unplaced session.
+        assertFalse(timed.allowsRow(low, "arm-spot"), "unplaced session past yieldGraceMs yields bound worker")
+        assertFalse(timed.allowsRow(low, "amd-spot"), "compatible pool yields too")
+        assertTrue(timed.allowsRow(high, "arm-spot"), "higher priority job never yields to itself")
+
+        // Bind high's session; cached snapshot holds for cacheMs, then releases once cache expires.
+        store.execution.bind(session.id, token, "alloc-high-row", "arm-node", "release")
+        nowMs = 116_000L
+        assertFalse(timed.allowsRow(low, "arm-spot"), "snapshot stays cached within cacheMs")
+        nowMs = 117_000L
+        assertTrue(timed.allowsRow(low, "arm-spot"), "refresh after cacheMs stops yielding")
+    }
+
+    @Test fun `allowsRow ignores pending sessions that Nomad already assigned to a node`() {
+        val rowPriority = CloudPriority(store, targets, setOf("arm-spot", "amd-spot"), yieldGraceMs = 0L)
+        val low = job("low-placed", 0)
+        val high = job("high-placed", 20)
+        val (prep, _) = pendingSession(high, arm, ExecutionClass.PREPARE, ResourceBudget(2000, 4096, 1))
+        assertFalse(rowPriority.allows(low, "arm-spot"))
+        assertFalse(rowPriority.allowsRow(low, "arm-spot"))
+
+        store.execution.preparationNode(prep.id, "node-arm-1")
+        assertFalse(rowPriority.allows(low, "arm-spot"), "admission still respects placed pending preparation")
+        assertTrue(rowPriority.allowsRow(low, "arm-spot"), "bound worker does not yield for an already-placed session")
+    }
 }

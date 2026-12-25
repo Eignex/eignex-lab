@@ -40,7 +40,7 @@ internal class NomadReconciler(
     /** One pass of [NomadBackend.reconcile], which serializes passes. */
     fun reconcile() {
         // Stops remain deliverable during holds; growth and acceptance do not.
-        val logJobs = store.active(withCommands = false).filter { it.runsOnNomad }.map { it.id }.toMutableSet()
+        val logJobs = store.activeJobs().filter { it.runsOnNomad }.map { it.id }.toMutableSet()
         store.execution.expireRunDeadlines()
         store.execution.expire()
         // Each intent and each job is isolated: one that keeps failing must not hold back delivery or observation of the rest.
@@ -211,7 +211,8 @@ internal class NomadReconciler(
                     if (exit?.code == WORKER_SOFTWARE_EXIT && store.execution.preparationExited(s.id, exit.code)?.count?.let { it >= 3 } == true) continue
                 }
                 store.execution.loseSession(s.id, when {
-                    current.paused || s.desired == Desired.DRAIN -> "drained"
+                    current.paused -> "drained"
+                    s.desired == Desired.DRAIN -> if (store.execution.yieldedForPriority(job.id, s.id)) "priority" else "drained"
                     evidence?.client == "complete" && !store.execution.hasActiveAttempt(s.id) -> "idle"
                     evidence?.desired == "stop" && evidence.client in setOf("pending", "running", "lost") -> "retired:allocation-stopped"
                     else -> "infrastructure:${evidence?.client ?: "failed"}"
