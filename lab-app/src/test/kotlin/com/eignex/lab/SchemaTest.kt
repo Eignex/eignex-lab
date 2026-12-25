@@ -338,6 +338,31 @@ class SchemaTest {
     }
 
     @Test
+    fun `migration 30 adds provenances touched_at and initializes existing rows`() {
+        val file = file()
+        Store(file) // bring up to latest first, then downgrade provenances to pre-30 shape at user_version 29
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().use { s ->
+                s.execute("DROP TABLE provenances")
+                s.execute("CREATE TABLE provenances (sha TEXT PRIMARY KEY, provenance TEXT NOT NULL)")
+                s.execute("INSERT INTO provenances (sha, provenance) VALUES ('${"a".repeat(64)}', '{\"vm\":\"v1\"}')")
+                s.execute("PRAGMA user_version = 29")
+            }
+        }
+        val before = System.currentTimeMillis()
+        Store(file)
+        assertEquals(Schema.version, version(file))
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().use { s ->
+                s.executeQuery("SELECT touched_at FROM provenances WHERE sha = '${"a".repeat(64)}'").use { r ->
+                    assertTrue(r.next())
+                    assertTrue(r.getLong(1) >= before, "existing provenances should be initialized to migration time")
+                }
+            }
+        }
+    }
+
+    @Test
     fun `a write inside a write joins it, and a read sees one committed snapshot`() {
         val store = Store(file())
         val id = store.create("e", "main", listOf("true" to 1L), experiment = ExperimentSpec("e"))
