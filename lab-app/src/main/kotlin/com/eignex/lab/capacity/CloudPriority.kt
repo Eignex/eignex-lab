@@ -50,19 +50,23 @@ internal class CloudPriority(
             if (spec.host == Experiments.LAB_HOST ||
                 Placement.localOnly(spec, other.origin, Placement.cloudSchedule(other.origin, schedules))) return@none false
             if (NodeTags.market(spec.nodeTags) != candidateTarget.market) return@none false
-            val manifest = runCatching { store.execution.manifest(waiting.id) }.getOrNull()
-            val selector = manifest?.placementTags ?: spec.nodeTags
-            val required = (manifest?.bundles.orEmpty().flatMap {
+            val manifest = runCatching { store.execution.manifestSummary(waiting.id) }.getOrNull()
+            val bundles = manifest?.let { runCatching { store.execution.manifestBundles(it) }.getOrNull() }.orEmpty()
+            val casesSummary = manifest?.let {
+                runCatching { store.execution.manifestCasesSummary(it, includeRowWidth = waiting.executionClass == ExecutionClass.SOLVE && spec.simultaneousArms) }.getOrNull()
+            }
+            val selector = manifest?.let {
+                if (it.preparationTimeoutSec == null) it.experiment.nodeTags
+                else bundles.firstOrNull()?.build?.preparation?.selector(it.experiment.nodeTags) ?: it.experiment.nodeTags
+            } ?: spec.nodeTags
+            val required = (bundles.flatMap {
                 it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty()
-            } + manifest?.cases.orEmpty().flatMap {
-                (it.executionCase ?: it.problem.benchCase)?.resources?.requiredTags.orEmpty()
-            }).toSet()
+            } + casesSummary?.resources?.requiredTags.orEmpty()).toSet()
             if (!NodeTags.matches(selector, candidateTarget.capabilities) ||
                 (required.isNotEmpty() && !NodeTags.matches(NodeSelector(require = required), candidateTarget.capabilities)) ||
-                (manifest != null && manifest.bundles.isNotEmpty() &&
-                    manifest.bundles.none { it.os == candidateTarget.os && it.arch == candidateTarget.arch })) return@none false
+                (bundles.isNotEmpty() &&
+                    bundles.none { it.os == candidateTarget.os && it.arch == candidateTarget.arch })) return@none false
             if (waiting.executionClass != ExecutionClass.SOLVE) {
-                val bundles = manifest?.bundles.orEmpty()
                 val prepMemoryFloor = policy.preparationMemoryFloorMiB(bundles)
                 val compatibleCloud = (recipe?.targets ?: targets).filter { target ->
                     !target.native &&
@@ -75,15 +79,9 @@ internal class CloudPriority(
                 }
                 policy.sizedPreparationTargets(compatibleCloud, prepMemoryFloor, bundles).any { it.template.nodeClass == nodeClass }
             } else {
-                val minCases = if (!spec.simultaneousArms) 1 else manifest?.cases.orEmpty()
-                    .groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
-                val benchCases = manifest?.cases.orEmpty().mapNotNull { it.executionCase ?: it.problem.benchCase }
-                // A manifest expands the same case across seeds, repetitions and arms. Keep every resource request.
-                val plan = benchCases.takeIf { it.isNotEmpty() }?.let { cases ->
-                    BenchPlan(cases.mapIndexed { index, case -> case.copy(id = index.toString()) })
-                }
-                val minMemory = manifest?.let { policy.solveBuildMemoryMiB(candidateTarget, other, it.bundles) } ?: 0
-                policy.solveBudget(candidateTarget, other, plan, minCases = minCases, minMemoryMiB = minMemory) != null
+                val minCases = if (!spec.simultaneousArms) 1 else casesSummary?.maxSimultaneousRowWidth ?: 1
+                val minMemory = if (manifest != null) policy.solveBuildMemoryMiB(candidateTarget, other, bundles) else 0
+                policy.solveBudgetForResources(candidateTarget, other, casesSummary?.resources, minCases = minCases, minMemoryMiB = minMemory) != null
             }
         }
     }

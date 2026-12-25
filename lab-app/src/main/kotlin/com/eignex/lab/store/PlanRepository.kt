@@ -117,9 +117,9 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
 
     /** The build provenance kept under [sha], parsed, its shared parts back in place; the most recently read are kept
      *  ([PROVENANCES]). */
-    private fun provenance(sha: String): JsonElement? = provenances[sha]
+    private fun provenance(sha: String): JsonElement? = synchronized(provenances) { provenances[sha] }
         ?: rows("SELECT provenance FROM provenances WHERE sha = ?", sha) { recordOf(it.getString(1)) }.firstOrNull()
-            ?.let(::joinParts)?.also { provenances[sha] = it }
+            ?.let(::joinParts)?.also { resolved -> synchronized(provenances) { provenances[sha] = resolved } }
 
     /** [provenance] with each `<key>PartRef` replaced by the part it names, in its place; a missing part stays a reference. */
     private fun joinParts(provenance: JsonElement): JsonElement {
@@ -132,9 +132,9 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         return JsonObject(joined)
     }
 
-    private fun part(sha: String): JsonElement? = parts[sha]
+    private fun part(sha: String): JsonElement? = synchronized(parts) { parts[sha] }
         ?: rows("SELECT part FROM provenance_parts WHERE sha = ?", sha) { recordOf(it.getString(1)) }.firstOrNull()
-            ?.also { parts[sha] = it }
+            ?.also { resolved -> synchronized(parts) { parts[sha] = resolved } }
 
     private val parts = object : LinkedHashMap<String, JsonElement>(PROVENANCES, LOAD_FACTOR, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, JsonElement>) = size > PROVENANCES
@@ -242,7 +242,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
                     var count = 0
                     for (sha in group) {
                         if (update("DELETE FROM provenances WHERE sha = ?", sha) > 0) {
-                            provenances.remove(sha)
+                            synchronized(provenances) { provenances.remove(sha) }
                             count++
                         }
                     }
@@ -263,7 +263,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
                     SELECT value FROM provenances p, json_each(p.provenance)
                     WHERE json_valid(p.provenance) AND key LIKE '%$PART_REF')""",
             )
-            if (dropped > 0) parts.clear()
+            if (dropped > 0) synchronized(parts) { parts.clear() }
             dropped
         }
     }
@@ -294,8 +294,31 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         casesWith("NULL", jobId)
     }
 
+    /** Distinct active `(problem, seed, repeat)` rows of [jobId], counted in SQL without decoding `Problem` JSON. */
+    internal fun pendingRowCount(jobId: Long): Int = reading {
+        rows(
+            """SELECT COUNT(*) FROM (
+                 SELECT 1 FROM cases c
+                 JOIN commands m ON m.job_id = c.job_id AND m.idx = c.idx
+                 WHERE c.job_id = ? AND m.status IN ('QUEUED', 'RUNNING')
+                 GROUP BY c.problem_idx, c.seed, c.repeat
+               )""",
+            jobId,
+        ) { it.getInt(1) }.single()
+    }
+
+    /** Widest `(problem, seed, repeat)` row of [jobId], or null when [jobId] has no planned cases yet. */
+    internal fun maxRowWidth(jobId: Long): Int? = reading {
+        rows(
+            """SELECT MAX(cnt) FROM (
+                 SELECT COUNT(*) AS cnt FROM cases WHERE job_id = ? GROUP BY problem_idx, seed, repeat
+               )""",
+            jobId,
+        ) { it.intOrNull("MAX(cnt)") }.firstOrNull()
+    }
+
     /** Every case of an experiment in command order, with its problem, arm, status and record. */
-    fun cases(jobId: Long): List<CaseResult> = synchronized(lock) {
+    fun cases(jobId: Long): List<CaseResult> = reading {
         casesWith("c.record", jobId, whole = true)
     }
 
@@ -304,24 +327,28 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
      * Like scoring cases, terminal cases are final until retry or recheck. Bound this cache by input size as well as
      * job count: retained witnesses can be much larger than scoring records. Guard every lookup with database state
      * so a retry or recheck in another process is visible too. */
-    fun pageCases(jobId: Long): List<CaseResult> = synchronized(lock) {
+    fun pageCases(jobId: Long): List<CaseResult> {
         val state = jobState(jobId) ?: return emptyList()
         val revision = caseRevision(jobId)
-        if (!state.first.isActive) pages[jobId]?.takeIf { it.state == state && it.revision == revision }?.let { return it.cases }
-        pages.remove(jobId)?.let { pageWeight -= it.weight }
+        if (!state.first.isActive) synchronized(pages) {
+            pages[jobId]?.takeIf { it.state == state && it.revision == revision }?.let { return it.cases }
+        }
+        synchronized(pages) { pages.remove(jobId)?.let { pageWeight -= it.weight } }
         var weight = 0L
-        val cases = casesWith(OPTIMUM_EVIDENCE_RECORD, jobId, weigh = { weight += it })
+        val cases = reading { casesWith(OPTIMUM_EVIDENCE_RECORD, jobId, weigh = { weight += it }) }
         if (!state.first.isActive && weight <= PAGE_CHARACTERS &&
             jobState(jobId) == state && caseRevision(jobId) == revision) {
-            while (pages.size >= PAGE_JOBS || pageWeight + weight > PAGE_CHARACTERS) {
-                val oldest = pages.entries.iterator()
-                pageWeight -= oldest.next().value.weight
-                oldest.remove()
+            synchronized(pages) {
+                while (pages.size >= PAGE_JOBS || pageWeight + weight > PAGE_CHARACTERS) {
+                    val oldest = pages.entries.iterator()
+                    pageWeight -= oldest.next().value.weight
+                    oldest.remove()
+                }
+                pages[jobId] = PageCases(state, revision, cases, weight)
+                pageWeight += weight
             }
-            pages[jobId] = PageCases(state, revision, cases, weight)
-            pageWeight += weight
         }
-        cases
+        return cases
     }
 
     private data class PageCases(val state: Pair<Status, Long?>, val revision: Long, val cases: List<CaseResult>, val weight: Long)
@@ -332,7 +359,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
      * At most [limit] of [cases], whole, from case index [from] on. A large job's records, final witnesses included,
      * can run to megabytes each, so an export reads them a page at a time instead of all at once.
      */
-    fun cases(jobId: Long, from: Int, limit: Int): List<CaseResult> = synchronized(lock) {
+    fun cases(jobId: Long, from: Int, limit: Int): List<CaseResult> = reading {
         casesWith("c.record", jobId, from, limit, whole = true)
     }
 
@@ -349,7 +376,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         if (final) synchronized(scoring) {
             scoring[jobId]?.takeIf { it.first == finishedAt && it.second == revision }?.let { return it.third }
         }
-        val cases = casesWith(SCORING_RECORD, jobId)
+        val cases = reading { casesWith(SCORING_RECORD, jobId) }
         if (final && caseRevision(jobId) == revision) synchronized(scoring) { scoring[jobId] = Triple(finishedAt, revision, cases) }
         return cases
     }
@@ -358,15 +385,16 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Triple<Long?, Long, List<CaseResult>>>) = size > SCORING_JOBS
     }
 
-    private fun jobState(jobId: Long): Pair<Status, Long?>? = synchronized(lock) {
+    private fun jobState(jobId: Long): Pair<Status, Long?>? = reading {
         rows("SELECT status, finished_at FROM jobs WHERE id = ?", jobId) { r ->
             Status.valueOf(r.getString(1)) to r.longOrNull("finished_at")
         }.firstOrNull()
     }
 
     /** The cases of [jobId] with [record] as each one's record; a [whole] one gets its provenance back ([StoredRecords.inflate]). */
-    private fun casesWith(record: String, jobId: Long, from: Int = 0, limit: Int = -1, whole: Boolean = false, weigh: ((Long) -> Unit)? = null): List<CaseResult> = synchronized(lock) {
-        rows(
+    private fun casesWith(record: String, jobId: Long, from: Int = 0, limit: Int = -1, whole: Boolean = false, weigh: ((Long) -> Unit)? = null): List<CaseResult> = reading {
+        val includeOrigin = record != "NULL"
+        val sql = if (includeOrigin) {
             """WITH accepted AS (
                  SELECT i.value AS idx, json_array(t.session_id, t.allocation_id, t.iteration_id, t.generation) AS attempt,
                         row_number() OVER (PARTITION BY i.value ORDER BY t.generation DESC) AS rn
@@ -379,9 +407,17 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
                JOIN arms a ON a.job_id = c.job_id AND a.idx = c.arm_idx
                JOIN jobs j ON j.id = c.job_id
                LEFT JOIN accepted ON accepted.idx = c.idx AND accepted.rn = 1
-               WHERE c.job_id = ? AND c.idx >= ? ORDER BY c.idx LIMIT ?""",
-            jobId, jobId, from, limit,
-        ) { rows ->
+               WHERE c.job_id = ? AND c.idx >= ? ORDER BY c.idx LIMIT ?"""
+        } else {
+            """SELECT c.idx, m.status, p.problem, a.label, c.seed, NULL AS record, c.repeat, $INSTRUMENTED, c.lab_check, $CASE_HOST, $LAB_DEBUG, c.stdout, NULL AS attempt FROM cases c
+               JOIN commands m ON m.job_id = c.job_id AND m.idx = c.idx
+               JOIN problems p ON p.job_id = c.job_id AND p.idx = c.problem_idx
+               JOIN arms a ON a.job_id = c.job_id AND a.idx = c.arm_idx
+               JOIN jobs j ON j.id = c.job_id
+               WHERE c.job_id = ? AND c.idx >= ? ORDER BY c.idx LIMIT ?"""
+        }
+        val args: Array<Any?> = if (includeOrigin) arrayOf(jobId, jobId, from, limit) else arrayOf(jobId, from, limit)
+        rows(sql, *args) { rows ->
             val problem = rows.getString(3)
             val text = rows.getString(6)
             val check = rows.getString(9)?.let(StoredChecks::inflate)
@@ -395,7 +431,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
                     check),
                 rows.getInt(7), rows.getInt(8) != 0, rows.getString(10)?.let(RecordedHost::of), rows.getObject(11)?.let { rows.getInt(11) != 0 },
                 stdout?.let { Json.decodeFromString(ListSerializer(CaseFile.serializer()), it) }.orEmpty(),
-                if (record == "NULL") null else CaseOrigin(jobId, rows.getString(13)),
+                if (!includeOrigin) null else CaseOrigin(jobId, rows.getString(13)),
             )
         }
     }

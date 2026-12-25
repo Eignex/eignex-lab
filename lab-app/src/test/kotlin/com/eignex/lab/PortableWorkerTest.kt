@@ -1538,4 +1538,52 @@ class PortableWorkerTest {
             case.attributes["labInputDigest"],
         )
     }
+
+    @Test fun `bench plan and describe cannot make outbound network requests`(): Unit = service { socket ->
+        val hits = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/corpus") { ex ->
+            hits.incrementAndGet()
+            val body = "should-never-be-fetched".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/corpus"
+            val program = """package fixture;
+                import java.net.*;
+                public class Bench {
+                    public static void main(String[] args) throws Exception {
+                        if ("describe".equals(args[0])) {
+                            System.out.print("{\"id\":\"fixture\",\"description\":\"offline plan check\"}");
+                        } else if ("plan".equals(args[0])) {
+                            HttpURLConnection conn = (HttpURLConnection) URI.create("$url").toURL().openConnection();
+                            conn.setConnectTimeout(2000);
+                            conn.setReadTimeout(2000);
+                            conn.getResponseCode();
+                            System.out.print("{\"cases\":[]}");
+                        }
+                    }
+                }
+            """.trimIndent()
+            val (input, bytes) = bundle(mapOf("Bench.java" to program,
+                "bench.json" to """{"main":"fixture.Bench","classpath":["build/classes"],"buildTasks":["installDist"]}""",
+                "gradlew" to "mkdir -p build/classes; javac -d build/classes Bench.java"))
+            val source = input.copy(build = WorkerBuild(listOf("installDist")))
+            val spec = ExperimentSpec("offline-plan", bench = BenchSpec("bench.json"))
+            val manifest = WorkManifest("offline-plan", "release", spec, Experiments.arms(spec).map { PlannedArm(it, source.commit) },
+                emptyList(), listOf(source), ResourceBudget(1000, 2048), preparationTimeoutSec = 60)
+            assertFailsWith<WorkerBuildFailure> {
+                PreparationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),
+                    WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)), { ByteArrayInputStream(bytes) },
+                    source.os, source.arch, shared = null).run(manifest, root.resolve("offline-dir"), { null }, { 80000 }) {
+                        error("offline failure must not publish")
+                    }
+            }
+            assertEquals(0, hits.get(), "plan must not reach any HTTP server")
+        } finally {
+            server.stop(0)
+        }
+    }
 }

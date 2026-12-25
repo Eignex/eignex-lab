@@ -228,11 +228,23 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         return sha.digest().hex() to md5.digest().hex()
     }
 
+    private val cachedViewKeys = ArrayDeque<Pair<List<SharedInput>, String>>()
+
     fun view(inputs: List<SharedInput>): Path {
-        require(inputs.isNotEmpty() && inputs.map { it.file.path }.distinct().size == inputs.size)
+        val cached = synchronized(cachedViewKeys) { cachedViewKeys.firstOrNull { it.first === inputs }?.second }
+        val key = cached ?: run {
+            require(inputs.isNotEmpty() && inputs.map { it.file.path }.distinct().size == inputs.size)
+            val inventory = inputs.sortedBy { it.file.path }
+            val digest = ExecutionStore.digest(Json.encodeToString(kotlinx.serialization.builtins.ListSerializer(SharedInput.serializer()), inventory))
+            synchronized(cachedViewKeys) {
+                if (cachedViewKeys.none { it.first === inputs }) {
+                    if (cachedViewKeys.size >= 16) cachedViewKeys.removeFirst()
+                    cachedViewKeys.addLast(inputs to digest)
+                }
+            }
+            digest
+        }
         Files.createDirectories(root)
-        val inventory = inputs.sortedBy { it.file.path }
-        val key = ExecutionStore.digest(Json.encodeToString(kotlinx.serialization.builtins.ListSerializer(SharedInput.serializer()), inventory))
         return Files.createDirectories(root.resolve(".lab-inputs/views/$key"))
     }
 

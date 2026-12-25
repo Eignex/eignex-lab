@@ -278,8 +278,8 @@ class CapacityCollector(
             s.nomadJobId !in active && !nomad.hasActiveAllocation(s.nomadJobId) }
         val demands = pending.mapNotNull { s ->
             val job = store.job(s.jobId) ?: return@mapNotNull null
-            val manifest = store.execution.manifest(s.id)
-            CapacityObservation.deriveDemand(s, manifest.budget, store.execution.placement(s.id), job, settings, localTags, manifest.placementTags)
+            val (budget, placementTags) = store.execution.manifestDemand(s.id)
+            CapacityObservation.deriveDemand(s, budget, store.execution.placement(s.id), job, settings, localTags, placementTags)
         }.filter { it.pool !in stalePools }
         val inventoryAge = fresh.maxOf { (at - it.observedAt).coerceAtLeast(0) }
         check(inventoryAge + (monotonic() - started) / 1_000_000 <= FRESH_MS) { "capacity collection exceeded freshness bound" }
@@ -385,18 +385,17 @@ class CapacityCollector(
     }
 
     private fun preparedMatchesPool(jobId: Long, pool: CapacityPool): Boolean {
-        val preparations = store.execution.acceptedPreparations(jobId)
+        val preparations = store.execution.acceptedPreparationSummaries(jobId)
         if (preparations.isEmpty()) return true
-        val manifest = store.execution.acceptedPreparationManifest(jobId)
-        val buildTarget = manifest.bundles.firstOrNull()?.build?.preparation?.target
+        val (manifest, manifestBundles) = store.execution.acceptedPreparationManifestSummary(jobId)
+        val buildTarget = manifestBundles.firstOrNull()?.build?.preparation?.target
         if (buildTarget != null && !NodeTags.matches(NodeSelector(require = buildTarget.tags), pool.capabilities)) return false
-        val matchesExisting = preparations.any { (_, prep) ->
-            val plans = prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }
-            val planTags = plans.flatMap { plan -> plan.cases.flatMap { it.resources.requiredTags } }.toSet()
+        val matchesExisting = preparations.any { prep ->
+            val planTags = prep.caseResources?.requiredTags.orEmpty()
             planTags.isEmpty() || NodeTags.matches(NodeSelector(require = planTags), pool.capabilities)
         }
         if (matchesExisting) return true
-        if (buildTarget != null || !manifest.experiment.isBench || manifest.benchReplay != null) return false
+        if (buildTarget != null || !manifest.experiment.isBench || manifest.hasBenchReplay) return false
         val poolArch = when (pool.tags.singleOrNull { it.startsWith("arch:") }) {
             "arch:arm64" -> "arm64"
             "arch:x86_64" -> "amd64"
@@ -404,10 +403,10 @@ class CapacityCollector(
         }
         val prepIter = ExecutionStore.platformPreparation("linux", poolArch)
         if (prepIter in store.execution.rejectedSupplementalPreparations(jobId)) return false
-        val committedRequired = manifest.bundles.flatMap { it.build?.requiredTags.orEmpty() }.toSet()
+        val committedRequired = manifestBundles.flatMap { it.build?.requiredTags.orEmpty() }.toSet()
         if (committedRequired.isNotEmpty() && !NodeTags.matches(NodeSelector(require = committedRequired), pool.capabilities)) return false
         return manifest.arms.all { arm ->
-            manifest.bundles.any { it.commit == arm.sha && it.os == "linux" && it.arch == poolArch && it.build != null }
+            manifestBundles.any { it.commit == arm.sha && it.os == "linux" && it.arch == poolArch && it.build != null }
         }
     }
 

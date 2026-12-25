@@ -117,23 +117,20 @@ object Waiting {
             return NomadWaitDiagnosis("Nomad: waiting for session admission or compatible capacity; lab execution ${job.id} shows allocations")
         }
         val policy = status.queueSettings ?: store.execution.storedQueueRecipe(job.id)
-        val acceptedPreps = if (job.setupDone) store.execution.acceptedPreparations(job.id) else emptyList()
-        val prepManifest = if (acceptedPreps.isNotEmpty()) runCatching { store.execution.acceptedPreparationManifest(job.id) }.getOrNull() else null
-        val buildTarget = prepManifest?.bundles?.firstOrNull()?.build?.preparation?.target
+        val acceptedPreps = if (job.setupDone) store.execution.acceptedPreparationSummaries(job.id) else emptyList()
+        val prepManifest = if (acceptedPreps.isNotEmpty()) runCatching { store.execution.acceptedPreparationManifestSummary(job.id) }.getOrNull() else null
+        val buildTarget = prepManifest?.second?.firstOrNull()?.build?.preparation?.target
 
-        fun casesOf(prep: PreparationResult) =
-            prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }.flatMap { it.cases }
+        fun requiredTagsOf(prep: PreparationSummary): Set<String> =
+            prep.caseResources?.requiredTags.orEmpty()
 
-        fun requiredTagsOf(prep: PreparationResult): Set<String> =
-            casesOf(prep).flatMap { it.resources.requiredTags }.toSet()
-
-        fun prepMatchesTarget(prep: PreparationResult, target: NomadQueueTarget): Boolean {
-            val cases = casesOf(prep)
-            if (cases.any { c -> c.resources.requiredTags.isNotEmpty() && !NodeTags.matches(NodeSelector(require = c.resources.requiredTags), target.capabilities) }) {
+        fun prepMatchesTarget(prep: PreparationSummary, target: NomadQueueTarget): Boolean {
+            val req = requiredTagsOf(prep)
+            if (req.isNotEmpty() && !NodeTags.matches(NodeSelector(require = req), target.capabilities)) {
                 return false
             }
-            if (buildTarget != null && prepManifest != null &&
-                !prepManifest.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == target.os && b.arch == target.arch } }) {
+            if (buildTarget != null &&
+                !prepManifest.first.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == target.os && b.arch == target.arch } }) {
                 return false
             }
             return true
@@ -143,23 +140,23 @@ object Waiting {
             acceptedPreps.isEmpty() || job.experiment.host != HostPlacement.AUTO -> false
             policy != null -> {
                 val eligibleTargets = policy.targets.filter { NodeTags.matches(job.experiment.nodeTags, it.capabilities) }
-                val matchedTargets = eligibleTargets.filter { target -> acceptedPreps.any { (_, prep) -> prepMatchesTarget(prep, target) } }
+                val matchedTargets = eligibleTargets.filter { target -> acceptedPreps.any { prep -> prepMatchesTarget(prep, target) } }
                 matchedTargets.isNotEmpty() && matchedTargets.all { it.native }
             }
             else -> {
-                val nativeOnlyTags = acceptedPreps.all { (_, prep) ->
+                val nativeOnlyTags = acceptedPreps.all { prep ->
                     val req = requiredTagsOf(prep)
                     req.isNotEmpty() && ("platform:mac" in req || "local" in req)
                 }
-                val nativeOnlyBundles = buildTarget != null && acceptedPreps.all { (_, prep) ->
+                val nativeOnlyBundles = buildTarget != null && acceptedPreps.all { prep ->
                     prep.bundles.isNotEmpty() && prep.bundles.all { it.os == "mac" }
                 }
                 nativeOnlyTags || nativeOnlyBundles
             }
         }
         val preparedBinding = if (preparedNativeOnly) {
-            val detail = acceptedPreps.flatMap { (_, prep) -> requiredTagsOf(prep) }.distinct().sorted().joinToString(", ")
-                .ifEmpty { acceptedPreps.flatMap { (_, prep) -> prep.bundles.map { "${it.os}/${it.arch}" } }.distinct().sorted().joinToString(", ") }
+            val detail = acceptedPreps.flatMap { prep -> requiredTagsOf(prep) }.distinct().sorted().joinToString(", ")
+                .ifEmpty { acceptedPreps.flatMap { prep -> prep.bundles.map { "${it.os}/${it.arch}" } }.distinct().sorted().joinToString(", ") }
             if (detail.isNotEmpty()) "native worker ($detail)" else "native worker"
         } else null
 

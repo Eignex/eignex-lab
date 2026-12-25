@@ -109,11 +109,22 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
             }
         }
         val env = workerEnvironment(os == "mac") + (inputSigner?.let { mapOf("LAB_INPUT_SIGNER" to it) } ?: emptyMap())
+        // A bench's `describe` and `plan` must select from committed metadata and indexes without network fetches.
+        val offlineEnv = (env - setOf("LAB_CORPUS_MIRROR", "LAB_CORPUS_MIRROR_WRITE")) + mapOf(
+            "http_proxy" to "http://127.0.0.1:1",
+            "https_proxy" to "http://127.0.0.1:1",
+            "HTTP_PROXY" to "http://127.0.0.1:1",
+            "HTTPS_PROXY" to "http://127.0.0.1:1",
+            "all_proxy" to "socks5://127.0.0.1:1",
+            "ALL_PROXY" to "socks5://127.0.0.1:1",
+            "no_proxy" to "",
+            "NO_PROXY" to "",
+        )
         // Shared inputs are published by content hash and verified on every fetch, so the bench may plan from a corpus
         // index: it declares each input's sha256 and leaves the bytes unmaterialized (see SharedInputs.publish).
         // It may also declare an include directory by its files ([com.eignex.lab.bench.BenchInputTrees]), which are
         // then published and fetched one by one, so the directory need not be materialized either.
-        val planEnv = if (sharing != null) env + (DECLARED_INPUTS to "true") + (com.eignex.lab.bench.BenchInputTrees.ENVIRONMENT to "true") else env
+        val planEnv = if (sharing != null) offlineEnv + (DECLARED_INPUTS to "true") + (com.eignex.lab.bench.BenchInputTrees.ENVIRONMENT to "true") else offlineEnv
         val log = directory.resolve("setup.log"); val errors = directory.resolve("setup.err")
         fun run(tree: Path, command: String, output: Path = log, environment: Map<String, String> = env) {
             checkActive()
@@ -270,15 +281,15 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                     com.eignex.lab.bench.BenchRequest.serializer(), BenchRuns.request(bench, arm.arm)))
                 val prefix = "export LAB_WORKTREE=${quote(tree.toString())} LAB_CORPUS=${quote(corpus.toString())} LAB_REPOSITORY=${quote(spec.repository)} && "
                 val descriptionFile = directory.resolve("bench-descriptor-$index.jsonl")
-                run(tree, prefix + BenchRuns.invocation(tree, bench, "describe"), descriptionFile, planEnv)
+                run(tree, prefix + BenchRuns.invocation(tree, bench, "describe", offline = true), descriptionFile, planEnv)
                 val current = com.eignex.lab.bench.BenchProtocol.json.decodeFromString<com.eignex.lab.bench.BenchDescriptor>(Files.readString(descriptionFile))
                 descriptor?.let { require(it.id == current.id) { "bench arms name different suites" } }
                 descriptor = current
                 val planFile = directory.resolve("bench-plan-$index.jsonl")
-                run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString()), planFile, planEnv)
-                // Arms share one corpus, so whichever arm planned can materialize it.
+                run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString(), offline = true), planFile, planEnv)
+                // Arms share one corpus, so whichever arm planned can materialize local files without network access.
                 materialize = {
-                    run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString()), directory.resolve("bench-materialized-plan.jsonl"))
+                    run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString(), offline = true), directory.resolve("bench-materialized-plan.jsonl"), offlineEnv)
                 }
                 val plan = com.eignex.lab.bench.BenchProtocol.json.decodeFromString<com.eignex.lab.bench.BenchPlan>(Files.readString(planFile))
                 BenchCases.resources(plan)

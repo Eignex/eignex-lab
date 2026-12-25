@@ -1,8 +1,11 @@
 package com.eignex.lab.store
 
+import com.eignex.lab.bench.BenchResources
 import com.eignex.lab.domain.*
 import com.eignex.lab.util.*
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import java.security.MessageDigest
@@ -12,8 +15,149 @@ import java.sql.ResultSet
 internal data class PreparationExitFailure(val count: Int, val stage: String, val release: String)
 internal data class PreparationRetry(val event: Long, val session: String)
 
+internal data class CasesSummary(
+    val resources: BenchResources?,
+    val maxSimultaneousRowWidth: Int,
+)
+
+internal data class ManifestSummary(
+    val session: String,
+    val release: String,
+    val experiment: ExperimentSpec,
+    val arms: List<PlannedArm>,
+    val budget: ResourceBudget,
+    val schemaVersion: Int,
+    val preparationTimeoutSec: Long?,
+    val hasReusableBuilds: Boolean,
+    val hasBenchReplay: Boolean,
+    val bundlesPartRef: String?,
+    val inlineBundles: List<BundleSummary>?,
+    val casesPartRef: String?,
+    val inlineCasesSummary: CasesSummary?,
+)
+
+internal data class PreparationSummary(
+    val iteration: String,
+    val generation: Int,
+    val bundles: List<BundleSummary>,
+    val artifacts: Map<String, String>,
+    val builds: List<PreparedBuild>,
+    val caseResources: BenchResources?,
+)
+
+private class BoundedLru<K, V>(private val limit: Int) {
+    private val map = object : LinkedHashMap<K, V>(minOf(limit, 64), 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>): Boolean = size > limit
+    }
+    @Synchronized fun get(key: K): V? = map[key]
+    @Synchronized fun put(key: K, value: V): V { map[key] = value; return value }
+    @Synchronized fun getOrPut(key: K, compute: () -> V): V {
+        map[key]?.let { return it }
+        val value = compute()
+        map[key] = value
+        return value
+    }
+}
+
+private val summaryJson = Json { ignoreUnknownKeys = true }
+
+@Serializable
+private data class RawBenchCaseResources(val id: String = "", val resources: BenchResources = BenchResources())
+
+@Serializable
+private data class RawBenchPlanResources(val cases: List<RawBenchCaseResources> = emptyList())
+
+@Serializable
+private data class RawProblemBenchCase(val benchCase: RawBenchCaseResources? = null)
+
+@Serializable
+private data class RawWorkCaseResources(
+    val problem: RawProblemBenchCase? = null,
+    val executionCase: RawBenchCaseResources? = null,
+)
+
+@Serializable
+private data class RawWorkCaseWithRow(
+    val problem: Problem,
+    val seed: Long? = null,
+    val repeat: Int = 0,
+    val executionCase: RawBenchCaseResources? = null,
+)
+
+@Serializable
+private data class RawManifestStub(
+    val session: String,
+    val release: String,
+    val experiment: ExperimentSpec,
+    val arms: List<PlannedArm> = emptyList(),
+    val budget: ResourceBudget,
+    val schemaVersion: Int = 1,
+    val preparationTimeoutSec: Long? = null,
+    val reusableBuilds: JsonElement? = null,
+    val benchReplay: JsonElement? = null,
+    val bundlesPartRef: String? = null,
+    val bundles: List<BundleSummary>? = null,
+    val casesPartRef: String? = null,
+    val cases: JsonArray? = null,
+)
+
+@Serializable
+private data class RawManifestInputsStub(
+    val bundlesPartRef: String? = null,
+    val bundles: List<WorkerBundle>? = null,
+    val inputCorpus: WorkerBundle? = null,
+    val sourceInputs: WorkerBundle? = null,
+)
+
+@Serializable
+private data class RawPreparationSummary(
+    val bundlesPartRef: String? = null,
+    val bundles: List<BundleSummary>? = null,
+    val artifacts: Map<String, String> = emptyMap(),
+    val builds: List<PreparedBuild> = emptyList(),
+    val benchPlan: RawBenchPlanResources? = null,
+    val armPlans: Map<String, RawBenchPlanResources> = emptyMap(),
+)
+
+@Serializable
+private data class RawPreparationSummaryEnvelope(val preparation: RawPreparationSummary? = null)
+
+@Serializable
+private data class RawSharedInputsPrep(val sharedInputs: List<SharedInput> = emptyList())
+
+@Serializable
+private data class RawSharedInputsEnvelope(val preparation: RawSharedInputsPrep? = null)
+
+private fun summarizeCasesFromJson(raw: String, includeRowWidth: Boolean): CasesSummary {
+    return if (includeRowWidth) {
+        val cases = summaryJson.decodeFromString(ListSerializer(RawWorkCaseWithRow.serializer()), raw)
+        val resources = BenchCases.resourcesOrNull(
+            cases.asSequence().mapNotNull { c ->
+                val res = c.executionCase?.resources ?: c.problem.benchCase?.resources ?: return@mapNotNull null
+                (c.executionCase?.id ?: c.problem.benchCase?.id ?: "") to res
+            },
+        )
+        val maxRowWidth = cases.groupingBy { Triple(it.problem, it.seed, it.repeat) }.eachCount().values.maxOrNull() ?: 1
+        CasesSummary(resources, maxRowWidth)
+    } else {
+        val cases = summaryJson.decodeFromString(ListSerializer(RawWorkCaseResources.serializer()), raw)
+        val resources = BenchCases.resourcesOrNull(
+            cases.asSequence().mapNotNull { c ->
+                val res = c.executionCase?.resources ?: c.problem?.benchCase?.resources ?: return@mapNotNull null
+                (c.executionCase?.id ?: c.problem?.benchCase?.id ?: "") to res
+            },
+        )
+        CasesSummary(resources, 1)
+    }
+}
+
 /** All worker mutations share Store's IMMEDIATE write transaction, including cancellation and case projection. */
 class ExecutionStore internal constructor(private val store: Store) {
+    private val manifestStubCache = BoundedLru<String, ManifestSummary>(1024)
+    private val bundleSummaryCache = BoundedLru<String, List<BundleSummary>>(256)
+    private val casesSummaryCache = BoundedLru<Pair<String, Boolean>, CasesSummary>(256)
+    private val prepSummaryCache = BoundedLru<Triple<Long, String, Int>, PreparationSummary>(256)
+    private val prepSharedInputsCache = BoundedLru<Pair<Long, Int>, List<SharedInput>>(8)
     /** The newest event id of [job], or null without events: a cheap change marker for its projected log. */
     fun lastEventId(job: Long): Long? = store.executionRead { db ->
         db.sqlRows("SELECT MAX(id) FROM execution_events WHERE job_id = ?", job) { it.getLong(1).takeUnless { _ -> it.wasNull() } }.single()
@@ -816,12 +960,115 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
         attempt.jobId
     }
-    fun manifest(id: String): WorkManifest = store.executionRead { db ->
+    private fun readRawManifest(id: String): String = store.executionRead { db ->
         require(db.sqlRows("SELECT 1 FROM execution_sessions WHERE id = ?", id) { true }.isNotEmpty()) { "unknown session $id" }
         val text = db.sqlRows("SELECT manifest FROM execution_manifests WHERE session_id = ?", id) { it.getString(1) }.singleOrNull()
             // Not yet moved ([moveManifests]).
             ?: db.sqlRows("SELECT manifest FROM execution_sessions WHERE id = ?", id) { it.getString(1) }.single()
-        Json.decodeFromString(db.joinManifest(requireNotNull(text) { "session $id: its manifest was dropped after its job was done" }))
+        requireNotNull(text) { "session $id: its manifest was dropped after its job was done" }
+    }
+
+    private fun loadPartsOutsideLock(shas: Collection<String>): Map<String, String> {
+        if (shas.isEmpty()) return emptyMap()
+        return store.executionRead { db -> db.loadManifestParts(shas) }
+    }
+
+    fun manifest(id: String): WorkManifest {
+        val text = readRawManifest(id)
+        val spans = findTopLevelPartRefs(text)
+        val joined = if (spans.isEmpty()) text else {
+            val parts = loadPartsOutsideLock(spans.map { it.sha })
+            splicePartRefs(text, spans, parts) { _, sha -> error("manifest part $sha is missing") }
+        }
+        return Json.decodeFromString(joined)
+    }
+
+    /** Lightweight session manifest metadata without joining large `cases` or `sharedInputs` parts; cached by immutable session ID. */
+    internal fun manifestSummary(id: String): ManifestSummary {
+        manifestStubCache.get(id)?.let { return it }
+        val text = readRawManifest(id)
+        val raw = summaryJson.decodeFromString(RawManifestStub.serializer(), text)
+        val inlineCases = raw.cases?.let { array ->
+            summarizeCasesFromJson(Json.encodeToString(JsonArray.serializer(), array), raw.experiment.simultaneousArms)
+        }
+        val summary = ManifestSummary(
+            session = raw.session,
+            release = raw.release,
+            experiment = raw.experiment,
+            arms = raw.arms,
+            budget = raw.budget,
+            schemaVersion = raw.schemaVersion,
+            preparationTimeoutSec = raw.preparationTimeoutSec,
+            hasReusableBuilds = raw.reusableBuilds != null && raw.reusableBuilds !is JsonNull,
+            hasBenchReplay = raw.benchReplay != null && raw.benchReplay !is JsonNull,
+            bundlesPartRef = raw.bundlesPartRef,
+            inlineBundles = raw.bundles,
+            casesPartRef = raw.casesPartRef,
+            inlineCasesSummary = inlineCases,
+        )
+        return manifestStubCache.put(id, summary)
+    }
+
+    internal fun manifestBundles(summary: ManifestSummary): List<BundleSummary> {
+        summary.inlineBundles?.let { return it }
+        val sha = summary.bundlesPartRef ?: return emptyList()
+        return bundleSummariesBySha(sha)
+    }
+
+    private fun bundleSummariesBySha(sha: String): List<BundleSummary> {
+        bundleSummaryCache.get(sha)?.let { return it }
+        val part = store.executionRead { db ->
+            db.sqlRows("SELECT part FROM manifest_parts WHERE sha = ?", sha) { it.getString(1) }.singleOrNull()
+        } ?: return emptyList()
+        val decoded = summaryJson.decodeFromString(ListSerializer(BundleSummary.serializer()), part)
+        return bundleSummaryCache.put(sha, decoded)
+    }
+
+    internal fun manifestPlacementTags(id: String): NodeSelector? {
+        val summary = manifestSummary(id)
+        if (summary.preparationTimeoutSec == null) return summary.experiment.nodeTags
+        return manifestBundles(summary).firstOrNull()?.build?.preparation?.selector(summary.experiment.nodeTags)
+            ?: summary.experiment.nodeTags
+    }
+
+    internal fun manifestDemand(id: String): Pair<ResourceBudget, NodeSelector?> {
+        val summary = manifestSummary(id)
+        val tags = if (summary.preparationTimeoutSec == null) summary.experiment.nodeTags
+        else manifestBundles(summary).firstOrNull()?.build?.preparation?.selector(summary.experiment.nodeTags)
+            ?: summary.experiment.nodeTags
+        return summary.budget to tags
+    }
+
+    internal fun manifestCasesSummary(summary: ManifestSummary, includeRowWidth: Boolean = false): CasesSummary {
+        summary.inlineCasesSummary?.let { return it }
+        val sha = summary.casesPartRef ?: return CasesSummary(null, 1)
+        val key = sha to includeRowWidth
+        casesSummaryCache.get(key)?.let { return it }
+        if (!includeRowWidth) {
+            casesSummaryCache.get(sha to true)?.let { return it }
+        }
+        val part = store.executionRead { db ->
+            db.sqlRows("SELECT part FROM manifest_parts WHERE sha = ?", sha) { it.getString(1) }.singleOrNull()
+        } ?: error("manifest part $sha is missing")
+        val computed = summarizeCasesFromJson(part, includeRowWidth)
+        return casesSummaryCache.put(key, computed)
+    }
+
+    internal fun isBenchSession(id: String): Boolean = manifestSummary(id).experiment.isBench
+
+    /** Find the bundle with [sha] in session [id]'s manifest without joining its `cases` or `sharedInputs` parts. */
+    internal fun sessionBundle(id: String, sha: String): WorkerBundle? {
+        val text = readRawManifest(id)
+        val stub = summaryJson.decodeFromString(RawManifestInputsStub.serializer(), text)
+        if (stub.inputCorpus?.sha256 == sha) return stub.inputCorpus
+        if (stub.sourceInputs?.sha256 == sha) return stub.sourceInputs
+        val bundles = stub.bundles ?: stub.bundlesPartRef?.let { ref ->
+            val part = store.executionRead { db ->
+                db.sqlRows("SELECT part FROM manifest_parts WHERE sha = ?", ref) { it.getString(1) }.singleOrNull()
+            } ?: error("manifest part $ref is missing")
+            Json.decodeFromString(ListSerializer(WorkerBundle.serializer()), part)
+        }.orEmpty()
+        return bundles.firstOrNull { it.sha256 == sha }
     }
 
     /** Whether session [id]'s frozen contract requests external adapter resource receipts. */
@@ -834,9 +1081,23 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
 
     fun drain(id: String) = store.executionTransaction { db -> db.sqlUpdate("UPDATE execution_sessions SET desired = 'drain' WHERE id = ? AND desired = 'run'", id) }
-    fun accepted(jobId: Long): List<Pair<String, IterationResult>> = store.executionRead { db ->
-        db.sqlRows("SELECT iteration_id, result FROM iteration_attempts WHERE job_id = ? AND state = 'committed' ORDER BY iteration_id", jobId) { it.getString(1) to it.getString(2) }
-            .map { (iteration, text) -> iteration to Json.decodeFromString<IterationResult>(db.joinResult(text)) }
+
+    private fun decodeResultOutsideLock(text: String): IterationResult {
+        val spans = findPreparationPartRefs(text)
+        val joined = if (spans.isEmpty()) text else {
+            val parts = loadPartsOutsideLock(spans.map { it.sha })
+            splicePartRefs(text, spans, parts) { _, _ -> "[]" }
+        }
+        return Json.decodeFromString(joined)
+    }
+
+    fun accepted(jobId: Long): List<Pair<String, IterationResult>> {
+        val raw = store.executionRead { db ->
+            db.sqlRows("SELECT iteration_id, result FROM iteration_attempts WHERE job_id = ? AND state = 'committed' ORDER BY iteration_id", jobId) {
+                it.getString(1) to it.getString(2)
+            }
+        }
+        return raw.map { (iteration, text) -> iteration to decodeResultOutsideLock(text) }
     }
     /** All sessions before this boundary have stopped. A retry may add new sessions with fresh outputs.
      * Event order survives clock changes and distinguishes retries within the same millisecond. */
@@ -880,21 +1141,89 @@ class ExecutionStore internal constructor(private val store: Store) {
             WHERE attempt.job_id = ? AND attempt.state = 'committed' AND blob.type = 'integer'""", jobId) { it.getString(1) to it.getLong(2) }.toMap()
     }
     /** The job's accepted result of [iteration], read alone: results are large, and most readers want one of them. */
-    fun accepted(jobId: Long, iteration: String): IterationResult? = store.executionRead { db ->
-        db.sqlRows("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'", jobId, iteration) {
-            it.getString(1)
-        }.singleOrNull()?.let { Json.decodeFromString<IterationResult>(db.joinResult(it)) }
+    fun accepted(jobId: Long, iteration: String): IterationResult? {
+        val raw = store.executionRead { db ->
+            db.sqlRows("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'", jobId, iteration) {
+                it.getString(1)
+            }.singleOrNull()
+        } ?: return null
+        return decodeResultOutsideLock(raw)
     }
     /** The job's accepted preparation, the one iteration whose result carries one. */
     fun acceptedPreparation(jobId: Long): PreparationResult? = accepted(jobId, PREPARATION)?.preparation
     /** Every committed preparation of [jobId]: primary first, followed by any supplemental platform preparations. */
-    fun acceptedPreparations(jobId: Long): List<Pair<String, PreparationResult>> = store.executionRead { db ->
-        db.sqlRows("""SELECT iteration_id, result FROM iteration_attempts
-            WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?) AND state = 'committed'
-            ORDER BY CASE WHEN iteration_id = ? THEN 0 ELSE 1 END, iteration_id""",
-            jobId, PREPARATION, "$PREPARATION:%", PREPARATION) { row ->
-            row.getString(1) to requireNotNull(Json.decodeFromString<IterationResult>(db.joinResult(row.getString(2))).preparation)
+    fun acceptedPreparations(jobId: Long): List<Pair<String, PreparationResult>> {
+        val raw = store.executionRead { db ->
+            db.sqlRows("""SELECT iteration_id, result FROM iteration_attempts
+                WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?) AND state = 'committed'
+                ORDER BY CASE WHEN iteration_id = ? THEN 0 ELSE 1 END, iteration_id""",
+                jobId, PREPARATION, "$PREPARATION:%", PREPARATION) { row ->
+                row.getString(1) to row.getString(2)
+            }
         }
+        return raw.map { (iteration, text) -> iteration to requireNotNull(decodeResultOutsideLock(text).preparation) }
+    }
+
+    /**
+     * Lightweight metadata for every committed preparation of [jobId] (primary first), cached by immutable
+     * `(jobId, iteration, generation)` so hot scheduling and placement paths never re-read tens of megabytes of
+     * selections or plans.
+     */
+    internal fun acceptedPreparationSummaries(jobId: Long): List<PreparationSummary> {
+        val headers = store.executionRead { db ->
+            db.sqlRows("""SELECT iteration_id, generation FROM iteration_attempts
+                WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?) AND state = 'committed'
+                ORDER BY CASE WHEN iteration_id = ? THEN 0 ELSE 1 END, iteration_id""",
+                jobId, PREPARATION, "$PREPARATION:%", PREPARATION) { row ->
+                row.getString(1) to row.getInt(2)
+            }
+        }
+        if (headers.isEmpty()) return emptyList()
+        return headers.map { (iteration, generation) ->
+            val key = Triple(jobId, iteration, generation)
+            prepSummaryCache.get(key) ?: run {
+                val raw = store.executionRead { db ->
+                    db.sqlRows("""SELECT result FROM iteration_attempts
+                        WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed'""",
+                        jobId, iteration, generation) { it.getString(1) }.single()
+                }
+                val prep = requireNotNull(summaryJson.decodeFromString(RawPreparationSummaryEnvelope.serializer(), raw).preparation)
+                val bundles = prep.bundles ?: prep.bundlesPartRef?.let(::bundleSummariesBySha).orEmpty()
+                val plans = prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }
+                val resources = BenchCases.resourcesOrNull(
+                    plans.asSequence().flatMap { plan -> plan.cases.asSequence().map { it.id to it.resources } },
+                )
+                prepSummaryCache.put(key, PreparationSummary(iteration, generation, bundles, prep.artifacts, prep.builds, resources))
+            }
+        }
+    }
+
+    /**
+     * The primary committed preparation's `sharedInputs`, cached by `(jobId, generation)` so per-case source checks
+     * never re-read or re-parse the full preparation payload on every case.
+     */
+    internal fun acceptedPreparationSharedInputs(jobId: Long): List<SharedInput> {
+        val generation = store.executionRead { db ->
+            db.sqlRows("SELECT generation FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",
+                jobId, PREPARATION) { it.getInt(1) }.singleOrNull()
+        } ?: return emptyList()
+        val key = jobId to generation
+        prepSharedInputsCache.get(key)?.let { return it }
+        val raw = store.executionRead { db ->
+            db.sqlRows("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed'",
+                jobId, PREPARATION, generation) { it.getString(1) }.single()
+        }
+        val inputs = summaryJson.decodeFromString(RawSharedInputsEnvelope.serializer(), raw).preparation?.sharedInputs.orEmpty()
+        return prepSharedInputsCache.put(key, inputs)
+    }
+
+    internal fun acceptedPreparationManifestSummary(jobId: Long): Pair<ManifestSummary, List<BundleSummary>> {
+        val session = store.executionRead { db ->
+            db.sqlRows("SELECT session_id FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",
+                jobId, PREPARATION) { it.getString(1) }.single()
+        }
+        val summary = manifestSummary(session)
+        return summary to manifestBundles(summary)
     }
     internal fun isPreparationCommitted(jobId: Long, iteration: String = PREPARATION): Boolean =
         store.executionRead { it.isPreparationCommitted(jobId, iteration) }

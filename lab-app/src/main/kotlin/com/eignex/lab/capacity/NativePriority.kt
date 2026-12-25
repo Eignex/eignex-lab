@@ -90,10 +90,13 @@ internal class NativePriority(
             if (eligible != null && eligible.isEmpty()) return true
             if (tags == null) return false
             return sessionIds.all { sessionId ->
-                val manifest = runCatching { store.execution.manifest(sessionId) }.getOrNull() ?: return@all false
-                val required = manifest.bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
-                val memoryFloor = recipe?.preparationMemoryFloorMiB(manifest.bundles) ?: 0
-                !NodeTags.matches(manifest.placementTags, tags) ||
+                val manifest = runCatching { store.execution.manifestSummary(sessionId) }.getOrNull() ?: return@all false
+                val bundles = runCatching { store.execution.manifestBundles(manifest) }.getOrNull().orEmpty()
+                val placementTags = if (manifest.preparationTimeoutSec == null) manifest.experiment.nodeTags
+                else bundles.firstOrNull()?.build?.preparation?.selector(manifest.experiment.nodeTags) ?: manifest.experiment.nodeTags
+                val required = bundles.flatMap { it.build?.let { build -> build.preparation?.requiredTags ?: build.requiredTags }.orEmpty() }.toSet()
+                val memoryFloor = recipe?.preparationMemoryFloorMiB(bundles) ?: 0
+                !NodeTags.matches(placementTags, tags) ||
                     (required.isNotEmpty() && !NodeTags.matches(NodeSelector(require = required), tags)) ||
                     (eligible != null && eligible.none { it.template.budget.memoryMiB >= memoryFloor })
             }
@@ -116,8 +119,7 @@ internal class NativePriority(
                     else {
                         val parallelCap = listOfNotNull(nativeMaxParallel, perHostParallel ?: queueSettings?.perHostParallel ?: recipe?.perHostParallel).minOrNull()
                         val minCases = if (it.experiment.simultaneousArms) {
-                            store.plans.casePlan(it.id).groupingBy { row -> Triple(row.problem, row.seed, row.repeat) }
-                                .eachCount().values.maxOrNull()
+                            store.plans.maxRowWidth(it.id)
                                 ?: runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
                         } else 1
                         val jobMaxVcpus = maxVcpusPerJob ?: queueSettings?.maxVcpusPerJob ?: recipe?.maxVcpusPerJob
@@ -130,22 +132,17 @@ internal class NativePriority(
                         val effectiveTags = tags?.let { t ->
                             if ("local" in t && t.none { tag -> tag.startsWith("platform:") }) t + "platform:${nativeTarget?.os ?: "mac"}" else t
                         }
-                        val acceptedPreps = store.execution.acceptedPreparations(it.id)
-                        fun casesOf(accepted: PreparationResult) =
-                            accepted.armPlans.values.ifEmpty { listOfNotNull(accepted.benchPlan) }.flatMap { plan -> plan.cases }
-                        fun matchesTags(accepted: PreparationResult): Boolean = effectiveTags == null || casesOf(accepted).none { case ->
-                            case.resources.requiredTags.isNotEmpty() && !NodeTags.matches(NodeSelector(require = case.resources.requiredTags), effectiveTags)
+                        val acceptedPreps = store.execution.acceptedPreparationSummaries(it.id)
+                        fun matchesTags(accepted: PreparationSummary): Boolean {
+                            val req = accepted.caseResources?.requiredTags.orEmpty()
+                            return effectiveTags == null || req.isEmpty() || NodeTags.matches(NodeSelector(require = req), effectiveTags)
                         }
-                        val prep = acceptedPreps.firstOrNull { (_, accepted) -> matchesTags(accepted) }?.second
-                            ?: acceptedPreps.firstOrNull()?.second
-                        val plannedCases = prep?.let(::casesOf).orEmpty()
+                        val prep = acceptedPreps.firstOrNull(::matchesTags) ?: acceptedPreps.firstOrNull()
                         if (prep != null && !matchesTags(prep)) {
                             false
                         } else {
-                            val preparedBench = plannedCases.takeIf { cases -> cases.isNotEmpty() }?.let { cases ->
-                                BenchPlan(cases.mapIndexed { index, case -> case.copy(id = index.toString()) })
-                            }
-                            val caseCpus = (plannedCases.maxOfOrNull { case -> case.resources.cpus }
+                            val caseResources = prep?.caseResources
+                            val caseCpus = (caseResources?.cpus
                                 ?: runCatching { Experiments.caseCpus(it.experiment) }.getOrDefault(1)).coerceAtLeast(1)
                             val minCaseCpu = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), caseCpus * 1000L)
                             val nonPreemptible = active.filter { other ->
@@ -171,16 +168,16 @@ internal class NativePriority(
                                 (cap - headroomAboveIt - nonPreemptibleCpu).coerceAtLeast(0L)
                             } ?: Long.MAX_VALUE
                             if (nativeTarget != null && policy != null) {
-                                val prepManifest = prep?.let { _ -> store.execution.acceptedPreparationManifest(it.id) }
-                                val buildTarget = prepManifest?.bundles?.firstOrNull()?.build?.preparation?.target
-                                if (buildTarget != null && prep != null && prepManifest != null &&
-                                    !prepManifest.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == nativeTarget.os && b.arch == nativeTarget.arch } }) {
+                                val prepManifest = prep?.let { _ -> store.execution.acceptedPreparationManifestSummary(it.id) }
+                                val buildTarget = prepManifest?.second?.firstOrNull()?.build?.preparation?.target
+                                if (buildTarget != null &&
+                                    !prepManifest.first.arms.all { arm -> prep.bundles.any { b -> b.commit == arm.sha && b.os == nativeTarget.os && b.arch == nativeTarget.arch } }) {
                                     false
                                 } else {
-                                    val preparedBundles = acceptedPreps.flatMap { entry -> entry.second.bundles }
+                                    val preparedBundles = acceptedPreps.flatMap { entry -> entry.bundles }
                                     val bundles = if (prep == null || prepManifest == null) emptyList()
                                     else if (buildTarget != null) prep.bundles
-                                    else prepManifest.bundles.map { orig ->
+                                    else prepManifest.second.map { orig ->
                                         preparedBundles.lastOrNull { b -> b.commit == orig.commit && b.os == orig.os && b.arch == orig.arch } ?: orig
                                     }
                                     val buildMemoryMiB = if (bundles.isEmpty()) 0 else policy.solveBuildMemoryMiB(
@@ -191,7 +188,7 @@ internal class NativePriority(
                                     val remainingCpu = minOf(jobCpuCeiling, hostCpuCeiling).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                                     val hostMemCap = nativeMemoryCapacityMiB ?: nativeTarget.template.budget.memoryMiB.toLong()
                                     val remainingMem = (hostMemCap - nonPreemptibleMem).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-                                    policy.solveBudget(nativeTarget, it, preparedBench, remainingParallel,
+                                    policy.solveBudgetForResources(nativeTarget, it, caseResources, remainingParallel,
                                         cpuCeiling = remainingCpu, memoryCeiling = remainingMem,
                                         minCases = minCases, minMemoryMiB = buildMemoryMiB) != null
                                 }
@@ -199,7 +196,7 @@ internal class NativePriority(
                                 val minSessionCpu = if (minCases > 1)
                                     maxOf(minCaseCpu, Math.addExact(Math.multiplyExact(minCases.toLong(), caseCpus.toLong()), 1L) * 1000L)
                                 else minCaseCpu
-                                val caseMemMiB = plannedCases.maxOfOrNull { case -> case.resources.memoryMiB }
+                                val caseMemMiB = caseResources?.memoryMiB
                                     ?: (defaultCaseMemoryMiB ?: recipe?.caseMemoryMiB)?.toLong()
                                 val sessionMemMiB = (defaultSessionMemoryMiB ?: recipe?.sessionMemoryMiB)?.toLong()
                                 val minSessionMemoryMiB = if (caseMemMiB != null && sessionMemMiB != null)

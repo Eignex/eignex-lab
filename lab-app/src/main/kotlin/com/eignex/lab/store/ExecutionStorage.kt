@@ -50,8 +50,10 @@ internal fun Tx.joinParts(obj: JsonObject, missing: (key: String, sha: String) -
 /** [manifest] as it was written: each `<key>PartRef` back to the part it names, in its place. */
 internal fun Tx.joinManifest(manifest: String): String {
     if (MANIFEST_PART_REF !in manifest) return manifest
-    val parsed = Json.parseToJsonElement(manifest) as? JsonObject ?: return manifest
-    return Json.encodeToString(JsonElement.serializer(), joinParts(parsed))
+    val spans = findTopLevelPartRefs(manifest)
+    if (spans.isEmpty()) return manifest
+    val parts = loadManifestParts(spans.map { it.sha })
+    return splicePartRefs(manifest, spans, parts) { _, sha -> error("manifest part $sha is missing") }
 }
 
 /** A committed result as it is stored: its preparation's bundles, the file inventories every session manifest of the
@@ -70,7 +72,214 @@ internal fun Tx.splitResult(result: String): String {
  */
 internal fun Tx.joinResult(result: String): String {
     if (MANIFEST_PART_REF !in result) return result
-    val parsed = Json.parseToJsonElement(result) as? JsonObject ?: return result
-    val preparation = parsed["preparation"] as? JsonObject ?: return result
-    return Json.encodeToString(JsonElement.serializer(), JsonObject(parsed + ("preparation" to joinParts(preparation) { _, _ -> JsonArray(emptyList()) })))
+    val spans = findPreparationPartRefs(result)
+    if (spans.isEmpty()) return result
+    val parts = loadManifestParts(spans.map { it.sha })
+    return splicePartRefs(result, spans, parts) { _, _ -> "[]" }
+}
+
+internal data class PartRefSpan(val start: Int, val end: Int, val name: String, val sha: String)
+
+internal fun Tx.loadManifestParts(shas: Collection<String>): Map<String, String> {
+    val distinct = shas.distinct()
+    if (distinct.isEmpty()) return emptyMap()
+    if (distinct.size == 1) {
+        val sha = distinct.single()
+        val part = sqlRows("SELECT part FROM manifest_parts WHERE sha = ?", sha) { it.getString(1) }.singleOrNull()
+        return if (part != null) mapOf(sha to part) else emptyMap()
+    }
+    return sqlRows(
+        "SELECT sha, part FROM manifest_parts WHERE sha IN (${distinct.joinToString(",") { "?" }})",
+        *distinct.toTypedArray(),
+    ) { it.getString(1) to it.getString(2) }.toMap()
+}
+
+internal fun splicePartRefs(
+    json: String,
+    spans: List<PartRefSpan>,
+    parts: Map<String, String>,
+    missing: (name: String, sha: String) -> String,
+): String {
+    if (spans.isEmpty()) return json
+    val replacements = spans.map { span ->
+        val raw = parts[span.sha] ?: missing(span.name, span.sha)
+        "${Json.encodeToString(span.name)}:$raw"
+    }
+    var capacity = json.length
+    for (i in spans.indices) {
+        capacity += replacements[i].length - (spans[i].end - spans[i].start)
+    }
+    val out = StringBuilder(capacity.coerceAtLeast(json.length))
+    var cursor = 0
+    for (i in spans.indices) {
+        val span = spans[i]
+        out.append(json, cursor, span.start)
+        out.append(replacements[i])
+        cursor = span.end
+    }
+    out.append(json, cursor, json.length)
+    return out.toString()
+}
+
+/**
+ * Scan top-level JSON object members for `"<name>PartRef":"<sha>"` entries without building a DOM tree.
+ */
+internal fun findTopLevelPartRefs(json: String): List<PartRefSpan> {
+    if (MANIFEST_PART_REF !in json) return emptyList()
+    val start = skipWs(json, 0)
+    if (start >= json.length || json[start] != '{') return emptyList()
+    return scanObjectPartRefs(json, start)
+}
+
+/**
+ * Scan the top-level `"preparation"` JSON object for `"<name>PartRef":"<sha>"` entries without building a DOM tree.
+ * Avoids parsing tens of megabytes of selections/plans just to splice a single `bundlesPartRef`.
+ */
+internal fun findPreparationPartRefs(json: String): List<PartRefSpan> {
+    if (MANIFEST_PART_REF !in json) return emptyList()
+    var i = skipWs(json, 0)
+    if (i >= json.length || json[i] != '{') return emptyList()
+    i = skipWs(json, i + 1)
+    if (i < json.length && json[i] == '}') return emptyList()
+    while (i < json.length) {
+        if (json[i] != '"') return emptyList()
+        val keyEnd = scanJsonStringEnd(json, i) ?: return emptyList()
+        val isPrep = stringEqualsLiteral(json, i, keyEnd, "preparation")
+        i = skipWs(json, keyEnd)
+        if (i >= json.length || json[i] != ':') return emptyList()
+        val valStart = skipWs(json, i + 1)
+        if (valStart >= json.length) return emptyList()
+        if (isPrep) {
+            return if (json[valStart] == '{') scanObjectPartRefs(json, valStart) else emptyList()
+        }
+        val valEnd = skipJsonValue(json, valStart) ?: return emptyList()
+        i = skipWs(json, valEnd)
+        if (i >= json.length) return emptyList()
+        when (json[i]) {
+            ',' -> i = skipWs(json, i + 1)
+            '}' -> return emptyList()
+            else -> return emptyList()
+        }
+    }
+    return emptyList()
+}
+
+private fun scanObjectPartRefs(json: String, objStart: Int): List<PartRefSpan> {
+    val spans = mutableListOf<PartRefSpan>()
+    var i = skipWs(json, objStart + 1)
+    if (i < json.length && json[i] == '}') return spans
+    while (i < json.length) {
+        if (json[i] != '"') return emptyList()
+        val keyStart = i
+        val keyEnd = scanJsonStringEnd(json, keyStart) ?: return emptyList()
+        i = skipWs(json, keyEnd)
+        if (i >= json.length || json[i] != ':') return emptyList()
+        val valStart = skipWs(json, i + 1)
+        if (valStart >= json.length) return emptyList()
+        val valEnd = skipJsonValue(json, valStart) ?: return emptyList()
+        if (keyEndsWithPartRef(json, keyStart, keyEnd) && json[valStart] == '"') {
+            val key = decodeJsonString(json, keyStart, keyEnd)
+            if (key.endsWith(MANIFEST_PART_REF)) {
+                val sha = decodeJsonString(json, valStart, valEnd)
+                spans.add(PartRefSpan(keyStart, valEnd, key.removeSuffix(MANIFEST_PART_REF), sha))
+            }
+        }
+        i = skipWs(json, valEnd)
+        if (i >= json.length) return emptyList()
+        when (json[i]) {
+            ',' -> i = skipWs(json, i + 1)
+            '}' -> return spans
+            else -> return emptyList()
+        }
+    }
+    return emptyList()
+}
+
+private fun skipWs(json: String, from: Int): Int {
+    var i = from
+    while (i < json.length) {
+        when (json[i]) {
+            ' ', '\t', '\r', '\n' -> i++
+            else -> return i
+        }
+    }
+    return i
+}
+
+private fun scanJsonStringEnd(json: String, start: Int): Int? {
+    var i = start + 1
+    while (i < json.length) {
+        when (json[i]) {
+            '"' -> return i + 1
+            '\\' -> {
+                i += 2
+                if (i > json.length) return null
+            }
+            else -> i++
+        }
+    }
+    return null
+}
+
+private fun skipJsonValue(json: String, start: Int): Int? {
+    if (start >= json.length) return null
+    return when (json[start]) {
+        '"' -> scanJsonStringEnd(json, start)
+        '{', '[' -> {
+            var depth = 0
+            var i = start
+            while (i < json.length) {
+                when (json[i]) {
+                    '"' -> i = scanJsonStringEnd(json, i) ?: return null
+                    '{', '[' -> { depth++; i++ }
+                    '}', ']' -> {
+                        depth--
+                        i++
+                        if (depth == 0) return i
+                    }
+                    else -> i++
+                }
+            }
+            null
+        }
+        else -> {
+            var i = start
+            while (i < json.length) {
+                when (json[i]) {
+                    ',', '}', ']', ' ', '\t', '\r', '\n' -> return i
+                    else -> i++
+                }
+            }
+            i
+        }
+    }
+}
+
+private fun stringEqualsLiteral(json: String, start: Int, end: Int, literal: String): Boolean {
+    if (end - start != literal.length + 2) return false
+    for (k in literal.indices) {
+        if (json[start + 1 + k] != literal[k]) return false
+    }
+    return true
+}
+
+private fun keyEndsWithPartRef(json: String, start: Int, end: Int): Boolean {
+    val contentLen = end - start - 2
+    if (contentLen < MANIFEST_PART_REF.length) return false
+    // Fast check for unescaped suffix; fall back to decode if backslash is present.
+    val suffixStart = end - 1 - MANIFEST_PART_REF.length
+    var matches = true
+    for (k in MANIFEST_PART_REF.indices) {
+        if (json[suffixStart + k] != MANIFEST_PART_REF[k]) { matches = false; break }
+    }
+    if (matches) return true
+    for (p in start + 1 until end - 1) if (json[p] == '\\') return true
+    return false
+}
+
+private fun decodeJsonString(json: String, start: Int, end: Int): String {
+    for (p in start + 1 until end - 1) {
+        if (json[p] == '\\') return Json.decodeFromString(json.substring(start, end))
+    }
+    return json.substring(start + 1, end - 1)
 }

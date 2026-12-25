@@ -367,7 +367,7 @@ class NomadBackend(
     private fun expandTransfer(session: ExecutionSession, offered: IterationResult): IterationResult {
         if (offered.cases.none { it.compactRecord || it.derivedResult }) return offered
         require(session.executionClass == ExecutionClass.SOLVE && offered.preparation == null) { "only solves send compact records" }
-        val bench = offered.cases.any { it.derivedResult } && store.execution.manifest(session.id).experiment.isBench
+        val bench = offered.cases.any { it.derivedResult } && store.execution.isBenchSession(session.id)
         val named = offered.artifacts.toMutableMap()
         val cases = offered.cases.map { case ->
             val record = if (case.compactRecord) RecordTransfer.inflate(requireNotNull(case.record), store.plans::provenanceOf) else case.record

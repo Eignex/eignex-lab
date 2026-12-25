@@ -27,14 +27,37 @@ data class WorkerBuild(val tasks: List<String> = emptyList(), val timeoutSec: Lo
     }
 }
 
+/** Metadata shared by full [WorkerBundle]s and lightweight [BundleSummary] projections without file inventories. */
+interface BundleDescriptor {
+    val sha256: String
+    val repository: String
+    val commit: String
+    val os: String
+    val arch: String
+    val toolchain: String
+    val buildOptions: List<String>
+    val build: WorkerBuild?
+    val tree: PreparedTree?
+}
+
+/** Lightweight bundle metadata without its potentially multi-megabyte [WorkerBundle.files] inventory. */
+@Serializable
+internal data class BundleSummary(
+    override val sha256: String, override val repository: String, override val commit: String,
+    override val os: String, override val arch: String, override val toolchain: String,
+    override val buildOptions: List<String> = emptyList(),
+    override val build: WorkerBuild? = null,
+    override val tree: PreparedTree? = null,
+) : BundleDescriptor
+
 /** A coordinator-approved archive. Executables and cache identities are explicit, not inferred from ZIP metadata. */
 @Serializable
 data class WorkerBundle(
-    val sha256: String, val files: List<InputFile>, val repository: String, val commit: String,
-    val os: String, val arch: String, val toolchain: String, val buildOptions: List<String> = emptyList(),
-    val build: WorkerBuild? = null,
-    val tree: PreparedTree? = null,
-) {
+    override val sha256: String, val files: List<InputFile>, override val repository: String, override val commit: String,
+    override val os: String, override val arch: String, override val toolchain: String, override val buildOptions: List<String> = emptyList(),
+    override val build: WorkerBuild? = null,
+    override val tree: PreparedTree? = null,
+) : BundleDescriptor {
     init {
         require(sha256.matches(SHA256) && CommitSha.isValid(commit))
         Repositories.requireAllowed(repository)

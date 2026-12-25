@@ -19,7 +19,8 @@ internal class PreparedArchiveFiles(private val config: Config, private val stor
         // A fetch must not resurrect bulk that the existing retention policy has already trimmed.
         if (trimmedDirectory(job)) return emptyMap()
         return buildMap {
-            for ((iteration, prep) in store.execution.acceptedPreparations(job)) {
+            for (prep in store.execution.acceptedPreparationSummaries(job)) {
+                val iteration = prep.iteration
                 if (store.execution.preparationTrimmed(job, iteration)) continue
                 for ((name, sha) in prep.artifacts) {
                     if (name.startsWith("preparation/") && name.endsWith(".zip") && sha.matches(SHA256)) {
