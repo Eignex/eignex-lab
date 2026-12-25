@@ -160,7 +160,7 @@ class VolumeAccess(
 
     /** What a probe that did not end within [timeoutMs] means, and how to fix it. */
     private fun blocked(label: String, dir: Path): String =
-        "cannot access $label directory $dir within ${msText(timeoutMs)}: ${hint()}"
+        "cannot access $label directory $dir within ${msText(timeoutMs)}: the volume may be busy or slow, or ${hint()}"
 
     /** What a probe that failed means: a refusal is macOS's privacy protection as often as the directory's permissions. */
     private fun described(label: String, dir: Path, e: Throwable): String {

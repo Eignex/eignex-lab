@@ -61,13 +61,70 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
 
     /**
      * Drop the manifests, often megabytes each, of stopped sessions of jobs done before [doneBefore], at most [batch]
-     * sessions; how many went. Only a done job: a failed or cancelled one may be retried, and a retry replaces its
-     * sessions from their manifests. A small batch keeps each write short; call again until it returns 0.
+     * sessions; how many went. Delegates to [dropEndedManifests] leaving failed and cancelled jobs untouched.
      */
-    fun dropDoneManifests(doneBefore: Long, batch: Int = 5): Int = store.executionTransaction { db ->
-        db.sqlUpdate("""DELETE FROM execution_manifests WHERE session_id IN (
-            SELECT s.id FROM execution_manifests m JOIN execution_sessions s ON s.id = m.session_id JOIN jobs j ON j.id = s.job_id
-            WHERE s.desired = 'stop' AND j.status = 'DONE' AND j.finished_at < ? LIMIT ?)""", doneBefore, batch)
+    fun dropDoneManifests(doneBefore: Long, batch: Int = 5): Int =
+        dropEndedManifests(doneBefore = doneBefore, cancelledBefore = null, failedBefore = null, batch = batch)
+
+    /**
+     * Drop stopped sessions' manifests for ended jobs past their age cutoff: all stopped sessions of `DONE` jobs
+     * finished before [doneBefore], and non-essential stopped sessions of `CANCELLED` (before [cancelledBefore]) and
+     * `FAILED` (before [failedBefore]) jobs — always preserving the committed `preparation` session manifest and each
+     * job's latest `session-created` session manifest so manual retries keep working. Returns how many rows went.
+     */
+    fun dropEndedManifests(
+        doneBefore: Long?,
+        cancelledBefore: Long? = null,
+        failedBefore: Long? = null,
+        batch: Int = 5,
+    ): Int = store.executionTransaction { db ->
+        var dropped = 0
+        if (doneBefore != null) {
+            dropped += db.sqlUpdate("""DELETE FROM execution_manifests WHERE session_id IN (
+                SELECT s.id FROM execution_manifests m JOIN execution_sessions s ON s.id = m.session_id JOIN jobs j ON j.id = s.job_id
+                WHERE s.desired = 'stop' AND j.status = 'DONE' AND j.finished_at < ? LIMIT ?)""", doneBefore, batch)
+        }
+        val left = batch - dropped
+        if (left > 0 && (cancelledBefore != null || failedBefore != null)) {
+            dropped += db.sqlUpdate("""DELETE FROM execution_manifests WHERE session_id IN (
+                SELECT s.id FROM execution_manifests m
+                JOIN execution_sessions s ON s.id = m.session_id
+                JOIN jobs j ON j.id = s.job_id
+                WHERE s.desired = 'stop'
+                  AND ((? IS NOT NULL AND j.status = 'CANCELLED' AND j.finished_at < ?)
+                    OR (? IS NOT NULL AND j.status = 'FAILED' AND j.finished_at < ?))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM iteration_attempts a
+                    WHERE a.job_id = j.id AND a.session_id = m.session_id
+                      AND a.iteration_id = '${ExecutionStore.PREPARATION}' AND a.state = 'committed')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM execution_events e
+                    WHERE e.job_id = j.id AND e.session_id = m.session_id AND e.detail = 'session-created'
+                      AND s.execution_class = 'prepare'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM iteration_attempts a2
+                        WHERE a2.job_id = j.id AND a2.iteration_id = '${ExecutionStore.PREPARATION}' AND a2.state = 'committed')
+                      AND e.id = (SELECT MAX(e2.id) FROM execution_events e2 WHERE e2.job_id = j.id AND e2.detail = 'session-created'))
+                LIMIT ?)""", cancelledBefore, cancelledBefore, failedBefore, failedBefore, left)
+        }
+        dropped
+    }
+
+    /**
+     * Drop dead `execution_selections` rows (which can be tens of megabytes each): any row belonging to an ended job or
+     * to a preparation generation with no active attempt. Returns how many rows went.
+     */
+    fun dropDeadSelections(batch: Int = 5): Int = store.executionTransaction { db ->
+        db.sqlUpdate("""DELETE FROM execution_selections WHERE rowid IN (
+            SELECT es.rowid FROM execution_selections es
+            LEFT JOIN jobs j ON j.id = es.job_id
+            WHERE j.id IS NULL
+               OR j.status NOT IN ('QUEUED', 'RUNNING')
+               OR NOT EXISTS (
+                 SELECT 1 FROM iteration_attempts a
+                 WHERE a.job_id = es.job_id AND a.generation = es.generation
+                   AND a.state IN ('claimed', 'preparing', 'executing', 'uploading'))
+            LIMIT ?)""", batch)
     }
 
     /**

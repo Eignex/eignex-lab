@@ -293,12 +293,33 @@ class DbCompaction(
     }
 
     /**
-     * VACUUM the database when it has at least [vacuumMinFreeBytes] of free pages, no job runs and the disk has
-     * twice the vacuumed size free: SQLite builds the vacuumed copy in a temporary file and, in WAL mode, writes it
-     * through the write-ahead log back into the database, each about the size of the result. Returns whether it ran.
+     * Reclaim free pages back to the filesystem: when `auto_vacuum = INCREMENTAL`, run bounded `incremental_vacuum`
+     * steps so space is returned continuously without waiting for zero running jobs or 2x disk headroom; otherwise run
+     * a full `VACUUM` once at least [vacuumMinFreeBytes] are free, no job runs, and the disk has twice the vacuumed
+     * size free. Returns whether compaction ran.
      */
     fun maybeVacuum(): Boolean {
         val database = store.maintenance.database()
+        val autoVacuum = store.maintenance.autoVacuumMode()
+        if (autoVacuum == AUTO_VACUUM_INCREMENTAL) {
+            if (database.freeBytes < incrementalMinFreeBytes) return false
+            val started = System.currentTimeMillis()
+            var reclaimedPages = 0L
+            for (step in 0 until INCREMENTAL_MAX_STEPS) {
+                val dropped = store.maintenance.incrementalVacuum(INCREMENTAL_PAGES)
+                reclaimedPages += dropped
+                if (dropped == 0L) break
+                if (store.maintenance.database().freeBytes < incrementalMinFreeBytes) break
+                if (pauseMs > 0) Thread.sleep(pauseMs)
+            }
+            if (reclaimedPages == 0L) return false
+            val after = store.maintenance.database()
+            val outcome = "incremental: ${database.bytes / BYTES_PER_MB} MB → ${after.bytes / BYTES_PER_MB} MB " +
+                "(${reclaimedPages * database.pageSize / BYTES_PER_MB} MB reclaimed) in ${(System.currentTimeMillis() - started) / MS_PER_S} s"
+            log("vacuum $outcome")
+            store.maintenance.vacuumOutcome(outcome)
+            return true
+        }
         if (database.freeBytes < vacuumMinFreeBytes) return false
         val needed = database.usedBytes * VACUUM_SPACE_FACTOR
         val free = freeBytes()
@@ -331,6 +352,8 @@ class DbCompaction(
         }, "compact-db").apply { isDaemon = true }.start()
     }
 
+    private val incrementalMinFreeBytes: Long get() = minOf(vacuumMinFreeBytes, INCREMENTAL_MIN_FREE_BYTES)
+
     internal companion object {
         const val BATCH = 500
         const val PAUSE_MS = 1000L
@@ -338,6 +361,10 @@ class DbCompaction(
         const val VACUUM_CHECK_MIN = 15L
         const val VACUUM_MIN_FREE_BYTES = 1L shl 30
         const val VACUUM_SPACE_FACTOR = 2
+        const val AUTO_VACUUM_INCREMENTAL = 2
+        const val INCREMENTAL_MIN_FREE_BYTES = 256L shl 20
+        const val INCREMENTAL_PAGES = 4096
+        const val INCREMENTAL_MAX_STEPS = 64
         private const val MS_PER_S = 1000L
         private const val MS_PER_MIN = 60_000L
     }

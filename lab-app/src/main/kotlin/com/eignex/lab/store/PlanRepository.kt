@@ -202,7 +202,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
             val chunk = reading {
                 rows(
                     """SELECT rowid, json_extract(record, '$.buildProvenanceRef'),
-                              CASE WHEN json_valid(record) AND json_type(record, '$.buildProvenance') IS NOT NULL THEN 1 ELSE 0 END
+                              CASE WHEN json_valid(record) AND json_type(record, '$.buildProvenance') = 'object' THEN 1 ELSE 0 END
                        FROM cases WHERE rowid > ? AND record IS NOT NULL ORDER BY rowid LIMIT ?""",
                     cursor, PROVENANCE_SCAN_BATCH,
                 ) { r -> Triple(r.getLong(1), r.getString(2), r.getInt(3) != 0) }

@@ -210,8 +210,9 @@ class VolumesTest {
 
         val tookMs = (System.nanoTime() - started) / 1_000_000
         assertEquals(
-            "cannot access job files directory ${lab.jobs} within $TIMEOUT_MS ms: macOS may be blocking the lab's java from removable " +
-                "volumes; grant Full Disk Access to $JAVA in System Settings → Privacy & Security → Full Disk Access",
+            "cannot access job files directory ${lab.jobs} within $TIMEOUT_MS ms: the volume may be busy or slow, or " +
+                "macOS may be blocking the lab's java from removable volumes; grant Full Disk Access to $JAVA in " +
+                "System Settings → Privacy & Security → Full Disk Access",
             problem,
         )
         // The probe's deadline counts whole milliseconds, so the wait can end up to a few of them short of the timeout.

@@ -122,20 +122,22 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
         if (Files.isRegularFile(full)) { flushPublished(full); return Files.size(full) }
         check(writable()) { "artifact storage temporarily unavailable" }
         Files.createDirectories(full.parent)
-        withFileLock(full.resolveSibling("$sha.lock"), fileLockFor(full)) {
-            if (Files.isRegularFile(full)) { flushPublished(full); return Files.size(full) }
-            val source = try { reuseIndex.find(sha) } catch (_: java.io.IOException) { null } ?: return null
-            try {
-                // Index entries are hints, never proof. Check the immutable bytes before sharing their inode.
-                if (Files.size(source) > maxBytes) return null
-                if (hashFile(source) != sha) { reuseIndex.forget(sha); return null }
-                Files.createLink(full, source)
-            } catch (_: java.io.IOException) { return null } // Deleted source or unsupported hard links: ordinary upload.
-            Files.deleteIfExists(full.resolveSibling("$sha.partial"))
-            // Another publisher may still be within its volume batch; a shared inode must be durable now.
-            flushPublished(full)
-            remember(job, sha)
-            return Files.size(full)
+        withPathLock(full) { monitor ->
+            withFileLock(full.resolveSibling("$sha.lock"), monitor) {
+                if (Files.isRegularFile(full)) { flushPublished(full); return Files.size(full) }
+                val source = try { reuseIndex.find(sha) } catch (_: java.io.IOException) { null } ?: return null
+                try {
+                    // Index entries are hints, never proof. Check the immutable bytes before sharing their inode.
+                    if (Files.size(source) > maxBytes) return null
+                    if (hashFile(source) != sha) { reuseIndex.forget(sha); return null }
+                    Files.createLink(full, source)
+                } catch (_: java.io.IOException) { return null } // Deleted source or unsupported hard links: ordinary upload.
+                Files.deleteIfExists(full.resolveSibling("$sha.partial"))
+                // Another publisher may still be within its volume batch; a shared inode must be durable now.
+                flushPublished(full)
+                remember(job, sha)
+                return Files.size(full)
+            }
         }
     }
     override fun remember(job: Long, sha: String) {
@@ -178,54 +180,56 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
         require(bytes in 0..maxBytes && offset in 0..bytes) { "artifact size or offset limit exceeded" }
         val full = path(job, sha)
         if (createParent) Files.createDirectories(full.parent)
-        withFileLock(full.resolveSibling("$sha.lock"), fileLockFor(full)) {
-            val force = publishingJob.get() != job
-            if (Files.exists(full)) {
-                require(Files.size(file(job, sha)) == bytes)
-                // A concurrent batch can expose complete bytes before its final barrier.
-                if (force) flushPublished(full)
-                return bytes
-            }
-            val partial = full.resolveSibling("$sha.partial")
-            val current = if (completeSource != null) 0 else if (Files.exists(partial)) Files.size(partial) else 0
-            require(offset == current) { "upload offset changed" }
-            // Open only after the locked complete-file check. A failed source leaves prior partial state intact.
-            val contents = completeSource?.invoke() ?: input
-            try {
-            // A complete upload already passes every byte through this process. Verify that stream before
-            // publication instead of reading the newly written external file a second time. Resumed uploads
-            // still hash the complete on-disk prefix and suffix, including state from an earlier process.
-            val streamed = if (current == 0L) java.security.MessageDigest.getInstance("SHA-256") else null
-            try {
-                val output = if (completeSource == null) Files.newOutputStream(partial, CREATE, APPEND)
-                    else Files.newOutputStream(partial, CREATE, TRUNCATE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                output.use { output ->
-                    val buffer = ByteArray(64 * 1024); var total = current
-                    while (true) { val n = contents.read(buffer); if (n < 0) break; total += n; require(total <= bytes) { "artifact exceeds declared size" }; output.write(buffer, 0, n); streamed?.update(buffer, 0, n) }
+        withPathLock(full) { monitor ->
+            withFileLock(full.resolveSibling("$sha.lock"), monitor) {
+                val force = publishingJob.get() != job
+                if (Files.exists(full)) {
+                    require(Files.size(file(job, sha)) == bytes)
+                    // A concurrent batch can expose complete bytes before its final barrier.
+                    if (force) flushPublished(full)
+                    return bytes
                 }
-            } catch (e: IllegalArgumentException) { Files.deleteIfExists(partial); throw e }
-            if (Files.size(partial) == bytes) {
-                // This private partial has one trusted writer under the existing per-SHA OS lock. A fresh
-                // checksum covers bytes passed through that writer; a resumed checksum also rereads its prefix.
-                // Metadata is a hint only: it cannot replace either checksum or the publication barriers.
-                val before = if (bytes >= ArtifactFileVerification.MIN_PUBLICATION_BYTES) verification.capture(partial) else null
-                if ((streamed?.digest()?.hex() ?: hashFile(partial)) != sha) { Files.delete(partial); error("artifact checksum mismatch") }
-                val verified = before?.takeIf { verification.capture(partial) == it }
-                if (force) FileChannel.open(partial, WRITE).use { it.force(true) }
-                Files.move(partial, full, ATOMIC_MOVE)
-                if (force) FileChannel.open(full.parent, READ).use { it.force(true) }
-                val published = verification.renamed(full, verified)
-                if (force) verification.published(full, sha, published)
-                else if (published != null) publishingProofs.get()?.let { proofs ->
-                    proofs[full to sha] = published
-                    // Hints remain bounded even for a publisher containing many tiny blobs.
-                    while (proofs.size > 1024) proofs.remove(proofs.keys.first())
+                val partial = full.resolveSibling("$sha.partial")
+                val current = if (completeSource != null) 0 else if (Files.exists(partial)) Files.size(partial) else 0
+                require(offset == current) { "upload offset changed" }
+                // Open only after the locked complete-file check. A failed source leaves prior partial state intact.
+                val contents = completeSource?.invoke() ?: input
+                try {
+                // A complete upload already passes every byte through this process. Verify that stream before
+                // publication instead of reading the newly written external file a second time. Resumed uploads
+                // still hash the complete on-disk prefix and suffix, including state from an earlier process.
+                val streamed = if (current == 0L) java.security.MessageDigest.getInstance("SHA-256") else null
+                try {
+                    val output = if (completeSource == null) Files.newOutputStream(partial, CREATE, APPEND)
+                        else Files.newOutputStream(partial, CREATE, TRUNCATE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    output.use { output ->
+                        val buffer = ByteArray(64 * 1024); var total = current
+                        while (true) { val n = contents.read(buffer); if (n < 0) break; total += n; require(total <= bytes) { "artifact exceeds declared size" }; output.write(buffer, 0, n); streamed?.update(buffer, 0, n) }
+                    }
+                } catch (e: IllegalArgumentException) { Files.deleteIfExists(partial); throw e }
+                if (Files.size(partial) == bytes) {
+                    // This private partial has one trusted writer under the existing per-SHA OS lock. A fresh
+                    // checksum covers bytes passed through that writer; a resumed checksum also rereads its prefix.
+                    // Metadata is a hint only: it cannot replace either checksum or the publication barriers.
+                    val before = if (bytes >= ArtifactFileVerification.MIN_PUBLICATION_BYTES) verification.capture(partial) else null
+                    if ((streamed?.digest()?.hex() ?: hashFile(partial)) != sha) { Files.delete(partial); error("artifact checksum mismatch") }
+                    val verified = before?.takeIf { verification.capture(partial) == it }
+                    if (force) FileChannel.open(partial, WRITE).use { it.force(true) }
+                    Files.move(partial, full, ATOMIC_MOVE)
+                    if (force) FileChannel.open(full.parent, READ).use { it.force(true) }
+                    val published = verification.renamed(full, verified)
+                    if (force) verification.published(full, sha, published)
+                    else if (published != null) publishingProofs.get()?.let { proofs ->
+                        proofs[full to sha] = published
+                        // Hints remain bounded even for a publisher containing many tiny blobs.
+                        while (proofs.size > 1024) proofs.remove(proofs.keys.first())
+                    }
+                    // The verified complete write is already published; do not stat it again to rediscover its size.
+                    return bytes
                 }
-                // The verified complete write is already published; do not stat it again to rediscover its size.
-                return bytes
+                return offset(job, sha)
+                } finally { if (completeSource != null) contents.close() }
             }
-            return offset(job, sha)
-            } finally { if (completeSource != null) contents.close() }
         }
     }
 }
