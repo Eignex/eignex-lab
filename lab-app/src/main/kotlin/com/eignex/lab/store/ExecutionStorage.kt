@@ -8,7 +8,7 @@ import kotlinx.serialization.json.*
 
 /* How execution rows store what every session or preparation repeats: kept once in `manifest_parts`, named by `<key>PartRef`. */
 
-internal val MANIFEST_PARTS = setOf("cases", "bundles", "sharedInputs", "sharedSourceInputs")
+internal val MANIFEST_PARTS = setOf("cases", "bundles", "sharedInputs", "sharedSourceInputs", "reusableBuilds")
 internal const val MANIFEST_PART_REF = "PartRef"
 internal val PREPARATION_PARTS = setOf("bundles")
 

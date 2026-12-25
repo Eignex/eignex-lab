@@ -113,6 +113,36 @@ class StoreTest {
     }
 
     @Test
+    fun `hasLocalActiveWork ignores cloud-only jobs and detects local jobs and native sessions`() {
+        val file = testDir("lab").resolve("lab.db")
+        val store = Store(file)
+        val cloud = store.create("cloud", "main", emptyList(), experiment = ExperimentSpec("cloud", host = Experiments.AWS_HOST))
+        assertTrue(store.hasActiveWork())
+        assertFalse(store.hasLocalActiveWork())
+
+        val auto = store.create("auto", "main", emptyList(), experiment = ExperimentSpec("auto", host = Experiments.AUTO_HOST))
+        assertFalse(store.hasLocalActiveWork())
+        store.execution.createSession("native-s", auto, ExecutionClass.SOLVE, "r1", ResourceBudget(1000, 1024),
+            "t".repeat(32), "{}", 1000)
+        DriverManager.getConnection("jdbc:sqlite:$file").use { connection ->
+            connection.createStatement().use {
+                it.executeUpdate("UPDATE execution_sessions SET cpu_enforcement = '${CpuEnforcement.ADVISORY_NATIVE.stored}' WHERE id = 'native-s'")
+            }
+        }
+        assertTrue(store.hasLocalActiveWork())
+        store.execution.loseSession("native-s", "done")
+        assertFalse(store.hasLocalActiveWork())
+
+        val local = store.create("local", "main", emptyList(), experiment = ExperimentSpec("local", host = Experiments.LAB_HOST))
+        assertTrue(store.hasLocalActiveWork())
+        store.setPaused(local, true)
+        assertFalse(store.hasLocalActiveWork())
+        assertEquals(setOf(cloud, auto, local), store.referencedJobIds())
+        assertTrue(store.isJobReferenced(cloud))
+        assertFalse(store.isJobReferenced(999999L))
+    }
+
+    @Test
     fun `queue and estimate reads complete while the writer lock is held`() {
         val store = store()
         val id = store.create("queued", "main", listOf("true" to 10L), experiment = ExperimentSpec("queued"))

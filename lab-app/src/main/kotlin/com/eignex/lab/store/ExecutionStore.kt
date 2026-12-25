@@ -93,6 +93,7 @@ private data class RawManifestStub(
     val budget: ResourceBudget,
     val schemaVersion: Int = 1,
     val preparationTimeoutSec: Long? = null,
+    val reusableBuildsPartRef: String? = null,
     val reusableBuilds: JsonElement? = null,
     val benchReplay: JsonElement? = null,
     val bundlesPartRef: String? = null,
@@ -1023,7 +1024,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             budget = raw.budget,
             schemaVersion = raw.schemaVersion,
             preparationTimeoutSec = raw.preparationTimeoutSec,
-            hasReusableBuilds = raw.reusableBuilds != null && raw.reusableBuilds !is JsonNull,
+            hasReusableBuilds = raw.reusableBuildsPartRef != null || (raw.reusableBuilds != null && raw.reusableBuilds !is JsonNull),
             hasBenchReplay = raw.benchReplay != null && raw.benchReplay !is JsonNull,
             bundlesPartRef = raw.bundlesPartRef,
             inlineBundles = raw.bundles,
@@ -1302,6 +1303,7 @@ class ExecutionStore internal constructor(private val store: Store) {
                 OR (retry.detail = 'lost:priority' AND s.cpu_enforcement = ?))
             AND retry.id > previous.id
             AND EXISTS (SELECT 1 FROM execution_queue_recipes q WHERE q.job_id = retry.job_id)
+            AND (EXISTS (SELECT 1 FROM execution_manifests m WHERE m.session_id = s.id) OR s.manifest IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM execution_sessions live WHERE live.job_id = retry.job_id AND live.desired != 'stop')
             AND NOT EXISTS (SELECT 1 FROM iteration_attempts a WHERE a.job_id = retry.job_id AND a.iteration_id = ? AND a.state = 'committed')
         ORDER BY retry.id DESC LIMIT 1

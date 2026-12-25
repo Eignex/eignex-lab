@@ -89,4 +89,71 @@ class RetentionRetryTest {
         assertTrue(JobDirArchiver(archived.jobsDir, archive, { stale }, graceMs = 0, flush = {}, storage = storage).pass().isEmpty())
         assertEquals(archived.jobsDir.resolve(id.toString()), archived.createJobDir(id))
     }
+
+    @Test fun `delete removes hot and archived job dirs, artifact symlinks, and archived artifacts`() {
+        val jobsArchive = Files.createDirectories(root.resolve("jobs-archive"))
+        val artArchive = Files.createDirectories(root.resolve("artifact-archive"))
+        val archived = config.copy(jobsArchive = jobsArchive, artifactArchive = artArchive)
+        val hotJob = Files.createDirectories(archived.jobsDir.resolve("$id")).also { Files.writeString(it.resolve("job.log"), "hot") }
+        val coldJob = Files.createDirectories(jobsArchive.resolve("$id")).also { Files.writeString(it.resolve("job.log"), "cold") }
+        val coldArt = Files.createDirectories(artArchive.resolve("$id")).also { Files.writeString(it.resolve("blob"), "data") }
+        val hotArt = Files.createDirectories(root.resolve("nomad/artifacts")).resolve("$id")
+        Files.createSymbolicLink(hotArt, coldArt)
+        val worktree = Files.createDirectories(root.resolve("work/$id@deadbeef"))
+        Files.writeString(worktree.resolve("file"), "x")
+
+        assertEquals(CancelOutcome.CANCELLED, store.requestCancel(id))
+        val service = JobService(archived, store, PlacementPolicy(archived.workers, store.schedules::all))
+        assertIs<Action.Done>(runBlocking { service.delete(id) })
+
+        assertFalse(Files.exists(hotJob, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(coldJob, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(hotArt, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(coldArt, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(worktree, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+    }
+
+    @Test fun `archive orphan cleanup removes only unreferenced numeric IDs within pass limit`() {
+        val jobsArchive = Files.createDirectories(root.resolve("jobs-archive"))
+        val artArchive = Files.createDirectories(root.resolve("artifact-archive"))
+        val hotArtifacts = Files.createDirectories(root.resolve("nomad/artifacts"))
+        val archived = config.copy(jobsArchive = jobsArchive, artifactArchive = artArchive)
+        val keepId = 100L
+        val old1 = 90L
+        val old2 = 91L
+        val old3 = 92L
+        val nonNumeric = Files.createDirectories(artArchive.resolve(".reuse"))
+        Files.writeString(nonNumeric.resolve("keep"), "x")
+        for (orphan in listOf(old1, old2, old3)) {
+            val coldArt = Files.createDirectories(artArchive.resolve("$orphan")).also { Files.writeString(it.resolve("b"), "1") }
+            Files.createSymbolicLink(hotArtifacts.resolve("$orphan"), coldArt)
+            Files.createDirectories(jobsArchive.resolve("$orphan")).also { Files.writeString(it.resolve("j"), "1") }
+        }
+        val keepColdArt = Files.createDirectories(artArchive.resolve("$keepId")).also { Files.writeString(it.resolve("b"), "keep") }
+        Files.createSymbolicLink(hotArtifacts.resolve("$keepId"), keepColdArt)
+
+        val storage = JobStorage(archived.paths, store)
+        val cleanup = ArchiveOrphanCleanup(
+            paths = archived.paths,
+            referencedIds = { setOf(keepId) },
+            stillReferenced = { it == keepId },
+            storage = storage,
+            maxPerPass = 2,
+            pauseMs = 0L,
+            report = {},
+        )
+        assertEquals(2, cleanup.run())
+        assertFalse(Files.exists(hotArtifacts.resolve("$old1"), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(artArchive.resolve("$old1")))
+        assertFalse(Files.exists(jobsArchive.resolve("$old1")))
+        assertFalse(Files.exists(artArchive.resolve("$old2")))
+        assertTrue(Files.exists(artArchive.resolve("$old3")), "respects maxPerPass")
+        assertTrue(Files.exists(keepColdArt), "keeps referenced job")
+        assertTrue(Files.exists(nonNumeric.resolve("keep")), "never touches non-numeric entries")
+
+        // Empty referenced set aborts without deleting anything.
+        val emptyCleanup = ArchiveOrphanCleanup(archived.paths, { emptySet() }, { false }, storage, maxPerPass = 10, pauseMs = 0L, report = {})
+        assertEquals(0, emptyCleanup.run())
+        assertTrue(Files.exists(artArchive.resolve("$old3")))
+    }
 }
