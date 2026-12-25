@@ -13,12 +13,56 @@ class JobStorage(private val paths: DataPaths, private val store: Store) {
     private fun <T> locked(id: Long, action: () -> T): T {
         val locks = Files.createDirectories(paths.dataDir.resolve("job-storage-locks"))
         // Keep the lock files bounded without ever unlinking a lock another process may hold.
-        return withFileLock(locks.resolve("${id % 1024}.lock"), block = action)
+        // Use a dedicated ref-counted path monitor so bulk archive I/O never stalls unrelated artifact writes.
+        val lock = locks.resolve("${id % 1024}.lock")
+        return withPathLock(lock) { monitor -> withFileLock(lock, monitor, block = action) }
     }
 
     /** The candidate list may predate a retry or even a second completion. */
     internal fun <T> ifEnded(id: Long, finished: Long, action: () -> T): T? = locked(id) {
         if (store.endedAt(id) == finished) action() else null
+    }
+
+    /**
+     * Remove every hot and archived directory, symlink, and worktree belonging to deleted job [id], serialized with
+     * archivers and retries. The hot artifact symlink goes before its archived target so readers never see a dangling
+     * link. Archive deletions are paced gently so spinning volumes stay responsive to probes and active jobs.
+     */
+    internal fun deleteFiles(id: Long, gentle: Boolean = true, log: (String) -> Unit = { System.err.println("job delete: $it") }) = locked(id) {
+        removeJobFiles(id, gentle, log)
+    }
+
+    /** Remove orphaned files for [id] only if [stillReferenced] remains false once its storage lock is held. */
+    internal fun deleteOrphanedFiles(id: Long, stillReferenced: (Long) -> Boolean, log: (String) -> Unit = { System.err.println("archive orphan cleanup: $it") }): Boolean = locked(id) {
+        if (stillReferenced(id)) return@locked false
+        removeJobFiles(id, gentle = true, log = log)
+        true
+    }
+
+    private fun removeJobFiles(id: Long, gentle: Boolean, log: (String) -> Unit) {
+        val name = id.toString()
+        fun remove(path: Path, archive: Boolean) {
+            try {
+                if (!Files.exists(path, NOFOLLOW_LINKS)) return
+                if (archive && gentle) deleteTreeGentle(path, ignoreMissing = true)
+                else deleteTree(path, ignoreMissing = true)
+            } catch (failure: Exception) {
+                log("job $id could not remove $path: ${failure.javaClass.simpleName}: ${failure.message}")
+            }
+        }
+        // Remove hot links/directories first so no reader resolves through a symlink whose archive target is gone.
+        val hotArtifacts = paths.dataDir.resolve("nomad/artifacts")
+        remove(hotArtifacts.resolve(name), archive = false)
+        remove(hotArtifacts.resolve(".archive-link-$name"), archive = false)
+        paths.artifactArchive?.takeIf { Files.isDirectory(it) }?.let { remove(it.resolve(name), archive = true) }
+        remove(paths.jobsDir.resolve(name), archive = false)
+        remove(paths.jobsDir.resolve(".archived-$name"), archive = false)
+        paths.jobsArchive?.takeIf { Files.isDirectory(it) }?.let { remove(it.resolve(name), archive = true) }
+        val workParent = paths.dataDir.resolve("work")
+        if (Files.isDirectory(workParent)) {
+            workParent.toFile().listFiles { f -> f.name == name || f.name.startsWith("$name@") }.orEmpty()
+                .forEach { remove(it.toPath(), archive = false) }
+        }
     }
 
     /** Publish complete hot copies before the database makes the job runnable. */

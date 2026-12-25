@@ -415,7 +415,19 @@ class DbCompactionTest {
         assertTrue(after.freeBytes < after.bytes / 10)
         assertFalse(Files.exists(store.maintenance.vacuumMarker))
         assertContains(store.maintenance.compaction().vacuum!!, "MB →")
+        assertEquals(DbCompaction.AUTO_VACUUM_INCREMENTAL, store.maintenance.autoVacuumMode())
         for (case in store.plans.cases(id)) assertEquals(json(expected(records.getValue(case.index))), json(case.record))
+
+        // Once auto_vacuum is INCREMENTAL, deleting rows reclaims space even while busy() is true and free disk is 0.
+        store.finish(id, Status.DONE)
+        assertTrue(store.deleteJob(id))
+        val beforeIncremental = store.maintenance.database()
+        assertTrue(beforeIncremental.freeBytes > 0)
+        val incremental = DbCompaction(store, { 0L }, { true }, log = {}, pauseMs = 0, vacuumMinFreeBytes = 0)
+        assertTrue(incremental.maybeVacuum())
+        val afterIncremental = store.maintenance.database()
+        assertTrue(afterIncremental.bytes < beforeIncremental.bytes, "${beforeIncremental.bytes} → ${afterIncremental.bytes}")
+        assertContains(store.maintenance.compaction().vacuum!!, "incremental:")
     }
 
     @Test
@@ -447,6 +459,10 @@ class DbCompactionTest {
         assertContains(page, "<h2>Database</h2>")
         assertContains(page, "50 of 200 case records (25%)")
         assertContains(page, "3 distinct build provenances")
+
+        val done = diskPage(null, database = database.copy(compaction = database.compaction.copy(migratedAt = 1_000L)))
+        assertContains(done, "compaction: done <span title=")
+        assertFalse("&lt;span" in done, "completed compaction timestamp must not be HTML-escaped")
     }
 
     @Test

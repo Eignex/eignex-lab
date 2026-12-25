@@ -156,6 +156,35 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
             .isNotEmpty()
     }
 
+    /** Whether unpaused work is running or pinned locally on this machine (ignoring cloud-only jobs). */
+    fun hasLocalActiveWork(): Boolean = reading {
+        rows("SELECT 1 FROM jobs WHERE status IN ('QUEUED', 'RUNNING') AND paused = 0 AND cancel_requested = 0 AND host = ? LIMIT 1",
+            Experiments.LAB_HOST) { true }.isNotEmpty() ||
+            rows("""SELECT 1 FROM execution_sessions s JOIN jobs j ON j.id = s.job_id
+                WHERE s.desired != 'stop' AND s.cpu_enforcement = ? AND j.status IN ('QUEUED', 'RUNNING') LIMIT 1""",
+                CpuEnforcement.ADVISORY_NATIVE.stored) { true }.isNotEmpty()
+    }
+
+    /** Every job ID referenced by `jobs` or any auxiliary table, for safe archived-file orphan sweeping. */
+    fun referencedJobIds(): Set<Long> = reading {
+        buildSet {
+            rows("SELECT id FROM jobs") { it.getLong(1) }.forEach(::add)
+            rows("SELECT DISTINCT job_id FROM holds") { it.getLong(1) }.forEach(::add)
+            rows("SELECT DISTINCT job_id FROM execution_sessions") { it.getLong(1) }.forEach(::add)
+            rows("SELECT DISTINCT last_job FROM schedules WHERE last_job IS NOT NULL") { it.getLong(1) }.forEach(::add)
+            rows("SELECT DISTINCT job_id FROM bench_selections") { it.getLong(1) }.forEach(::add)
+        }
+    }
+
+    /** Whether job [id] is still referenced by `jobs` or any auxiliary table. */
+    fun isJobReferenced(id: Long): Boolean = reading {
+        rows("SELECT 1 FROM jobs WHERE id = ? LIMIT 1", id) { true }.isNotEmpty() ||
+            rows("SELECT 1 FROM holds WHERE job_id = ? LIMIT 1", id) { true }.isNotEmpty() ||
+            rows("SELECT 1 FROM execution_sessions WHERE job_id = ? LIMIT 1", id) { true }.isNotEmpty() ||
+            rows("SELECT 1 FROM schedules WHERE last_job = ? LIMIT 1", id) { true }.isNotEmpty() ||
+            rows("SELECT 1 FROM bench_selections WHERE job_id = ? LIMIT 1", id) { true }.isNotEmpty()
+    }
+
     private fun jobsWhere(where: String, vararg values: Any?, withCommands: Boolean = true): List<Job> =
         rows("SELECT * FROM jobs WHERE $where", *values) { job(it) }.let { jobs ->
             if (withCommands) return@let jobs.map { it.copy(commands = commands(it.id)) }

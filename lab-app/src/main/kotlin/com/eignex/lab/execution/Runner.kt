@@ -51,21 +51,31 @@ class Runner(
         }
         // Ended jobs live on the archive volume once archived; that is the space trimming keeps free.
         val trimmed = config.jobsArchive ?: config.jobsDir
+        val storage = JobStorage(config.paths, store)
         JobTrim(trimmed, store::ended, { freeBytes(trimmed) }, ::log,
             held = { store.holds.active().mapTo(HashSet()) { it.job } }, graceMs = config.trimGraceMs,
             criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
-            maxAgeMs = config.trimAgeMs, storage = JobStorage(config.paths, store)).start()
+            maxAgeMs = config.trimAgeMs, storage = storage).start()
         if (config.jobRetentionMs > 0) JobRetention(store::ended, config.jobRetentionMs,
             held = { store.holds.active().mapTo(HashSet()) { it.job } },
-            forget = { id -> store.deleteJob(id).also { if (it) deleteTree(config.jobDir(id)) } }).start()
+            forget = { id -> store.deleteJob(id).also { if (it) storage.deleteFiles(id, log = ::println) } }).start()
+        ArchiveOrphanCleanup(config.paths, store::referencedJobIds, store::isJobReferenced, storage).start()
         DbCompaction(store, { freeBytes(config.dataDir) }, { store.active(withCommands = false).any { it.status == Status.RUNNING } }).start()
         periodic("schedules", SCHEDULE_POLL_MS) { if (!stopping) enqueueScheduled() }
         periodic("session-manifests", MS_PER_HOUR) {
             val moved = drain(200) { store.executionMaintenance.moveManifests() }
             if (moved > 0) println("moved $moved session manifests to their own table")
-            val before = System.currentTimeMillis() - MS_PER_DAY
-            val dropped = drain(200) { store.executionMaintenance.dropDoneManifests(before) }
-            if (dropped > 0) println("dropped the manifests of $dropped sessions of jobs done over a day ago")
+            val now = System.currentTimeMillis()
+            val dropped = drain(200) {
+                store.executionMaintenance.dropEndedManifests(
+                    doneBefore = now - MS_PER_DAY,
+                    cancelledBefore = now - CANCELLED_MANIFEST_RETENTION_MS,
+                    failedBefore = now - FAILED_MANIFEST_RETENTION_MS,
+                )
+            }
+            if (dropped > 0) println("dropped the manifests of $dropped stopped sessions of ended jobs")
+            val deadSelections = drain(200) { store.executionMaintenance.dropDeadSelections() }
+            if (deadSelections > 0) println("dropped $deadSelections dead preparation selections")
             // Committed attempts from before results were kept slim: their case records already live in `cases`.
             val slimmed = drainCursor { store.executionMaintenance.slimAcceptedResults(it) }
             if (slimmed > 0) println("slimmed $slimmed batches of committed results to their metadata")
@@ -147,5 +157,7 @@ class Runner(
     private companion object {
         const val IDLE_POLL_MS = 2000L
         const val SCHEDULE_POLL_MS = 10_000L
+        const val CANCELLED_MANIFEST_RETENTION_MS = 6L * 3_600_000L
+        const val FAILED_MANIFEST_RETENTION_MS = 48L * 3_600_000L
     }
 }

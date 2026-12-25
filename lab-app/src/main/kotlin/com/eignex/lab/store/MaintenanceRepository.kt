@@ -121,15 +121,34 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
         return DatabaseReport(pragma("page_size"), pragma("page_count"), pragma("freelist_count"), provenances, compaction())
     }
 
+    /** SQLite `auto_vacuum` mode: 0 = NONE, 1 = FULL, 2 = INCREMENTAL. */
+    fun autoVacuumMode(): Int = synchronized(lock) {
+        connection.createStatement().use { s -> s.executeQuery("PRAGMA auto_vacuum").use { r -> r.next(); r.getInt(1) } }
+    }
+
+    /** Reclaim up to [pages] free pages when `auto_vacuum = INCREMENTAL`, returning how many free pages were dropped. */
+    fun incrementalVacuum(pages: Int): Long = synchronized(lock) {
+        val before = connection.createStatement().use { s -> s.executeQuery("PRAGMA freelist_count").use { r -> r.next(); r.getLong(1) } }
+        if (before == 0L) return@synchronized 0L
+        connection.createStatement().use { s ->
+            s.execute("PRAGMA incremental_vacuum($pages)")
+            s.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        }
+        val after = connection.createStatement().use { s -> s.executeQuery("PRAGMA freelist_count").use { r -> r.next(); r.getLong(1) } }
+        maxOf(0L, before - after)
+    }
+
     /**
-     * VACUUM the database, giving its free pages back to the disk, then checkpoint the write-ahead log it went through
-     * and cut it back. It holds the write lock throughout: this store's other callers wait on its lock, and every other
-     * process's writes wait while [vacuumMarker] is there ([waitWhileBusy]). Readers in other processes go on reading.
+     * VACUUM the database, switching `auto_vacuum` to `INCREMENTAL` so later deletions can reclaim space without needing
+     * twice the used size free on disk, then checkpoint the write-ahead log it went through and cut it back. It holds
+     * the write lock throughout: this store's other callers wait on its lock, and every other process's writes wait
+     * while [vacuumMarker] is there ([waitWhileBusy]). Readers in other processes go on reading.
      */
     fun vacuum() = synchronized(lock) {
         Files.writeString(vacuumMarker, "${now()}\n")
         try {
             connection.createStatement().use { s ->
+                s.execute("PRAGMA auto_vacuum = INCREMENTAL")
                 s.execute("VACUUM")
                 s.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             }

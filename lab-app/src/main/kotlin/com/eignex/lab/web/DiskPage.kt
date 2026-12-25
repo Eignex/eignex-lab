@@ -201,15 +201,24 @@ private fun databaseSection(database: DatabaseReport): Html = buildHtml {
         emit(database.provenances)
         text(" distinct build provenances kept once")
     }
-    val progress =
+    val progress: Html = buildHtml {
         when {
-            compaction.migratedAt != null -> "done ${ago(compaction.migratedAt)}"
-            compaction.startedAt == null -> "not started"
-            else ->
-                "${compaction.scanned} of ${compaction.total ?: "?"} case records${compaction.total
-                        ?.takeIf { it > 0 }
-                        ?.let { " (${minOf(100, compaction.scanned * 100 / it)}%)" } ?: ""}"
+            compaction.migratedAt != null -> {
+                text("done ")
+                emit(ago(compaction.migratedAt))
+            }
+            compaction.startedAt == null -> text("not started")
+            else -> {
+                emit(compaction.scanned)
+                text(" of ")
+                emit(compaction.total ?: "?")
+                text(" case records")
+                compaction.total?.takeIf { it > 0 }?.let {
+                    text(" (${minOf(100, compaction.scanned * 100 / it)}%)")
+                }
+            }
         }
+    }
     ul {
         li {
             text("compaction: ")

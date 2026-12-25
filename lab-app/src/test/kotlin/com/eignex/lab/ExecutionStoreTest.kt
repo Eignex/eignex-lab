@@ -534,6 +534,66 @@ class ExecutionStoreTest {
         assertFailsWith<IllegalArgumentException> { store.execution.manifest("done") }
     }
 
+    @Test fun `ended manifest pruning drops non-essential cancelled and failed manifests while keeping retry manifests`() {
+        val cancelled = job(); val failed = job(); val keptJob = job()
+        val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("f", "c".repeat(64), 1)), store.job(cancelled)!!.experiment.repository, "d".repeat(40), "linux", "amd64", "test")
+        val reusable = listOf(ReusableBuild("e".repeat(64), bundle))
+        val benchSpec = store.job(cancelled)!!.experiment.copy(bench = BenchSpec("bench.json"))
+        val arm = PlannedArm(Arm("a", emptyMap()), bundle.commit)
+        val prepManifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(),
+            WorkManifest("prep-committed", "r1", benchSpec, listOf(arm), emptyList(), listOf(bundle), budget,
+                schemaVersion = 9, preparationTimeoutSec = 60, reusableBuilds = reusable))
+        store.execution.createSession("prep-committed", cancelled, ExecutionClass.PREPARE, "r1", budget, token, "{}", 1000, manifest = prepManifest)
+        store.execution.bind("prep-committed", token, "alloc-p", "node-p", "r1", 1000)
+        val claim = store.execution.claim("prep-committed", token, "alloc-p", 1001)!!
+        store.execution.phase(claim.owner, "uploading", 1002)
+        assertTrue(store.execution.commit(claim.owner, IterationResult(emptyList(), preparation = PreparationResult(emptyList(), listOf(bundle))), 1003))
+        store.execution.createSession("solve-old", cancelled, ExecutionClass.SOLVE, "r1", budget, token, "{}", 1004, manifest = "{}")
+        store.execution.loseSession("prep-committed", "stop"); store.execution.loseSession("solve-old", "stop")
+        store.requestCancel(cancelled)
+
+        // Verify reusableBuilds was deduplicated into manifest_parts and manifestSummary still reports hasReusableBuilds.
+        assertTrue(store.execution.manifestSummary("prep-committed").hasReusableBuilds)
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+            db.prepareStatement("SELECT manifest FROM execution_manifests WHERE session_id = 'prep-committed'").use { s ->
+                s.executeQuery().use { r -> assertTrue(r.next()); assertContains(r.getString(1), "reusableBuildsPartRef") }
+            }
+        }
+
+        val failedManifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(),
+            WorkManifest("f-latest", "r1", benchSpec, listOf(arm), emptyList(), listOf(bundle), budget, preparationTimeoutSec = 60))
+        store.execution.createSession("f-old", failed, ExecutionClass.PREPARE, "r1", budget, token, "{}", 1000, manifest = "{}")
+        store.execution.createSession("f-latest", failed, ExecutionClass.PREPARE, "r1", budget, token, "{}", 1001, manifest = failedManifest)
+        store.execution.loseSession("f-old", "stop"); store.execution.loseSession("f-latest", "stop")
+        store.finish(failed, Status.FAILED, "boom")
+
+        assertEquals(2, store.executionMaintenance.dropEndedManifests(doneBefore = Long.MAX_VALUE, cancelledBefore = Long.MAX_VALUE, failedBefore = Long.MAX_VALUE))
+        assertFailsWith<IllegalArgumentException> { store.execution.manifest("solve-old") }
+        assertFailsWith<IllegalArgumentException> { store.execution.manifest("f-old") }
+        // Both essential manifests survive.
+        assertEquals(reusable, store.execution.manifest("prep-committed").reusableBuilds)
+        assertEquals("f-latest", store.execution.manifest("f-latest").session)
+
+        // Dead selections are dropped for ended jobs while kept for active preparation attempts.
+        store.execution.createSession("active-prep", keptJob, ExecutionClass.PREPARE, "r1", budget, token, "{}", 1000, manifest = "{}")
+        store.execution.bind("active-prep", token, "alloc-k", "node-k", "r1", 1000)
+        val activeClaim = store.execution.claim("active-prep", token, "alloc-k", 1001)!!
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+            db.createStatement().execute("INSERT INTO execution_selections (job_id, generation, request_hash, selected) VALUES ($cancelled, 1, 'h1', '[]')")
+            db.createStatement().execute("INSERT INTO execution_selections (job_id, generation, request_hash, selected) VALUES ($keptJob, ${activeClaim.owner.generation}, 'h2', '[]')")
+            db.createStatement().execute("INSERT INTO execution_selections (job_id, generation, request_hash, selected) VALUES ($keptJob, ${activeClaim.owner.generation + 9}, 'h3', '[]')")
+        }
+        assertEquals(2, store.executionMaintenance.dropDeadSelections())
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+            db.createStatement().executeQuery("SELECT job_id, generation FROM execution_selections").use { r ->
+                assertTrue(r.next())
+                assertEquals(keptJob, r.getLong(1))
+                assertEquals(activeClaim.owner.generation.toLong(), r.getLong(2))
+                assertFalse(r.next())
+            }
+        }
+    }
+
     @Test fun `a committed attempt keeps its metadata and digest, not its case records, and still fences a retry`() {
         val id = job(); bind(id)
         val claim = store.execution.claim("s", token, "alloc-s", 1001)!!
