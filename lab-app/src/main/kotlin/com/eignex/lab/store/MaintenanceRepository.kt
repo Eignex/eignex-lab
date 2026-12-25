@@ -131,7 +131,20 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
         val before = connection.createStatement().use { s -> s.executeQuery("PRAGMA freelist_count").use { r -> r.next(); r.getLong(1) } }
         if (before == 0L) return@synchronized 0L
         connection.createStatement().use { s ->
-            s.execute("PRAGMA incremental_vacuum($pages)")
+            // Xerial SQLite JDBC steps Statement.execute() once without finishing a mutating PRAGMA's stepping; drain
+            // any ResultSet and loop until the requested pages are reclaimed or no free pages remain.
+            var last = before
+            var remaining = minOf(pages.toLong(), before)
+            while (remaining > 0L) {
+                if (s.execute("PRAGMA incremental_vacuum($remaining)")) {
+                    s.resultSet?.use { r -> while (r.next()) {} }
+                }
+                val current = s.executeQuery("PRAGMA freelist_count").use { r -> r.next(); r.getLong(1) }
+                val dropped = last - current
+                if (dropped <= 0L) break
+                remaining -= dropped
+                last = current
+            }
             s.execute("PRAGMA wal_checkpoint(PASSIVE)")
         }
         val after = connection.createStatement().use { s -> s.executeQuery("PRAGMA freelist_count").use { r -> r.next(); r.getLong(1) } }

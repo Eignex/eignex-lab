@@ -163,17 +163,46 @@ class JobDirArchiver(
                     destAttrs.size() == attrs.size() &&
                     destAttrs.lastModifiedTime() == attrs.lastModifiedTime()) {
                     val recent = kotlin.math.abs(copyStartedAt - attrs.lastModifiedTime().toMillis()) <= SAME_TICK_WINDOW_MS
-                    verified?.set(relative, stampOf(entry, attrs, sha256 = if (recent) hashFile(entry) else null))
+                    if (!recent) {
+                        val stamp = stampOf(entry, attrs)
+                        val after = runCatching { Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+                            .getOrNull()?.let { stampOf(entry, it) }
+                        if (after == stamp) verified?.set(relative, stamp)
+                    }
                     continue
                 }
             }
             Files.createDirectories(destination.parent)
+            val beforeCopy = stampOf(entry, attrs)
             val temporary = destination.resolveSibling(".archiving-$name")
-            Files.copy(entry, temporary, REPLACE_EXISTING, COPY_ATTRIBUTES)
+            val recent = kotlin.math.abs(copyStartedAt - beforeCopy.mtime.toMillis()) <= SAME_TICK_WINDOW_MS
+            val digest = if (recent) {
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                Files.newInputStream(entry).use { input ->
+                    Files.newOutputStream(temporary).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            md.update(buffer, 0, n)
+                            output.write(buffer, 0, n)
+                        }
+                    }
+                }
+                try { Files.setLastModifiedTime(temporary, beforeCopy.mtime) } catch (_: Exception) {}
+                try { Files.setPosixFilePermissions(temporary, Files.getPosixFilePermissions(entry, NOFOLLOW_LINKS)) } catch (_: Exception) {}
+                md.digest().hex()
+            } else {
+                Files.copy(entry, temporary, REPLACE_EXISTING, COPY_ATTRIBUTES)
+                null
+            }
             Files.move(temporary, destination, ATOMIC_MOVE, REPLACE_EXISTING)
-            val afterCopy = runCatching { Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }.getOrNull() ?: attrs
-            val recent = kotlin.math.abs(copyStartedAt - afterCopy.lastModifiedTime().toMillis()) <= SAME_TICK_WINDOW_MS
-            verified?.set(relative, stampOf(entry, afterCopy, sha256 = if (recent) hashFile(entry) else null))
+            val afterCopy = runCatching { Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+                .getOrNull()?.let { stampOf(entry, it) }
+            // Only cache the stamp if the source stayed completely unchanged across the copy; otherwise force pass 2 to recopy.
+            if (afterCopy == beforeCopy) {
+                verified?.set(relative, beforeCopy.copy(sha256 = digest))
+            }
             copied++
         }
         return copied
