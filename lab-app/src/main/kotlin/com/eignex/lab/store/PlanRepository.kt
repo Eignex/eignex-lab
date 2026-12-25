@@ -339,7 +339,8 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         if (!state.first.isActive && weight <= PAGE_CHARACTERS &&
             jobState(jobId) == state && caseRevision(jobId) == revision) {
             synchronized(pages) {
-                while (pages.size >= PAGE_JOBS || pageWeight + weight > PAGE_CHARACTERS) {
+                pages.remove(jobId)?.let { pageWeight -= it.weight }
+                while (pages.isNotEmpty() && (pages.size >= PAGE_JOBS || pageWeight + weight > PAGE_CHARACTERS)) {
                     val oldest = pages.entries.iterator()
                     pageWeight -= oldest.next().value.weight
                     oldest.remove()
