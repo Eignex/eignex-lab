@@ -82,7 +82,7 @@ class Runner(
             // Provenances stored whole before their shared parts were kept once.
             val split = drainCursor { store.plans.splitProvenances(it) }
             if (split > 0) println("split the shared parts out of $split batches of provenances")
-            val droppedProvenances = store.plans.dropUnusedProvenances(idle = { !stopping && store.activeJobs().none { it.status == Status.RUNNING } })
+            val droppedProvenances = store.plans.dropUnusedProvenances(idle = { !stopping }, graceMs = PROVENANCE_ORPHAN_GRACE_MS)
             if (droppedProvenances > 0) println("dropped $droppedProvenances provenances no kept case names")
             val droppedParts = store.plans.dropUnusedProvenanceParts()
             if (droppedParts > 0) println("dropped $droppedParts provenance parts no kept provenance names")
@@ -159,5 +159,6 @@ class Runner(
         const val SCHEDULE_POLL_MS = 10_000L
         const val CANCELLED_MANIFEST_RETENTION_MS = 6L * 3_600_000L
         const val FAILED_MANIFEST_RETENTION_MS = 48L * 3_600_000L
+        const val PROVENANCE_ORPHAN_GRACE_MS = MS_PER_DAY
     }
 }

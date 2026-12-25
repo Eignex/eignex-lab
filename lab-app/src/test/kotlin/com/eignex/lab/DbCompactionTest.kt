@@ -581,6 +581,64 @@ class DbCompactionTest {
     }
 
     @Test
+    fun `non-idle provenance pruning drops stale orphans while running and preserves recently touched or referenced rows`() {
+        val file = testDir("lab").resolve("lab.db")
+        val store = Store(file)
+        val runningJob = experiment(store, problems = 1, arms = 1)
+        val goneJob = experiment(store, problems = 1, arms = 1)
+        val keptProv = """{"runtime":{"vm":"kept"}}"""
+        val staleOrphanProv = """{"runtime":{"vm":"stale"}}"""
+        val freshOrphanProv = """{"runtime":{"vm":"fresh"}}"""
+        val touchedOrphanProv = """{"runtime":{"vm":"touched"}}"""
+        val refStoredProv = """{"runtime":{"vm":"ref-stored"}}"""
+        val staleSha = sha256Hex(staleOrphanProv)
+        val freshSha = sha256Hex(freshOrphanProv)
+        val touchedSha = sha256Hex(touchedOrphanProv)
+        val refStoredSha = sha256Hex(refStoredProv)
+
+        store.caseRecord(runningJob, 0, """{"kind":"satisfy","feasible":true,"buildProvenance":$keptProv}""")
+        store.caseRecord(goneJob, 0, """{"kind":"satisfy","feasible":true,"buildProvenance":$staleOrphanProv}""")
+        store.finish(goneJob, Status.DONE)
+        assertTrue(store.deleteJob(goneJob))
+
+        // Active RUNNING job and live session exist; strict idle mode cannot run, but grace-period mode can.
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().execute("UPDATE jobs SET status = 'RUNNING', running_since = 1000 WHERE id = $runningJob")
+        }
+        store.plans.putProvenance(freshSha, freshOrphanProv)
+        store.plans.putProvenance(touchedSha, touchedOrphanProv)
+        store.plans.putProvenance(refStoredSha, refStoredProv)
+
+        val nowMs = System.currentTimeMillis()
+        val oldMs = nowMs - 3 * MS_PER_DAY
+        DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.prepareStatement("UPDATE provenances SET touched_at = ? WHERE sha IN (?, ?, ?)").use { s ->
+                s.setLong(1, oldMs)
+                s.setString(2, staleSha)
+                s.setString(3, touchedSha)
+                s.setString(4, refStoredSha)
+                s.executeUpdate()
+            }
+        }
+
+        // Confirming presence via hasProvenance refreshes touched_at for in-flight workers.
+        assertTrue(store.plans.hasProvenance(touchedSha))
+        // Writing a pre-compacted record carrying buildProvenanceRef also refreshes touched_at.
+        val refJob = experiment(store, problems = 1, arms = 1)
+        store.caseRecord(refJob, 0, """{"kind":"satisfy","feasible":true,"buildProvenanceRef":"$refStoredSha"}""")
+        store.finish(refJob, Status.DONE)
+        assertTrue(store.deleteJob(refJob))
+
+        assertEquals(0, store.plans.dropUnusedProvenances(idle = { true }), "strict idle mode skips while a job runs")
+        assertEquals(1, store.plans.dropUnusedProvenances(idle = { true }, graceMs = MS_PER_DAY), "drops only the stale unreferenced orphan")
+        assertFalse(store.plans.hasProvenance(staleSha), "stale orphan was removed")
+        assertTrue(store.plans.hasProvenance(freshSha), "fresh orphan inside grace window stays")
+        assertTrue(store.plans.hasProvenance(touchedSha), "provenance refreshed by hasProvenance stays")
+        assertTrue(store.plans.hasProvenance(refStoredSha), "provenance refreshed by buildProvenanceRef write stays")
+        assertEquals(Json.parseToJsonElement(keptProv), store.plans.cases(runningJob).single().record?.jsonObject?.get("buildProvenance"))
+    }
+
+    @Test
     fun `checks above the decoding limit stay uncompressed`() {
         val payload = "{\"v\":\"${"a".repeat(5000)}\"}"
         assertNotNull(StoredChecks.compact(payload, maxBytes = 10_000))

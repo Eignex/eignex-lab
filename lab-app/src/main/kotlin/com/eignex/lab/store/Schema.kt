@@ -101,6 +101,17 @@ internal object Schema {
             s.execute("CREATE INDEX IF NOT EXISTS cases_problem ON cases (job_id, problem_idx)")
             s.execute("CREATE INDEX IF NOT EXISTS commands_job_status ON commands (job_id, status, host, idx, started_at, finished_at)")
         } },
+        // 30: track when each build provenance was last stored or confirmed present so orphan pruning can safely
+        // reclaim stale unreferenced provenances while jobs are running. Existing rows start at the migration time so
+        // in-flight workers that checked `hasProvenance` before upgrading stay protected for the full grace window.
+        { db -> db.createStatement().use { s ->
+            val columns = s.columns("provenances")
+            if ("touched_at" !in columns) {
+                val at = System.currentTimeMillis()
+                s.execute("ALTER TABLE provenances ADD COLUMN touched_at INTEGER NOT NULL DEFAULT 0")
+                s.execute("UPDATE provenances SET touched_at = $at WHERE touched_at = 0")
+            }
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */
