@@ -49,6 +49,7 @@ with_lock() {
       zsystem flock -t 0 -f fd -- "$1" 2>/dev/null || exit '"$locked_status"'
       shift
       "$@"
+      exit $?
     ' _ "$lock" "$@"
   elif command -v flock >/dev/null 2>&1; then
     flock -n -E "$locked_status" "$lock" "$@"
@@ -325,7 +326,7 @@ run_watchdog() {
   if [[ -r "$state_file" ]] && jq -e 'type == "object"' "$state_file" >/dev/null 2>&1; then
     state="$(cat "$state_file")"
   else
-    state='{"restarts":[],"downNodes":{},"outboxStallSince":0,"outboxIds":[],"starvationSince":0,"starvationWatermark":"","idleCloudSince":0,"lastScalerNudgeAt":0}'
+    state='{"restarts":[],"downNodes":{},"outboxFirstSeen":{},"starvationSince":0,"starvationWatermark":"","idleCloudSince":0,"lastScalerNudgeAt":0}'
   fi
 
   local stalls_json='[]' purged_json='[]' errors_json='[]'
@@ -353,7 +354,7 @@ run_watchdog() {
               --arg cls "$node_class" --arg cap "$node_cap" \
               '$a + [{id:$id, name:$name, nodeClass:$cls, cap:$cap}]')"
             if [[ "$node_elig" != "ineligible" ]]; then
-              active_allocs=0
+              active_allocs=-1
               if allocs_json="$(nomad_curl GET "/v1/node/$node_id/allocations" 2>/dev/null)" && jq -e 'type == "array"' <<< "$allocs_json" >/dev/null 2>&1; then
                 active_allocs="$(jq '[.[] | select(.ClientStatus == "pending" or .ClientStatus == "running" or .ClientStatus == "unknown")] | length' <<< "$allocs_json")"
               fi
@@ -362,6 +363,7 @@ run_watchdog() {
               fi
               if [[ "$node_class" != *mac* && "$node_class" != *native* && "$node_class" != *darwin* ]]; then
                 ready_cloud_total=$((ready_cloud_total + 1))
+                # Treat failed allocation queries (active_allocs < 0) as unknown/busy rather than idle.
                 (( active_allocs == 0 )) || ready_cloud_busy=$((ready_cloud_busy + 1))
               fi
             fi
@@ -445,44 +447,37 @@ run_watchdog() {
 
   # 3 & 4. SQLite read-only invariant checks (outbox stall + end-to-end queue starvation + idle cloud leases).
   local db="$data/lab.db"
-  local outbox_since outbox_ids_json starvation_since starvation_wm idle_cloud_since last_scaler_nudge
-  outbox_since="$(jq -r '.outboxStallSince // 0' <<< "$state")"
-  outbox_ids_json="$(jq -c '.outboxIds // []' <<< "$state")"
+  local prev_outbox_first_seen new_outbox_first_seen='{}' starvation_since starvation_wm idle_cloud_since last_scaler_nudge
+  prev_outbox_first_seen="$(jq -c '.outboxFirstSeen // {}' <<< "$state")"
   starvation_since="$(jq -r '.starvationSince // 0' <<< "$state")"
   starvation_wm="$(jq -r '.starvationWatermark // ""' <<< "$state")"
   idle_cloud_since="$(jq -r '.idleCloudSince // 0' <<< "$state")"
   last_scaler_nudge="$(jq -r '.lastScalerNudgeAt // 0' <<< "$state")"
 
-  local active_jobs=0 active_attempts=0 active_leases=0
+  local active_jobs=0 active_attempts=0 active_leases=0 local_busy=0
   if [[ -r "$db" ]] && command -v sqlite3 >/dev/null 2>&1; then
-    # 3. Outbox stall (only meaningful when Nomad server is reachable).
+    # 3. Outbox stall (only meaningful when Nomad server is reachable; track first-seen per intent ID).
     if (( nomad_ok == 1 )); then
       local outbox_rows
-      if outbox_rows="$(sql_query "$db" "SELECT id, operation FROM execution_outbox WHERE acknowledged = 0 ORDER BY id LIMIT 20;")"; then
-        local cur_ids='[]' has_stop=0 row_id row_op
+      if outbox_rows="$(sql_query "$db" "SELECT id, operation FROM execution_outbox WHERE acknowledged = 0 ORDER BY id LIMIT 100;")"; then
+        local row_id row_op first_seen age max_stop_age=0 max_any_age=0 stalled_count=0
         while IFS='|' read -r row_id row_op; do
           [[ -n "$row_id" ]] || continue
-          cur_ids="$(jq -cn --argjson a "$cur_ids" --arg id "$row_id" '$a + [$id]')"
-          [[ "$row_op" == "STOP" || "$row_op" == "stop" ]] && has_stop=1
+          first_seen="$(jq -r --arg id "$row_id" --argjson now "$now" '.[$id] // $now' <<< "$prev_outbox_first_seen")"
+          new_outbox_first_seen="$(jq -cn --argjson m "$new_outbox_first_seen" --arg id "$row_id" --argjson t "$first_seen" '$m + {($id): $t}')"
+          age=$((now - first_seen))
+          if [[ "$row_op" == "STOP" || "$row_op" == "stop" ]]; then
+            (( age > max_stop_age )) && max_stop_age="$age"
+            (( age >= outbox_stall_sec )) && stalled_count=$((stalled_count + 1))
+          else
+            (( age > max_any_age )) && max_any_age="$age"
+            (( age >= outbox_stall_sec && journal_held == 0 && volume_held == 0 )) && stalled_count=$((stalled_count + 1))
+          fi
         done <<< "$outbox_rows"
-        local cur_count
-        cur_count="$(jq 'length' <<< "$cur_ids")"
-        if (( cur_count > 0 )); then
-          # Did at least one previously unacknowledged intent stay unacknowledged?
-          local overlapping=0
-          if jq -e --argjson prev "$outbox_ids_json" 'any(.[]; . as $x | $prev | index($x) != null)' <<< "$cur_ids" >/dev/null 2>&1; then
-            overlapping=1
-          fi
-          if (( outbox_since == 0 || overlapping == 0 )); then
-            outbox_since="$now"
-          fi
-          outbox_ids_json="$cur_ids"
-          if (( now - outbox_since >= outbox_stall_sec )) && (( has_stop == 1 || (journal_held == 0 && volume_held == 0) )); then
-            add_stall "outbox-stalled:${cur_count}-unacked-$((now - outbox_since))s"
-          fi
-        else
-          outbox_since=0
-          outbox_ids_json='[]'
+        if (( max_stop_age >= outbox_stall_sec )); then
+          add_stall "outbox-stalled:${stalled_count}-unacked-${max_stop_age}s"
+        elif (( max_any_age >= outbox_stall_sec && journal_held == 0 && volume_held == 0 )); then
+          add_stall "outbox-stalled:${stalled_count}-unacked-${max_any_age}s"
         fi
       fi
     fi
@@ -496,23 +491,29 @@ run_watchdog() {
         (SELECT COALESCE(MAX(created_at), 0) FROM execution_sessions),
         (SELECT COALESCE(MAX(finished_at), 0) FROM iteration_attempts),
         (SELECT COUNT(*) FROM execution_checks),
-        (SELECT COUNT(*) FROM capacity_leases WHERE expires_at > $((now * 1000)));")"; then
+        (SELECT COUNT(*) FROM capacity_leases WHERE expires_at > $((now * 1000))),
+        (SELECT COUNT(*) FROM jobs WHERE status = 'RUNNING' AND local = 1);")"; then
       local max_event max_sess max_fin checks_cnt
-      IFS='|' read -r active_jobs active_attempts max_event max_sess max_fin checks_cnt active_leases <<< "$stats_line"
+      IFS='|' read -r active_jobs active_attempts max_event max_sess max_fin checks_cnt active_leases local_busy <<< "$stats_line"
       local cur_wm="${max_event:-0}:${max_sess:-0}:${max_fin:-0}:${checks_cnt:-0}"
+      local native_held=0
+      if (( local_busy > 0 )) || [[ -e "$data/nomad/update-pending" ]]; then
+        native_held=1
+      fi
 
       # Match queued work against the idle ready nodes' actual target placement capabilities (host, nodeTags, market,
-      # and planned bench case requiredTags). Never treat an incompatible idle node (e.g. ARM Mac for x86_64 work) as
-      # starvation.
+      # and planned bench case requiredTags), excluding native targets while local analysis or a pending update holds
+      # native admission.
       local compatible_idle=0 idle_target_count
       idle_target_count="$(jq 'length' <<< "$idle_classes_json")"
       if (( nomad_ok == 1 && journal_held == 0 && volume_held == 0 && active_jobs > 0 && active_attempts == 0 && idle_target_count > 0 )); then
         local idle_targets_json='[]'
         if [[ -r "$queue_settings" ]] && jq -e '.targets | type == "array"' "$queue_settings" >/dev/null 2>&1; then
-          idle_targets_json="$(jq -c --argjson idle "$idle_classes_json" '
+          idle_targets_json="$(jq -c --argjson idle "$idle_classes_json" --argjson nativeHeld "$native_held" '
             [(.targets // [])[]
              | select((.template.nodeClass // "") as $c | $idle | index($c) != null)
              | ((.template.platform // "") == "mac") as $native
+             | select(($nativeHeld == 0) or ($native | not))
              | ((.market // "spot") | ascii_downcase | gsub("_"; "-")) as $market
              | {
                  nodeClass: .template.nodeClass,
@@ -521,9 +522,10 @@ run_watchdog() {
                }]' "$queue_settings" 2>/dev/null || echo '[]')"
         else
           # Fallback when queue.json is absent: infer platform/local/cloud only; jobs with nodeTags fail closed.
-          idle_targets_json="$(jq -cn --argjson idle "$idle_classes_json" '
-            [$idle[] | (test("mac|native|darwin"; "i")) as $native |
-              {nodeClass: ., native: $native, caps: (if $native then ["platform:mac", "local"] else ["platform:linux", "cloud", "spot"] end)}]' 2>/dev/null || echo '[]')"
+          idle_targets_json="$(jq -cn --argjson idle "$idle_classes_json" --argjson nativeHeld "$native_held" '
+            [$idle[] | (test("mac|native|darwin"; "i")) as $native
+             | select(($nativeHeld == 0) or ($native | not))
+             | {nodeClass: ., native: $native, caps: (if $native then ["platform:mac", "local"] else ["platform:linux", "cloud", "spot"] end)}]' 2>/dev/null || echo '[]')"
         fi
 
         local jobs_json
@@ -628,8 +630,7 @@ run_watchdog() {
       dump_path="$(capture_jstack "$coord_pid" "$data/logs" "$now" || true)"
       if restart_coordinator "$coord_pid"; then
         restarted=true
-        outbox_since=0
-        outbox_ids_json='[]'
+        new_outbox_first_seen='{}'
         starvation_since=0
         recent_restarts="$(jq -c --argjson a "$recent_restarts" --argjson at "$now" \
           --arg reason "$reason_summary" --arg jstack "$dump_path" \
@@ -655,13 +656,12 @@ run_watchdog() {
   new_state="$(jq -n \
     --argjson restarts "$recent_restarts" \
     --argjson downNodes "$new_down_nodes" \
-    --argjson outboxStallSince "$outbox_since" \
-    --argjson outboxIds "$outbox_ids_json" \
+    --argjson outboxFirstSeen "$new_outbox_first_seen" \
     --argjson starvationSince "$starvation_since" \
     --arg starvationWatermark "$starvation_wm" \
     --argjson idleCloudSince "$idle_cloud_since" \
     --argjson lastScalerNudgeAt "$last_scaler_nudge" \
-    '{restarts: $restarts, downNodes: $downNodes, outboxStallSince: $outboxStallSince, outboxIds: $outboxIds,
+    '{restarts: $restarts, downNodes: $downNodes, outboxFirstSeen: $outboxFirstSeen,
       starvationSince: $starvationSince, starvationWatermark: $starvationWatermark,
       idleCloudSince: $idleCloudSince, lastScalerNudgeAt: $lastScalerNudgeAt}')"
   atomic_write "$state_file" "$new_state" || fail "cannot write $state_file"

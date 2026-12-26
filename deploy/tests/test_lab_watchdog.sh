@@ -46,7 +46,9 @@ GET:/v1/nodes*)
   cat "$WATCHDOG_TEST_ROOT/nomad/nodes.json" ;;
 GET:/v1/node/*/allocations)
   id="${path#/v1/node/}"; id="${id%/allocations}"
-  if [[ -f "$WATCHDOG_TEST_ROOT/nomad/allocs-$id.json" ]]; then
+  if [[ -f "$WATCHDOG_TEST_ROOT/nomad/fail-allocs-$id" ]]; then
+    exit 22
+  elif [[ -f "$WATCHDOG_TEST_ROOT/nomad/allocs-$id.json" ]]; then
     cat "$WATCHDOG_TEST_ROOT/nomad/allocs-$id.json"
   else
     echo '[]'
@@ -295,6 +297,93 @@ JSON
   local out
   out="$(LAB_NOMAD_NATIVE_CONFIG="$root/native.json" run_wd --now 1000)"
   equal '["n-shadow"]' "$(jq -c '.purgedNodes' <<< "$out")" "uses custom coordinatorConfig from LAB_NOMAD_NATIVE_CONFIG"
+}
+
+test_overlapping_progressing_outbox_intents_do_not_trigger_stall() {
+  setup
+  write_heartbeats 1000000 100000 '{"nomad-reconcile":{"inProgress":false,"passes":10,"ok":true}}'
+  sqlite3 "$data/lab.db" "INSERT INTO execution_outbox (id, job_id, session_id, operation, payload, acknowledged) VALUES ('a', 1, 's1', 'submit', '{}', 0), ('b', 1, 's2', 'submit', '{}', 0);"
+  local out
+  out="$(run_wd --now 1000 --outbox-stall-sec 120)"
+  equal false "$(jq '.restarted' <<< "$out")" "t=1000 {a,b}"
+
+  # t=1060: 'a' completed, 'c' arrived -> {b,c}; max age is 60s (<120s).
+  sqlite3 "$data/lab.db" "DELETE FROM execution_outbox WHERE id='a'; INSERT INTO execution_outbox (id, job_id, session_id, operation, payload, acknowledged) VALUES ('c', 1, 's3', 'submit', '{}', 0);"
+  write_heartbeats 1060000 100000 '{"nomad-reconcile":{"inProgress":false,"passes":11,"ok":true}}'
+  out="$(run_wd --now 1060 --outbox-stall-sec 120)"
+  equal false "$(jq '.restarted' <<< "$out")" "t=1060 {b,c}"
+
+  # t=1130: 'b' completed, 'd' arrived -> {c,d}; oldest surviving intent is 'c' (70s < 120s).
+  sqlite3 "$data/lab.db" "DELETE FROM execution_outbox WHERE id='b'; INSERT INTO execution_outbox (id, job_id, session_id, operation, payload, acknowledged) VALUES ('d', 1, 's4', 'submit', '{}', 0);"
+  write_heartbeats 1130000 100000 '{"nomad-reconcile":{"inProgress":false,"passes":12,"ok":true}}'
+  out="$(run_wd --now 1130 --outbox-stall-sec 120)"
+  equal false "$(jq '.restarted' <<< "$out")" "t=1130 {c,d} does not falsely stall across overlapping batches"
+  equal 0 "$(jq '.stalls | length' <<< "$out")" "no stall recorded when each intent is younger than threshold"
+
+  # t=1200: 'c' has now remained unacknowledged for 140s (>= 120s) -> triggers stall!
+  write_heartbeats 1200000 100000 '{"nomad-reconcile":{"inProgress":false,"passes":13,"ok":true}}'
+  out="$(run_wd --now 1200 --outbox-stall-sec 120)"
+  equal true "$(jq '.restarted' <<< "$out")" "restarts once a single surviving intent exceeds threshold"
+}
+
+test_honors_native_holds_and_treats_failed_allocation_queries_as_unknown() {
+  setup
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[
+  {"ID":"n-mac","Name":"mac-1","NodeClass":"mac-arm64","Status":"ready","SchedulingEligibility":"eligible","Meta":{}},
+  {"ID":"n-cloud","Name":"gcp-1","NodeClass":"linux-arm-spot","Status":"ready","SchedulingEligibility":"eligible","Meta":{"lab_capacity_id":"gcp:1"}}
+]
+JSON
+  # Local analysis job occupies the Mac (local=1, RUNNING), holding native admission.
+  sqlite3 "$data/lab.db" "INSERT INTO jobs (id, name, ref, status, created_at, backend, host, local) VALUES (1, 'analysis', 'main', 'RUNNING', 100, 'local', 'lab', 1);"
+  sqlite3 "$data/lab.db" "INSERT INTO jobs (id, name, ref, status, created_at, backend, host) VALUES (2, 'native-job', 'main', 'QUEUED', 100, 'nomad', 'lab');"
+  write_heartbeats 1000000 100000 '{"nomad-admission":{"inProgress":false,"passes":10,"ok":true}}'
+
+  local out
+  out="$(run_wd --now 1000 --starvation-sec 300)"
+  write_heartbeats 1400000 100000 '{"nomad-admission":{"inProgress":false,"passes":12,"ok":true}}'
+  out="$(run_wd --now 1400 --starvation-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "does not restart while local analysis holds native admission"
+  equal 0 "$(jq '.stalls | length' <<< "$out")" "no starvation stall during localBusy"
+
+  # Finish local analysis, but create nomad/update-pending -> still held!
+  sqlite3 "$data/lab.db" "UPDATE jobs SET status='DONE', finished_at=1410, local=0 WHERE id=1;"
+  : > "$data/nomad/update-pending"
+  write_heartbeats 1500000 100000 '{"nomad-admission":{"inProgress":false,"passes":13,"ok":true}}'
+  out="$(run_wd --now 1500 --starvation-sec 300)"
+  write_heartbeats 1900000 100000 '{"nomad-admission":{"inProgress":false,"passes":14,"ok":true}}'
+  out="$(run_wd --now 1900 --starvation-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "does not restart while nomad/update-pending holds native admission"
+
+  # Remove update-pending, but fail allocation queries for both nodes -> treated as unknown, NOT idle!
+  rm -f "$data/nomad/update-pending"
+  : > "$root/nomad/fail-allocs-n-mac"
+  : > "$root/nomad/fail-allocs-n-cloud"
+  printf '{"generatedAt":1900000,"ageMs":0,"decision":{"desired":{"arm":1},"scaleUp":[],"scaleDown":[],"errors":{}},"nodes":[],"pools":[{"id":"arm","nodeClass":"linux-arm-spot"}]}\n' \
+    > "$data/nomad/capacity-report.json"
+  write_heartbeats 2000000 100000 '{"nomad-admission":{"inProgress":false,"passes":15,"ok":true}}'
+  out="$(run_wd --now 2000 --starvation-sec 300 --idle-nudge-sec 300)"
+  write_heartbeats 2400000 100000 '{"nomad-admission":{"inProgress":false,"passes":16,"ok":true}}'
+  out="$(run_wd --now 2400 --starvation-sec 300 --idle-nudge-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "failed allocation query never counts as idle for starvation"
+  equal false "$(jq '.scalerNudged' <<< "$out")" "failed allocation query never counts as idle for autoscaler nudge"
+}
+
+test_concurrent_watchdog_invocation_skips_while_lock_is_held() {
+  setup
+  local ready="$root/lock-ready" waited=0 out
+  : >> "$data/maintenance/watchdog.lock"
+  # Source with_lock from lab-watchdog.sh and hold the lock in a child process.
+  bash -c '. "$1"; with_lock "$2" sh -c '\''echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 30'\'' sh "$3"' \
+    _ "$deploy/lab-watchdog.sh" "$data/maintenance/watchdog.lock" "$ready" &
+  local holder=$!
+  while [[ ! -s "$ready" ]] && (( waited < 100 )); do sleep 0.1; waited=$((waited + 1)); done
+  check "holder acquired watchdog lock" test -s "$ready"
+  out="$(run_wd --now 1000)"
+  equal 0 "$?" "concurrent run exits 0"
+  equal "watchdog already running" "$(jq -r '.skipped' <<< "$out")" "skips while lock is held"
+  kill "$holder" "$(cat "$ready")" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
 }
 
 test_skips_cleanly_when_no_coordinator_configured() {
