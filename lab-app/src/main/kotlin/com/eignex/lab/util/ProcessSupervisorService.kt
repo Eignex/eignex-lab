@@ -218,7 +218,9 @@ ${'$'}| = 1; print "ok\n";
         private val ownerLock = Any()
         @Volatile private var stopping = false
         private val owners = HashMap<String, Int>()
-        private var cleaningReservations = 0
+        @Volatile private var cleaningReservations = 0
+        private val cleaningLock = java.util.concurrent.locks.ReentrantLock()
+        private val cleaningFinished = cleaningLock.newCondition()
         private val experimentMarkers = HashMap<String, String?>()
         private val experimentPgids = HashMap<String, Long>()
         /** Markers whose cleanup failed; fences new launches and holds nativeLock until background/inline recovery succeeds. */
@@ -313,6 +315,21 @@ ${'$'}| = 1; print "ok\n";
             }
         }
 
+        /** Wait without holding [launchLock] or [ownerLock] until any in-progress reservation cleanups finish. */
+        private fun awaitReservationCleanups(deadlineNanos: Long) {
+            cleaningLock.lock()
+            try {
+                while (cleaningReservations > 0) {
+                    check(!stopping) { "service stopping" }
+                    val remainingNs = deadlineNanos - System.nanoTime()
+                    if (remainingNs <= 0L) throw java.util.concurrent.TimeoutException("reservation cleanup still in progress")
+                    cleaningFinished.awaitNanos(minOf(remainingNs, 100_000_000L))
+                }
+            } finally {
+                cleaningLock.unlock()
+            }
+        }
+
         /** Retry any failed process-tree cleanups; returns true only when every pending marker is cleanly recovered. */
         private fun recoverPending(): Boolean {
             if (pendingRecovery.isEmpty()) return true
@@ -374,7 +391,8 @@ ${'$'}| = 1; print "ok\n";
                                 toClean = experimentMarkers.entries
                                     .filter { it.value == experiment }
                                     .map { (m, _) -> m to experimentPgids[m] }
-                                cleaningReservations++
+                                cleaningLock.lock()
+                                try { cleaningReservations++ } finally { cleaningLock.unlock() }
                                 releasingLast = true
                                 if (ownerFile != null && owners.isNotEmpty()) {
                                     try { writeOwnerFile() } catch (e: Exception) {
@@ -397,7 +415,13 @@ ${'$'}| = 1; print "ok\n";
                             }
                         } finally {
                             synchronized(ownerLock) {
-                                cleaningReservations--
+                                cleaningLock.lock()
+                                try {
+                                    cleaningReservations--
+                                    if (cleaningReservations == 0) cleaningFinished.signalAll()
+                                } finally {
+                                    cleaningLock.unlock()
+                                }
                                 maybeReleaseNativeLockLocked()
                             }
                         }
@@ -454,23 +478,31 @@ ${'$'}| = 1; print "ok\n";
                 val stdout = privateOutput(request.text("stdout"))
                 val stderr = privateOutput(request.text("stderr"))
                 val directory = File(request.text("directory"))
-                // Fail closed on new launches while any prior cleanup failed; attempt immediate recovery first.
-                if (pendingRecovery.isNotEmpty()) check(recoverPending()) { "supervisor fencing launches until prior cleanup recovers" }
-                synchronized(launchLock) {
-                    check(pendingRecovery.isEmpty()) { "supervisor fencing launches until prior cleanup recovers" }
-                    if (nativeChannel != null) synchronized(ownerLock) {
-                        require(experiment in owners) { "native reservation ended before launch" }
+                // Gate new launches until any in-progress reservation cleanup finishes and any prior cleanup failures recover.
+                val launchWaitDeadline = System.nanoTime() + minOf(leaseMs.toLong(), 10_000L) * 1_000_000L
+                while (true) {
+                    awaitReservationCleanups(launchWaitDeadline)
+                    if (pendingRecovery.isNotEmpty()) check(recoverPending()) { "supervisor fencing launches until prior cleanup recovers" }
+                    var launched = false
+                    synchronized(launchLock) {
+                        if (cleaningReservations > 0) return@synchronized
+                        check(pendingRecovery.isEmpty()) { "supervisor fencing launches until prior cleanup recovers" }
+                        if (nativeChannel != null) synchronized(ownerLock) {
+                            require(experiment in owners) { "native reservation ended before launch" }
+                        }
+                        check(!stopping) { "service stopping" }
+                        Files.writeString(Files.createFile(registry.resolve(marker), privateFile), marker)
+                        experimentMarkers[marker] = experiment
+                        val builder = ProcessBuilder(listOf(PERL, "-e", LAUNCHER, status.toString()) + argv.map { it!! })
+                            .directory(directory).redirectInput(ProcessBuilder.Redirect.INHERIT)
+                            .redirectOutput(ProcessBuilder.Redirect.to(stdout)).redirectError(ProcessBuilder.Redirect.to(stderr))
+                        builder.environment().clear()
+                        builder.environment().putAll(environment)
+                        process = builder.start()
+                        experimentPgids[marker] = process!!.pid()
+                        launched = true
                     }
-                    check(!stopping) { "service stopping" }
-                    Files.writeString(Files.createFile(registry.resolve(marker), privateFile), marker)
-                    experimentMarkers[marker] = experiment
-                    val builder = ProcessBuilder(listOf(PERL, "-e", LAUNCHER, status.toString()) + argv.map { it!! })
-                        .directory(directory).redirectInput(ProcessBuilder.Redirect.INHERIT)
-                        .redirectOutput(ProcessBuilder.Redirect.to(stdout)).redirectError(ProcessBuilder.Redirect.to(stderr))
-                    builder.environment().clear()
-                    builder.environment().putAll(environment)
-                    process = builder.start()
-                    experimentPgids[marker] = process!!.pid()
+                    if (launched) break
                 }
                 val started = process!!
                 val pgid = started.pid()
