@@ -512,6 +512,15 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
         casesWith("c.record", jobId, whole = true)
     }
 
+    /** Cases for `/experiments/{id}/cases.csv`: keeps every CSV stat (including historical compacted extra stats) and
+     *  witnesses for optimum qualification, while omitting build provenance and duplicate bench details. */
+    fun csvCases(jobId: Long): List<CaseResult> = reading {
+        casesWith(CSV_RECORD, jobId).map { case ->
+            val inflated = StoredRecords.inflateExtraStats(case.record)
+            if (inflated === case.record) case else case.copy(record = inflated)
+        }
+    }
+
     /** Page summaries and bench metrics, with witnesses for optimum assessment but without inflating build
      * provenance or the bench envelope's duplicate solver details. Full records remain available in exports.
      * Like scoring cases, terminal cases are final until retry or recheck. Bound this cache by input size as well as

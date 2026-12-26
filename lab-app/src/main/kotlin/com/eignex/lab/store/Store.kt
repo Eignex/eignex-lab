@@ -481,6 +481,7 @@ internal fun withLabCheck(record: JsonElement?, check: String?): JsonElement? {
 /** The stats scoring, the trend and the scoreboard read from a case record ([Outcome.of], [Scoreboard.profiles]). */
 internal val SCORING_STATS = listOf(
     "sourceValidation", "sourceValidationReason", "referenceError", "unsupported", "loadError",
+    "floatApproximation",
     "solveTime", "profile", "solvePipeline", "referenceVersion", "validation", "dualBound",
     "reportedFeasible", "reportedObjective", "reportedExactObjective", "reportedProven",
     IncrementalTranscript.STAT_INCREMENTAL, IncrementalTranscript.STAT_RESPONSES,
@@ -497,10 +498,11 @@ private const val PRODUCER_RECORD = "sourceValidationProducerRecordJson"
 /** A case record as [Store.scoringCases] reads it: cut down in SQLite, and left whole when it is not valid JSON. */
 internal val SCORING_RECORD = scoringRecord(withWitness = false)
 internal val OPTIMUM_EVIDENCE_RECORD = scoringRecord(withWitness = true)
+internal val CSV_RECORD = scoringRecord(withWitness = true, withExtraStats = true)
 
 // Keep the intermediate record in SQLite's parsed form; json_set emits the final text once.
-private fun scoringRecord(withWitness: Boolean) = """CASE WHEN c.record IS NULL OR NOT json_valid(c.record) THEN c.record ELSE
-    json_set(jsonb_remove(c.record, '$.buildProvenance', '$.buildProvenanceRef', '$.attribution', '$.labBench.details', '$.${StoredRecords.EXTRA_STATS}'${if (withWitness) "" else ", '$.finalWitness'"}), '$.stats',
+private fun scoringRecord(withWitness: Boolean, withExtraStats: Boolean = false) = """CASE WHEN c.record IS NULL OR NOT json_valid(c.record) THEN c.record ELSE
+    json_set(jsonb_remove(c.record, '$.buildProvenance', '$.buildProvenanceRef', '$.attribution', '$.labBench.details'${if (withExtraStats) "" else ", '$.${StoredRecords.EXTRA_STATS}'"} ${if (withWitness) "" else ", '$.finalWitness'"}), '$.stats',
         json((SELECT json_group_object(key, CASE WHEN key = '$PRODUCER_RECORD'
                   THEN '' || json_object('timeToBestMs', json_extract(value, '$.timeToBestMs')) ELSE value END)
               FROM json_each(c.record, '$.stats')

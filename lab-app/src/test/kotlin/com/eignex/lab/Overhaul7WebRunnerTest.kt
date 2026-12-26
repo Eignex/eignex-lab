@@ -11,6 +11,13 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.testing.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import java.nio.file.Files
 import java.util.Base64
@@ -234,7 +241,7 @@ class Overhaul7WebRunnerTest {
             Experiments.cases(1, 1, emptyList()), listOf("true" to 1L),
         )
         store.commandStarted(id, 0)
-        val benchRec = """{"solver":"klause","kind":"decide","feasible":true,"proven":true,"budgetMs":1000,"timeToBestMs":12,"labBench":{"caseId":"p1","status":"success","metrics":[{"name":"wall","value":12.5,"unit":"ms","direction":"lower"}]}}"""
+        val benchRec = """{"solver":"klause","kind":"decide","feasible":true,"proven":true,"budgetMs":1000,"timeToBestMs":12,"stats":{"floatApproximation":"true"},"labBench":{"caseId":"p1","status":"success","metrics":[{"name":"wall","value":12.5,"unit":"ms","direction":"lower"}]}}"""
         store.caseRecord(id, 0, benchRec)
         store.commandFinished(id, 0, 0)
         store.finish(id, Status.DONE)
@@ -242,7 +249,9 @@ class Overhaul7WebRunnerTest {
 
         val casesCsv = client.get("/experiments/$id/cases.csv")
         assertEquals(HttpStatusCode.OK, casesCsv.status)
-        assertTrue("p1" in casesCsv.bodyAsText())
+        val csvBody = casesCsv.bodyAsText()
+        assertTrue("p1" in csvBody)
+        assertTrue(",true," in csvBody, "floatApproximation must be preserved in cases.csv: $csvBody")
 
         val benchCsv = client.get("/experiments/$id/bench.csv?arm=base")
         assertEquals(HttpStatusCode.OK, benchCsv.status)
@@ -251,5 +260,64 @@ class Overhaul7WebRunnerTest {
         val metricsCsv = client.get("/experiments/$id/metrics.csv")
         assertEquals(HttpStatusCode.OK, metricsCsv.status)
         assertTrue("\"wall\",\"12.5\",\"ms\"" in metricsCsv.bodyAsText())
+
+        // Also verify historical records whose floatApproximation was compacted into labStatsZstd retain it in cases.csv.
+        val compressedExtra = Base64.getEncoder().encodeToString(
+            com.github.luben.zstd.Zstd.compress("""{"floatApproximation":"rounded-legacy"}""".toByteArray(Charsets.UTF_8)),
+        )
+        val legacyRec = """{"solver":"klause","kind":"decide","feasible":true,"proven":true,"budgetMs":1000,"timeToBestMs":12,"stats":{},"${StoredRecords.EXTRA_STATS}":"$compressedExtra"}"""
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE cases SET record = ? WHERE job_id = ? AND idx = 0").use { s ->
+                s.setString(1, legacyRec)
+                s.setLong(2, id)
+                s.executeUpdate()
+            }
+        }
+        val legacyCsv = client.get("/experiments/$id/cases.csv")
+        assertEquals(HttpStatusCode.OK, legacyCsv.status)
+        assertTrue("rounded-legacy" in legacyCsv.bodyAsText(), "historical labStatsZstd floatApproximation must be preserved")
+    }
+
+    @Test
+    fun `SubmitIdempotency preserves committed submission when owner request is cancelled`() = runBlocking {
+        val idempotency = SubmitIdempotency()
+        val calls = AtomicInteger()
+        val entered = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        try {
+            val owner = launch(Dispatchers.Default) {
+                idempotency.execute("k1", "hash-a") {
+                    val n = calls.incrementAndGet()
+                    entered.complete(Unit)
+                    proceed.await()
+                    Submission.Queued(Created(100L + n))
+                }
+            }
+            entered.await()
+            val waiter = async(Dispatchers.Default) {
+                idempotency.execute("k1", "hash-a") {
+                    calls.incrementAndGet()
+                    Submission.Queued(Created(999L))
+                }
+            }
+            // Give waiter a moment to attach to the in-flight Pending entry, then cancel the owner request.
+            delay(50)
+            owner.cancelAndJoin()
+            proceed.complete(Unit)
+
+            val result = waiter.await() as Submission.Queued
+            assertEquals(101L, result.created.id)
+            assertEquals(1, calls.get(), "submit must run exactly once even when the owner disconnects")
+
+            // A subsequent retry also receives the committed job without re-running submit.
+            val retry = idempotency.execute("k1", "hash-a") {
+                calls.incrementAndGet()
+                Submission.Queued(Created(888L))
+            } as Submission.Queued
+            assertEquals(101L, retry.created.id)
+            assertEquals(1, calls.get())
+        } finally {
+            idempotency.close()
+        }
     }
 }

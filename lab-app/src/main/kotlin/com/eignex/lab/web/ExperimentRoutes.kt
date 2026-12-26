@@ -21,16 +21,18 @@ import io.ktor.server.response.respondTextWriter
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
 /** Submitting experiments ([ExperimentService]) and reading their plans, cases and results in every format. */
 internal fun Route.experimentRoutes(services: ApiServices) {
     val store = services.store
-    val idempotency = SubmitIdempotency()
+    val idempotency = services.submitIdempotency
     // An experiment is queued as a job with no commands; the runner plans its cases when it first sets it up.
     post("/experiments") {
         val body = call.receive<JsonObject>()
@@ -97,7 +99,7 @@ internal fun Route.experimentRoutes(services: ApiServices) {
     }
     get("/experiments/{id}/cases.csv") {
         val id = call.longParam()
-        val cases = io { OptimumClaims.qualify(store, store.plans.pageCases(id)) }
+        val cases = io { OptimumClaims.qualify(store, store.plans.csvCases(id)) }
         call.respondTextWriter(ContentType.Text.CSV) { Results.writeCasesCsv(cases, this) }
     }
     get("/experiments/{id}/bench.csv") {
@@ -114,7 +116,8 @@ internal fun Route.experimentRoutes(services: ApiServices) {
  * Retries with the same key and identical request payload return the original [Submission.Queued] response;
  * reusing a key with a different payload returns a conflict.
  */
-internal class SubmitIdempotency(private val capacity: Int = MAX_IDEMPOTENCY_KEYS) {
+internal class SubmitIdempotency(private val capacity: Int = MAX_IDEMPOTENCY_KEYS) : AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private data class Stored(val payloadHash: String, val submission: Submission.Queued)
     private class Pending(val payloadHash: String, val deferred: CompletableDeferred<Submission> = CompletableDeferred())
 
@@ -124,49 +127,41 @@ internal class SubmitIdempotency(private val capacity: Int = MAX_IDEMPOTENCY_KEY
     private val inFlight = HashMap<String, Pending>()
 
     suspend fun execute(key: String, payloadHash: String, submit: suspend () -> Submission): Submission {
-        while (true) {
-            val waitFor: Pending?
-            val mine: Pending?
-            synchronized(this) {
-                completed[key]?.let { stored ->
-                    if (stored.payloadHash != payloadHash) throw ApiError.Conflict("Idempotency-Key reused with a different request body")
-                    return stored.submission
-                }
-                val existing = inFlight[key]
-                if (existing != null) {
-                    if (existing.payloadHash != payloadHash) throw ApiError.Conflict("Idempotency-Key reused with a different request body")
-                    waitFor = existing
-                    mine = null
-                } else {
-                    val created = Pending(payloadHash)
-                    inFlight[key] = created
-                    waitFor = null
-                    mine = created
-                }
+        val pending = synchronized(this) {
+            completed[key]?.let { stored ->
+                if (stored.payloadHash != payloadHash) throw ApiError.Conflict("Idempotency-Key reused with a different request body")
+                return stored.submission
             }
-            if (waitFor != null) {
-                try {
-                    return waitFor.deferred.await()
-                } catch (_: CancellationException) {
-                    currentCoroutineContext().ensureActive()
-                    continue
+            val existing = inFlight[key]
+            if (existing != null) {
+                if (existing.payloadHash != payloadHash) throw ApiError.Conflict("Idempotency-Key reused with a different request body")
+                existing
+            } else {
+                val created = Pending(payloadHash)
+                inFlight[key] = created
+                // Run detached from the owning HTTP request's cancellation so a committed store.create() is
+                // always recorded and shared with coalesced waiters and subsequent retries.
+                scope.launch {
+                    try {
+                        val result = submit()
+                        synchronized(this@SubmitIdempotency) {
+                            inFlight.remove(key, created)
+                            if (result is Submission.Queued) completed[key] = Stored(payloadHash, result)
+                        }
+                        created.deferred.complete(result)
+                    } catch (failure: Throwable) {
+                        synchronized(this@SubmitIdempotency) { inFlight.remove(key, created) }
+                        created.deferred.completeExceptionally(failure)
+                    }
                 }
-            }
-            val owned = checkNotNull(mine)
-            return try {
-                val result = submit()
-                synchronized(this) {
-                    inFlight.remove(key, owned)
-                    if (result is Submission.Queued) completed[key] = Stored(payloadHash, result)
-                }
-                owned.deferred.complete(result)
-                result
-            } catch (failure: Throwable) {
-                synchronized(this) { inFlight.remove(key, owned) }
-                owned.deferred.completeExceptionally(failure)
-                throw failure
+                created
             }
         }
+        return pending.deferred.await()
+    }
+
+    override fun close() {
+        scope.cancel()
     }
 }
 
