@@ -82,7 +82,7 @@ fun Store.retry(jobId: Long, host: HostPlacement? = null): Boolean = executionTr
         if (host != null) check(place(jobId, host)) { "retry placement changed before admission" }
         execution.retryIn(db, jobId, now())
         db.sqlUpdate(
-            "UPDATE commands SET status = ?, started_at = NULL WHERE job_id = ? AND status IN (?, ?)",
+            "UPDATE commands SET status = ?, host = NULL, started_at = NULL WHERE job_id = ? AND status IN (?, ?)",
             Status.QUEUED.name, jobId, Status.CANCELLED.name, Status.RUNNING.name,
         )
     }
@@ -106,10 +106,17 @@ fun Store.place(jobId: Long, host: HostPlacement, placed: ExperimentSpec? = null
 
 /**
  * Forget an ended job: its row and, by the database's own cascade ([Schema.JOB_TABLES]), everything recorded for it.
- * False when there is no such job, it has not ended, since the runner may still be writing it, or a session of it may
- * still run ([ExecutionStore.unstopped]).
+ * False when there is no such job, it has not ended, a session of it may still run ([ExecutionStore.unstopped]), or
+ * [respectHolds] is true and an active download hold still protects the job.
  */
-fun Store.deleteJob(id: Long): Boolean = executionTransaction { db ->
-    !execution.unstopped(db, id) &&
-        db.sqlUpdate("DELETE FROM jobs WHERE id = ? AND status NOT IN (?, ?)", id, Status.QUEUED.name, Status.RUNNING.name) == 1
+fun Store.deleteJob(id: Long, respectHolds: Boolean = false): Boolean = executionTransaction { db ->
+    if (execution.unstopped(db, id)) return@executionTransaction false
+    if (respectHolds && db.sqlRows("SELECT 1 FROM holds WHERE job_id = ? AND expires_at > ? LIMIT 1", id, now()) { true }.isNotEmpty()) {
+        return@executionTransaction false
+    }
+    val deleted = db.sqlUpdate("DELETE FROM jobs WHERE id = ? AND status NOT IN (?, ?)", id, Status.QUEUED.name, Status.RUNNING.name) == 1
+    if (deleted) {
+        db.sqlUpdate("UPDATE schedules SET last_job = NULL WHERE last_job = ?", id)
+    }
+    deleted
 }

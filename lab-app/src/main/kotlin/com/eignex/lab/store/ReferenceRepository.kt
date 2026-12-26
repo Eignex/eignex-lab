@@ -86,7 +86,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     }
 
     /** Every reference solver's row on one problem, strongest first. */
-    fun rows(collection: String, problem: String): List<Reference> = synchronized(lock) {
+    fun rows(collection: String, problem: String): List<Reference> = reading {
         rows("SELECT * FROM reference_rows WHERE collection = ? AND problem = ?", collection, problem) { reference(it) }
             .sortedWith { a, b -> if (References.stronger(a, b)) -1 else if (References.stronger(b, a)) 1 else 0 }
     }
@@ -107,7 +107,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
         solver: String? = null,
         sources: Map<ProblemKey, String?>? = null,
         requireBound: Boolean = false,
-    ): Map<ProblemKey, Reference> = synchronized(lock) {
+    ): Map<ProblemKey, Reference> = reading {
         connection.sqlPrepared(
             "SELECT * FROM reference_rows WHERE collection = ? AND problem = ?",
         ) { select ->
@@ -131,8 +131,8 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
      * whose run recorded none, or one imported from elsewhere, stays unbound. Returns how many rows it bound.
      */
     fun bindLabSources(scoringCases: (Long) -> List<CaseResult>): Int {
-        val jobs = synchronized(lock) {
-            rows("SELECT DISTINCT source FROM reference_rows WHERE source_identity IS NULL AND source LIKE 'lab:%'") { it.getString(1) }
+        val jobs = reading {
+            rows("SELECT DISTINCT source FROM reference_rows WHERE source_identity IS NULL AND source GLOB 'lab:*'") { it.getString(1) }
                 .mapNotNull { it.removePrefix("lab:").toLongOrNull() }
         }
         var bound = 0
@@ -155,7 +155,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     }
 
     /** Every problem two reference solvers' current rows contradict each other on, with why ([References.conflicts]). */
-    fun conflicts(): List<Disagreement> = synchronized(lock) {
+    fun conflicts(): List<Disagreement> = reading {
         rows(
             "SELECT * FROM reference_rows WHERE stale = 0 AND (collection, problem) IN " +
                 "(SELECT collection, problem FROM reference_rows WHERE stale = 0 GROUP BY collection, problem HAVING COUNT(*) > 1)",
@@ -242,16 +242,21 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     }
 
     private fun invalidateTrendPointsFor(updated: Set<ProblemKey>) {
-        val affected = connection.sqlRows("SELECT job_id, problems FROM trend_points") { row ->
-            row.getLong("job_id").takeIf {
-                Json.decodeFromString<List<ProblemKey>>(row.getString("problems")).any { it in updated }
+        if (updated.isEmpty()) return
+        val affected = HashSet<Long>()
+        connection.sqlPrepared("SELECT job_id FROM trend_point_problems WHERE collection = ? AND problem = ?") { select ->
+            for (key in updated) {
+                select.rows(key.collection, key.problem) { it.getLong(1) }.forEach(affected::add)
             }
-        }.filterNotNull()
-        for (job in affected) update("DELETE FROM trend_points WHERE job_id = ?", job)
+        }
+        for (job in affected) {
+            update("DELETE FROM trend_points WHERE job_id = ?", job)
+            update("DELETE FROM trend_point_problems WHERE job_id = ?", job)
+        }
     }
 
     /** The classifier's features of each of [keys] that has them, keyed by (collection, problem). */
-    fun features(keys: Collection<ProblemKey>): Map<ProblemKey, ProblemFeatures> = synchronized(lock) {
+    fun features(keys: Collection<ProblemKey>): Map<ProblemKey, ProblemFeatures> = reading {
         connection.sqlPrepared("SELECT * FROM problem_features WHERE collection = ? AND problem = ?") { select ->
             keys.distinct().mapNotNull { key ->
                 select.rows(key.collection, key.problem) { r ->
@@ -263,7 +268,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     }
 
     /** Every current (not stale) reference row of each of [keys], by solver, keyed by (collection, problem). */
-    fun current(keys: Collection<ProblemKey>): Map<ProblemKey, List<Reference>> = synchronized(lock) {
+    fun current(keys: Collection<ProblemKey>): Map<ProblemKey, List<Reference>> = reading {
         connection.sqlPrepared("SELECT * FROM reference_rows WHERE collection = ? AND problem = ? AND stale = 0") { select ->
             keys.distinct().mapNotNull { key ->
                 val rows = select.rows(key.collection, key.problem) { reference(it) }
@@ -273,7 +278,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     }
 
     /** When any reference row last changed: what tells a cached comparison against the references that it is stale. */
-    fun stamp(): Long? = synchronized(lock) {
+    fun stamp(): Long? = reading {
         rows("SELECT MAX(updated_at) FROM reference_rows") { r -> r.getLong(1).takeUnless { r.wasNull() } }.firstOrNull()
     }
 
@@ -281,7 +286,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
      * The problems whose reference rows changed after [stamp] ([referencesStamp]), each with when it last changed: what
      * tells a cached point which of its problems' comparisons moved. Read by the `updated_at` index.
      */
-    fun changedSince(stamp: Long): Map<ProblemKey, Long> = synchronized(lock) {
+    fun changedSince(stamp: Long): Map<ProblemKey, Long> = reading {
         rows(
             "SELECT collection, problem, MAX(updated_at) FROM reference_rows WHERE updated_at > ? GROUP BY collection, problem",
             stamp,
@@ -289,7 +294,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     }
 
     /** Per collection and solver, current rows only: rows, decided, proven, infeasible, and when last updated. */
-    fun coverage(): List<ReferenceCoverage> = synchronized(lock) {
+    fun coverage(): List<ReferenceCoverage> = reading {
         rows(
             "SELECT collection, solver, COUNT(*), SUM(feasible IS NOT NULL), SUM(proven), SUM(feasible = 0), MAX(updated_at) " +
                 "FROM reference_rows WHERE stale = 0 GROUP BY collection, solver ORDER BY collection, solver",
@@ -297,7 +302,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
     }
 
     /** Up to [limit] reference rows that pass [filter], with their keys, and how many pass in all. */
-    fun search(filter: ReferenceFilter, limit: Int): Pair<List<Pair<ProblemKey, Reference>>, Int> = synchronized(lock) {
+    fun search(filter: ReferenceFilter, limit: Int): Pair<List<Pair<ProblemKey, Reference>>, Int> = reading {
         val conditions = ArrayList<String>()
         val values = ArrayList<Any>()
         filter.text?.let {
@@ -314,7 +319,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
         val found = rows("SELECT * FROM reference_rows $where ORDER BY collection, problem, solver LIMIT ?", *values.toTypedArray(), limit) { r ->
             ProblemKey(r.getString("collection"), r.getString("problem")) to reference(r)
         }
-        return found to total
+        found to total
     }
 
     private fun reference(r: ResultSet): Reference {

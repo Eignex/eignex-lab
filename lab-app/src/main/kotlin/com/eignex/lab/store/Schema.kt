@@ -112,6 +112,50 @@ internal object Schema {
                 s.execute("UPDATE provenances SET touched_at = $at WHERE touched_at = 0")
             }
         } },
+        // 31: add missing hot-path indexes (jobs.finished_at, execution_events.session_id/(job_id,id), holds,
+        // reference_rows.stale), add an inverted trend_point_problems index so feature updates invalidate trend points
+        // without scanning/parsing every job's JSON under the write lock, and extend jobs_cascade to trend_point_problems
+        // and check_revisions.
+        { db -> db.createStatement().use { s ->
+            s.execute("CREATE INDEX IF NOT EXISTS jobs_finished_at ON jobs (finished_at) WHERE finished_at IS NOT NULL")
+            s.execute("CREATE INDEX IF NOT EXISTS jobs_status_finished_at ON jobs (status, finished_at) WHERE finished_at IS NOT NULL")
+            s.execute("CREATE INDEX IF NOT EXISTS events_session ON execution_events (session_id)")
+            s.execute("CREATE INDEX IF NOT EXISTS events_job_id ON execution_events (job_id, id)")
+            s.execute("CREATE INDEX IF NOT EXISTS holds_job ON holds (job_id)")
+            s.execute("CREATE INDEX IF NOT EXISTS holds_expires ON holds (expires_at)")
+            s.execute("CREATE INDEX IF NOT EXISTS reference_rows_stale ON reference_rows (stale, collection, problem)")
+            s.execute("""CREATE TABLE IF NOT EXISTS trend_point_problems (
+                collection TEXT NOT NULL,
+                problem TEXT NOT NULL,
+                job_id INTEGER NOT NULL,
+                PRIMARY KEY (collection, problem, job_id)
+            )""")
+            s.execute("CREATE INDEX IF NOT EXISTS trend_point_problems_job ON trend_point_problems (job_id)")
+            s.execute("""INSERT OR IGNORE INTO trend_point_problems (collection, problem, job_id)
+                SELECT json_extract(p.value, '${'$'}.collection'), json_extract(p.value, '${'$'}.problem'), t.job_id
+                FROM trend_points t, json_each(t.problems) p
+                WHERE json_valid(t.problems) AND json_extract(p.value, '${'$'}.collection') IS NOT NULL
+                    AND json_extract(p.value, '${'$'}.problem') IS NOT NULL""")
+            s.execute("DROP TRIGGER IF EXISTS jobs_cascade")
+            s.execute("""CREATE TRIGGER jobs_cascade AFTER DELETE ON jobs BEGIN
+                DELETE FROM commands WHERE job_id = OLD.id;
+                DELETE FROM arms WHERE job_id = OLD.id;
+                DELETE FROM problems WHERE job_id = OLD.id;
+                DELETE FROM cases WHERE job_id = OLD.id;
+                DELETE FROM holds WHERE job_id = OLD.id;
+                DELETE FROM execution_ingestion WHERE job_id = OLD.id;
+                DELETE FROM execution_checks WHERE job_id = OLD.id;
+                DELETE FROM execution_queue_recipes WHERE job_id = OLD.id;
+                DELETE FROM execution_selections WHERE job_id = OLD.id;
+                DELETE FROM execution_events WHERE job_id = OLD.id;
+                DELETE FROM iteration_attempts WHERE job_id = OLD.id;
+                DELETE FROM execution_outbox WHERE job_id = OLD.id;
+                DELETE FROM execution_sessions WHERE job_id = OLD.id;
+                DELETE FROM trend_points WHERE job_id = OLD.id;
+                DELETE FROM trend_point_problems WHERE job_id = OLD.id;
+                DELETE FROM check_revisions WHERE job_id = OLD.id;
+                END""")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */
@@ -163,5 +207,5 @@ internal object Schema {
     /** Every table that keeps rows of one job, by `job_id`: what deleting the job deletes. */
     val JOB_TABLES = listOf("commands", "arms", "problems", "cases", "holds", "execution_ingestion", "execution_checks",
         "execution_queue_recipes", "execution_selections", "execution_events", "iteration_attempts", "execution_outbox",
-        "execution_sessions", "trend_points")
+        "execution_sessions", "trend_points", "trend_point_problems", "check_revisions")
 }

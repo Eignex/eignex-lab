@@ -32,6 +32,17 @@ class JobStorage(private val paths: DataPaths, private val store: Store) {
         removeJobFiles(id, gentle, log)
     }
 
+    /**
+     * Atomically delete ended job [id] from the database and remove its hot/archived files under the job's storage
+     * lock, serialized with retries and archivers.
+     */
+    internal fun delete(id: Long, respectHolds: Boolean = false, gentle: Boolean = true,
+                        log: (String) -> Unit = { System.err.println("job delete: $it") }): Boolean = locked(id) {
+        if (!store.deleteJob(id, respectHolds = respectHolds)) return@locked false
+        removeJobFiles(id, gentle, log)
+        true
+    }
+
     /** Remove orphaned files for [id] only if [stillReferenced] remains false once its storage lock is held. */
     internal fun deleteOrphanedFiles(id: Long, stillReferenced: (Long) -> Boolean, log: (String) -> Unit = { System.err.println("archive orphan cleanup: $it") }): Boolean = locked(id) {
         if (stillReferenced(id)) return@locked false

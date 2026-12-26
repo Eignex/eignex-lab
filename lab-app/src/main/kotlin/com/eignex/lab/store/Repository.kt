@@ -12,18 +12,11 @@ import java.sql.ResultSet
  * which reads one committed snapshot without waiting for writes.
  */
 abstract class Repository internal constructor(private val db: Database, protected val lock: Any) {
-    private val readConnection = ThreadLocal<Connection>()
-
-    /** The connection this thread's queries use: the snapshot reader inside [reading], else the writer. */
-    protected val connection: Connection get() = readConnection.get() ?: db.writer
+    /** The connection this thread's queries use: writer when holding [lock], else the pooled snapshot reader inside [reading]. */
+    protected val connection: Connection get() = db.currentConnection()
 
     /** Run [block] against one committed snapshot ([Database.read]); a read inside another joins its snapshot. */
-    protected fun <T> reading(block: () -> T): T = db.read { conn ->
-        if (conn === db.writer || readConnection.get() != null) block() else {
-            readConnection.set(conn)
-            try { block() } finally { readConnection.remove() }
-        }
-    }
+    protected fun <T> reading(block: () -> T): T = db.read { block() }
 
     /** One IMMEDIATE transaction; one begun inside another joins it ([Database.write]). */
     protected fun <T> transaction(block: () -> T): T = db.write { block() }

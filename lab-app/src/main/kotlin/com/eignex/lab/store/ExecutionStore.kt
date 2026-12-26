@@ -233,7 +233,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
 
     fun reports(job: Long): List<ExecutionSessionReport> = store.executionRead { db ->
-        val terminations = db.sqlRows("SELECT session_id, detail FROM execution_events WHERE job_id = ? AND detail LIKE 'allocation-termination:%' ORDER BY id", job) {
+        val terminations = db.sqlRows("SELECT session_id, detail FROM execution_events WHERE job_id = ? AND detail GLOB 'allocation-termination:*' ORDER BY id", job) {
             it.getString(1) to Json.decodeFromString<AllocationTerminationReceipt>(it.getString(2).removePrefix("allocation-termination:"))
         }.toMap()
         db.sqlRows("SELECT $SESSION_COLUMNS, observed_at, observation, resource_checkpoint FROM execution_sessions WHERE job_id = ? ORDER BY created_at, id", job) { row ->
@@ -540,8 +540,8 @@ class ExecutionStore internal constructor(private val store: Store) {
               waitWhenHeld: Boolean = false, claimId: String? = null, newRows: Boolean = true,
               drainWhenIdle: Boolean = false, drainReason: String? = null): IterationClaim? {
         require(claimId == null || CLAIM_ID.matches(claimId)) { "invalid claim name" }
-        expire(at)
         return store.executionTransaction { db ->
+            db.expireAll(at)
             require(leaseMs in 1..LEASE_MS)
             val session = db.authenticate(id, token, allocation)
             val job = store.jobHeader(session.jobId)!!
@@ -585,8 +585,8 @@ class ExecutionStore internal constructor(private val store: Store) {
                 if (iteration == PREPARATION && job.setupDone) return@executionTransaction null
                 if (db.isPreparationCommitted(session.jobId, iteration)) return@executionTransaction null
                 val generation = db.sqlRows(
-                    "SELECT COALESCE(MAX(generation), 0) + 1 FROM iteration_attempts WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?)",
-                    session.jobId, PREPARATION, "$PREPARATION:%"
+                    "SELECT COALESCE(MAX(generation), 0) + 1 FROM iteration_attempts WHERE job_id = ? AND (iteration_id = ? OR iteration_id GLOB ?)",
+                    session.jobId, PREPARATION, "$PREPARATION:*"
                 ) { it.getInt(1) }.single()
                 val claimToken = claimToken(token, iteration, generation)
                 db.sqlUpdate("INSERT INTO iteration_attempts (job_id, iteration_id, generation, session_id, allocation_id, token_hash, lease_until, state, indices, started_at, parallel_limit) VALUES (?, ?, ?, ?, ?, ?, ?, 'claimed', '[]', ?, 1)",
@@ -766,7 +766,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     internal fun workerStartupFailed(id: String, fingerprint: String?, diagnostic: String, at: Long = now()): Int = store.executionTransaction { db ->
         val session = db.session(id) ?: return@executionTransaction 0
         if (session.desired != Desired.RUN || session.allocation != null) return@executionTransaction 0
-        if (db.sqlRows("SELECT 1 FROM execution_events WHERE session_id = ? AND detail LIKE 'worker-startup:%'", id) { true }.isEmpty())
+        if (db.sqlRows("SELECT 1 FROM execution_events WHERE session_id = ? AND detail GLOB 'worker-startup:*'", id) { true }.isEmpty())
             db.event(session.jobId, id, "worker-startup:${diagnostic.take(8192)}", at)
         if (fingerprint == null) return@executionTransaction 0
         val key = "worker-startup-failure:$fingerprint"
@@ -923,12 +923,14 @@ class ExecutionStore internal constructor(private val store: Store) {
         event(session.jobId, session.id, "lost:${reason.take(1024)}", at)
     }
 
-    fun expire(at: Long = now()) = store.executionTransaction { db ->
-        db.sqlRows("SELECT DISTINCT job_id FROM iteration_attempts WHERE state IN $ACTIVE_ATTEMPTS AND lease_until <= ?", at) { it.getLong(1) }
-            .forEach { db.expire(it, at) }
+    fun expire(at: Long = now()) = store.executionTransaction { db -> db.expireAll(at) }
+
+    private fun Tx.expireAll(at: Long) {
+        sqlRows("SELECT DISTINCT job_id FROM iteration_attempts WHERE state IN $ACTIVE_ATTEMPTS AND lease_until <= ?", at) { it.getLong(1) }
+            .forEach { expire(it, at) }
     }
 
-    fun intents(): List<ExecutionIntent> = store.executionTransaction { db ->
+    fun intents(): List<ExecutionIntent> = store.executionRead { db ->
         db.sqlRows("SELECT * FROM execution_outbox WHERE acknowledged = 0 ORDER BY rowid") {
             ExecutionIntent(it.getString("id"), it.getLong("job_id"), it.getString("session_id"), IntentOp.of(it.getString("operation")), it.getString("payload"), false)
         }
@@ -1321,7 +1323,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     internal fun retryIn(db: Tx, job: Long, at: Long) { db.event(job, null, "manual-retry", at) }
     /** Diagnostic loss count since manual retry; infrastructure losses never exhaust the experiment. */
     fun failureCount(job: Long): Int = store.executionRead { db -> db.sqlRows("""SELECT COUNT(*) FROM execution_events
-        WHERE job_id = ? AND detail LIKE 'lost:infrastructure:%' AND id > COALESCE(
+        WHERE job_id = ? AND detail GLOB 'lost:infrastructure:*' AND id > COALESCE(
             (SELECT MAX(id) FROM execution_events WHERE job_id = ? AND detail = 'manual-retry'), 0)""", job, job) { it.getInt(1) }.single() }
     /**
      * Jobs with accepted work not yet projected or checked. With [endedSince], only active jobs and those that ended
@@ -1339,8 +1341,22 @@ class ExecutionStore internal constructor(private val store: Store) {
     """.trimIndent(), endedSince, endedSince) { it.getLong(1) } }
     fun ingested(job: Long): Set<String> = store.executionRead { db -> db.sqlRows("SELECT iteration_id FROM execution_ingestion WHERE job_id = ?", job) { it.getString(1) }.toSet() }
     fun markIngested(job: Long, iteration: String) = store.executionTransaction { db -> db.sqlUpdate("INSERT OR IGNORE INTO execution_ingestion (job_id, iteration_id) VALUES (?, ?)", job, iteration) }
-    fun observed(id: String, detail: String, at: Long = now()) = store.executionTransaction { db ->
-        db.sqlUpdate("UPDATE execution_sessions SET observation = ?, observed_at = ? WHERE id = ? AND desired != 'stop'", detail.take(2048), at, id)
+    private val lastObserved = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+
+    fun observed(id: String, detail: String, at: Long = now()) {
+        val truncated = detail.take(2048)
+        val prior = lastObserved[id]
+        if (prior != null && prior.first == truncated && at - prior.second in 0 until OBSERVED_REFRESH_MS) return
+        val changed = store.executionTransaction { db ->
+            db.sqlUpdate(
+                "UPDATE execution_sessions SET observation = ?, observed_at = ? WHERE id = ? AND desired != 'stop' AND (observation IS NOT ? OR observed_at IS NULL OR observed_at <= ?)",
+                truncated, at, id, truncated, at - OBSERVED_REFRESH_MS,
+            )
+        }
+        if (changed > 0 || prior == null) {
+            if (lastObserved.size > 4096) lastObserved.clear()
+            lastObserved[id] = truncated to at
+        }
     }
     fun checkComplete(job: Long, index: Int, detail: String) = store.executionTransaction { db ->
         db.sqlUpdate("INSERT OR REPLACE INTO execution_checks (job_id, idx, detail) VALUES (?, ?, ?)", job, index, detail.take(1024))
@@ -1412,7 +1428,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
 
     /** The native worker's held CPU (mCPU), of the sessions [cpu] counts, and memory (MiB), of every session. */
-    fun nativeReservation(cpu: NativeCpu = NativeCpu.ALL): Pair<Long, Long> = store.executionTransaction { db -> nativeReservation(db, cpu) }
+    fun nativeReservation(cpu: NativeCpu = NativeCpu.ALL): Pair<Long, Long> = store.executionRead { db -> nativeReservation(db, cpu) }
 
     // Only active jobs' sessions hold the Mac: an ended job's session left unstopped (its stop not yet observed) must not
     // keep every other job off it.
@@ -1443,12 +1459,15 @@ class ExecutionStore internal constructor(private val store: Store) {
             .singleOrNull()?.let { Json.decodeFromString(it) }
     }
 
-    fun queueRecipe(job: Long, proposed: NomadQueueSettings): NomadQueueSettings = store.executionTransaction { db ->
-        val prior = db.sqlRows("SELECT settings FROM execution_queue_recipes WHERE job_id = ?", job) { it.getString(1) }.singleOrNull()
-        if (prior != null) return@executionTransaction Json.decodeFromString(prior)
-        require(store.jobHeader(job)?.backend == Backend.NOMAD)
-        db.sqlUpdate("INSERT INTO execution_queue_recipes (job_id, settings) VALUES (?, ?)", job, Json.encodeToString(proposed))
-        proposed
+    fun queueRecipe(job: Long, proposed: NomadQueueSettings): NomadQueueSettings {
+        storedQueueRecipe(job)?.let { return it }
+        return store.executionTransaction { db ->
+            val prior = db.sqlRows("SELECT settings FROM execution_queue_recipes WHERE job_id = ?", job) { it.getString(1) }.singleOrNull()
+            if (prior != null) return@executionTransaction Json.decodeFromString(prior)
+            require(store.jobHeader(job)?.backend == Backend.NOMAD)
+            db.sqlUpdate("INSERT INTO execution_queue_recipes (job_id, settings) VALUES (?, ?)", job, Json.encodeToString(proposed))
+            proposed
+        }
     }
 
     fun pendingDomainCompletion(): List<Long> = store.executionRead { db ->
@@ -1552,6 +1571,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     companion object {
         private const val SOLVE_WIDTH_CHANGED = "solve-width-changed"
         private const val SUPPLEMENTAL_REJECTED_PREFIX = "supplemental-preparation-rejected:"
+        private const val OBSERVED_REFRESH_MS = 30_000L
         const val LEASE_MS = 90_000L
         /** The iteration id of a job's preparation: the one accepted result that carries a [PreparationResult]. */
         const val PREPARATION = "preparation"

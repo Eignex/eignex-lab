@@ -68,8 +68,9 @@ class JobService internal constructor(private val config: Config, private val st
 
     /** Forget an ended job ([Store.deleteJob]); its hot and archived directories, artifacts and worktrees go too. */
     suspend fun delete(id: Long): Action {
-        if (!withContext(Dispatchers.IO) { store.deleteJob(id) }) return Action.Refused("no such job, it has not ended, or its Nomad stop is pending")
-        withContext(Dispatchers.IO) { JobStorage(config.paths, store).deleteFiles(id) }
+        if (!withContext(Dispatchers.IO) { JobStorage(config.paths, store).delete(id) }) {
+            return Action.Refused("no such job, it has not ended, or its Nomad stop is pending")
+        }
         return Action.Done("deleted")
     }
 

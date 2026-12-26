@@ -58,9 +58,10 @@ class Runner(
             maxAgeMs = config.trimAgeMs, storage = storage).start()
         if (config.jobRetentionMs > 0) JobRetention(store::ended, config.jobRetentionMs,
             held = { store.holds.active().mapTo(HashSet()) { it.job } },
-            forget = { id -> store.deleteJob(id).also { if (it) storage.deleteFiles(id, log = ::println) } }).start()
+            forget = { id -> storage.delete(id, respectHolds = true, log = ::println) }).start()
         ArchiveOrphanCleanup(config.paths, store::referencedJobIds, store::isJobReferenced, storage).start()
         DbCompaction(store, { freeBytes(config.dataDir) }, { store.activeJobs().any { it.status == Status.RUNNING } }).start()
+        periodic("wal-checkpoint", 60_000L) { if (!stopping) runCatching { store.checkpointWal() }.onFailure { println("wal checkpoint: ${it.message}") } }
         periodic("schedules", SCHEDULE_POLL_MS) { if (!stopping) enqueueScheduled() }
         periodic("session-manifests", MS_PER_HOUR) {
             val moved = drain(200) { store.executionMaintenance.moveManifests() }

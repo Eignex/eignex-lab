@@ -39,21 +39,16 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
     /** Keeping the database small: the record compaction and VACUUM. */
     val maintenance = MaintenanceRepository(db, this, plans)
 
-    /** The connection a read on this thread uses ([reading]), else the writer. */
-    private val readConnection = ThreadLocal<Connection>()
-    private val connection: Connection get() = readConnection.get() ?: db.writer
+    private val connection: Connection get() = db.currentConnection()
 
     /**
-     * Run [block] against one committed snapshot, on the read-only connection: without waiting for a write in this
-     * process or another. Store methods that only read use it, so pages and lists never queue behind the runner.
-     * A read inside another joins its snapshot and leaves it in place.
+     * Run [block] against one committed snapshot, on the pooled read-only WAL connection: without waiting for writes
+     * or other readers. A read inside another joins its snapshot and leaves it in place.
      */
-    internal fun <T> reading(block: () -> T): T = db.read { conn ->
-        if (conn === db.writer || readConnection.get() != null) block() else {
-            readConnection.set(conn)
-            try { block() } finally { readConnection.remove() }
-        }
-    }
+    internal fun <T> reading(block: () -> T): T = db.read { block() }
+
+    /** Non-blocking passive WAL checkpoint so the write-ahead log stays bounded. */
+    fun checkpointWal() = db.checkpointPassive()
 
     @Synchronized
     fun create(

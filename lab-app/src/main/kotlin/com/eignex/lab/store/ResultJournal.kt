@@ -115,7 +115,7 @@ class ResultJournal(private val root: Path, private val external: ArtifactStore,
             Files.list(root).use { paths -> paths.sorted().forEach { path ->
                 val name = path.fileName.toString()
                 when {
-                    name == "owner.lock" -> Unit
+                    name == "owner.lock" || name == ".DS_Store" || name.startsWith("._") -> Unit
                     name.startsWith(".pending-") -> Files.delete(path) // Never acknowledged before atomic publication.
                     name.matches(Regex("[1-9][0-9]*-[a-f0-9-]+\\.zip")) -> {
                         require(Files.isRegularFile(path, NOFOLLOW_LINKS))
@@ -128,11 +128,13 @@ class ResultJournal(private val root: Path, private val external: ArtifactStore,
                     else -> error("unexpected result journal entry")
                 }
             } }
-            check(used <= maxBytes) { "recovered result journal exceeds its configured cap" }
             syncDirectory(root)
             recoverSuperseded()
-            // A restart in the hysteresis band must not reopen a previously held journal.
-            solveHeld = used > solveResumeAt
+            if (used > maxBytes) {
+                System.err.println("result journal recovered $used bytes above configured cap $maxBytes; holding solve admission until drain")
+            }
+            // A restart in the hysteresis band (or above a reduced cap) must not reopen a previously held journal.
+            solveHeld = used > solveResumeAt || used > maxBytes
         } catch (failure: Exception) { ownership.release(); channel.close(); workers.shutdownNow(); maintenance.shutdownNow(); throw failure }
         if (start) JournalDrainLoop(::drainGroup,
             hasWork = { synchronized(monitor) { batches.values.any { eligible(it) } } },
@@ -213,45 +215,56 @@ class ResultJournal(private val root: Path, private val external: ArtifactStore,
         for ((sha, bytes) in blobs) {
             check(job, sha); require(sha256Hex(bytes) == sha) { "artifact checksum mismatch" }
         }
-        synchronized(monitor) {
+        var reserved = 0L
+        val pending = synchronized(monitor) {
             check(!closed); check(writable()) { "result journal storage unavailable" }
             val unsynced = blobs.keys.mapNotNull { index[job to it] }.filter { !it.durable }.distinct()
             if (unsynced.isNotEmpty()) {
                 syncDirectory(root)
                 unsynced.forEach { it.durable = true }
             }
-            val pending = blobs.filterKeys { (job to it) !in index }
-            if (pending.isEmpty()) return
-            // Reserve the worst-case stored ZIP/manifest size before creating even a temporary file.
-            val reservation = reservation(pending.values.sumOf { it.size.toLong() }, pending.size)
-            check(reservation <= maxBytes - used) { "result journal full; pending data retained" }
-            val temporary = Files.createTempFile(root, ".pending-", ".tmp")
-            val destination = root.resolve("$job-${UUID.randomUUID()}.zip")
-            var published = false
-            try {
-                val manifest = Manifest(job, pending.map { ResultBlob(it.key, it.value.size.toLong()) })
-                ZipOutputStream(java.io.BufferedOutputStream(Files.newOutputStream(temporary), 256 * 1024)).use { zip ->
-                    zip.setLevel(0)
-                    zip.putNextEntry(ZipEntry("manifest.json").apply { time = 0 })
-                    zip.write(Json.encodeToString(manifest).toByteArray()); zip.closeEntry()
-                    for ((sha, bytes) in pending) {
-                        zip.putNextEntry(ZipEntry(sha).apply { time = 0 }); zip.write(bytes); zip.closeEntry()
-                    }
+            val remaining = blobs.filterKeys { (job to it) !in index }
+            if (remaining.isNotEmpty()) {
+                // Reserve the worst-case stored ZIP/manifest size before creating even a temporary file.
+                reserved = reservation(remaining.values.sumOf { it.size.toLong() }, remaining.size)
+                check(reserved <= maxBytes - used) { "result journal full; pending data retained" }
+                used += reserved; receiving++
+            }
+            remaining
+        }
+        if (pending.isEmpty()) return
+        var temporary: Path? = null
+        var accounted = false
+        try {
+            temporary = Files.createTempFile(root, ".pending-", ".tmp")
+            val manifest = Manifest(job, pending.map { ResultBlob(it.key, it.value.size.toLong()) })
+            ZipOutputStream(java.io.BufferedOutputStream(Files.newOutputStream(temporary), 256 * 1024)).use { zip ->
+                zip.setLevel(0)
+                zip.putNextEntry(ZipEntry("manifest.json").apply { time = 0 })
+                zip.write(Json.encodeToString(manifest).toByteArray()); zip.closeEntry()
+                for ((sha, bytes) in pending) {
+                    zip.putNextEntry(ZipEntry(sha).apply { time = 0 }); zip.write(bytes); zip.closeEntry()
                 }
-                val actual = charge(Files.size(temporary), pending.size); check(actual <= reservation)
-                FileChannel.open(temporary, WRITE).use { it.force(true) }
-                Files.move(temporary, destination, ATOMIC_MOVE); published = true
+            }
+            val actual = charge(Files.size(temporary), pending.size); check(actual <= reserved)
+            FileChannel.open(temporary, WRITE).use { it.force(true) }
+            synchronized(monitor) {
+                check(!closed)
+                val destination = root.resolve("$job-${UUID.randomUUID()}.zip")
+                Files.move(temporary, destination, ATOMIC_MOVE)
+                // Account even a failed publication barrier so retry/restart cannot lose the candidate.
+                val batch = Batch(destination, manifest, actual, durable = false)
+                add(batch, reserved); accounted = true
                 // Until the containing directory is synced, this batch cannot acknowledge acceptance.
                 syncDirectory(root)
-                add(Batch(destination, manifest, actual))
-            } catch (failure: Exception) {
-                // If publication reached rename, retain and account the durable candidate for retry/recovery.
-                if (published && destination !in batches) {
-                    val recovered = manifest(destination)
-                    add(Batch(destination, recovered, charge(Files.size(destination), recovered.blobs.size), durable = false))
+                batches.values.forEach { it.durable = true }
+            }
+        } finally {
+            try {
+                if (temporary == null || Files.deleteIfExists(temporary) || !Files.exists(temporary)) {
+                    if (!accounted) synchronized(monitor) { used -= reserved }
                 }
-                throw failure
-            } finally { Files.deleteIfExists(temporary) }
+            } finally { synchronized(monitor) { receiving-- } }
         }
     }
 

@@ -11,22 +11,31 @@ import java.sql.PreparedStatement
 import java.sql.ResultSet
 import java.sql.Statement
 import java.util.Properties
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
- * The lab's SQLite database: one writer connection, whose transactions are IMMEDIATE and nest, and one read-only
- * connection whose reads see one committed snapshot without waiting for the writer, as WAL allows.
+ * The lab's SQLite database: one writer connection, whose transactions are IMMEDIATE and nest, and a bounded pool of
+ * read-only WAL connections whose reads see committed snapshots concurrently without waiting for the writer or each
+ * other.
  *
  * Every use of the writer happens under [lock], which callers may share (the [Store] passes itself, so its own
  * synchronized methods and these transactions exclude one another). A read on a thread that holds [lock] reads from
  * the writer instead, so it sees that thread's uncommitted writes and never waits for a lock its own thread holds.
  */
-class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, private val lock: Any = Any()) : AutoCloseable {
+class Database(
+    private val file: Path,
+    private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS,
+    private val lock: Any = Any(),
+    private val readPoolSize: Int = DEFAULT_READ_POOL_SIZE,
+) : AutoCloseable {
+    init { require(readPoolSize >= 1) { "readPoolSize must be at least 1" } }
+
     /** Present while a [Store.vacuum] runs: a write in any process waits for it to end instead of failing after
-     *  [busyTimeoutMs] ([waitWhileBusy]). */
+     *  [busyTimeoutMs] ([waitWhileBusy]). Refreshed periodically while vacuum runs so a hard kill cannot stall writers
+     *  beyond [VACUUM_MAX_MS]. */
     internal val vacuumMarker: Path = file.resolveSibling("${file.fileName}-vacuum")
 
-    // IMMEDIATE takes the write lock at BEGIN. A deferred transaction that reads and then writes cannot wait for a
-    // lock the other process holds, and fails with SQLITE_BUSY instead of honouring the busy timeout.
     internal val writer: Connection = DriverManager.getConnection(
         "jdbc:sqlite:$file",
         Properties().apply { setProperty("transaction_mode", "IMMEDIATE") },
@@ -37,7 +46,9 @@ class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, pr
         retryingBusy {
             createStatement().use {
                 it.execute("PRAGMA journal_mode=WAL")
-                it.execute("PRAGMA synchronous=FULL")
+                // NORMAL is SQLite's recommended WAL durability mode: crash-safe against DB corruption while avoiding
+                // per-transaction F_FULLFSYNC stalls on every lease/heartbeat write.
+                it.execute("PRAGMA synchronous=NORMAL")
                 // A checkpointed write-ahead log is cut back to this, so one large write, a vacuum's, does not keep its size.
                 it.execute("PRAGMA journal_size_limit=$WAL_LIMIT_BYTES")
             }
@@ -45,13 +56,18 @@ class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, pr
         retryingBusy { Schema.migrate(this) }
     }
 
-    private val reader: Connection = DriverManager.getConnection("jdbc:sqlite:$file").apply {
-        org.sqlite.BusyHandler.setHandler(this, waitWhileBusy())
-        createStatement().use { it.execute("PRAGMA query_only=1") }
-    }
-    private val readLock = Any()
+    private class ActiveRead(val connection: Connection, var depth: Int)
+
+    private val poolLock = Any()
+    private val readers = ArrayBlockingQueue<Connection>(readPoolSize)
+    private val allReaders = ArrayList<Connection>(readPoolSize)
+    @Volatile private var closed = false
+    private val activeRead = ThreadLocal<ActiveRead>()
     private var writeDepth = 0
-    private var readDepth = 0
+
+    /** Connection for the current thread: writer while holding [lock], else the thread's pooled snapshot reader, else writer. */
+    internal fun currentConnection(): Connection =
+        if (Thread.holdsLock(lock)) writer else activeRead.get()?.connection ?: writer
 
     /** Run [block] in one IMMEDIATE transaction on the writer; a write inside another joins it. */
     fun <T> write(block: (Connection) -> T): T = synchronized(lock) {
@@ -71,24 +87,78 @@ class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, pr
     }
 
     /**
-     * Run [block] against one committed snapshot from the read-only connection, without waiting for writes; on a
-     * thread that holds [lock], against the writer instead.
+     * Run [block] against one committed snapshot from the read-only WAL connection pool, without waiting for writes or
+     * other readers; on a thread that holds [lock], against the writer instead.
      */
     fun <T> read(block: (Connection) -> T): T {
         if (Thread.holdsLock(lock)) return block(writer)
-        return synchronized(readLock) {
-            if (readDepth > 0) return block(reader)
-            reader.createStatement().use { it.execute("BEGIN DEFERRED") }
-            readDepth++
-            try {
-                block(reader)
+        val existing = activeRead.get()
+        if (existing != null) {
+            existing.depth++
+            return try {
+                block(existing.connection)
             } finally {
-                try {
-                    try { reader.createStatement().use { s -> s.execute("ROLLBACK") } } catch (_: Throwable) {}
-                } finally {
-                    readDepth--
-                }
+                existing.depth--
             }
+        }
+        val reader = borrowReader()
+        var started = false
+        try {
+            reader.createStatement().use { it.execute("BEGIN DEFERRED") }
+            started = true
+            activeRead.set(ActiveRead(reader, 1))
+            return block(reader)
+        } finally {
+            activeRead.remove()
+            if (started) {
+                try { reader.createStatement().use { s -> s.execute("ROLLBACK") } } catch (_: Throwable) {}
+            }
+            returnReader(reader)
+        }
+    }
+
+    /** Non-blocking WAL checkpoint so the write-ahead log stays bounded without stalling active readers or writers. */
+    fun checkpointPassive() = synchronized(lock) {
+        if (closed || writeDepth > 0) return@synchronized
+        writer.createStatement().use { s ->
+            if (s.execute("PRAGMA wal_checkpoint(PASSIVE)")) {
+                s.resultSet?.use { r -> while (r.next()) {} }
+            }
+        }
+    }
+
+    private fun openReader(): Connection = DriverManager.getConnection("jdbc:sqlite:$file").apply {
+        org.sqlite.BusyHandler.setHandler(this, waitWhileBusy())
+        createStatement().use { it.execute("PRAGMA query_only=1") }
+    }
+
+    private fun borrowReader(): Connection {
+        readers.poll()?.let { return it }
+        synchronized(poolLock) {
+            check(!closed) { "database is closed" }
+            readers.poll()?.let { return it }
+            if (allReaders.size < readPoolSize) {
+                return openReader().also { allReaders += it }
+            }
+        }
+        while (true) {
+            check(!closed) { "database is closed" }
+            val borrowed = readers.poll(100L, TimeUnit.MILLISECONDS) ?: continue
+            if (closed) {
+                try { borrowed.close() } catch (_: Throwable) {}
+                error("database is closed")
+            }
+            return borrowed
+        }
+    }
+
+    private fun returnReader(reader: Connection) {
+        if (closed) {
+            try { reader.close() } catch (_: Throwable) {}
+            return
+        }
+        if (!readers.offer(reader)) {
+            try { reader.close() } catch (_: Throwable) {}
         }
     }
 
@@ -105,14 +175,21 @@ class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, pr
     }
 
     override fun close() {
-        synchronized(readLock) { reader.close() }
+        closed = true
+        synchronized(poolLock) {
+            readers.clear()
+            for (reader in allReaders) {
+                try { reader.close() } catch (_: Throwable) {}
+            }
+            allReaders.clear()
+        }
         synchronized(lock) { writer.close() }
     }
 
     /**
      * SQLite's busy handler: retry a locked database for [busyTimeoutMs], as `busy_timeout` would, and for as long as
-     * a vacuum runs, which holds the write lock for minutes, as told by [vacuumMarker]. A marker older than
-     * [VACUUM_MAX_MS] is left over from a vacuum that died and is ignored.
+     * a vacuum runs, as told by [vacuumMarker]. A marker older than [VACUUM_MAX_MS] (when not heartbeated) is left
+     * over from a vacuum that died and is ignored.
      */
     private fun waitWhileBusy() = object : org.sqlite.BusyHandler() {
         private var since = 0L
@@ -130,11 +207,13 @@ class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, pr
     companion object {
         /** How long a write waits for a locked database, unless a vacuum holds it ([Store.vacuum]). */
         const val BUSY_TIMEOUT_MS = 10_000L
+        /** Default bounded pool size for concurrent WAL read-only connections per process. */
+        const val DEFAULT_READ_POOL_SIZE = 8
         private const val BUSY_SLEEP_MS = 20L
         private const val SQLITE_BUSY = 5
 
-        /** The longest a vacuum is waited for; a marker older than this was left by one that died. */
-        private const val VACUUM_MAX_MS = 2 * 3_600_000L
+        /** Stale threshold for an un-heartbeated vacuum marker left behind by a crashed process. */
+        private const val VACUUM_MAX_MS = 5 * 60_000L
 
         /** What a checkpointed write-ahead log is cut back to. */
         private const val WAL_LIMIT_BYTES = 64L shl 20

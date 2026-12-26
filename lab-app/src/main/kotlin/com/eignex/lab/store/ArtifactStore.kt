@@ -127,6 +127,12 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
                 if (Files.isRegularFile(full)) { flushPublished(full); return Files.size(full) }
                 val source = try { reuseIndex.find(sha) } catch (_: java.io.IOException) { null } ?: return null
                 try {
+                    // Check filesystem compatibility before reading/hashing: archived sources on another volume cannot
+                    // be hard-linked (EXDEV), so reading hundreds of MiB from a spinning archive disk would be wasted.
+                    if (!Files.isRegularFile(source) || Files.getFileStore(source) != Files.getFileStore(full.parent)) {
+                        try { reuseIndex.forget(sha) } catch (_: java.io.IOException) {}
+                        return null
+                    }
                     // Index entries are hints, never proof. Check the immutable bytes before sharing their inode.
                     if (Files.size(source) > maxBytes) return null
                     if (hashFile(source) != sha) { reuseIndex.forget(sha); return null }
