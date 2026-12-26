@@ -32,10 +32,11 @@ class JobNodesTest {
         return store.create(spec.name, "main", emptyList(), experiment = spec)
     }
 
-    private fun bind(job: Long, session: String, allocation: String, node: String, local: Boolean = false) {
+    private fun bind(job: Long, session: String, allocation: String, node: String, local: Boolean = false,
+                     executionClass: ExecutionClass = ExecutionClass.PREPARE) {
         val token = ExecutionStore.token()
         val payload = """{"Constraints":[{"LTarget":"${'$'}{node.class}","RTarget":"${if (local) "lab-native" else pool.nodeClass}"},{"LTarget":"${'$'}{attr.kernel.name}","RTarget":"${if (local) "darwin" else "linux"}"}],"Env":{"secret":"private-worker-credential"}}"""
-        store.execution.createSession(session, job, ExecutionClass.PREPARE, "release", budget, token, payload)
+        store.execution.createSession(session, job, executionClass, "release", budget, token, payload)
         store.execution.bind(session, token, allocation, node, "release")
     }
 
@@ -100,9 +101,9 @@ class JobNodesTest {
         val id = job()
         bind(id, "old", "old-allocation", "old-node")
         store.execution.loseSession("old", "infrastructure:spot")
-        bind(id, "cloud", "cloud-allocation", "cloud-node-uuid")
-        bind(id, "same-node", "second-allocation", "cloud-node-uuid")
-        bind(id, "native", "native-allocation", "native-node-uuid", local = true)
+        bind(id, "cloud", "cloud-allocation", "cloud-node-uuid", executionClass = ExecutionClass.SOLVE)
+        bind(id, "same-node", "second-allocation", "cloud-node-uuid", executionClass = ExecutionClass.SOLVE)
+        bind(id, "native", "native-allocation", "native-node-uuid", local = true, executionClass = ExecutionClass.SOLVE)
         val waiting = job()
         application { api(config, store, host) }
 

@@ -24,17 +24,26 @@ class NomadIdentity(private val keys: () -> JsonObject, private val namespace: S
     private data class KeySet(val at: Long, val keys: List<JsonObject>)
     @Volatile private var cached: KeySet? = null
 
-    @Synchronized
+    private val refreshLock = Any()
+
     private fun signingKey(kid: JsonElement): JsonObject {
         val at = monotonicMs()
-        var sample = cached
-        // Unknown key ids refresh once per second to notice rotation without allowing arbitrary requests to flood Nomad.
-        if (sample == null || at - sample.at !in 0..30_000 ||
-            sample.keys.none { it["kid"] == kid } && at - sample.at >= 1_000) {
-            sample = KeySet(at, keys().getValue("keys").jsonArray.map { it.jsonObject })
-            cached = sample
+        val fast = cached
+        if (fast != null && at - fast.at in 0..30_000) {
+            fast.keys.singleOrNull { it["kid"] == kid }?.let { return it }
+            if (at - fast.at < 1_000) throw IllegalArgumentException("unknown workload signing key")
         }
-        return requireNotNull(sample.keys.singleOrNull { it["kid"] == kid }) { "unknown workload signing key" }
+        return synchronized(refreshLock) {
+            val now = monotonicMs()
+            var sample = cached
+            // Unknown key ids refresh once per second to notice rotation without allowing arbitrary requests to flood Nomad.
+            if (sample == null || now - sample.at !in 0..30_000 ||
+                sample.keys.none { it["kid"] == kid } && now - sample.at >= 1_000) {
+                sample = KeySet(now, keys().getValue("keys").jsonArray.map { it.jsonObject })
+                cached = sample
+            }
+            requireNotNull(sample.keys.singleOrNull { it["kid"] == kid }) { "unknown workload signing key" }
+        }
     }
     fun verify(jwt: String, session: ExecutionSession, allocation: String, at: Long = now()) {
         require(jwt.length <= 16384)

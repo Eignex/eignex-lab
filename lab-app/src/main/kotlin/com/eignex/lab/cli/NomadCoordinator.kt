@@ -56,8 +56,9 @@ internal class NomadCoordinator(
     }
 
     // Results and artifacts.
-    private val admissionSignal = CoordinatorSignal()
-    private val reconcileSignal = CoordinatorSignal()
+    private val admissionSignal = CoordinatorSignal(minIntervalMs = WAKE_COALESCE_MS)
+    private val reconcileSignal = CoordinatorSignal(minIntervalMs = WAKE_COALESCE_MS)
+    private var lastBuildVolumesAtNs = Long.MIN_VALUE
     private val artifacts = closing(openResultJournal())
     init { archiveEndedJobs() }
     // Preparations on any node share task outputs through this bounded cache on the internal volume.
@@ -238,10 +239,14 @@ internal class NomadCoordinator(
         planWork.retain(active.filter { !it.setupDone }.map { it.id }.toSet())
     }
 
-    /** One reconciliation pass over the workers' sessions, then the build cache volumes, whose failure is only logged. */
+    /** One reconciliation pass over the workers' sessions, then the build cache volumes (throttled), whose failure is only logged. */
     private fun reconcile() {
         backend.reconcile()
-        runCatching { buildVolumes.reconcile() }.onFailure { System.err.println("nomad build cache: ${describeFailure(it)}") }
+        val nowNs = System.nanoTime()
+        if (lastBuildVolumesAtNs == Long.MIN_VALUE || nowNs - lastBuildVolumesAtNs >= BUILD_VOLUMES_INTERVAL_NS) {
+            lastBuildVolumesAtNs = nowNs
+            runCatching { buildVolumes.reconcile() }.onFailure { System.err.println("nomad build cache: ${describeFailure(it)}") }
+        }
     }
 
     private fun loop(name: String, everyMs: Long, work: () -> Unit) = loop(name, { Thread.sleep(everyMs) }, work)
@@ -267,6 +272,8 @@ internal class NomadCoordinator(
         const val STOP_TIMEOUT_NS = 10_000_000_000L
         const val CLOUD_YIELD_GRACE_MS = 15_000L
         const val CLOUD_YIELD_CACHE_MS = 2_000L
+        const val WAKE_COALESCE_MS = 250L
+        const val BUILD_VOLUMES_INTERVAL_NS = 60_000_000_000L
     }
 }
 

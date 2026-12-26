@@ -110,6 +110,11 @@ internal fun runGit(dir: File, args: List<String>, timeout: Duration = GIT_TIMEO
 
 internal val GIT_TIMEOUT: Duration = Duration.ofMinutes(10)
 
+private val mirrorLocks = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
+
+private fun mirrorLockFor(mirror: Path): java.util.concurrent.locks.ReentrantLock =
+    mirrorLocks.computeIfAbsent(mirror.toAbsolutePath().normalize().toString()) { java.util.concurrent.locks.ReentrantLock() }
+
 /**
  * Run [block] holding the lock on git mirror [mirror]: one fetch or clone at a time across this JVM's threads and
  * across the lab's processes (the runner and the Nomad coordinator share mirrors), by a `<mirror>.lock` file beside it.
@@ -117,5 +122,33 @@ internal val GIT_TIMEOUT: Duration = Duration.ofMinutes(10)
 internal fun <T> withMirrorLock(mirror: Path, block: () -> T): T {
     val lock = mirror.resolveSibling("${mirror.fileName}.lock")
     Files.createDirectories(lock.parent)
-    return withFileLock(lock, fileLockFor(mirror), block)
+    val jvmLock = mirrorLockFor(mirror)
+    jvmLock.lock()
+    try {
+        java.nio.channels.FileChannel.open(lock, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+            channel.lock().use { return block() }
+        }
+    } finally {
+        jvmLock.unlock()
+    }
+}
+
+/**
+ * Non-blocking counterpart to [withMirrorLock]: runs [block] under the mirror lock when immediately free, or returns
+ * `null` without blocking if another thread or process currently holds the mirror lock (e.g. a background fetch).
+ */
+internal fun <T> tryWithMirrorLock(mirror: Path, block: () -> T): T? {
+    val lock = mirror.resolveSibling("${mirror.fileName}.lock")
+    Files.createDirectories(lock.parent)
+    val jvmLock = mirrorLockFor(mirror)
+    if (!jvmLock.tryLock()) return null
+    try {
+        java.nio.channels.FileChannel.open(lock, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+            val fileLock = try { channel.tryLock() } catch (_: java.nio.channels.OverlappingFileLockException) { null }
+                ?: return null
+            fileLock.use { return block() }
+        }
+    } finally {
+        jvmLock.unlock()
+    }
 }

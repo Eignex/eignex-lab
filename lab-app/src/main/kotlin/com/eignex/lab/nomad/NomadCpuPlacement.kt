@@ -18,55 +18,73 @@ internal class NomadCpuPlacement(private val nomad: NomadControl, private val na
     internal data class Node(val id: String, val nodeClass: String, val capacity: NomadCpuCapacity,
                              val freeCpu: Long, val freeMemory: Long, val capacityId: String? = null,
                              val jobs: Set<String> = emptySet())
-    private var sampledAt = Long.MIN_VALUE
-    private var nodes = emptyList<Node>()
+    private data class Snapshot(val sampledAt: Long, val nodes: List<Node>)
+    @Volatile private var cached = Snapshot(Long.MIN_VALUE, emptyList())
+    private val refreshLock = Any()
 
-    @Synchronized
     fun hasCapacity(template: NomadBatchJob, budget: ResourceBudget): Boolean =
         fittingCapacityIds(template, budget).isNotEmpty()
 
     /** Whether [nomadJobId] already has a pending/running/unknown allocation on a ready node in the latest sample. */
-    @Synchronized
-    fun isPlacedOnReadyNode(nomadJobId: String): Boolean {
-        refresh()
-        return nodes.any { nomadJobId in it.jobs }
-    }
+    fun isPlacedOnReadyNode(nomadJobId: String): Boolean =
+        currentNodes().any { nomadJobId in it.jobs }
 
     /** Capacity IDs (`meta.lab_capacity_id`, or null when unset) of ready nodes with enough free CPU and memory for [budget]. */
-    @Synchronized
-    fun fittingCapacityIds(template: NomadBatchJob, budget: ResourceBudget): List<String?> {
-        refresh()
-        return nodes.filter { it.nodeClass == template.nodeClass && it.capacity.logicalCpus == template.cpuCapacity.logicalCpus &&
+    fun fittingCapacityIds(template: NomadBatchJob, budget: ResourceBudget): List<String?> =
+        currentNodes().filter { it.nodeClass == template.nodeClass && it.capacity.logicalCpus == template.cpuCapacity.logicalCpus &&
             it.id !in template.excludedNodes && it.freeCpu >= budget.nomadCpuMHz(it.capacity) && it.freeMemory >= budget.memoryMiB }
             .map { it.capacityId }
-    }
 
     /**
      * What each ready node [template] could be placed on has free, as last sampled: thousandths of a logical vCPU and
      * MiB. Placed allocations, pending ones included, already hold theirs.
      */
-    @Synchronized
-    fun idle(template: NomadBatchJob): List<Pair<Long, Long>> {
-        refresh()
-        return nodes.filter { it.nodeClass == template.nodeClass && it.capacity.logicalCpus == template.cpuCapacity.logicalCpus &&
+    fun idle(template: NomadBatchJob): List<Pair<Long, Long>> =
+        currentNodes().filter { it.nodeClass == template.nodeClass && it.capacity.logicalCpus == template.cpuCapacity.logicalCpus &&
             it.id !in template.excludedNodes }.map { node ->
             (node.freeCpu.coerceAtLeast(0) * node.capacity.logicalCpus * 1000 / node.capacity.usableMHz) to node.freeMemory.coerceAtLeast(0)
         }
+
+    /**
+     * Deduct a newly admitted cloud session locally from the best-fitting cached warm node so burst admission within
+     * the 10-second sample window does not overcommit one warm node before Nomad reports the pending allocation.
+     */
+    fun recordPending(nodeClass: String, logicalCpus: Int, excludedNodes: Set<String>, budget: ResourceBudget) = synchronized(refreshLock) {
+        val current = cached
+        if (current.sampledAt == Long.MIN_VALUE || current.nodes.isEmpty()) return@synchronized
+        val index = current.nodes.withIndex()
+            .filter { (_, n) ->
+                n.nodeClass == nodeClass && n.capacity.logicalCpus == logicalCpus &&
+                    n.id !in excludedNodes &&
+                    n.freeCpu >= budget.nomadCpuMHz(n.capacity) && n.freeMemory >= budget.memoryMiB
+            }
+            .minByOrNull { (_, n) -> n.freeCpu - budget.nomadCpuMHz(n.capacity) }
+            ?.index ?: return@synchronized
+        val node = current.nodes[index]
+        val updated = current.nodes.toMutableList()
+        updated[index] = node.copy(
+            freeCpu = (node.freeCpu - budget.nomadCpuMHz(node.capacity)).coerceAtLeast(0L),
+            freeMemory = (node.freeMemory - budget.memoryMiB).coerceAtLeast(0L),
+        )
+        cached = current.copy(nodes = updated)
     }
 
-    private fun refresh() {
+    private fun currentNodes(): List<Node> {
         val at = nanoTime()
-        if (sampledAt == Long.MIN_VALUE || at - sampledAt >= 10_000_000_000L) {
-            nodes = sample(); sampledAt = at
+        val fast = cached
+        if (fast.sampledAt != Long.MIN_VALUE && at - fast.sampledAt < 10_000_000_000L) return fast.nodes
+        return synchronized(refreshLock) {
+            val now = nanoTime()
+            val cur = cached
+            if (cur.sampledAt != Long.MIN_VALUE && now - cur.sampledAt < 10_000_000_000L) return@synchronized cur.nodes
+            val fresh = sample()
+            cached = Snapshot(now, fresh)
+            fresh
         }
     }
 
     /** [job] calibrated ([calibrate]) against the nodes as last sampled, at most ten seconds ago. */
-    @Synchronized
-    fun calibrate(job: JsonObject, budget: ResourceBudget): JsonObject {
-        refresh()
-        return calibrate(job, budget, nodes)
-    }
+    fun calibrate(job: JsonObject, budget: ResourceBudget): JsonObject = calibrate(job, budget, currentNodes())
 
     internal companion object {
         /**

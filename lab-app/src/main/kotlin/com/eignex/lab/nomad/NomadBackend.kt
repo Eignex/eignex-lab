@@ -154,7 +154,12 @@ class NomadBackend(
         if (executionClass == ExecutionClass.SOLVE) check(mayStartSolve()) { "waiting for result journal drain" }
         store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(),
             manifest = Json.encodeToString(manifest), expectedSessionVcpus = expectedSessionVcpus,
-            expectedPreparationRetry = expectedPreparationRetry).also { changed() }
+            expectedPreparationRetry = expectedPreparationRetry).also {
+            if (template.platform == NomadPlatform.LINUX) {
+                cpuPlacement.recordPending(template.nodeClass, template.cpuCapacity.logicalCpus, template.excludedNodes, manifest.budget)
+            }
+            changed()
+        }
     }
 
     fun register(id: String, token: String, allocation: String, jwt: String, release: String): WorkManifest {
@@ -236,6 +241,23 @@ class NomadBackend(
     fun commit(owner: AttemptOwner, offered: IterationResult): Boolean {
         check(workAllowed()) { "coordinator volumes unavailable" }
         val session = store.execution.session(owner.session) ?: throw ExecutionFenced("unknown session")
+        // Fence before expensive transfer expansion, regional verification, or native prepared-tree scans, and return
+        // idempotently when an identical commit is retried after network interruption.
+        if (session.executionClass == ExecutionClass.SOLVE) {
+            if (store.execution.checkCommitAuthorized(owner, offered)) return true
+        } else {
+            val alreadyCommitted = store.execution.checkPreparationCommitAuthorized(owner)
+            if (alreadyCommitted) {
+                val preparation = offered.preparation ?: throw ExecutionFenced("result differs from accepted manifest")
+                val approvedKeys = runCatching { store.execution.acceptedPreparationSelection(owner) }.getOrNull()
+                    ?.flatten()?.map { it.referenceKey }?.toSet()
+                val normalized = offered.copy(preparation = preparation.copy(
+                    features = if (approvedKeys != null) preparation.features.filter { ProblemKey(it.collection, it.problem) in approvedKeys } else preparation.features,
+                    selectionCache = emptyList(),
+                ))
+                return store.execution.commit(owner, normalized, offered = normalized)
+            }
+        }
         val result = expandTransfer(session, offered)
         var accepted = result
         val reusableSelections = mutableListOf<BenchSelectionEntry>()
@@ -501,6 +523,10 @@ class NomadBackend(
         if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return@synchronized
         store.execution.createSession(id, previous.jobId, previous.executionClass, manifest.release, previous.budget, token, job.toString(),
             manifest = Json.encodeToString(manifest), replacingSolve = replacingSolve, expectedPreparationRetry = expectedPreparationRetry)
+        if (pool is WorkerPool.Cloud) {
+            val cls = target.nodeClass; val cap = target.cpuCapacity
+            if (cls != null && cap != null) cpuPlacement.recordPending(cls, cap.logicalCpus, pool.excludedNodes, previous.budget)
+        }
         Unit
     }
 

@@ -472,6 +472,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             if (prepIter == null) {
                 check(db.pendingPreparationRetry(jobId)?.event == expectedPreparationRetry) { "preparation retry changed during admission" }
                 check(expectedPreparationRetry == null || !job.paused) { "job paused during preparation retry" }
+                check(!db.hasLivePrimaryPreparation(jobId)) { "a live primary preparation session already exists" }
             } else {
                 check(isSupplementalPreparation(prepIter)) { "invalid supplemental preparation iteration $prepIter" }
                 check(job.setupDone) { "supplemental preparation requires primary preparation first" }
@@ -861,12 +862,14 @@ class ExecutionStore internal constructor(private val store: Store) {
                 .forEach { db.invalidate(it, "lost", at) }
             db.stopIntent(s)
             db.event(s.jobId, id, "lost:${reason.take(1024)}", at)
+            db.pauseClockIfStopped(s.jobId, at)
         }
     }
 
-    fun loseUnallocatedSession(id: String, reason: String, at: Long = now()): Boolean = store.executionTransaction { db ->
+    fun loseUnallocatedSession(id: String, reason: String, at: Long = now(), termination: AllocationTerminationReceipt? = null): Boolean = store.executionTransaction { db ->
         val s = db.session(id) ?: return@executionTransaction false
         if (s.desired == Desired.STOP || s.allocation != null) return@executionTransaction false
+        termination?.let { db.event(s.jobId, id, "allocation-termination:${Json.encodeToString(it)}", it.observedAt) }
         db.retireUnbound(s, reason, at)
         true
     }
@@ -921,6 +924,11 @@ class ExecutionStore internal constructor(private val store: Store) {
         sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = ? WHERE id = ?", reason.take(1024), session.id)
         stopIntent(session)
         event(session.jobId, session.id, "lost:${reason.take(1024)}", at)
+        pauseClockIfStopped(session.jobId, at)
+    }
+
+    private fun Tx.pauseClockIfStopped(jobId: Long, at: Long) {
+        sqlUpdate("UPDATE jobs SET run_ms = run_ms + MAX(COALESCE(? - running_since, 0), 0), running_since = NULL WHERE id = ? AND backend = 'nomad' AND status = 'RUNNING' AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND desired != 'stop')", at, jobId, jobId)
     }
 
     fun expire(at: Long = now()) = store.executionTransaction { db -> db.expireAll(at) }
@@ -980,6 +988,35 @@ class ExecutionStore internal constructor(private val store: Store) {
             if (!attempt.accepts(result)) throw ExecutionFenced("result differs from accepted manifest")
         } else db.attempt(owner, at)
         attempt.jobId
+    }
+
+    /**
+     * Fence a commit before performing expensive transfer expansion, regional verification, or prepared-tree validation.
+     * Returns `true` when [owner] was already committed with an identical [result] (idempotent retry), `false` when the
+     * attempt is still active and authorized to commit, or throws [ExecutionFenced].
+     */
+    internal fun checkCommitAuthorized(owner: AttemptOwner, result: IterationResult, at: Long = now()): Boolean = store.executionRead { db ->
+        val attempt = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
+        if (attempt.state == AttemptState.COMMITTED) {
+            if (!attempt.accepts(result)) throw ExecutionFenced("result differs from accepted manifest")
+            true
+        } else {
+            db.attempt(owner, at)
+            false
+        }
+    }
+
+    /**
+     * Fence a preparation commit before validating trees/artifacts, returning `true` when already committed so retries
+     * skip active-lease checks and disk tree validation while still verifying the normalized manifest digest.
+     */
+    internal fun checkPreparationCommitAuthorized(owner: AttemptOwner, at: Long = now()): Boolean = store.executionRead { db ->
+        val attempt = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
+        if (attempt.state == AttemptState.COMMITTED) true
+        else {
+            db.attempt(owner, at)
+            false
+        }
     }
     internal fun authorizePreparationCommit(owner: AttemptOwner, at: Long = now()): Long = store.executionRead { db ->
         val attempt = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
@@ -1378,7 +1415,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         }
     }
     fun pauseClock(job: Long) = store.executionTransaction { db ->
-        db.sqlUpdate("UPDATE jobs SET run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL WHERE id = ? AND backend = 'nomad' AND status = 'RUNNING' AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND desired != 'stop')", now(), job, job)
+        db.pauseClockIfStopped(job, now())
     }
     /** Hold only before the first solve, while the evaluated width and the user's pause still match. */
     internal fun holdPreparedAdmission(job: Long, hold: PreparedAdmissionHold, message: String, expectedSessionVcpus: Int) =
@@ -1405,7 +1442,20 @@ class ExecutionStore internal constructor(private val store: Store) {
         event(job, null, "failed:${error.take(1024)}", at)
     }
     fun finishIfComplete(job: Long): Boolean = store.executionTransaction { db ->
-        db.sqlUpdate("UPDATE jobs SET status = 'DONE', finished_at = ?, run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0 WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0 AND EXISTS (SELECT 1 FROM commands WHERE job_id = ?) AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.job_id = ? AND (c.status NOT IN ('DONE', 'FAILED') OR NOT EXISTS (SELECT 1 FROM execution_checks e WHERE e.job_id = c.job_id AND e.idx = c.idx))) AND NOT EXISTS (SELECT 1 FROM iteration_attempts a WHERE a.job_id = ? AND a.state = 'committed' AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id))", now(), now(), job, job, job, job) == 1
+        val at = now()
+        val finished = db.sqlUpdate("UPDATE jobs SET status = 'DONE', finished_at = ?, run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0 WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0 AND EXISTS (SELECT 1 FROM commands WHERE job_id = ?) AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.job_id = ? AND (c.status NOT IN ('DONE', 'FAILED') OR NOT EXISTS (SELECT 1 FROM execution_checks e WHERE e.job_id = c.job_id AND e.idx = c.idx))) AND NOT EXISTS (SELECT 1 FROM iteration_attempts a WHERE a.job_id = ? AND a.state = 'committed' AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id))", at, at, job, job, job, job) == 1
+        if (finished) {
+            // Stop every remaining live session and enqueue its STOP outbox intent in the same transaction so a crash
+            // right after completion cannot leave non-STOP sessions on a DONE job.
+            db.sqlRows("SELECT $SESSION_COLUMNS FROM execution_sessions WHERE job_id = ? AND desired != 'stop'", job, map = ::sessionRow).forEach { s ->
+                db.sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = 'completed' WHERE id = ?", s.id)
+                db.sqlRows("SELECT * FROM iteration_attempts WHERE session_id = ? AND state IN $ACTIVE_ATTEMPTS", s.id, map = ::attemptRow)
+                    .forEach { db.invalidate(it, "lost", at) }
+                db.stopIntent(s)
+                db.event(s.jobId, s.id, "lost:completed", at)
+            }
+        }
+        finished
     }
     fun preparationSelection(owner: AttemptOwner, requestHash: String? = null): List<List<Problem>>? = store.executionRead { db ->
         val attempt = db.attempt(owner, now())
@@ -1455,6 +1505,12 @@ class ExecutionStore internal constructor(private val store: Store) {
     private fun hasLiveSession(db: Tx, job: Long, executionClass: ExecutionClass): Boolean =
         db.sqlRows("SELECT 1 FROM execution_sessions WHERE job_id = ? AND execution_class = ? AND desired != 'stop' LIMIT 1",
             job, executionClass.stored) { true }.isNotEmpty()
+
+    private fun Tx.hasLivePrimaryPreparation(job: Long): Boolean =
+        sqlRows("""SELECT 1 FROM execution_sessions
+            WHERE job_id = ? AND execution_class = 'prepare' AND desired != 'stop'
+              AND (placement IS NULL OR COALESCE(json_extract(placement, '$.preparationIteration'), '') = '')
+            LIMIT 1""", job) { true }.isNotEmpty()
 
     private fun nativeSolveReservation(db: Tx, job: Long): Long =
         db.sqlRows("""SELECT COALESCE(SUM(json_extract(budget, '$.cpuMillis')), 0)
@@ -1540,6 +1596,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         return a
     }
     private fun Tx.expire(jobId: Long, at: Long) {
+        var stoppedAny = false
         sqlRows("SELECT DISTINCT session_id FROM iteration_attempts WHERE job_id = ? AND state IN $ACTIVE_ATTEMPTS AND lease_until <= ?", jobId, at) { it.getString(1) }
             .forEach { id ->
                 // The worker that let one lease lapse is lost: every row it still holds goes back whole, whether or not
@@ -1551,7 +1608,9 @@ class ExecutionStore internal constructor(private val store: Store) {
                 sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = 'lease-expired' WHERE id = ?", id)
                 event(jobId, id, "lost:infrastructure:lease-expired", at)
                 stopIntent(s)
+                stoppedAny = true
             }
+        if (stoppedAny) pauseClockIfStopped(jobId, at)
     }
     private fun Tx.invalidate(a: Attempt, state: String, at: Long) {
         sqlUpdate("UPDATE iteration_attempts SET state = ?, finished_at = ? WHERE job_id = ? AND iteration_id = ? AND generation = ?", state, at, a.jobId, a.iteration, a.generation)
