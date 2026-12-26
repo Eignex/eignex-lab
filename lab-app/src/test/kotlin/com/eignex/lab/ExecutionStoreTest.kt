@@ -179,12 +179,12 @@ class ExecutionStoreTest {
         val id = job(); bind(id)
         store.execution.createSession("pending", id, ExecutionClass.SOLVE, "release-1", budget, token, "{}", 1000)
         val claim = store.execution.claim("s", token, "alloc-s", 1100)!!
-        assertEquals(JobParallelism(0, budget.parallel, 2), store.execution.parallelism(listOf(id), 1101)[id])
+        assertEquals(JobParallelism(0, budget.parallel, budget.parallel), store.execution.parallelism(listOf(id), 1101)[id])
         store.execution.phase(claim.owner, "executing", 1102)
-        assertEquals(JobParallelism(claim.parallel, budget.parallel, 2), store.execution.parallelism(listOf(id), 1103)[id])
-        assertEquals(JobParallelism(0, budget.parallel, 2), store.execution.parallelism(listOf(id), 1100 + ExecutionStore.LEASE_MS)[id])
+        assertEquals(JobParallelism(claim.parallel, budget.parallel, budget.parallel), store.execution.parallelism(listOf(id), 1103)[id])
+        assertEquals(JobParallelism(0, budget.parallel, budget.parallel), store.execution.parallelism(listOf(id), 1100 + ExecutionStore.LEASE_MS)[id])
         store.execution.phase(claim.owner, "uploading", 1104)
-        assertEquals(JobParallelism(0, budget.parallel, 2), store.execution.parallelism(listOf(id), 1105)[id])
+        assertEquals(JobParallelism(0, budget.parallel, budget.parallel), store.execution.parallelism(listOf(id), 1105)[id])
         assertTrue(store.execution.loseUnallocatedSession("pending", "placement-native-capacity", 1106))
         assertEquals(JobParallelism(0, budget.parallel, 0), store.execution.parallelism(listOf(id), 1107)[id])
     }
@@ -211,11 +211,11 @@ class ExecutionStoreTest {
         store.execution.createSession("wide", id, ExecutionClass.SOLVE, "release-1", ResourceBudget(4000, 2048, 3), token, "{}", 1000)
         store.execution.bind("wide", token, "alloc-wide", "node", "release-1", 1000)
         val claim = store.execution.claim("wide", token, "alloc-wide", 1001)!!
-        // Two arms a row: three slots take two whole rows, never one arm of a third.
-        assertEquals(4, claim.indices.size)
+        // Paired arms run sequentially (1 slot per row): three slots take three whole rows (six cases), never a partial row.
+        assertEquals(6, claim.indices.size)
         assertEquals(3, claim.parallel)
         val rows = store.plans.casePlan(id).filter { it.index in claim.indices }.map { it.problem }.distinct()
-        assertEquals(2, rows.size)
+        assertEquals(3, rows.size)
         assertTrue(rows.all { problem -> store.plans.casePlan(id).count { it.problem == problem } == 2 })
         store.execution.loseSession("wide", "infrastructure:test", 1002)
         assertTrue(store.job(id)!!.commands.all { it.status == Status.QUEUED })
@@ -239,15 +239,17 @@ class ExecutionStoreTest {
     }
 
     @Test fun `named claims run whole rows side by side and refill a freed slot before the others finish`() {
-        val id = job(problems = 4); wide(id)
+        val id = job(problems = 4); wide(id, slots = 2)
         val first = store.execution.claim("wide", token, "alloc-wide", 1001, claimId = name(1))!!
-        assertEquals(name(1), first.claim); assertEquals(2, first.indices.size); assertEquals(2, first.parallel)
+        // Unless simultaneousArms is set, each paired row runs its arms sequentially and holds 1 slot.
+        assertEquals(name(1), first.claim); assertEquals(2, first.indices.size); assertEquals(1, first.parallel)
         assertWholeRows(id, first)
         assertEquals(first, store.execution.claim("wide", token, "alloc-wide", 1002, claimId = name(1)), "a retried name replays its attempt")
         val second = store.execution.claim("wide", token, "alloc-wide", 1003, claimId = name(2))!!
+        assertEquals(2, second.indices.size); assertEquals(1, second.parallel)
         assertWholeRows(id, second)
         assertTrue(first.indices.intersect(second.indices.toSet()).isEmpty())
-        // One slot is left and a row has two arms: no row is split, and nothing else is taken.
+        // Both slots are held by the two in-flight rows: no third row is taken until one commits.
         assertNull(store.execution.claim("wide", token, "alloc-wide", 1004, claimId = name(3)))
         assertEquals(4, store.job(id)!!.commands.count { it.host == null })
         commit(first, 1005)
@@ -305,7 +307,7 @@ class ExecutionStoreTest {
 
     @ParameterizedTest @CsvSource("lost", "expired", "retired")
     fun `losing a worker gives every row it runs back whole and a replacement claims them complete`(how: String) {
-        val id = job(problems = 4); wide(id)
+        val id = job(problems = 4); wide(id, slots = 2)
         val done = store.execution.claim("wide", token, "alloc-wide", 1001, claimId = name(1))!!
         commit(done, 1002)
         val a = store.execution.claim("wide", token, "alloc-wide", 1010, claimId = name(2))!!
@@ -316,7 +318,7 @@ class ExecutionStoreTest {
         when (how) {
             "lost" -> store.execution.loseSession("wide", "infrastructure:node-lost", 1020)
             "expired" -> { store.execution.renew(b.owner, 1050); store.execution.expire(a.leaseUntil) }
-            else -> store.execution.resourceCheckpoint(b.owner, checkpoint(30, 100, "provider-interruption").copy(budget = ResourceBudget(6000, 4096, 5)), 1020)
+            else -> store.execution.resourceCheckpoint(b.owner, checkpoint(30, 100, "provider-interruption").copy(budget = ResourceBudget(6000, 4096, 2)), 1020)
         }
         assertEquals(Desired.STOP, store.execution.session("wide")!!.desired)
         for (claim in listOf(a, b)) {
@@ -325,7 +327,7 @@ class ExecutionStoreTest {
             assertFailsWith<ExecutionFenced> { store.execution.commit(claim.owner, result(claim), 1060) }
         }
         assertTrue(store.job(id)!!.commands.filter { it.index in done.indices }.all { it.status == Status.DONE }, "an accepted row stays accepted")
-        wide(id, "replacement")
+        wide(id, "replacement", slots = 2)
         val retried = listOf(name(4), name(5), name(6)).mapNotNull { store.execution.claim("replacement", token, "alloc-replacement", a.leaseUntil + 1, claimId = it) }
         assertEquals(setOf(a.indices.toSet(), b.indices.toSet()), retried.map { it.indices.toSet() }.toSet(), "the same complete rows, never arms mixed across attempts")
         retried.forEach { commit(it, a.leaseUntil + 2) }
@@ -382,7 +384,7 @@ class ExecutionStoreTest {
     private val file = testDir("execution-state").resolve("lab.db")
     private val store = Store(file)
     private val token = ExecutionStore.token()
-    private val budget = ResourceBudget(2000, 2048, 2)
+    private val budget = ResourceBudget(1500, 2048, 1)
 
     private fun job(problems: Int = 2, simultaneousArms: Boolean = false): Long {
         val spec = ExperimentSpec("ab", listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("1", "2")), seeds = listOf(1), host = HostPlacement.AUTO,
@@ -962,15 +964,15 @@ class ExecutionStoreTest {
     @Test fun `several sessions preserve the per experiment per node case cap`() {
         val sharedId = job();
         for (name in listOf("same-a", "same-b")) {
-            store.execution.createSession(name, sharedId, ExecutionClass.SOLVE, "release-1", budget, token, """{"Meta":{"lab_per_host_parallel":"2"}}""", 1000)
+            store.execution.createSession(name, sharedId, ExecutionClass.SOLVE, "release-1", budget, token, """{"Meta":{"lab_per_host_parallel":"1"}}""", 1000)
             store.execution.bind(name, token, "alloc-$name", "shared-node", "release-1", 1000)
         }
         val first = store.execution.claim("same-a", token, "alloc-same-a", 1001)!!
-        assertEquals(2, first.parallel)
+        assertEquals(1, first.parallel)
         assertNull(store.execution.claim("same-b", token, "alloc-same-b", 1002))
         store.execution.phase(first.owner, "uploading", 1003)
         store.execution.commit(first.owner, result(first), 1004)
-        assertEquals(2, store.execution.claim("same-b", token, "alloc-same-b", 1005)!!.parallel)
+        assertEquals(1, store.execution.claim("same-b", token, "alloc-same-b", 1005)!!.parallel)
     }
 
     @Test fun `same job can claim two CPU bounded workers on one node by default`() {
@@ -979,7 +981,7 @@ class ExecutionStoreTest {
             store.execution.createSession(name, id, ExecutionClass.SOLVE, "release-1", budget, token, "{}", 1000)
             store.execution.bind(name, token, "alloc-$name", "shared", "release-1", 1000)
         }
-        assertEquals(2, store.execution.claim("a", token, "alloc-a", 1001)!!.parallel)
-        assertEquals(2, store.execution.claim("b", token, "alloc-b", 1002)!!.parallel)
+        assertEquals(1, store.execution.claim("a", token, "alloc-a", 1001)!!.parallel)
+        assertEquals(1, store.execution.claim("b", token, "alloc-b", 1002)!!.parallel)
     }
 }

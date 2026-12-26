@@ -105,12 +105,16 @@ internal class IterationExecutor(
             withInput(manifest.inputCorpus, ::checkRun, trace, attemptInput) { input -> copyTree(input, corpus, ::checkRun) }
         } else Files.createDirectories(corpus)
         val inputsReady = System.nanoTime()
-        val concurrent = minOf(manifest.budget.parallel, selected.size)
+        val rowGroups = selected.groupBy { Triple(it.problem, it.seed, it.repeat) }.values.toList()
+        val simultaneous = manifest.experiment.simultaneousArms
+        val concurrent = minOf(manifest.budget.parallel, if (simultaneous) selected.size else rowGroups.size).coerceAtLeast(1)
         // Cases running at once each get their own copy of their commit's tree: a consumer's case may build in it (a
         // koblas vendor comparison runs Gradle there), and builds sharing one tree corrupt each other. Slot 0 keeps the
         // tree's existing key, so a serial session is unchanged. Attempts running at once in one session take distinct
         // slot numbers ([slotNumbers]), so they never share a tree either.
-        val groups = selected.groupingBy { manifest.arms[it.arm].sha }.eachCount().mapValues { (sha, count) ->
+        val shaDemand = if (simultaneous) selected.groupingBy { manifest.arms[it.arm].sha }.eachCount()
+        else rowGroups.flatMap { row -> row.map { manifest.arms[it.arm].sha }.distinct() }.groupingBy { it }.eachCount()
+        val groups = shaDemand.mapValues { (sha, count) ->
             val bundle = manifest.bundles.single { it.commit == sha && it.os == os && it.arch == arch }
             val base = ExecutionStore.digest(kotlinx.serialization.json.Json.encodeToString(WorkerBundle.serializer(), bundle))
             slotNumbers.acquire(sha, minOf(count, concurrent)).map { slot ->
@@ -169,120 +173,127 @@ internal class IterationExecutor(
             }.toMap()
         } else emptyMap()
         val threads = Executors.newFixedThreadPool(concurrent)
-        try {
-            val results = threads.invokeAll(selected.map { case -> Callable {
-                val arm = manifest.arms[case.arm].arm
-                val benchCase = case.executionCase ?: case.problem.benchCase
-                val reference = arm.values["backend"] == REFERENCE_BACKEND
-                val permits = Math.multiplyExact(benchCase?.resources?.cpus ?: arm.cores, 1000)
-                require(permits <= manifest.budget.cpuMillis) { "bench case exceeds the session CPU budget" }
-                val rowGate = rowGates[Triple(case.problem, case.seed, case.repeat)]
-                var gated = false
-                var acquiredCpu = false
-                val trees = worktrees.getValue(manifest.arms[case.arm].sha)
-                var worktree: Path? = null
-                try {
-                    while (!cpu.tryAcquire(permits, 100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                        checkRun()
-                        if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("execution interrupted")
-                    }
-                    acquiredCpu = true
-                    val takenTree = trees.take()
-                    worktree = takenTree
+        fun runCase(case: WorkCase): ExecutionCaseResult {
+            val arm = manifest.arms[case.arm].arm
+            val benchCase = case.executionCase ?: case.problem.benchCase
+            val reference = arm.values["backend"] == REFERENCE_BACKEND
+            val permits = Math.multiplyExact(benchCase?.resources?.cpus ?: arm.cores, 1000)
+            require(permits <= manifest.budget.cpuMillis) { "bench case exceeds the session CPU budget" }
+            val rowGate = rowGates[Triple(case.problem, case.seed, case.repeat)]
+            var gated = false
+            var acquiredCpu = false
+            val trees = worktrees.getValue(manifest.arms[case.arm].sha)
+            var worktree: Path? = null
+            try {
+                while (!cpu.tryAcquire(permits, 100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     checkRun()
-                    check(remainingLeaseMs() > 0) { "lease expired before starting case" }
-                    starting(case)
-                    val problem = case.problem.copy(model = case.problem.model?.let { portablePath(it, takenTree, corpus).toString() },
-                        data = case.problem.data?.let { portablePath(it, takenTree, corpus).toString() },
-                        includeDirs = case.problem.includeDirs.map { portablePath(it, takenTree, corpus).toString() })
-                    val unusable = benchCase?.let { bench ->
-                        try { BenchRuns.validateInputs(bench, takenTree, corpus, sharedCorpus = inputs != null); null }
-                        catch (failure: IllegalArgumentException) { BenchRuns.inputFailure(bench, failure) }
-                    }
-                    if (unusable != null) {
-                        val at = now()
-                        Files.writeString(directory.resolve("${case.index}.exit"), "${unusable.exit}\n")
-                        return@Callable ExecutionCaseResult(case.index, unusable.exit, at, at, unusable.json.takeIf { !reference })
-                    }
-                    val command = if (reference) Experiments.referenceCommand(launcher, problem, arm, case.seed, case.index)
-                        else when (val work = manifest.experiment.work) {
-                            is Work.Bench -> {
-                                BenchRuns.writeCase(directory, case.index, requireNotNull(benchCase))
-                                BenchRuns.command(takenTree, work.spec, case.index, corpus, manifest.experiment.repository,
-                                    timer ?: AdapterResources.TIMER)
-                            }
-                            is Work.Profile -> ProfileRuns.command(takenTree.toString(), manifest.experiment.repository, work.main, case.index, corpus.toString(), arm.debug)
-                            is Work.Analysis, is Work.Script, Work.Recipe -> error("execution requires a repository bench manifest or explicit profile")
-                        }
-                    // Keep solver and adapter scratch caches isolated per case and outside cases/<n> so they are never uploaded as artifacts.
-                    val caseCache = directory.resolve("case-caches/${case.index}")
-                    val benchCache = caseCache.resolve("bench")
-                    val xdgCache = caseCache.resolve("xdg")
-                    Files.createDirectories(benchCache)
-                    Files.createDirectories(xdgCache)
-                    val env = environment() + mapOf(
-                        "JOB_DIR" to directory.toString(),
-                        "LAB_WORKSPACE_CACHE" to benchCache.toString(),
-                        "XDG_CACHE_HOME" to xdgCache.toString(),
-                    )
-                    val adapterResources = manifest.experiment.work.bench?.adapterResources == true && !reference
-                    val timerSha = if (adapterResources) runCatching { hashFile(Path.of(checkNotNull(timer))) }.getOrNull() else null
-                    // Synchronize simultaneous arms before starting the case clock, deadline, or native-startup capture.
-                    if (rowGate != null) {
-                        gated = true
-                        rowGate.arriveAndAwait(::checkRun)
-                    }
-                    val start = now()
-                    val processRunMs = runRemaining()
-                    val graceMs = minOf(Experiments.STOP_GRACE_SEC * 1000, processRunMs?.let { (it / 10).coerceAtLeast(0) } ?: Long.MAX_VALUE)
-                    val caseDeadline = System.nanoTime() + case.timeoutSec * 1_000_000_000
-                    val capture = if (manifest.experiment.measurement == Measurement.NATIVE_STARTUP) {
-                        NativeStartupCapture(listOf("bash", "-c", command), takenTree,
-                            directory.resolve("cases/${case.index}/native-startup"), directory,
-                            NativeStartupCapture.Binding(manifest.session, case.index, generation, host, manifest.arms[case.arm].sha),
-                            supervisor, { minOf((caseDeadline - System.nanoTime()) / 1_000_000,
-                                runRemaining() ?: Long.MAX_VALUE, remainingLeaseMs()).coerceAtLeast(0) }, os == "mac")
-                    } else null
-                    // Its peak resident memory, which the supervisor reads only after it has ended: nothing runs beside it to measure.
-                    var peak: Long? = null
-                    var exit = try { capture.use {
-                        val timeout = if (it == null) case.timeoutSec else NativeStartupCapture.remainingCaseSeconds(caseDeadline, System.nanoTime())
-                        if (timeout == 0L) {
-                            Termination.record(directory.resolve("${case.index}.termination"), "timeout: native diagnostic setup exhausted the case allowance")
-                            124
-                        } else supervisor.run(it?.argv ?: listOf("bash", "-c", command), takenTree, env,
-                            directory.resolve("${case.index}.out"), directory.resolve("${case.index}.err"), timeout,
-                            graceMs = graceMs, runRemainingMs = runRemaining(), observeTermination = { ended -> peak = ended.maxRssKiB },
-                            remainingLeaseMs = remainingLeaseMs)
-                    }
-                    } catch (_: RunDeadlineExceeded) {
-                        timedOut.set(true)
-                        Termination.record(directory.resolve("${case.index}.termination"), Termination.deadline(graceMs))
-                        124
-                    }
-                    if (exit == 124 && !Files.exists(directory.resolve("${case.index}.termination"))) {
-                        Termination.record(
-                            directory.resolve("${case.index}.termination"),
-                            "timeout: case exceeded ${case.timeoutSec} s limit, so the supervisor sent SIGTERM and SIGKILL after ${msText(graceMs)}",
-                        )
-                    }
-                    val finish = now()
-                    if (adapterResources) AdapterResources.capture(directory, case.index, command, exit, timerSha)
-                    val record = if (manifest.experiment.isBench && !reference) {
-                        val resultFile = directory.resolve("cases/${case.index}/out/result.json")
-                        val processed = BenchRuns.executionRecord(
-                            resultFile.takeIf(Files::isRegularFile)?.let(Files::readString), requireNotNull(benchCase), exit)
-                        exit = processed.exit
-                        processed.json
-                    } else directory.resolve("cases/${case.index}").toFile().listFiles { f -> f.extension == "json" }?.singleOrNull()?.readText()
-                    Files.writeString(directory.resolve("${case.index}.exit"), "$exit\n")
-                    ExecutionCaseResult(case.index, exit, start, finish, record, recordedCommand(directory, case.index, command), maxRssKiB = peak)
-                } finally {
-                    if (!gated) rowGate?.arriveAndSkip()
-                    worktree?.let(trees::put)
-                    if (acquiredCpu) cpu.release(permits)
+                    if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("execution interrupted")
                 }
-            } }).map { future ->
+                acquiredCpu = true
+                val takenTree = trees.take()
+                worktree = takenTree
+                checkRun()
+                check(remainingLeaseMs() > 0) { "lease expired before starting case" }
+                starting(case)
+                val problem = case.problem.copy(model = case.problem.model?.let { portablePath(it, takenTree, corpus).toString() },
+                    data = case.problem.data?.let { portablePath(it, takenTree, corpus).toString() },
+                    includeDirs = case.problem.includeDirs.map { portablePath(it, takenTree, corpus).toString() })
+                val unusable = benchCase?.let { bench ->
+                    try { BenchRuns.validateInputs(bench, takenTree, corpus, sharedCorpus = inputs != null); null }
+                    catch (failure: IllegalArgumentException) { BenchRuns.inputFailure(bench, failure) }
+                }
+                if (unusable != null) {
+                    val at = now()
+                    Files.writeString(directory.resolve("${case.index}.exit"), "${unusable.exit}\n")
+                    return ExecutionCaseResult(case.index, unusable.exit, at, at, unusable.json.takeIf { !reference })
+                }
+                val command = if (reference) Experiments.referenceCommand(launcher, problem, arm, case.seed, case.index)
+                    else when (val work = manifest.experiment.work) {
+                        is Work.Bench -> {
+                            BenchRuns.writeCase(directory, case.index, requireNotNull(benchCase))
+                            BenchRuns.command(takenTree, work.spec, case.index, corpus, manifest.experiment.repository,
+                                timer ?: AdapterResources.TIMER)
+                        }
+                        is Work.Profile -> ProfileRuns.command(takenTree.toString(), manifest.experiment.repository, work.main, case.index, corpus.toString(), arm.debug)
+                        is Work.Analysis, is Work.Script, Work.Recipe -> error("execution requires a repository bench manifest or explicit profile")
+                    }
+                // Keep solver and adapter scratch caches isolated per case and outside cases/<n> so they are never uploaded as artifacts.
+                val caseCache = directory.resolve("case-caches/${case.index}")
+                val benchCache = caseCache.resolve("bench")
+                val xdgCache = caseCache.resolve("xdg")
+                Files.createDirectories(benchCache)
+                Files.createDirectories(xdgCache)
+                val env = environment() + mapOf(
+                    "JOB_DIR" to directory.toString(),
+                    "LAB_WORKSPACE_CACHE" to benchCache.toString(),
+                    "XDG_CACHE_HOME" to xdgCache.toString(),
+                )
+                val adapterResources = manifest.experiment.work.bench?.adapterResources == true && !reference
+                val timerSha = if (adapterResources) runCatching { hashFile(Path.of(checkNotNull(timer))) }.getOrNull() else null
+                // Synchronize simultaneous arms before starting the case clock, deadline, or native-startup capture.
+                if (rowGate != null) {
+                    gated = true
+                    rowGate.arriveAndAwait(::checkRun)
+                }
+                val start = now()
+                val processRunMs = runRemaining()
+                val graceMs = minOf(Experiments.STOP_GRACE_SEC * 1000, processRunMs?.let { (it / 10).coerceAtLeast(0) } ?: Long.MAX_VALUE)
+                val caseDeadline = System.nanoTime() + case.timeoutSec * 1_000_000_000
+                val capture = if (manifest.experiment.measurement == Measurement.NATIVE_STARTUP) {
+                    NativeStartupCapture(listOf("bash", "-c", command), takenTree,
+                        directory.resolve("cases/${case.index}/native-startup"), directory,
+                        NativeStartupCapture.Binding(manifest.session, case.index, generation, host, manifest.arms[case.arm].sha),
+                        supervisor, { minOf((caseDeadline - System.nanoTime()) / 1_000_000,
+                            runRemaining() ?: Long.MAX_VALUE, remainingLeaseMs()).coerceAtLeast(0) }, os == "mac")
+                } else null
+                // Its peak resident memory, which the supervisor reads only after it has ended: nothing runs beside it to measure.
+                var peak: Long? = null
+                var exit = try { capture.use {
+                    val timeout = if (it == null) case.timeoutSec else NativeStartupCapture.remainingCaseSeconds(caseDeadline, System.nanoTime())
+                    if (timeout == 0L) {
+                        Termination.record(directory.resolve("${case.index}.termination"), "timeout: native diagnostic setup exhausted the case allowance")
+                        124
+                    } else supervisor.run(it?.argv ?: listOf("bash", "-c", command), takenTree, env,
+                        directory.resolve("${case.index}.out"), directory.resolve("${case.index}.err"), timeout,
+                        graceMs = graceMs, runRemainingMs = runRemaining(), observeTermination = { ended -> peak = ended.maxRssKiB },
+                        remainingLeaseMs = remainingLeaseMs)
+                }
+                } catch (_: RunDeadlineExceeded) {
+                    timedOut.set(true)
+                    Termination.record(directory.resolve("${case.index}.termination"), Termination.deadline(graceMs))
+                    124
+                }
+                if (exit == 124 && !Files.exists(directory.resolve("${case.index}.termination"))) {
+                    Termination.record(
+                        directory.resolve("${case.index}.termination"),
+                        "timeout: case exceeded ${case.timeoutSec} s limit, so the supervisor sent SIGTERM and SIGKILL after ${msText(graceMs)}",
+                    )
+                }
+                val finish = now()
+                if (adapterResources) AdapterResources.capture(directory, case.index, command, exit, timerSha)
+                val record = if (manifest.experiment.isBench && !reference) {
+                    val resultFile = directory.resolve("cases/${case.index}/out/result.json")
+                    val processed = BenchRuns.executionRecord(
+                        resultFile.takeIf(Files::isRegularFile)?.let(Files::readString), requireNotNull(benchCase), exit)
+                    exit = processed.exit
+                    processed.json
+                } else directory.resolve("cases/${case.index}").toFile().listFiles { f -> f.extension == "json" }?.singleOrNull()?.readText()
+                Files.writeString(directory.resolve("${case.index}.exit"), "$exit\n")
+                return ExecutionCaseResult(case.index, exit, start, finish, record, recordedCommand(directory, case.index, command), maxRssKiB = peak)
+            } finally {
+                if (!gated) rowGate?.arriveAndSkip()
+                worktree?.let(trees::put)
+                if (acquiredCpu) cpu.release(permits)
+            }
+        }
+        try {
+            // Unless simultaneousArms is enabled, serialize arms within each paired row while running distinct rows concurrently.
+            val tasks: List<Callable<List<ExecutionCaseResult>>> = if (simultaneous) {
+                selected.map { case -> Callable { listOf(runCase(case)) } }
+            } else {
+                rowGroups.map { rowCases -> Callable { rowCases.map(::runCase) } }
+            }
+            val results = threads.invokeAll(tasks).flatMap { future ->
                 try { future.get() } catch (error: java.util.concurrent.ExecutionException) {
                     // The session handles these by type; other failures stay wrapped as before.
                     val cause = error.cause

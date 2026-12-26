@@ -594,15 +594,17 @@ class ExecutionStore internal constructor(private val store: Store) {
             val slots = minOf(free, perHost?.let { (it - heldParallel).coerceAtLeast(0) } ?: free)
             if (slots <= 0) return@executionTransaction null
             // Whole rows only: every arm of a row runs here, in this one attempt, and a lost attempt gives all its rows
-            // back. A named claim takes the next row alone, once the free slots hold all its arms or nothing else runs;
-            // an unnamed one takes rows until they fill the slots. One row keeps its own key. With simultaneous arms
-            // every claimed arm starts at once: no row is taken unless the free slots hold all of it.
-            val simultaneous = job.experiment.simultaneousArms == true
+            // back. Unless simultaneousArms is enabled, a row's arms run sequentially (1 slot per row) while distinct
+            // rows run side by side across the session's slots. With simultaneousArms every claimed arm starts at once:
+            // no row is taken unless the free slots hold all of its arms.
+            val simultaneous = job.experiment.simultaneousArms
             val rows = mutableListOf(rowsFree.first())
-            if ((simultaneous || claimId != null && running.isNotEmpty()) && rows.single().value.size > slots) return@executionTransaction null
+            if (simultaneous && rows.single().value.size > slots) return@executionTransaction null
             if (claimId == null) for (row in rowsFree.drop(1)) {
-                val taken = rows.sumOf { it.value.size }
-                if (taken >= slots || simultaneous && taken + row.value.size > slots) break
+                if (simultaneous) {
+                    val taken = rows.sumOf { it.value.size }
+                    if (taken + row.value.size > slots) break
+                } else if (rows.size >= slots) break
                 rows += row
             }
             val iteration = rows.singleOrNull()?.key ?: rows.map { it.key }.let { keys ->
@@ -611,7 +613,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             val generation = db.sqlRows("SELECT COALESCE(MAX(generation), 0) + 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ?", session.jobId, iteration) { it.getInt(1) }.single()
             val claimToken = claimToken(token, iteration, generation)
             val indices = rows.flatMap { row -> row.value.map { it.index } }
-            val parallel = minOf(slots, indices.size)
+            val parallel = if (simultaneous) minOf(slots, indices.size) else minOf(slots, rows.size)
             db.sqlUpdate("INSERT INTO iteration_attempts (job_id, iteration_id, generation, session_id, allocation_id, token_hash, lease_until, state, indices, started_at, parallel_limit, claim_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?)",
                 session.jobId, iteration, generation, id, allocation, digest(claimToken), at + leaseMs, Json.encodeToString(indices), at, parallel, claimId)
             for (index in indices) db.sqlUpdate("UPDATE commands SET host = ? WHERE job_id = ? AND idx = ?", session.node, session.jobId, index)
