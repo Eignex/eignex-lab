@@ -955,8 +955,9 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun note(jobId: Long, session: String?, detail: String, at: Long = now()) = store.executionTransaction { it.event(jobId, session, detail, at) }
 
     fun credential(id: String, token: String, allocation: String? = null): ExecutionSession = store.executionRead { db ->
-        val s = db.session(id) ?: throw ExecutionFenced("unknown session")
-        val hash = db.sqlRows("SELECT token_hash FROM execution_sessions WHERE id = ?", id) { it.getString(1) }.single()
+        val (s, hash) = db.sqlRows("SELECT $SESSION_COLUMNS, token_hash FROM execution_sessions WHERE id = ?", id) { row ->
+            sessionRow(row) to row.getString("token_hash")
+        }.singleOrNull() ?: throw ExecutionFenced("unknown session")
         if (!MessageDigest.isEqual(hash.toByteArray(), digest(token).toByteArray()) || (allocation != null && s.allocation != null && s.allocation != allocation)) throw ExecutionFenced("invalid session credential")
         s
     }
