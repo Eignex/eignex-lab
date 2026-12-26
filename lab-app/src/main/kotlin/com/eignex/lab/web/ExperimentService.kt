@@ -91,7 +91,7 @@ class ExperimentService internal constructor(
         val sessionVcpus = Experiments.defaultSessionVcpus(spec, config.defaultParallel, maxVcpus)
         requireFrozenAdmission(config, spec, origin, sessionVcpus, arms)
         for (ref in arms.map { it.ref }.distinct()) requireRef(ref, Repositories.source(spec.repository), trust(spec.repository))
-        val id = store.create(spec.name, arms.first().ref, emptyList(), sessionVcpus, spec.priority, spec)
+        val id = withContext(Dispatchers.IO) { store.create(spec.name, arms.first().ref, emptyList(), sessionVcpus, spec.priority, spec) }
         val notes = (if (spec.isProfile) {
             listOf("time limit: ${Experiments.profileLimitText(spec)}, at most ${Experiments.duration(Experiments.PROFILE_MAX_TIMEOUT_MS)}") +
                 Experiments.profileCaps(spec).map { "capped: $it" }
@@ -114,7 +114,7 @@ class ExperimentService internal constructor(
             is AnalyzeTarget.OfArchive -> "archive ${target.archive}"
         }
         if (refusal != null) return Submission.Refused("cannot analyse $what: $refusal")
-        val id = store.create(spec.name, DEFAULT_REF, emptyList(), 1, spec.priority, spec)
+        val id = withContext(Dispatchers.IO) { store.create(spec.name, DEFAULT_REF, emptyList(), 1, spec.priority, spec) }
         val note = when (target) {
             is AnalyzeTarget.OfJob -> if (target.kind == AnalyzeTarget.Kind.CHECK) "checks job ${target.job}'s solution claims again on the local machine; no solver runs"
                 else "analyses job ${target.job}'s retained captures on the local machine; no solver runs"

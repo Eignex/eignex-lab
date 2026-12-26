@@ -77,9 +77,13 @@ sealed interface Auth {
     data object Disabled : Auth
 }
 
-class PasswordGate(private val stored: String, private val clock: () -> Long = System::currentTimeMillis) {
+class PasswordGate(
+    private val stored: String,
+    private val maxClients: Int = MAX_CLIENTS,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
     private val accepted: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    private val failures = ConcurrentHashMap<String, Window>()
+    private val failures = LinkedHashMap<String, Window>(16, 0.75f, true)
     private val hashing = java.util.concurrent.Semaphore(CONCURRENT)
 
     private class Window(var start: Long, var count: Int)
@@ -112,7 +116,23 @@ class PasswordGate(private val stored: String, private val clock: () -> Long = S
 
     private fun fail(client: String) = synchronized(this) {
         val now = clock()
-        if (failures.size > MAX_CLIENTS) failures.clear()
+        if (client !in failures && failures.size >= maxClients) {
+            val iterator = failures.entries.iterator()
+            while (iterator.hasNext()) {
+                if (now - iterator.next().value.start >= MINUTE_MS) iterator.remove()
+            }
+            if (failures.size >= maxClients) {
+                val nonThrottled = failures.entries.iterator()
+                while (failures.size >= maxClients && nonThrottled.hasNext()) {
+                    if (nonThrottled.next().value.count < PER_CLIENT) nonThrottled.remove()
+                }
+            }
+            while (failures.size >= maxClients && failures.isNotEmpty()) {
+                val oldest = failures.entries.iterator()
+                val _ = oldest.next()
+                oldest.remove()
+            }
+        }
         val window = failures.getOrPut(client) { Window(now, 0) }
         count(window, now)
         window.count++

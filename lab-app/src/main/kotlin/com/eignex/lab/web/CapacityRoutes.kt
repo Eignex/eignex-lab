@@ -46,7 +46,7 @@ internal fun Route.capacityRoutes(services: ApiServices) {
     get("/capacity/leases") { call.respond(io { store.capacityLeases.active() }) }
     post("/capacity/leases") {
         if (config.nomadCapacitySettings == null) throw ApiError.Conflict("Nomad capacity is not configured")
-        val settings = services.capacitySettings.get() ?: throw ApiError.Unavailable("the Nomad capacity settings could not be read")
+        val settings = io { services.capacitySettings.get() } ?: throw ApiError.Unavailable("the Nomad capacity settings could not be read")
         val request = call.receive<CapacityRequest>()
         val pool = settings.pools.singleOrNull { it.id == request.pool } ?: throw ApiError.NotFound("unknown pool ${request.pool}")
         require(request.nodes in 1..pool.maxNodes && request.ttlSec in 1..3600) { "capacity requests must fit the pool limit and expire within one hour" }
@@ -56,7 +56,28 @@ internal fun Route.capacityRoutes(services: ApiServices) {
                 "capacity request exceeds quota group $group vCPU limit"
             }
         }
-        call.respond(HttpStatusCode.Accepted, io { store.capacityLeases.request(pool.id, request.nodes, request.ttlSec * 1000) })
+        val poolsById = settings.pools.associateBy { it.id }
+        val lease = io {
+            store.capacityLeases.request(pool.id, request.nodes, request.ttlSec * 1000) { active ->
+                val activePoolNodes = active.filter { it.pool == pool.id }.sumOf { it.nodes }
+                if (activePoolNodes + request.nodes > pool.maxNodes) {
+                    throw ApiError.Conflict("active capacity leases on pool ${pool.id} ($activePoolNodes) plus ${request.nodes} exceed pool limit ${pool.maxNodes}")
+                }
+                val activeVcpus = active.sumOf { lease -> (poolsById[lease.pool]?.vcpus?.toLong() ?: 0L) * lease.nodes }
+                if (activeVcpus + request.nodes.toLong() * pool.vcpus > settings.maxVcpus) {
+                    throw ApiError.Conflict("active capacity leases ($activeVcpus vCPUs) plus request exceed global limit ${settings.maxVcpus}")
+                }
+                pool.quotaGroup?.let { group ->
+                    val groupLimit = settings.quotaGroups.getValue(group)
+                    val activeGroupVcpus = active.filter { poolsById[it.pool]?.quotaGroup == group }
+                        .sumOf { lease -> (poolsById[lease.pool]?.vcpus?.toLong() ?: 0L) * lease.nodes }
+                    if (activeGroupVcpus + request.nodes.toLong() * pool.vcpus > groupLimit) {
+                        throw ApiError.Conflict("active capacity leases in quota group $group ($activeGroupVcpus vCPUs) plus request exceed limit $groupLimit")
+                    }
+                }
+            }
+        }
+        call.respond(HttpStatusCode.Accepted, lease)
     }
     delete("/capacity/leases/{id}") {
         val id = call.parameters["id"]!!

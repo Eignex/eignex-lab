@@ -9,6 +9,8 @@ import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 
@@ -25,51 +27,83 @@ internal class Schedules(
 
     fun enqueue() {
         fun regular(s: Schedule) = s.checkedAt?.let { now() - it >= s.intervalSec * 1000 } ?: true
-        // A requested launch is looked at on every poll until it queues, without moving the schedule's regular checks:
-        // only a regular check stamps the time, so schedules staggered apart stay apart after a manual launch.
-        for (due in store.schedules.all().filter { it.launchRequested || regular(it) }) {
+        val dueList = store.schedules.all().filter { it.launchRequested || regular(it) }
+        if (dueList.isEmpty()) return
+
+        // Evaluate cheap local checks first and collect schedules that need a remote mirror fetch.
+        val needsFetch = mutableListOf<Pair<Schedule, Boolean>>()
+        for (due in dueList) {
+            if (stopping()) return
             val checking = regular(due)
-            val schedule = if (checking) {
-                val at = now()
-                if (!store.schedules.moveCheck(due, at)) continue
-                due.copy(checkedAt = at)
-            } else due
-            val blocked = schedule.blockedReason()
+            val blocked = due.blockedReason()
             if (blocked != null) {
-                if (checking) println("schedule ${schedule.name}: blocked: $blocked; edit the saved experiment to resume")
+                if (checking) {
+                    println("schedule ${due.name}: blocked: $blocked; edit the saved experiment to resume")
+                    store.schedules.moveCheck(due, now())
+                }
                 continue
             }
             // A launch asked for while the last run is still going waits for it rather than queueing a second; it stays
             // requested, so it queues on the first poll after that run ends.
-            if (schedule.lastJob?.let(store::job)?.status?.isActive == true) continue
-            val repository = schedule.experiment.repository
-            Repositories.requireAllowed(repository)
-            val mirror = mirror(repository)
-            val advertised = advertised(schedule.ref, repository)
-            if (!schedule.launchRequested && advertised != null && advertised == schedule.lastSha) continue
-            val fetched = runCatching {
-                withRetry("schedule ${schedule.name}: fetching") {
-                    withMirrorLock(mirror) {
-                        if (!mirror.exists()) {
-                            mirror.parent.createDirectories()
-                            capture(paths.dataDir.toFile(), "git clone --mirror ${quote(sourceUrl(repository))} ${quote(mirror.toString())}")
-                        }
-                        capture(mirror.toFile(), "git remote set-url origin ${quote(sourceUrl(repository))}")
-                        capture(mirror.toFile(), "git fetch --prune origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'")
-                    }
-                }
-            }
-            if (fetched.isFailure) {
-                // Left due rather than checked, so the next poll tries again instead of a whole interval later.
-                println("schedule ${schedule.name}: fetch failed, retrying on the next poll: ${fetched.exceptionOrNull()?.message}")
-                if (checking) store.schedules.moveCheck(schedule, null)
+            if (due.lastJob?.let(store::jobStatus)?.isActive == true) {
+                if (checking) store.schedules.moveCheck(due, now())
                 continue
             }
+            val repository = due.experiment.repository
+            Repositories.requireAllowed(repository)
+            val advertised = advertised(due.ref, repository)
+            if (!due.launchRequested && advertised != null && advertised == due.lastSha) {
+                if (checking) store.schedules.moveCheck(due, now())
+                continue
+            }
+            needsFetch += due to checking
+        }
+        if (needsFetch.isEmpty()) return
+
+        // Deduplicate mirror fetches per repository and run distinct repositories with bounded concurrency.
+        val distinctRepos = needsFetch.map { it.first.experiment.repository }.distinct()
+        val fetchResults: Map<String, Result<Unit>> = if (distinctRepos.size == 1) {
+            val repo = distinctRepos.single()
+            mapOf(repo to fetchRepository(repo))
+        } else {
+            val pool = Executors.newFixedThreadPool(minOf(distinctRepos.size, MAX_FETCH_CONCURRENCY)) { task ->
+                Thread(task, "schedule-fetch").apply { isDaemon = true }
+            }
+            try {
+                val futures = distinctRepos.associateWith { repo -> pool.submit(Callable { fetchRepository(repo) }) }
+                futures.mapValues { (_, future) ->
+                    try {
+                        future.get()
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        Result.failure(interrupted)
+                    } catch (failure: Throwable) {
+                        Result.failure(failure)
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+        }
+
+        // Advance checked_at only after evaluation/queueing completes so crashes mid-fetch never skip a due check.
+        for ((schedule, checking) in needsFetch) {
+            if (stopping()) return
+            val repository = schedule.experiment.repository
+            val fetched = fetchResults.getValue(repository)
+            if (fetched.isFailure) {
+                println("schedule ${schedule.name}: fetch failed, retrying on the next poll: ${fetched.exceptionOrNull()?.message}")
+                continue
+            }
+            val mirror = mirror(repository)
             // A ref origin no longer has is not retried: it waits for the next interval like an unmoved one.
             val sha = runCatching {
                 withMirrorLock(mirror) { capture(mirror.toFile(), "git rev-parse --verify ${quote(schedule.ref + "^{commit}")}") }
-            }.getOrNull() ?: continue
-            if (sha == schedule.lastSha && !schedule.launchRequested) continue
+            }.getOrNull()
+            if (sha == null || (sha == schedule.lastSha && !schedule.launchRequested)) {
+                if (checking) store.schedules.moveCheck(schedule, now())
+                continue
+            }
             val name = "${schedule.name}@${sha.take(9)}"
             // Every scheduled solver run asks for source validation ([ValidationRequest.scheduled]), whatever spec the
             // schedule was saved with.
@@ -83,9 +117,30 @@ internal class Schedules(
             val cloudSchedule = Placement.cloudOptIn(schedule.experiment)
             val maxVcpus = if (spec.host == Experiments.AWS_HOST) Placement.cloudCoreLimit(spec, workers, cloudSchedule)
                 else Placement.widthLimit(spec, workers, staysLocal = spec.host == Experiments.LAB_HOST, cloudSchedule = cloudSchedule)
-            val id = store.createScheduled(schedule, sha, spec, Experiments.defaultSessionVcpus(spec, workers.local.defaultParallel, maxVcpus)) ?: continue
+            val id = store.createScheduled(
+                schedule, sha, spec, Experiments.defaultSessionVcpus(spec, workers.local.defaultParallel, maxVcpus),
+                checkedAt = if (checking) now() else null,
+            ) ?: continue
             println("schedule ${schedule.name}: queued job $id for ${sha.take(9)}")
         }
+    }
+
+    private fun fetchRepository(repository: String): Result<Unit> = runCatching {
+        val mirror = mirror(repository)
+        withRetry("repository $repository: fetching") {
+            withMirrorLock(mirror) {
+                if (!mirror.exists()) {
+                    mirror.parent.createDirectories()
+                    capture(paths.dataDir.toFile(), "git clone --mirror ${quote(sourceUrl(repository))} ${quote(mirror.toString())}")
+                }
+                capture(mirror.toFile(), "git remote set-url origin ${quote(sourceUrl(repository))}")
+                capture(mirror.toFile(), "git fetch --prune origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'")
+            }
+        }
+    }
+
+    private companion object {
+        const val MAX_FETCH_CONCURRENCY = 4
     }
 
     /** The commit origin advertises for branch or tag [ref]; null when it names neither, or origin does not answer. */

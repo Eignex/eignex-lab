@@ -14,21 +14,36 @@ import com.eignex.lab.worker.*
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.DefaultJson
+import io.ktor.server.request.header
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondText
 import io.ktor.server.response.respondTextWriter
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
 /** Submitting experiments ([ExperimentService]) and reading their plans, cases and results in every format. */
 internal fun Route.experimentRoutes(services: ApiServices) {
     val store = services.store
+    val idempotency = services.submitIdempotency
     // An experiment is queued as a job with no commands; the runner plans its cases when it first sets it up.
     post("/experiments") {
-        when (val submission = services.experiments.submit(call.receive<JsonObject>())) {
+        val body = call.receive<JsonObject>()
+        val key = call.request.header("Idempotency-Key")?.trim()?.takeIf { it.isNotEmpty() }
+        val submission = if (key == null) {
+            services.experiments.submit(body)
+        } else {
+            require(key.length <= MAX_IDEMPOTENCY_KEY_CHARS && key.none(Char::isISOControl)) { "invalid Idempotency-Key header" }
+            idempotency.execute(key, sha256Hex(body.toString())) { services.experiments.submit(body) }
+        }
+        when (submission) {
             is Submission.Queued -> call.respond(HttpStatusCode.Created, submission.created)
             is Submission.Refused -> throw ApiError.Conflict(submission.reason)
         }
@@ -43,7 +58,9 @@ internal fun Route.experimentRoutes(services: ApiServices) {
         }
     }
     get("/experiments/{id}/metrics.csv") {
-        call.respondText(io { BenchRuns.metricsCsv(store.plans.cases(call.longParam())) }, ContentType.Text.CSV)
+        val id = call.longParam()
+        val cases = io { store.plans.pageCases(id) }
+        call.respondTextWriter(ContentType.Text.CSV) { BenchRuns.writeMetricsCsv(cases, this) }
     }
     get("/experiments/{id}/cases") {
         val id = call.longParam()
@@ -81,15 +98,74 @@ internal fun Route.experimentRoutes(services: ApiServices) {
         call.respond(io { PeakMemory.of(store.plans.peakMemory(call.existingJobId(store))) })
     }
     get("/experiments/{id}/cases.csv") {
-        call.respondText(io { Results.casesCsv(OptimumClaims.qualify(store, store.plans.cases(call.longParam()))) }, ContentType.Text.CSV)
+        val id = call.longParam()
+        val cases = io { OptimumClaims.qualify(store, store.plans.csvCases(id)) }
+        call.respondTextWriter(ContentType.Text.CSV) { Results.writeCasesCsv(cases, this) }
     }
     get("/experiments/{id}/bench.csv") {
         val id = call.longParam()
         val arm = call.parameters["arm"] ?: throw ApiError.Invalid("arm is required")
         val seed = call.parameters["seed"]?.let { it.toLongOrNull() ?: throw ApiError.Invalid("seed must be a number") }
-        call.respondText(io { Results.benchCsv(OptimumClaims.qualify(store, store.plans.cases(id)), arm, seed) }, ContentType.Text.CSV)
+        val cases = io { OptimumClaims.qualify(store, store.plans.pageCases(id)) }
+        call.respondTextWriter(ContentType.Text.CSV) { Results.writeBenchCsv(cases, arm, seed, this) }
+    }
+}
+
+/**
+ * Bounded single-flight deduplication for `POST /experiments` carrying an `Idempotency-Key` header.
+ * Retries with the same key and identical request payload return the original [Submission.Queued] response;
+ * reusing a key with a different payload returns a conflict.
+ */
+internal class SubmitIdempotency(private val capacity: Int = MAX_IDEMPOTENCY_KEYS) : AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private data class Stored(val payloadHash: String, val submission: Submission.Queued)
+    private class Pending(val payloadHash: String, val deferred: CompletableDeferred<Submission> = CompletableDeferred())
+
+    private val completed = object : LinkedHashMap<String, Stored>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<String, Stored>?): Boolean = size > capacity
+    }
+    private val inFlight = HashMap<String, Pending>()
+
+    suspend fun execute(key: String, payloadHash: String, submit: suspend () -> Submission): Submission {
+        val pending = synchronized(this) {
+            completed[key]?.let { stored ->
+                if (stored.payloadHash != payloadHash) throw ApiError.Conflict("Idempotency-Key reused with a different request body")
+                return stored.submission
+            }
+            val existing = inFlight[key]
+            if (existing != null) {
+                if (existing.payloadHash != payloadHash) throw ApiError.Conflict("Idempotency-Key reused with a different request body")
+                existing
+            } else {
+                val created = Pending(payloadHash)
+                inFlight[key] = created
+                // Run detached from the owning HTTP request's cancellation so a committed store.create() is
+                // always recorded and shared with coalesced waiters and subsequent retries.
+                scope.launch {
+                    try {
+                        val result = submit()
+                        synchronized(this@SubmitIdempotency) {
+                            inFlight.remove(key, created)
+                            if (result is Submission.Queued) completed[key] = Stored(payloadHash, result)
+                        }
+                        created.deferred.complete(result)
+                    } catch (failure: Throwable) {
+                        synchronized(this@SubmitIdempotency) { inFlight.remove(key, created) }
+                        created.deferred.completeExceptionally(failure)
+                    }
+                }
+                created
+            }
+        }
+        return pending.deferred.await()
+    }
+
+    override fun close() {
+        scope.cancel()
     }
 }
 
 /** Cases `/experiments/{id}/cases.jsonl` reads from the store at once. */
 private const val CASES_PAGE = 32
+private const val MAX_IDEMPOTENCY_KEYS = 1024
+private const val MAX_IDEMPOTENCY_KEY_CHARS = 128

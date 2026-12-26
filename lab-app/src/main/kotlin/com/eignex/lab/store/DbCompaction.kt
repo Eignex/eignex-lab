@@ -135,6 +135,27 @@ internal object StoredRecords {
         return JsonObject(bench.filterKeys { it != DETAILS } + (DETAILS_OMITTED to JsonArray(omitted.map(::JsonPrimitive))))
     }
 
+    /** Merge only compressed [EXTRA_STATS] back into `stats` without inflating build provenance or bench details. */
+    fun inflateExtraStats(record: JsonElement?): JsonElement? {
+        if (record !is JsonObject || EXTRA_STATS !in record) return record
+        val extraStats = (record[EXTRA_STATS] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { encoded ->
+            runCatching { recordOf(String(decompressZstdBase64(encoded), Charsets.UTF_8)) as? JsonObject }.getOrNull()
+        } ?: return record
+        val inflated = LinkedHashMap<String, JsonElement>(record.size)
+        for ((key, element) in record) when {
+            key == EXTRA_STATS -> {}
+            key == "stats" && element is JsonObject -> {
+                val merged = LinkedHashMap<String, JsonElement>(element.size + extraStats.size)
+                merged.putAll(element)
+                for ((k, v) in extraStats) merged.putIfAbsent(k, v)
+                inflated[key] = JsonObject(merged)
+            }
+            else -> inflated[key] = element
+        }
+        if ("stats" !in inflated) inflated["stats"] = extraStats
+        return JsonObject(inflated)
+    }
+
     /**
      * [record] as it was written: its provenance back in place of its `buildProvenanceRef`, by [provenance] (kept as the
      * reference when not found), its compressed extra stats merged back into `stats`, and its bench envelope's details

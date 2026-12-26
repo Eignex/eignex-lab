@@ -619,29 +619,25 @@ private fun problemGrid(
                     for (label in labels) th { emit(label) }
                 }
                 for ((problem, ofProblem) in byProblem) {
+                    val outcomeByCase = java.util.IdentityHashMap<CaseResult, Outcome?>(ofProblem.size).apply {
+                        for (c in ofProblem) put(c, Outcome.of(c.record))
+                    }
                     val outcomes =
                         ofProblem
                             .groupBy { it.arm }
                             .mapValues { (_, cs) -> cs.sortedBy { it.seed ?: Long.MIN_VALUE } }
                     val verdicts = labels.map { label ->
-                        outcomes[label].orEmpty().map { verdict(Outcome.of(it.record), it.status) }
+                        outcomes[label].orEmpty().map { verdict(outcomeByCase[it], it.status) }
                     }
+                    val bySeedRepeat = ofProblem.groupBy { it.seed to it.repeat }
                     val points = labels.associateWith { label ->
-                        ofProblem
-                            .filter { it.arm == label }
-                            .sumOf { mine ->
-                                val a = Outcome.of(mine.record) ?: return@sumOf 0.0
-                                ofProblem
-                                    .filter {
-                                        it.arm != label &&
-                                            it.seed == mine.seed &&
-                                            it.repeat == mine.repeat
-                                    }
-                                    .sumOf { other ->
-                                        Outcome.of(other.record)?.let { Compare.points(a, it) }
-                                            ?: 0.0
-                                    }
+                        outcomes[label].orEmpty().sumOf { mine ->
+                            val a = outcomeByCase[mine] ?: return@sumOf 0.0
+                            bySeedRepeat[mine.seed to mine.repeat].orEmpty().sumOf { other ->
+                                if (other.arm == label) 0.0
+                                else outcomeByCase[other]?.let { Compare.points(a, it) } ?: 0.0
                             }
+                        }
                     }
                     val best =
                         points.values.maxOrNull()?.takeIf { top -> points.values.any { it < top } }
@@ -670,7 +666,7 @@ private fun problemGrid(
                                 emit(
                                     outcomes[label].orEmpty().joinHtml(buildHtml { br {} }) { case
                                         ->
-                                        val outcome = Outcome.of(case.record)
+                                        val outcome = outcomeByCase[case]
                                         val time =
                                             outcome
                                                 ?.takeIf { it.rank > 0 }

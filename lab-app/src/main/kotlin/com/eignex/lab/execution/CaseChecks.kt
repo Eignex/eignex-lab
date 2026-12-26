@@ -116,9 +116,17 @@ class CaseChecks(
         return checkRecord(jobId, index, problem, record)
     }
 
-    private fun checkRecord(jobId: Long, index: Int, problem: Problem, record: JsonObject): LabCheck? {
-        val revision = store.plans.caseSha(jobId, index)?.let { Revision(jobId, it, checkerRepository(store.jobHeader(jobId)?.experiment)) }
-        val inputs = store.execution.acceptedPreparationSharedInputs(jobId)
+    private data class JobContext(
+        val repository: String?,
+        val inputs: List<com.eignex.lab.domain.SharedInput>,
+        val armShas: Map<String, String>?,
+    )
+
+    private fun checkRecord(jobId: Long, index: Int, problem: Problem, record: JsonObject, context: JobContext? = null, arm: String? = null): LabCheck? {
+        val sha = if (context?.armShas != null && arm != null) context.armShas[arm] else store.plans.caseSha(jobId, index)
+        val repository = if (context != null) context.repository else checkerRepository(store.jobHeader(jobId)?.experiment)
+        val revision = sha?.let { Revision(jobId, it, repository) }
+        val inputs = context?.inputs ?: store.execution.acceptedPreparationSharedInputs(jobId)
         val lease = if (inputs.isNotEmpty()) try {
             val required = (listOfNotNull(problem.model, problem.data) + problem.includeDirs)
                 .filter { it.startsWith("lab-corpus/") }.map { it.removePrefix("lab-corpus/") }
@@ -140,6 +148,11 @@ class CaseChecks(
      */
     fun recheck(target: Long, cancelled: () -> Boolean): RecheckResult {
         val cases = store.plans.casePlan(target).filter { it.status == Status.DONE }
+        val context = JobContext(
+            repository = checkerRepository(store.jobHeader(target)?.experiment),
+            inputs = store.execution.acceptedPreparationSharedInputs(target),
+            armShas = store.plans.arms(target).associate { it.arm.label to it.sha },
+        )
         val states = sortedMapOf<String, Int>()
         val policies = sortedSetOf<String>()
         val outcomes = mutableListOf<RecheckCaseResult>()
@@ -147,7 +160,7 @@ class CaseChecks(
         for (case in cases) {
             if (cancelled()) break
             val outcome = try {
-                recheckCase(target, case)
+                recheckCase(target, case, context)
             } catch (failure: Exception) {
                 if (failure is InterruptedException) throw failure
                 RecheckCaseResult(case.index, LabCheck.NOT_RUN,
@@ -162,7 +175,7 @@ class CaseChecks(
         return RecheckResult(target, cases.size, checked, states, policies.toList(), outcomes)
     }
 
-    private fun recheckCase(target: Long, case: CaseResult): RecheckCaseResult {
+    private fun recheckCase(target: Long, case: CaseResult, context: JobContext): RecheckCaseResult {
         fun result(state: String, reason: String) = RecheckCaseResult(case.index, state, reason)
         if (!checker.covers(case.problem.format)) return result(LabCheck.UNSUPPORTED,
             "no independent source checker is registered for format ${case.problem.format.ifBlank { "(unspecified)" }}")
@@ -170,7 +183,7 @@ class CaseChecks(
             ?: return result(LabCheck.NOT_RUN, "the completed case has no retained record")
         val record = runCatching { Json.parseToJsonElement(text) }.getOrNull() as? JsonObject
             ?: return result(LabCheck.NOT_RUN, "the retained record is not a JSON object")
-        val check = checkRecord(target, case.index, case.problem, record)
+        val check = checkRecord(target, case.index, case.problem, record, context, case.arm)
             ?: return result("skipped", "the retained record has no Klause solution claim to check")
         return RecheckCaseResult(case.index, check.state, check.reason, check.policy, receiptWritten = true)
     }

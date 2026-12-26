@@ -72,13 +72,21 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
     }
 
     /** A fetch can outlive a schedule edit, deletion, or another launch. Queue only the run still due,
-     * recording its revision in the same transaction so a restart cannot queue the run twice. */
-    internal fun createScheduled(schedule: Schedule, sha: String, spec: ExperimentSpec, sessionVcpus: Int): Long? = transaction {
+     * recording its revision (and optional [checkedAt] timestamp) in the same transaction so a restart cannot
+     * queue the run twice or drop a due check before creation commits. */
+    internal fun createScheduled(
+        schedule: Schedule,
+        sha: String,
+        spec: ExperimentSpec,
+        sessionVcpus: Int,
+        checkedAt: Long? = null,
+    ): Long? = transaction {
         val current = schedules.all().singleOrNull { it.id == schedule.id } ?: return@transaction null
         if (current != schedule) return@transaction null
-        if (current.lastJob?.let(::job)?.status?.isActive == true) return@transaction null
+        if (current.lastJob?.let(::jobStatus)?.isActive == true) return@transaction null
         val id = create(spec.name, sha, emptyList(), sessionVcpus, spec.priority, spec, JobOrigin.Scheduled(current.name))
         schedules.ran(current.id, sha, id)
+        if (checkedAt != null) schedules.checked(current.id, checkedAt)
         id
     }
 
@@ -473,6 +481,7 @@ internal fun withLabCheck(record: JsonElement?, check: String?): JsonElement? {
 /** The stats scoring, the trend and the scoreboard read from a case record ([Outcome.of], [Scoreboard.profiles]). */
 internal val SCORING_STATS = listOf(
     "sourceValidation", "sourceValidationReason", "referenceError", "unsupported", "loadError",
+    "floatApproximation",
     "solveTime", "profile", "solvePipeline", "referenceVersion", "validation", "dualBound",
     "reportedFeasible", "reportedObjective", "reportedExactObjective", "reportedProven",
     IncrementalTranscript.STAT_INCREMENTAL, IncrementalTranscript.STAT_RESPONSES,
@@ -489,10 +498,11 @@ private const val PRODUCER_RECORD = "sourceValidationProducerRecordJson"
 /** A case record as [Store.scoringCases] reads it: cut down in SQLite, and left whole when it is not valid JSON. */
 internal val SCORING_RECORD = scoringRecord(withWitness = false)
 internal val OPTIMUM_EVIDENCE_RECORD = scoringRecord(withWitness = true)
+internal val CSV_RECORD = scoringRecord(withWitness = true, withExtraStats = true)
 
 // Keep the intermediate record in SQLite's parsed form; json_set emits the final text once.
-private fun scoringRecord(withWitness: Boolean) = """CASE WHEN c.record IS NULL OR NOT json_valid(c.record) THEN c.record ELSE
-    json_set(jsonb_remove(c.record, '$.buildProvenance', '$.buildProvenanceRef', '$.attribution', '$.labBench.details', '$.${StoredRecords.EXTRA_STATS}'${if (withWitness) "" else ", '$.finalWitness'"}), '$.stats',
+private fun scoringRecord(withWitness: Boolean, withExtraStats: Boolean = false) = """CASE WHEN c.record IS NULL OR NOT json_valid(c.record) THEN c.record ELSE
+    json_set(jsonb_remove(c.record, '$.buildProvenance', '$.buildProvenanceRef', '$.attribution', '$.labBench.details'${if (withExtraStats) "" else ", '$.${StoredRecords.EXTRA_STATS}'"} ${if (withWitness) "" else ", '$.finalWitness'"}), '$.stats',
         json((SELECT json_group_object(key, CASE WHEN key = '$PRODUCER_RECORD'
                   THEN '' || json_object('timeToBestMs', json_extract(value, '$.timeToBestMs')) ELSE value END)
               FROM json_each(c.record, '$.stats')

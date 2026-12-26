@@ -53,6 +53,7 @@ class ApiServices(val config: Config, val store: Store, val host: HostReport,
     val placement = PlacementPolicy(config.workers) { store.schedules.all() }
     val signals = RunnerSignals(config.paths, config.docker)
     val experiments = ExperimentService(config, store, placement, ::trust)
+    internal val submitIdempotency = SubmitIdempotency()
     val jobs = JobService(config, store, placement)
     val schedules = ScheduleService(config, store, placement, ::trust, experiments)
     internal val pageQueries by lazy { PageQueries(config, store, pageStorage, disk, capacitySettings) }
@@ -105,6 +106,7 @@ class ApiServices(val config: Config, val store: Store, val host: HostReport,
     }
 
     override fun close() {
+        submitIdempotency.close()
         fileInventory.close()
         pageStorage.close()
         disk.close()

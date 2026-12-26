@@ -317,13 +317,19 @@ internal object BenchRuns {
             case.id, BenchStatus.FAILED, message = "Invalid adapter result: ${failure.message}")))
     }
 
-    fun metricsCsv(cases: List<CaseResult>): String = buildString {
+    fun metricsCsv(cases: List<CaseResult>): String = buildString { writeMetricsCsv(cases, this) }
+
+    /** Stream [metricsCsv] directly into [out] without allocating a whole-response string. */
+    fun writeMetricsCsv(cases: List<CaseResult>, out: Appendable) {
         fun cell(value: String) = "\"" + value.replace("\"", "\"\"") + "\""
-        appendLine("index,arm,seed,repeat,caseId,status,metric,value,unit,direction,host")
+        out.append("index,arm,seed,repeat,caseId,status,metric,value,unit,direction,host\n")
         cases.forEach { case -> case.record?.let(::result)?.let { result ->
-            result.metrics.forEach { metric -> appendLine(listOf(case.index.toString(), case.arm, case.seed?.toString().orEmpty(), case.repeat.toString(), result.caseId,
-                result.status.name.lowercase(), metric.name, metric.value.toString(), metric.unit,
-                metric.direction.name.lowercase(), case.host?.text.orEmpty()).joinToString(",", transform = ::cell)) }
+            result.metrics.forEach { metric ->
+                out.append(listOf(case.index.toString(), case.arm, case.seed?.toString().orEmpty(), case.repeat.toString(), result.caseId,
+                    result.status.name.lowercase(), metric.name, metric.value.toString(), metric.unit,
+                    metric.direction.name.lowercase(), case.host?.text.orEmpty()).joinToString(",", transform = ::cell))
+                out.append('\n')
+            }
         } }
     }
 
