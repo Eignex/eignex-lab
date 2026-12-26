@@ -13,7 +13,7 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
     internal val vacuumMarker: Path get() = db.vacuumMarker
 
     /** The compaction's progress ([DbCompaction]): where it is, or a fresh state before it started. */
-    fun compaction(): Compaction = synchronized(lock) {
+    fun compaction(): Compaction = reading {
         connection.prepareStatement("SELECT state FROM compaction WHERE id = 0").use { statement ->
             // A state saved before compaction versions decodes as version 1; a database without one starts at the current.
             statement.executeQuery().use { r -> if (r.next()) Json.decodeFromString<Compaction>(r.getString(1)) else Compaction(version = StoredRecords.VERSION) }
@@ -48,7 +48,7 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
      */
     fun compactBatch(limit: Int): Compaction {
         val cursor = compaction().cursor
-        val rows = synchronized(lock) {
+        val rows = reading {
             connection.prepareStatement(
                 "SELECT rowid, record, lab_check FROM cases WHERE rowid > ? AND (record IS NOT NULL OR lab_check IS NOT NULL) ORDER BY rowid LIMIT ?",
             ).use { s ->
@@ -115,14 +115,14 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
     }
 
     /** The database's size and free pages as SQLite counts them, its kept provenances and the compaction's progress. */
-    fun database(): DatabaseReport = synchronized(lock) {
+    fun database(): DatabaseReport = reading {
         fun pragma(name: String) = connection.createStatement().use { s -> s.executeQuery("PRAGMA $name").use { r -> r.next(); r.getLong(1) } }
         val provenances = connection.prepareStatement("SELECT count(*) FROM provenances").use { s -> s.executeQuery().use { r -> r.next(); r.getInt(1) } }
-        return DatabaseReport(pragma("page_size"), pragma("page_count"), pragma("freelist_count"), provenances, compaction())
+        DatabaseReport(pragma("page_size"), pragma("page_count"), pragma("freelist_count"), provenances, compaction())
     }
 
     /** SQLite `auto_vacuum` mode: 0 = NONE, 1 = FULL, 2 = INCREMENTAL. */
-    fun autoVacuumMode(): Int = synchronized(lock) {
+    fun autoVacuumMode(): Int = reading {
         connection.createStatement().use { s -> s.executeQuery("PRAGMA auto_vacuum").use { r -> r.next(); r.getInt(1) } }
     }
 
@@ -159,6 +159,16 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
      */
     fun vacuum() = synchronized(lock) {
         Files.writeString(vacuumMarker, "${now()}\n")
+        val heartbeat = Thread({
+            while (!Thread.currentThread().isInterrupted) {
+                try {
+                    Thread.sleep(60_000L)
+                    Files.setLastModifiedTime(vacuumMarker, java.nio.file.attribute.FileTime.fromMillis(now()))
+                } catch (_: InterruptedException) {
+                    break
+                } catch (_: Throwable) {}
+            }
+        }, "vacuum-marker-heartbeat").apply { isDaemon = true; start() }
         try {
             connection.createStatement().use { s ->
                 s.execute("PRAGMA auto_vacuum = INCREMENTAL")
@@ -166,6 +176,8 @@ class MaintenanceRepository internal constructor(private val db: Database, lock:
                 s.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             }
         } finally {
+            heartbeat.interrupt()
+            try { heartbeat.join(1_000L) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
             Files.deleteIfExists(vacuumMarker)
         }
     }

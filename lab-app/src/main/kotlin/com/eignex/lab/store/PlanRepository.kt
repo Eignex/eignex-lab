@@ -96,20 +96,22 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
     }
 
     /**
-     * Whether a build provenance is kept under [sha]. When its `touched_at` is stale, re-verifies presence and
-     * refreshes `touched_at` atomically inside one `IMMEDIATE` transaction so a concurrent prune in another process
-     * cannot delete the row between the check and the touch.
+     * Whether a build provenance is kept under [sha]. Reads from the snapshot pool when its `touched_at` is already
+     * fresh; only when stale acquires the write lock to re-verify presence and refresh `touched_at` atomically.
      */
-    fun hasProvenance(sha: String): Boolean = synchronized(lock) {
-        val touchedAt = rows("SELECT touched_at FROM provenances WHERE sha = ?", sha) { it.getLong(1) }.firstOrNull()
-            ?: return@synchronized false
+    fun hasProvenance(sha: String): Boolean {
         val at = now()
-        if (touchedAt >= at - PROVENANCE_TOUCH_INTERVAL_MS) return@synchronized true
-        transaction { update("UPDATE provenances SET touched_at = ? WHERE sha = ?", at, sha) > 0 }
+        val touchedAt = reading {
+            rows("SELECT touched_at FROM provenances WHERE sha = ?", sha) { it.getLong(1) }.firstOrNull()
+        } ?: return false
+        if (touchedAt >= at - PROVENANCE_TOUCH_INTERVAL_MS) return true
+        return synchronized(lock) {
+            transaction { update("UPDATE provenances SET touched_at = ? WHERE sha = ?", at, sha) > 0 }
+        }
     }
 
     /** The build provenance kept under [sha], as a record's `buildProvenanceRef` names it; null when none is. */
-    fun provenanceOf(sha: String): JsonElement? = synchronized(lock) { provenance(sha) }
+    fun provenanceOf(sha: String): JsonElement? = reading { provenance(sha) }
 
     /** Keep build provenance [json] under [sha], the sha256 of [json], as a worker sends it ahead of the records naming it. */
     fun putProvenance(sha: String, json: String) {
@@ -118,7 +120,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
     }
 
     /** Case [index]'s whole record, final witness and provenance and all: what a source check reads. */
-    fun caseRecordText(jobId: Long, index: Int): String? = synchronized(lock) {
+    fun caseRecordText(jobId: Long, index: Int): String? = reading {
         rows("SELECT record FROM cases WHERE job_id = ? AND idx = ?", jobId, index) { it.getString(1) }.firstOrNull()?.let { text ->
             if (!StoredRecords.needsInflate(text)) text
             else StoredRecords.inflate(recordOf(text), ::provenance)?.toString() ?: text

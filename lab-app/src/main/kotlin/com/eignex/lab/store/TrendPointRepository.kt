@@ -36,10 +36,22 @@ class TrendPointRepository internal constructor(db: Database, lock: Any) : Repos
     }
 
     fun save(job: Long, point: StoredTrendPoint) {
-        synchronized(lock) { update("INSERT INTO trend_points (job_id, version, reference_stamp, computed_at, run, problems) VALUES (?, ?, ?, ?, ?, ?) " +
-            "ON CONFLICT(job_id) DO UPDATE SET version = excluded.version, reference_stamp = excluded.reference_stamp, " +
-            "computed_at = excluded.computed_at, run = excluded.run, problems = excluded.problems",
-            job, point.version, point.referenceStamp, point.computedAt, point.run,
-            Json.encodeToString(keys, point.problems.sortedWith(compareBy({ it.collection }, { it.problem })))) }
+        val sorted = point.problems.sortedWith(compareBy({ it.collection }, { it.problem }))
+        synchronized(lock) {
+            transaction {
+                update("INSERT INTO trend_points (job_id, version, reference_stamp, computed_at, run, problems) VALUES (?, ?, ?, ?, ?, ?) " +
+                    "ON CONFLICT(job_id) DO UPDATE SET version = excluded.version, reference_stamp = excluded.reference_stamp, " +
+                    "computed_at = excluded.computed_at, run = excluded.run, problems = excluded.problems",
+                    job, point.version, point.referenceStamp, point.computedAt, point.run,
+                    Json.encodeToString(keys, sorted))
+                update("DELETE FROM trend_point_problems WHERE job_id = ?", job)
+                if (sorted.isNotEmpty()) {
+                    connection.sqlBatch(
+                        "INSERT OR IGNORE INTO trend_point_problems (collection, problem, job_id) VALUES (?, ?, ?)",
+                        sorted.map { listOf(it.collection, it.problem, job) },
+                    )
+                }
+            }
+        }
     }
 }
