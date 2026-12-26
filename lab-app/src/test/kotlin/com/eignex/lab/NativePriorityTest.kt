@@ -78,7 +78,7 @@ class NativePriorityTest {
         assertTrue(priority.allows(current, tags), "pending result checks must not block native work")
     }
 
-    @Test fun `higher priority submitted job still holds native priority while scaling whereas a scheduled sweep allows backfill`() {
+    @Test fun `higher priority submitted and scheduled jobs both hold native priority while scaling across free cores`() {
         val low = job("low")
         fun prepareTwo(id: Long) {
             val spec = store.job(id)!!.experiment
@@ -102,7 +102,7 @@ class NativePriorityTest {
         val sweep = job("klause-sweep@abc", 10, host = Experiments.LAB_HOST)
         prepareTwo(sweep)
         startNativeSolve(sweep, "sweep-1")
-        assertTrue(priority.allows(low, tags), "scheduled sweep at its 1.5-vCPU session width lets lower-priority work backfill")
+        assertFalse(priority.allows(low, tags), "scheduled sweep with unclaimed cases also scales across free native cores")
     }
 
     @Test fun `submitted job releases native priority once parallel session or CPU admission limits prevent another session`() {
@@ -132,9 +132,9 @@ class NativePriorityTest {
 
     @Test fun `submitted simultaneous-arms job releases native priority when remaining CPU cannot fit a whole row`() {
         val low = job("low")
-        val spec = ExperimentSpec("sim-pair", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 3,
+        val spec = ExperimentSpec("sim-pair", problems = listOf(mapOf("suite" to "s")),
             simultaneousArms = true, configs = listOf(mapOf("label" to "a"), mapOf("label" to "b")))
-        val high = store.create("sim-pair", "main", emptyList(), sessionVcpus = 3, priority = 10, experiment = spec)
+        val high = store.create("sim-pair", "main", emptyList(), priority = 10, experiment = spec)
         val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
         val problems = listOf(Problem("s", "p1"), Problem("s", "p2"), Problem("s", "p3"))
         val cases = Experiments.cases(3, arms.size, spec.seeds)
@@ -153,8 +153,8 @@ class NativePriorityTest {
 
     @Test fun `submitted bench job uses accepted plan case CPUs when checking remaining native CPU headroom`() {
         val low = job("low")
-        val spec = ExperimentSpec("planned-4cpu", bench = BenchSpec("bench.json"), sessionVcpus = 1)
-        val high = store.create("planned-4cpu", "main", emptyList(), sessionVcpus = 1, priority = 10, experiment = spec)
+        val spec = ExperimentSpec("planned-4cpu", bench = BenchSpec("bench.json"))
+        val high = store.create("planned-4cpu", "main", emptyList(), priority = 10, experiment = spec)
         val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
         val planCase1 = com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(4, 1024, 60))
         val planCase2 = com.eignex.lab.bench.BenchCase("c2", resources = com.eignex.lab.bench.BenchResources(4, 1024, 60))
@@ -188,8 +188,8 @@ class NativePriorityTest {
     @Test fun `submitted job releases native priority when another minimum session does not fit native CPU or memory capacity`() {
         val low = job("low")
         val spec = ExperimentSpec("three-cpu", problems = listOf(mapOf("suite" to "s")), base = mapOf("processors" to "3"),
-            sessionVcpus = 3, host = Experiments.LAB_HOST)
-        val high = store.create("three-cpu", "main", emptyList(), sessionVcpus = 3, priority = 10, experiment = spec)
+            host = Experiments.LAB_HOST)
+        val high = store.create("three-cpu", "main", emptyList(), priority = 10, experiment = spec)
         val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
         val problems = listOf(Problem("s", "p1"), Problem("s", "p2"), Problem("s", "p3"))
         store.plan(high, arms, problems, Experiments.cases(3, arms.size, spec.seeds), List(3) { "true" to 5L })
@@ -212,8 +212,8 @@ class NativePriorityTest {
 
     @Test fun `submitted job with source-only Mac bundle includes build memory floor before blocking native backfill`() {
         val low = job("low")
-        val spec = ExperimentSpec("source-mac", bench = BenchSpec("bench.json"), sessionVcpus = 1)
-        val high = store.create("source-mac", "main", emptyList(), sessionVcpus = 1, priority = 10, experiment = spec)
+        val spec = ExperimentSpec("source-mac", bench = BenchSpec("bench.json"))
+        val high = store.create("source-mac", "main", emptyList(), priority = 10, experiment = spec)
         val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
         val nativeTarget = NomadQueueTarget(
             NomadBatchJob("native", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8),
@@ -266,23 +266,26 @@ class NativePriorityTest {
 
     @Test fun `submitted job accounts for higher-ranked native reservations and headroom before blocking backfill`() {
         val low = job("low")
-        val sweepSpec = ExperimentSpec("klause-sweep@abc", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 3, host = Experiments.LAB_HOST)
-        val sweep = store.create("klause-sweep@abc", "main", emptyList(), sessionVcpus = 3, priority = 100, experiment = sweepSpec)
+        val sweepSpec = ExperimentSpec("klause-sweep@abc", problems = listOf(mapOf("suite" to "s")), base = mapOf("processors" to "3"), host = Experiments.LAB_HOST)
+        val sweep = store.create("klause-sweep@abc", "main", emptyList(), priority = 100, experiment = sweepSpec)
         val midSpec = ExperimentSpec("mid-3cpu", problems = listOf(mapOf("suite" to "s")), base = mapOf("processors" to "3"),
-            sessionVcpus = 3, host = Experiments.LAB_HOST)
-        val mid = store.create("mid-3cpu", "main", emptyList(), sessionVcpus = 3, priority = 10, experiment = midSpec)
-        fun planCases(id: Long, spec: ExperimentSpec) {
+            host = Experiments.LAB_HOST)
+        val mid = store.create("mid-3cpu", "main", emptyList(), priority = 10, experiment = midSpec)
+        fun planCases(id: Long, spec: ExperimentSpec, count: Int = 3) {
             val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
-            val problems = listOf(Problem("s", "p1"), Problem("s", "p2"), Problem("s", "p3"))
-            store.plan(id, arms, problems, Experiments.cases(3, arms.size, spec.seeds), List(3) { "true" to 5L })
+            val problems = List(count) { Problem("s", "p${it + 1}") }
+            store.plan(id, arms, problems, Experiments.cases(count, arms.size, spec.seeds), List(count) { "true" to 5L })
             store.setup(id, "a".repeat(40))
         }
-        planCases(sweep, sweepSpec)
+        planCases(sweep, sweepSpec, count = 1)
         planCases(mid, midSpec)
         val threeCpu = ResourceBudget(3000, 4608, 1)
         val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), threeCpu,
             listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
-        store.execution.createSession("sweep-1", sweep, ExecutionClass.SOLVE, "release", threeCpu, ExecutionStore.token(), payload)
+        val sweepToken = ExecutionStore.token()
+        store.execution.createSession("sweep-1", sweep, ExecutionClass.SOLVE, "release", threeCpu, sweepToken, payload)
+        store.execution.bind("sweep-1", sweepToken, "alloc-sweep", "native", "release")
+        store.execution.claim("sweep-1", sweepToken, "alloc-sweep")
         store.execution.createSession("mid-1", mid, ExecutionClass.SOLVE, "release", threeCpu, ExecutionStore.token(), payload)
 
         // Sweep (3 cores) + mid (3 cores) leave only 2 cores on an 8-core Mac, so mid cannot add another 3-CPU session.
@@ -303,10 +306,10 @@ class NativePriorityTest {
 
     @Test fun `unplaceable 4-CPU scheduled run does not deadlock backfill beside a running peer local-only job`() {
         val autoWaiter = job("auto-waiter", value = 1, host = Experiments.AUTO_HOST)
-        val btSpec = ExperimentSpec("klause-reference-bt@abc", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST)
-        val bt = store.create("klause-reference-bt@abc", "main", emptyList(), sessionVcpus = 1, priority = 1, experiment = btSpec)
-        val parSpec = ExperimentSpec("klause-reference-parallel@abc", bench = BenchSpec("bench.json"), sessionVcpus = 4, host = Experiments.LAB_HOST)
-        val par = store.create("klause-reference-parallel@abc", "main", emptyList(), sessionVcpus = 4, priority = 1, experiment = parSpec)
+        val btSpec = ExperimentSpec("klause-reference-bt@abc", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST)
+        val bt = store.create("klause-reference-bt@abc", "main", emptyList(), priority = 1, experiment = btSpec)
+        val parSpec = ExperimentSpec("klause-reference-parallel@abc", bench = BenchSpec("bench.json"), host = Experiments.LAB_HOST)
+        val par = store.create("klause-reference-parallel@abc", "main", emptyList(), priority = 1, experiment = parSpec)
         val sha = "a".repeat(40)
         val btArms = Experiments.arms(btSpec).map { PlannedArm(it, sha) }
         store.plan(bt, btArms, listOf(Problem("s", "p1")), Experiments.cases(1, btArms.size, btSpec.seeds), listOf("true" to 5L))
@@ -341,7 +344,10 @@ class NativePriorityTest {
         val btBudget = ResourceBudget(1500, 3584, 1)
         val btPayload = NomadBatchJob("bt", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4), btBudget,
             listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(4000, 16384)).render().toString()
-        store.execution.createSession("bt-solve", bt, ExecutionClass.SOLVE, "release", btBudget, ExecutionStore.token(), btPayload)
+        val btToken = ExecutionStore.token()
+        store.execution.createSession("bt-solve", bt, ExecutionClass.SOLVE, "release", btBudget, btToken, btPayload)
+        store.execution.bind("bt-solve", btToken, "alloc-bt", "native", "release")
+        store.execution.claim("bt-solve", btToken, "alloc-bt")
 
         val nativeTarget = NomadQueueTarget(
             NomadBatchJob("native", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4),
@@ -368,8 +374,8 @@ class NativePriorityTest {
 
     @Test fun `higher-priority job whose planned cases require linux does not block native Mac work`() {
         val low = job("low", value = 0, host = Experiments.LAB_HOST)
-        val highSpec = ExperimentSpec("linux-prepared", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = Experiments.AUTO_HOST)
-        val high = store.create("linux-prepared", "main", emptyList(), sessionVcpus = 1, priority = 10, experiment = highSpec)
+        val highSpec = ExperimentSpec("linux-prepared", bench = BenchSpec("bench.json"), host = Experiments.AUTO_HOST)
+        val high = store.create("linux-prepared", "main", emptyList(), priority = 10, experiment = highSpec)
         val sha = "a".repeat(40)
         val arms = Experiments.arms(highSpec).map { PlannedArm(it, sha) }
         val plan = com.eignex.lab.bench.BenchPlan(listOf(
@@ -398,8 +404,8 @@ class NativePriorityTest {
 
     @Test fun `higher-priority Mac-pinned job still preempts lower Mac work when localNodeTags omits platform mac`() {
         val low = job("low-ref", value = 1, host = Experiments.LAB_HOST)
-        val highSpec = ExperimentSpec("klause-sweep@abc", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = Experiments.LAB_HOST)
-        val high = store.create("klause-sweep@abc", "main", emptyList(), sessionVcpus = 1, priority = 100, experiment = highSpec)
+        val highSpec = ExperimentSpec("klause-sweep@abc", bench = BenchSpec("bench.json"), host = Experiments.LAB_HOST)
+        val high = store.create("klause-sweep@abc", "main", emptyList(), priority = 100, experiment = highSpec)
         val sha = "a".repeat(40)
         val arms = Experiments.arms(highSpec).map { PlannedArm(it, sha) }
         val plan = com.eignex.lab.bench.BenchPlan(listOf(

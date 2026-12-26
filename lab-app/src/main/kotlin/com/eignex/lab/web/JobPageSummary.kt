@@ -129,8 +129,6 @@ internal fun FlowContent.executionDetails(model: JobPageModel) {
                 dd { emit(ago(job.finishedAt)) }
             }
             placement(model)
-            dt { text("session vCPUs") }
-            dd { emit(job.sessionVcpus) }
             dt { text("priority") }
             dd { emit(job.priority) }
             dt { text("files") }

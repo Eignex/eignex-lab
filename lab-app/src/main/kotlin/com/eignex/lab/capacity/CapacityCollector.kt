@@ -174,7 +174,7 @@ internal object CapacityObservation {
     ): Set<String> {
         val candidates = active.filter { job ->
             val spec = job.experiment
-            !job.paused && !job.cancelRequested && job.preparedAdmissionHold == null &&
+            !job.paused && !job.cancelRequested &&
                 !(job.setupDone && unclaimed(job.id) == 0) &&
                 spec.host != Experiments.LAB_HOST &&
                 !Placement.localOnly(spec, job.origin, Placement.cloudSchedule(job.origin, schedules))

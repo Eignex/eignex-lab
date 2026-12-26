@@ -67,7 +67,7 @@ class NomadQueueTest {
         assertTrue(store.job(id)!!.setupDone); assertEquals(6, store.job(id)!!.commands.size)
         assertEquals(1, publications); assertEquals(1, store.execution.accepted(id).size)
         assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
-        assertFalse(store.job(id)!!.paused); assertEquals(wide.sessionVcpus, store.job(id)!!.sessionVcpus)
+        assertFalse(store.job(id)!!.paused)
         val accepted = store.execution.acceptedPreparation(id)
         solveAdmissionAllowed = true; admission.reconcile()
         assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
@@ -153,15 +153,15 @@ class NomadQueueTest {
         val manifest = store.execution.manifest(fixture.session.id)
         queue(policy = fixture.policy).reconcile()
         val solves = store.execution.sessions(fixture.id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        assertEquals(2, solves.size)
-        assertEquals(setOf(2000, 6000), solves.map { it.budget.cpuMillis }.toSet())
-        assertEquals(8000, solves.sumOf { it.budget.cpuMillis })
+        val expectedCpu = if (rows == 2) listOf(1500, 1500) else listOf(1500, 1500, 4000)
+        assertEquals(expectedCpu.size, solves.size)
+        assertEquals(expectedCpu, solves.map { it.budget.cpuMillis }.sorted())
         assertTrue(solves.sumOf { it.budget.memoryMiB } <= 8192)
         assertEquals(Desired.RUN, store.execution.credential(fixture.session.id, fixture.token).desired)
         assertEquals(fixture.claim, store.execution.claim(fixture.session.id, fixture.token, "shrunken-allocation"))
         assertEquals(manifest, store.execution.manifest(fixture.session.id))
         assertEquals(original, store.job(fixture.id)!!.experiment)
-        val added = solves.single { it.id != fixture.session.id }
+        val added = solves.filter { it.id != fixture.session.id }.maxBy { it.budget.cpuMillis }
         val token = solveToken(added)
         store.execution.bind(added.id, token, "added-allocation", "native", "release")
         val claim = store.execution.claim(added.id, token, "added-allocation")!!
@@ -170,7 +170,7 @@ class NomadQueueTest {
         assertTrue(owned.isNotEmpty())
         assertTrue(owned.groupBy { Triple(it.problem, it.seed, it.repeat) }.values.all { row -> row.map { it.arm }.toSet() == setOf(0, 1) })
         repeat(2) { queue(policy = fixture.policy).reconcile() }
-        assertEquals(2, store.execution.sessions(fixture.id).count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
+        assertEquals(expectedCpu.size, store.execution.sessions(fixture.id).count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
         assertEquals(fixture.id, store.execution.authorize(fixture.claim.owner))
     }
 
@@ -185,20 +185,19 @@ class NomadQueueTest {
         repeat(2) { queue(policy = policy).reconcile() }
         val solves = store.execution.sessions(fixture.id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
         assertEquals(listOf(fixture.session.id), solves.map { it.id })
-        assertEquals(2000, solves.sumOf { it.budget.cpuMillis })
+        assertEquals(1500, solves.sumOf { it.budget.cpuMillis })
         assertEquals(Desired.RUN, solves.single().desired)
         assertEquals(fixture.id, store.execution.authorize(fixture.claim.owner))
     }
 
     @Test fun `the CPU floor still admits one frozen case that needs more CPUs than the requested limit`() {
         val policy = nativeSolveSettings().copy(maxVcpusPerJob = 1)
-        val id = job(ExperimentSpec("two-cpu-case", sessionVcpus = 1, host = Experiments.LAB_HOST, base = mapOf("processors" to "2")))
+        val id = job(ExperimentSpec("two-cpu-case", host = Experiments.LAB_HOST, base = mapOf("processors" to "2")))
         queue(policy = policy).reconcile(); prepare(id, 4); backend.reconcile()
         queue(policy = policy).reconcile()
         val solve = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
         assertEquals(ResourceBudget(2000, 768, 1), solve.budget)
         assertTrue(store.execution.manifest(solve.id).cases.all { it.executionCase!!.resources.cpus == 2 })
-        assertEquals(1, store.job(id)!!.sessionVcpus)
     }
 
     @ParameterizedTest @ValueSource(ints = [1, 2])
@@ -206,7 +205,7 @@ class NomadQueueTest {
         val policy = settings.copy(maxVcpusPerJob = 1, targets = settings.targets.filter { !it.native }.map {
             it.copy(template = it.template.copy(budget = ResourceBudget(8000, 8192, 6)))
         })
-        val id = job(ExperimentSpec("capped-cloud", sessionVcpus = 8, host = Experiments.AWS_HOST,
+        val id = job(ExperimentSpec("capped-cloud", host = Experiments.AWS_HOST,
             base = mapOf("processors" to caseCpus.toString())))
         queue(policy = policy).reconcile(); prepare(id, 4); backend.reconcile()
         repeat(2) { queue(policy = policy).reconcile() }
@@ -215,7 +214,6 @@ class NomadQueueTest {
         assertEquals(ResourceBudget(maxOf(1500, caseCpus * 1000), 768, 1), solves.single().budget)
         assertFalse(store.execution.placement(solves.single().id).native)
         assertTrue(store.execution.manifest(solves.single().id).cases.all { it.executionCase!!.resources.cpus == caseCpus })
-        assertEquals(8, store.job(id)!!.sessionVcpus)
     }
 
     @ParameterizedTest @ValueSource(strings = ["cpu", "memory"])
@@ -234,7 +232,7 @@ class NomadQueueTest {
         store.execution.loseSession("background-reservation", "fixture releases capacity")
         queue(policy = fixture.policy).reconcile()
         val solves = store.execution.sessions(fixture.id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        assertEquals(2, solves.size); assertEquals(8000, solves.sumOf { it.budget.cpuMillis })
+        assertEquals(3, solves.size); assertEquals(7000, solves.sumOf { it.budget.cpuMillis })
         assertEquals(Desired.RUN, store.execution.credential(fixture.session.id, fixture.token).desired)
         assertEquals(fixture.id, store.execution.authorize(fixture.claim.owner))
     }
@@ -249,14 +247,14 @@ class NomadQueueTest {
         assertEquals(fixture.id, store.execution.authorize(fixture.claim.owner))
         store.finish(urgent, Status.DONE)
         queue(policy = fixture.policy).reconcile()
-        assertEquals(2, store.execution.sessions(fixture.id).count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
+        assertEquals(3, store.execution.sessions(fixture.id).count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
         assertEquals(fixture.id, store.execution.authorize(fixture.claim.owner))
     }
 
     @ParameterizedTest @ValueSource(strings = ["cpu", "memory"])
     fun `known unavailable preparation capacity defers source publication until the reservation is released`(resource: String) {
         val policy = nativeSolveSettings()
-        val id = job(ExperimentSpec("waiting-preparation", sessionVcpus = 4, host = Experiments.LAB_HOST, priority = 100))
+        val id = job(ExperimentSpec("waiting-preparation", host = Experiments.LAB_HOST, priority = 100))
         store.setPriority(id, 100)
         val original = store.job(id)!!.experiment
         val background = job(ExperimentSpec("background-preparation", host = Experiments.LAB_HOST, priority = -2))
@@ -287,13 +285,13 @@ class NomadQueueTest {
         .getValue("TaskGroups").jsonArray.single().jsonObject.getValue("Tasks").jsonArray.single().jsonObject
         .getValue("Env").jsonObject.getValue("LAB_WORKER_TOKEN").jsonPrimitive.content
     private fun shrunkenNative(rows: Int = 8, policy: NomadQueueSettings = nativeSolveSettings()): ShrunkenNative {
-        val id = job(ExperimentSpec("shrunken-native", sessionVcpus = 8, host = Experiments.LAB_HOST, priority = 100,
+        val id = job(ExperimentSpec("shrunken-native", host = Experiments.LAB_HOST, priority = 100,
             configs = listOf(emptyMap(), mapOf("variant" to "other"))))
         store.setPriority(id, 100)
         queue(policy = policy).reconcile(); prepare(id, rows); backend.reconcile()
         queue(cores = 2, policy = policy).reconcile()
         val session = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        assertEquals(ResourceBudget(2000, 768, 1), session.budget)
+        assertEquals(ResourceBudget(1500, 768, 1), session.budget)
         val token = solveToken(session)
         store.execution.bind(session.id, token, "shrunken-allocation", "native", "release")
         val claim = store.execution.claim(session.id, token, "shrunken-allocation")!!
@@ -301,7 +299,7 @@ class NomadQueueTest {
     }
 
     @Test fun `prepared native pairs start within spare memory while a background preparation keeps its reservation`() {
-        val spec = ExperimentSpec("sweep", sessionVcpus = 4, host = Experiments.LAB_HOST, priority = 100,
+        val spec = ExperimentSpec("sweep", host = Experiments.LAB_HOST, priority = 100,
             configs = listOf(emptyMap(), mapOf("variant" to "other")))
         val id = job(spec); store.setPriority(id, 100); queue().reconcile(); prepare(id); backend.reconcile()
         val original = store.job(id)!!.experiment
@@ -321,8 +319,8 @@ class NomadQueueTest {
         hold("background", 3072)
         queue().reconcile()
         val session = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
-        assertEquals(ResourceBudget(2000, 768, 1), session.budget)
-        assertEquals(3000L to 3840L, store.execution.nativeReservation())
+        assertEquals(ResourceBudget(1500, 768, 1), session.budget)
+        assertEquals(2500L to 3840L, store.execution.nativeReservation())
         assertEquals(original, store.job(id)!!.experiment)
         val manifest = store.execution.manifest(session.id)
         assertEquals(6, manifest.cases.size)
@@ -369,7 +367,7 @@ class NomadQueueTest {
 
     @Test fun `retired persisted recipes fail before source publication or allocation`() {
         val spec = ExperimentSpec("status-sweep@old", problems = listOf(mapOf("set" to "sweep")), host = Experiments.LAB_HOST)
-        val id = store.create(spec.name, "main", emptyList(), sessionVcpus = 1, experiment = spec)
+        val id = store.create(spec.name, "main", emptyList(), experiment = spec)
         repeat(3) { queue().reconcile() }
         assertEquals(Status.FAILED, store.job(id)!!.status)
         assertContains(store.job(id)!!.error!!, "legacy solver recipes must be migrated")
@@ -471,9 +469,8 @@ class NomadQueueTest {
             assertTrue(store.execution.sessions(first).isEmpty())
             assertTrue(store.execution.sessions(second).isEmpty())
             assertEquals(mapOf(first to 1, second to 1, cloud to 1), calls.mapValues { it.value.get() })
-            // Mutable priority and vCPU decisions do not rerun trusted publication or resolve its ref again.
+            // Mutable priority decisions do not rerun trusted publication or resolve its ref again.
             store.setPriority(first, 101)
-            store.setSessionVcpus(first, 1)
             nativeAvailable = true
             admission.reconcile()
             val session = store.execution.sessions(first).single()
@@ -613,11 +610,11 @@ class NomadQueueTest {
         assertTrue(native())
     }
 
-    /** A one-vCPU sweep, ranked above ordinary work, whose single solve session runs on the native worker while its other rows wait. */
+    /** A sweep on its last remaining row (one 1.5-vCPU session covering that row), so lower-priority work can backfill beside it. */
     private fun runningSweep(policy: NomadQueueSettings, name: String = "status-sweep@abc"): Long {
-        val sweep = job(ExperimentSpec(name, problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
+        val sweep = job(ExperimentSpec(name, problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
         store.setPriority(sweep, 100)
-        queue(policy = policy).reconcile(); prepare(sweep, 6); backend.reconcile(); queue(policy = policy).reconcile()
+        queue(policy = policy).reconcile(); prepare(sweep, 1); backend.reconcile(); queue(policy = policy).reconcile()
         val solves = liveSolves(sweep)
         assertEquals(listOf(1500), solves.map { it.budget.cpuMillis })
         assertTrue(solves.all { store.execution.placement(it.id).native })
@@ -625,7 +622,7 @@ class NomadQueueTest {
     }
     private fun liveSolves(id: Long) = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
 
-    @Test fun `a sweep running at its one vCPU width lets lower priority work backfill the native worker within the headroom`() {
+    @Test fun `a sweep running on its last row lets lower priority work backfill the native worker within the headroom`() {
         val policy = nativeSolveSettings().copy(nativeHeadroomCores = 2)
         val sweep = runningSweep(policy)
         val ordinary = job(wide)
@@ -670,10 +667,10 @@ class NomadQueueTest {
 
     @Test fun `a higher priority job waiting for native capacity still holds lower priority work off`() {
         val policy = nativeSolveSettings()
-        val sweep = job(ExperimentSpec("status-sweep@abc", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
+        val sweep = job(ExperimentSpec("status-sweep@abc", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
         store.setPriority(sweep, 100)
         solveAdmissionAllowed = false
-        queue(policy = policy).reconcile(); prepare(sweep, 6); backend.reconcile(); queue(policy = policy).reconcile()
+        queue(policy = policy).reconcile(); prepare(sweep, 1); backend.reconcile(); queue(policy = policy).reconcile()
         assertTrue(store.job(sweep)!!.setupDone)
         assertTrue(liveSolves(sweep).isEmpty())
         // Prepared, with rows waiting and no session to run them, the sweep needs the machine.
@@ -681,10 +678,15 @@ class NomadQueueTest {
         assertFalse(NativePriority(store, policy.nativeHeadroomCores).allows(ordinary))
         queue(policy = policy).reconcile()
         assertTrue(store.execution.sessions(ordinary).isEmpty())
-        // Admitted first, at its full width, it lets the ordinary job backfill.
+        // Once the sweep claims its only row, the ordinary job can backfill the remaining cores.
         solveAdmissionAllowed = true
         queue(policy = policy).reconcile()
-        assertEquals(listOf(1500), liveSolves(sweep).map { it.budget.cpuMillis })
+        val solve = liveSolves(sweep).single()
+        assertEquals(1500, solve.budget.cpuMillis)
+        val token = solveToken(solve)
+        store.execution.bind(solve.id, token, "sweep-alloc", "native", "release")
+        assertNotNull(store.execution.claim(solve.id, token, "sweep-alloc"))
+        queue(policy = policy).reconcile()
         assertTrue(store.execution.placement(store.execution.sessions(ordinary).single().id).native)
     }
 
@@ -694,14 +696,15 @@ class NomadQueueTest {
         val ordinary = job()
         queue(policy = policy).reconcile(); prepare(ordinary, 6); backend.reconcile(); queue(policy = policy).reconcile()
         val solves = liveSolves(ordinary)
-        assertEquals(3, solves.size, "submitted 2-vCPU job backfills the remaining 6.5 cores with three 2-vCPU native sessions")
-        assertTrue(solves.all { store.execution.placement(it.id).native && it.budget.cpuMillis == 2000 })
+        assertEquals(2, solves.size, "backfill packs 4,000 mCPU (3 cases) + 1,500 mCPU (1 case) into the remaining 6.5 cores")
+        assertEquals(listOf(1500, 4000), solves.map { it.budget.cpuMillis }.sorted())
+        assertTrue(solves.all { store.execution.placement(it.id).native })
         val solve = solves.first()
         val token = solveToken(solve)
         store.execution.bind(solve.id, token, "backfill", "native", "release")
         val first = "1".repeat(32); val second = "2".repeat(32)
         val claim = assertNotNull(backend.claim(solve.id, token, "backfill", claimId = first))
-        // The sweep's worker is lost: its rows wait for a native session again.
+        // The sweep's worker is lost: its row returns to QUEUED and waits for a native session again.
         store.execution.loseSession(liveSolves(sweep).single().id, "infrastructure:lost")
         assertFalse(NativePriority(store).allows(ordinary))
         assertEquals(claim, backend.claim(solve.id, token, "backfill", claimId = first), "a retried claim keeps its row")
@@ -711,13 +714,14 @@ class NomadQueueTest {
 
     @Test fun `native work admitted beyond a measured run's headroom yields between rows until the total fits`() {
         val sweep = runningSweep(nativeSolveSettings())
-        // Admitted as if before the headroom applied: six vCPUs beside the sweep leave half a core free.
+        // Admitted as if before the headroom applied: 4,000 + 1,500 mCPU beside the sweep leaves one core free.
         val unlimited = nativeSolveSettings().copy(nativeHeadroomCores = 0)
-        val ordinary = job(ExperimentSpec("portable", sessionVcpus = 6, host = HostPlacement.AUTO))
+        val ordinary = job(ExperimentSpec("portable", host = HostPlacement.AUTO))
         queue(policy = unlimited).reconcile(); prepare(ordinary, 6); backend.reconcile(); queue(policy = unlimited).reconcile()
-        val solve = liveSolves(ordinary).single()
-        assertEquals(6000, solve.budget.cpuMillis)
-        assertEquals(7500L, store.execution.nativeReservation().first)
+        val solves = liveSolves(ordinary)
+        assertEquals(listOf(1500, 4000), solves.map { it.budget.cpuMillis }.sorted())
+        assertEquals(7000L, store.execution.nativeReservation().first)
+        val solve = solves.maxBy { it.budget.cpuMillis }
         val token = solveToken(solve)
         store.execution.bind(solve.id, token, "backfill", "native", "release")
         val headroom = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
@@ -816,13 +820,13 @@ class NomadQueueTest {
         assertContains(store.execution.submission(store.execution.sessions(id).single().id), "\"RTarget\":\"small\"")
     }
 
-    @Test fun `a cloud job's vcpus select the large pool in one session`() {
+    @Test fun `a higher maxSessionVcpus selects the large pool in one session`() {
         val large = target(NomadPlatform.LINUX, "large").let {
             it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(16000, 16), budget = ResourceBudget(16000, 64512)))
         }
         val small = large.copy(template = large.template.copy(nodeClass = "small", cpuCapacity = NomadCpuCapacity(2000, 2), budget = ResourceBudget(2000, 5120)))
-        val policy = settings.copy(targets = listOf(small, large), caseMemoryMiB = 4096, sessionMemoryMiB = 512, maxSessionsPerJob = 6, maxVcpusPerJob = 6)
-        val id = job(ExperimentSpec("large-solves", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 6, host = Experiments.AWS_HOST))
+        val policy = settings.copy(targets = listOf(small, large), caseMemoryMiB = 4096, sessionMemoryMiB = 512, maxSessionsPerJob = 6, maxVcpusPerJob = 6, maxSessionVcpus = 6)
+        val id = job(ExperimentSpec("large-solves", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         queue(policy = policy).reconcile(); prepare(id, 6); backend.reconcile()
         repeat(1) {
             queue(policy = policy).reconcile()
@@ -1033,7 +1037,7 @@ class NomadQueueTest {
     @Test fun `a manual retry readmits frozen preparation when the native worker is occupied`() {
         val policy = settings.copy(localFirstMs = 600_000)
         val admission = queue(policy = policy, capacity = pools())
-        val id = job(ExperimentSpec("retry-preparation", host = HostPlacement.AUTO, sessionVcpus = 3, simultaneousArms = true,
+        val id = job(ExperimentSpec("retry-preparation", host = HostPlacement.AUTO, simultaneousArms = true,
             nodeTags = NodeSelector(exclude = setOf("on-demand")),
             configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
         store.setPriority(id, 4)
@@ -1079,7 +1083,6 @@ class NomadQueueTest {
         assertEquals(1, publications)
         assertEquals(2, store.execution.sessions(id).size)
         assertEquals(4, store.job(id)!!.priority)
-        assertEquals(3, store.job(id)!!.sessionVcpus)
         val failed = store.execution.reports(id).single { it.session.id == native.id }
         assertEquals("source-build-failed", failed.phase)
         assertEquals(700L, failed.preparation?.progress?.elapsedMs)
@@ -1135,7 +1138,7 @@ class NomadQueueTest {
 
     @Test fun `solves the local machine has no room for start no cloud node until the job has waited`() {
         val policy = settings.copy(localFirstMs = 600_000)
-        val id = job(ExperimentSpec("solves-wait", sessionVcpus = 8, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("solves-wait", host = HostPlacement.AUTO))
         var now = store.job(id)!!.createdAt
         queue().reconcile(); prepare(id, 8); backend.reconcile()
         fun cloudSolves() = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN &&
@@ -1152,7 +1155,7 @@ class NomadQueueTest {
         setOf("arch:x86_64"), minPriority = 0)), 16)
 
     @Test fun `low priority local work does not reserve cloud slots that cannot grow capacity`() {
-        val id = job(ExperimentSpec("background", sessionVcpus = 8, priority = -2, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("background", priority = -2, host = HostPlacement.AUTO))
         store.setPriority(id, -2)
         queue(capacity = pools()).reconcile(); prepare(id, 8); backend.reconcile()
         queue(cores = 4, capacity = pools()).reconcile()
@@ -1162,7 +1165,7 @@ class NomadQueueTest {
     }
 
     @Test fun `unbound cloud intent yields its slot to native capacity without touching bound workers`() {
-        val id = job(ExperimentSpec("reclaim", sessionVcpus = 8, priority = -2, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("reclaim", priority = -2, host = HostPlacement.AUTO))
         store.setPriority(id, -2)
         queue().reconcile(); prepare(id, 8); backend.reconcile()
         val preparationRunMs = store.job(id)!!.runMs
@@ -1188,7 +1191,7 @@ class NomadQueueTest {
             val memoryMiB = if (target.native) nativeMemoryMiB else 61843
             target.copy(template = target.template.copy(budget = ResourceBudget(8000, memoryMiB, 6)))
         })
-        val id = job(ExperimentSpec("six-arm-native-handoff", sessionVcpus = 7, host = HostPlacement.AUTO, simultaneousArms = true,
+        val id = job(ExperimentSpec("six-arm-native-handoff", host = HostPlacement.AUTO, simultaneousArms = true,
             configs = List(6) { mapOf("label" to "arm-$it") }))
         val cloudOnlyAvailable = queue(policy = policy, nativeFree = false)
         cloudOnlyAvailable.reconcile(); prepare(id, count = 1, caseMemoryMiB = 4096); backend.reconcile()
@@ -1215,115 +1218,8 @@ class NomadQueueTest {
         assertEquals((0..5).toSet(), claim.indices.toSet())
     }
 
-    @Test fun `resizing replaces pending solve requests while a bound worker finishes its whole row`() {
-        val policy = settings.copy(targets = settings.targets.filter { !it.native }.map { target ->
-            target.copy(template = target.template.copy(budget = ResourceBudget(8000, 64512, 7)))
-        }, sessionMemoryMiB = 512, maxVcpusPerJob = 9)
-        val id = job(ExperimentSpec("resize-pairs", host = HostPlacement.AUTO, sessionVcpus = 3,
-            configs = listOf(mapOf("label" to "before"), mapOf("label" to "after"))))
-        val admission = queue(policy = policy)
-        admission.reconcile()
-        prepare(id, 8, caseMemoryMiB = 16384)
-        backend.reconcile()
-        admission.reconcile()
-        fun liveSolves() = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        val initial = liveSolves()
-        assertEquals(3, initial.size)
-        assertTrue(initial.all { it.budget == ResourceBudget(3000, 33280, 2) })
-        val worker = initial.first()
-        val token = solveToken(worker)
-        val allocation = "bound-solve"
-        val node = "compatible-worker"
-        control.allocations[allocation] = NomadAllocation(allocation, worker.nomadJobId, node, "running", "run")
-        store.execution.bind(worker.id, token, allocation, node, "release")
-        fun finish(claim: IterationClaim) {
-            assertEquals(2, claim.indices.size)
-            store.execution.phase(claim.owner, "uploading")
-            assertTrue(backend.commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now() - 1, now(), "{}") })))
-        }
-        finish(assertNotNull(store.execution.claim(worker.id, token, allocation)))
-        val activeRow = assertNotNull(store.execution.claim(worker.id, token, allocation))
-        val accepted = store.execution.accepted(id)
-        assertEquals(2, accepted.size)
-        assertTrue(store.setSessionVcpus(id, 3))
-        assertEquals(initial.map { it.id }.toSet(), liveSolves().map { it.id }.toSet())
-
-        assertTrue(store.setSessionVcpus(id, 2))
-        assertEquals(listOf(worker.id), liveSolves().map { it.id })
-        val retired = initial.drop(1)
-        for (pending in retired) {
-            assertFailsWith<ExecutionFenced> { store.execution.bind(pending.id, solveToken(pending), "late", node, "release") }
-            assertTrue(store.execution.intents().any { it.session == pending.id && it.operation == IntentOp.STOP })
-            // Observation may already be in flight on the coordinator's other loop.
-            store.execution.observed(pending.id, "obsolete allocation")
-            store.execution.loseSession(pending.id, "infrastructure:obsolete")
-        }
-        backend.reconcile()
-        admission.reconcile()
-        assertTrue(store.execution.reports(id).filter { it.session.id in retired.map { old -> old.id } }
-            .all { it.observation == "solve-width-changed" })
-        val fresh = liveSolves().filterNot { it.id == worker.id }
-        assertEquals(3, fresh.size)
-        assertTrue(fresh.all { it.allocation == null && it.budget == ResourceBudget(2000, 16896, 1) })
-        assertEquals(accepted, store.execution.accepted(id))
-        assertTrue(store.job(id)!!.setupDone)
-        assertEquals(0, store.job(id)!!.priority)
-        assertNull(store.job(id)!!.experiment.nodeTags)
-        assertEquals(1, publications)
-        store.execution.failIfActive(id, "rejection calculated from the previous width", expectedSessionVcpus = 3)
-        assertEquals(Status.RUNNING, store.job(id)!!.status)
-        assertEquals(activeRow, store.execution.claim(worker.id, token, allocation))
-        finish(activeRow)
-        assertEquals(3, store.execution.accepted(id).size)
-        assertEquals(0, store.execution.failureCount(id))
-    }
-
-    @Test fun `reconciliation cannot resurrect the old grant of a stopped solve after resize`() {
-        val policy = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 1)
-        val id = job(ExperimentSpec("resize-stopped", host = HostPlacement.AUTO, sessionVcpus = 2))
-        val admission = queue(policy = policy)
-        admission.reconcile()
-        prepare(id, 3)
-        backend.reconcile()
-        admission.reconcile()
-        val old = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
-        store.execution.loseSession(old.id, "infrastructure:lost")
-        assertTrue(store.setSessionVcpus(id, 4))
-
-        val restarted = Store(root.resolve("lab.db"))
-        NomadBackend(restarted, control, artifacts, { root.resolve("jobs/$it") }).reconcile()
-        assertTrue(restarted.execution.sessions(id).all { it.desired == Desired.STOP })
-        admission.reconcile()
-        val fresh = restarted.execution.sessions(id).single { it.desired == Desired.RUN }
-        assertEquals(ResourceBudget(4000, 1792, 3), fresh.budget)
-        assertEquals("infrastructure:lost", restarted.execution.reports(id).single { it.session.id == old.id }.observation)
-        assertEquals(1, restarted.execution.failureCount(id))
-    }
-
-    @Test fun `resize fences a solve grant calculated by an in-flight admission pass`() {
-        val policy = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 1)
-        val id = job(ExperimentSpec("resize-in-flight", host = HostPlacement.AUTO, sessionVcpus = 2))
-        var resize = true
-        val racingBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") }, admit = { candidate, _ ->
-            if (candidate.preparationTimeoutSec == null && resize) {
-                resize = false
-                assertTrue(store.setSessionVcpus(id, 4))
-            }
-        })
-        val admission = queue(policy = policy, admitting = racingBackend)
-        admission.reconcile()
-        prepare(id, 3)
-        backend.reconcile()
-        admission.reconcile()
-        assertEquals(4, store.job(id)!!.sessionVcpus)
-        assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE })
-        admission.reconcile()
-        val fresh = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
-        assertEquals(ResourceBudget(4000, 1792, 3), fresh.budget)
-    }
-
     @Test fun `a cloud row that bound before native handoff keeps its owner and complete attempt`() {
-        val id = job(ExperimentSpec("bound-cloud", sessionVcpus = 8, priority = -2, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("bound-cloud", priority = -2, host = HostPlacement.AUTO))
         store.setPriority(id, -2)
         queue().reconcile(); prepare(id, 8); backend.reconcile(); queue(cores = 4).reconcile()
         val cloud = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE &&
@@ -1341,7 +1237,7 @@ class NomadQueueTest {
     }
 
     @Test fun `cloud only background work can still request capacity below the native priority floor`() {
-        val id = job(ExperimentSpec("cloud-background", sessionVcpus = 1, priority = -2, host = Experiments.AWS_HOST))
+        val id = job(ExperimentSpec("cloud-background", priority = -2, host = Experiments.AWS_HOST))
         store.setPriority(id, -2)
         queue(capacity = pools()).reconcile()
         assertTrue(store.execution.sessions(id).isNotEmpty())
@@ -1401,7 +1297,7 @@ class NomadQueueTest {
             if (mac) null else "registry/worker@sha256:" + "d".repeat(64)), setOf(if (mac) "arch:arm64" else "arch:x86_64"), market)
     }
     /** Eight vCPUs: more than one four-vCPU worker holds. */
-    private val wide = ExperimentSpec("portable", sessionVcpus = 8, host = HostPlacement.AUTO)
+    private val wide = ExperimentSpec("portable", host = HostPlacement.AUTO)
     private val settings = NomadQueueSettings("release", "http://127.0.0.1:8091",
         listOf(target(NomadPlatform.MAC, "native"), target(NomadPlatform.LINUX, "portable-spot")),
         // The total cap matches the largest fixture job's vCPUs, eight, so a job of eight spreads only where one worker is too small.
@@ -1434,7 +1330,7 @@ class NomadQueueTest {
         })
     private fun job(spec: ExperimentSpec = ExperimentSpec("portable", host = HostPlacement.AUTO)): Long {
         val generic = if (spec.isProfile || spec.work.bench != null) spec else spec.copy(problems = emptyList(), bench = BenchSpec("bench.json"))
-        return store.create(generic.name, "main", emptyList(), sessionVcpus = generic.sessionVcpus ?: 2, experiment = generic)
+        return store.create(generic.name, "main", emptyList(), experiment = generic)
     }
     private fun preparing(id: Long, session: ExecutionSession = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE }): Pair<IterationClaim, WorkManifest> {
         val recipe = store.execution.manifest(session.id)
@@ -1659,8 +1555,8 @@ class NomadQueueTest {
         assertEquals(1, solves.count { store.execution.submission(it.id).contains("advisory-native") })
         assertEquals(1, solves.count { store.execution.submission(it.id).contains("hard-quota") })
         assertTrue(solves.all { it.budget.parallel == 3 && it.budget.cpuMillis == 4000 })
-        // Two vCPUs leave one case slot whatever the template allows.
-        assertEquals(ResourceBudget(2000, 768, 1), settings.solveBudget(settings.targets.first(), store.job(job())!!))
+        // Default maxSessionVcpus=4 packs 3 cases into 4,000 mCPU.
+        assertEquals(ResourceBudget(4000, 1792, 3), settings.solveBudget(settings.targets.first(), store.job(job())!!))
     }
 
     @Test fun `restart preserves admitted templates release and budgets when operator settings change`() {
@@ -1670,12 +1566,12 @@ class NomadQueueTest {
             source = { _, _, _ -> error("source already pinned") }).reconcile()
         val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
         assertEquals(1, solves.size)
-        assertTrue(solves.all { it.release == "release" && it.budget.memoryMiB == 768 })
+        assertTrue(solves.all { it.release == "release" && it.budget == ResourceBudget(4000, 1792, 3) })
         assertEquals(1, publications)
     }
 
     @Test fun `without a per host cap a job's cloud sessions place together within its CPU limit`() {
-        val id = job(ExperimentSpec("cloud-fanout", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val id = job(ExperimentSpec("cloud-fanout", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         queue().reconcile(); prepare(id, 4); backend.reconcile(); queue().reconcile()
         val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
         assertTrue(solves.size > 1, "unplaced sessions no longer wait for each other's node")
@@ -1684,8 +1580,9 @@ class NomadQueueTest {
     }
 
     @Test fun `explicit cloud per host cap is independent of worker CPU requests`() {
-        val id = job(ExperimentSpec("cloud-slots", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.AWS_HOST))
-        queue(policy = settings.copy(perHostParallel = 2)).reconcile(); prepare(id, 4); backend.reconcile(); queue(policy = settings.copy(perHostParallel = 2)).reconcile()
+        val id = job(ExperimentSpec("cloud-slots", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
+        val perHost = settings.copy(perHostParallel = 2, maxSessionVcpus = 1)
+        queue(policy = perHost).reconcile(); prepare(id, 4); backend.reconcile(); queue(policy = perHost).reconcile()
         fun solves() = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
         fun bind(session: ExecutionSession, node: String) {
             val spec = Json.parseToJsonElement(store.execution.submission(session.id)).jsonObject
@@ -1694,11 +1591,11 @@ class NomadQueueTest {
             store.execution.bind(session.id, token, "allocation-${session.id}", node, "release")
         }
         assertEquals(1, solves().size)
-        queue(policy = settings.copy(perHostParallel = 2)).reconcile(); assertEquals(1, solves().size, "an unplaced session must not cause duplicate placements")
+        queue(policy = perHost).reconcile(); assertEquals(1, solves().size, "an unplaced session must not cause duplicate placements")
         bind(solves().single { it.node == null }, "cloud-node-a")
-        queue(policy = settings.copy(perHostParallel = 2)).reconcile(); assertEquals(2, solves().size)
+        queue(policy = perHost).reconcile(); assertEquals(2, solves().size)
         bind(solves().single { it.node == null }, "cloud-node-a")
-        queue(policy = settings.copy(perHostParallel = 2)).reconcile(); assertEquals(3, solves().size)
+        queue(policy = perHost).reconcile(); assertEquals(3, solves().size)
         val thirdSession = solves().single { it.node == null }
         val third = Json.parseToJsonElement(store.execution.submission(thirdSession.id)).jsonObject
         val exclusion = third.getValue("Constraints").jsonArray.map { it.jsonObject }
@@ -1706,16 +1603,16 @@ class NomadQueueTest {
         assertEquals("!=", exclusion.getValue("Operand").jsonPrimitive.content)
         assertEquals("cloud-node-a", exclusion.getValue("RTarget").jsonPrimitive.content)
         bind(thirdSession, "cloud-node-b")
-        queue(policy = settings.copy(perHostParallel = 2)).reconcile(); assertEquals(4, solves().size)
+        queue(policy = perHost).reconcile(); assertEquals(4, solves().size)
         val fourth = store.execution.submission(solves().single { it.node == null }.id)
         assertTrue(fourth.contains("cloud-node-a"))
         assertFalse(fourth.contains("cloud-node-b"), "the other host still has an experiment parallel slot")
     }
 
     @Test fun `default cloud workers share nodes and a live vCPU limit bounds frozen jobs`() {
-        val id = job(ExperimentSpec("sharing", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val id = job(ExperimentSpec("sharing", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         queue().reconcile(); prepare(id, 4); backend.reconcile()
-        val policy = settings.copy(maxVcpusPerJob = 3)
+        val policy = settings.copy(maxVcpusPerJob = 6)
         repeat(4) {
             queue(policy = policy).reconcile()
             store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.node == null }.forEach { session ->
@@ -1727,71 +1624,65 @@ class NomadQueueTest {
         }
         val sessions = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
         assertEquals(2, sessions.size)
-        assertEquals(3000, sessions.sumOf { it.budget.cpuMillis })
+        assertEquals(listOf(ResourceBudget(1500, 768, 1), ResourceBudget(4000, 1792, 3)), sessions.map { it.budget }.sortedBy { it.cpuMillis })
         assertEquals(setOf("same-node"), sessions.map { it.node }.toSet())
     }
 
     @ParameterizedTest @ValueSource(booleans = [false, true])
     fun `simultaneous arms wait for a session that holds a whole row instead of narrowing one`(simultaneous: Boolean) {
-        val id = job(ExperimentSpec("rows", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("1", "2")), sessionVcpus = 3,
+        val id = job(ExperimentSpec("rows", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("1", "2")),
             simultaneousArms = simultaneous, host = Experiments.AWS_HOST))
         queue().reconcile(); prepare(id, 8); backend.reconcile()
         repeat(3) { queue().reconcile() }
         val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        // Eight vCPUs a job: two sessions of three, then two left for one slot, narrower than a row of two arms.
-        val expected = listOf(ResourceBudget(3000, 256 + 2 * 512, 2), ResourceBudget(3000, 256 + 2 * 512, 2)) +
-            if (simultaneous) emptyList() else listOf(ResourceBudget(2000, 256 + 512, 1))
-        assertEquals(expected.sortedBy { it.cpuMillis }, solves.map { it.budget }.sortedBy { it.cpuMillis })
+        // Eight vCPUs a job: simultaneous pairs round each session to 2 slots (3,000 mCPU) and leave the 2,000 mCPU gap
+        // unallocated; sequential pairs auto-pack to two 4,000 mCPU (3-slot) sessions.
+        val expected = if (simultaneous)
+            listOf(ResourceBudget(3000, 256 + 2 * 512, 2), ResourceBudget(3000, 256 + 2 * 512, 2))
+        else
+            listOf(ResourceBudget(4000, 256 + 3 * 512, 3), ResourceBudget(4000, 256 + 3 * 512, 3))
+        assertEquals(expected, solves.map { it.budget }.sortedBy { it.cpuMillis })
         assertFalse(store.job(id)!!.status.isTerminal)
     }
 
-    @ParameterizedTest @ValueSource(strings = ["request", "cpu-limit", "parallel-limit"])
-    fun `simultaneous arms distinguish requested width from configured worker limits`(limit: String) {
+    @ParameterizedTest @ValueSource(strings = ["cpu-limit", "parallel-limit"])
+    fun `simultaneous arms fail admission cleanly when configured worker limits cannot fit a whole row`(limit: String) {
         val policy = when (limit) {
             "cpu-limit" -> settings.copy(maxVcpusPerJob = 2)
             "parallel-limit" -> settings.copy(perHostParallel = 1)
             else -> settings
         }
-        val vcpus = if (limit == "request") 2 else 3
         val frozen = List(4) { com.eignex.lab.bench.BenchCase("p$it") }
         val spec = ExperimentSpec("too-narrow", bench = BenchSpec("bench.json", frozenCases = frozen),
-            grid = mapOf("param.mode" to listOf("1", "2")), sessionVcpus = vcpus, simultaneousArms = true, host = Experiments.LAB_HOST)
+            grid = mapOf("param.mode" to listOf("1", "2")), simultaneousArms = true, host = Experiments.LAB_HOST)
         val queueFile = root.resolve("row-limits.json").also { Files.writeString(it, Json.encodeToString(policy)) }
         val limits = config.copy(nomadQueueSettings = queueFile)
         val early = assertFailsWith<IllegalArgumentException> {
-            requireFrozenAdmission(limits, spec, JobOrigin.of(spec.name), vcpus, Experiments.arms(spec))
+            requireFrozenAdmission(limits, spec, JobOrigin.of(spec.name), Experiments.arms(spec))
         }
         val id = job(spec)
         val admission = queue(policy = policy, of = limits)
         admission.reconcile(); prepare(id, 4); backend.reconcile(); admission.reconcile()
         val job = store.job(id)!!
-        if (limit == "request") {
-            assertTrue(job.status.isActive && job.paused)
-            assertEquals(PreparedAdmissionHold.Width(3), job.preparedAdmissionHold)
-        } else {
-            assertEquals(Status.FAILED, job.status)
-            assertNull(job.preparedAdmissionHold)
-        }
+        assertEquals(Status.FAILED, job.status)
         val error = assertNotNull(job.error)
         val remedy = when (limit) {
             "cpu-limit" -> "configured CPU limits"
-            "parallel-limit" -> "per-host case limit of 1"
-            else -> "raise sessionVcpus to at least 3"
+            else -> "per-host case limit of 1"
         }
         assertContains(error, remedy)
         assertContains(assertNotNull(early.message), remedy)
-        if (limit != "request") assertFalse(error.contains("raise sessionVcpus"))
         assertTrue(store.execution.sessions(id).none { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP })
     }
 
-    @Test fun `a planner CPU increase can be corrected on the same auto placed job`() = testApplication {
+    @Test fun `a planner CPU increase on simultaneousArms automatically sizes the solve session to fit without pausing`() {
         val cloud = settings.targets.single { !it.native }
         val policy = settings.copy(targets = settings.targets.map { target ->
             if (target.native) target else target.copy(template = cloud.template.copy(budget = ResourceBudget(8000, 4096, 4)))
         })
         val queueFile = root.resolve("wide-cloud.json").also { Files.writeString(it, Json.encodeToString(policy)) }
         val limits = config.copy(nomadQueueSettings = queueFile)
-        val spec = ExperimentSpec("planner-pair", host = HostPlacement.AUTO, sessionVcpus = 3, simultaneousArms = true,
+        val spec = ExperimentSpec("planner-pair", host = HostPlacement.AUTO, simultaneousArms = true,
             configs = listOf(mapOf("label" to "baseline"), mapOf("label" to "candidate")),
             bench = BenchSpec("bench.json", runTimeoutSec = 60))
         val id = job(spec)
@@ -1802,44 +1693,11 @@ class NomadQueueTest {
         prepare(id, count = 1, caseCpus = 2)
         backend.reconcile()
         initial.reconcile()
-        val held = assertNotNull(store.job(id))
-        val accepted = store.execution.accepted(id)
-        assertEquals(PreparedAdmissionHold.Width(5), held.preparedAdmissionHold)
-        assertContains(assertNotNull(held.error), "lab session-vcpus $id 5")
-        assertTrue(held.planned && held.paused)
-        assertEquals(listOf(preparation.id), store.execution.sessions(id).map { it.id })
 
-        application { api(limits.copy(auth = Auth.Disabled), Store(config.database), HostReport("fixture", 8, "java")) }
-        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume").status)
-        val waiting = client.get("/jobs/$id/wait")
-        assertEquals(HttpStatusCode.OK, waiting.status)
-        assertEquals(held.error, Json.parseToJsonElement(waiting.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
-        val placement = client.get("/placement/$id")
-        assertEquals(HttpStatusCode.OK, placement.status)
-        assertEquals(held.error, Json.parseToJsonElement(placement.bodyAsText()).jsonObject["waiting"]?.jsonPrimitive?.content)
-        suspend fun resize(width: Int) = client.post("/jobs/$id/session-vcpus") {
-            contentType(ContentType.Application.Json)
-            setBody("""{"sessionVcpus":$width}""")
-        }.status
-        assertEquals(HttpStatusCode.OK, resize(4))
-        assertEquals(HttpStatusCode.Conflict, client.post("/jobs/$id/resume").status)
-        assertEquals(HttpStatusCode.OK, resize(5))
-        val restarted = queue(policy = policy, of = limits)
-        restarted.reconcile()
-        assertTrue(store.job(id)!!.paused)
-        assertEquals(listOf(preparation.id), store.execution.sessions(id).map { it.id })
-        assertEquals(HttpStatusCode.OK, client.post("/jobs/$id/resume").status)
-        restarted.reconcile()
-
-        val resumed = assertNotNull(store.job(id))
-        assertEquals(5, resumed.sessionVcpus)
-        assertEquals(spec, resumed.experiment)
-        assertEquals(held.runMs, resumed.runMs)
-        assertEquals(held.deadlineFromMs, resumed.deadlineFromMs)
-        assertNull(resumed.preparedAdmissionHold)
-        assertNull(resumed.error)
+        val admitted = assertNotNull(store.job(id))
+        assertFalse(admitted.paused)
+        assertNull(admitted.error)
         assertEquals(pinned, store.execution.manifest(preparation.id))
-        assertEquals(accepted, store.execution.accepted(id))
         assertEquals(1, publications)
         val solve = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE }
         assertEquals(ResourceBudget(5000, 1280, 2), solve.budget)
@@ -1856,7 +1714,7 @@ class NomadQueueTest {
     }
 
     @Test fun `long prepared plans start solving immediately without hours confirmation`() {
-        val spec = ExperimentSpec("long-plan", host = HostPlacement.AUTO, sessionVcpus = 3,
+        val spec = ExperimentSpec("long-plan", host = HostPlacement.AUTO,
             bench = BenchSpec("bench.json", runTimeoutSec = 60))
         val id = job(spec)
         val admission = queue()
@@ -1867,7 +1725,6 @@ class NomadQueueTest {
         val running = assertNotNull(store.job(id))
         assertTrue(running.setupDone)
         assertFalse(running.paused)
-        assertNull(running.preparedAdmissionHold)
         assertTrue(store.execution.sessions(id).any { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN })
     }
 
@@ -1877,7 +1734,7 @@ class NomadQueueTest {
             val memoryMiB = if (target.native) 18432 else 61587
             target.copy(tags = setOf("arch:arm64"), template = target.template.copy(budget = ResourceBudget(8000, memoryMiB, 6)))
         })
-        val id = job(ExperimentSpec("prepared-pair", host = HostPlacement.AUTO, sessionVcpus = 3, simultaneousArms = true,
+        val id = job(ExperimentSpec("prepared-pair", host = HostPlacement.AUTO, simultaneousArms = true,
             configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
         val admission = queue(policy = policy, nativeFree = platform == "mac")
         admission.reconcile()
@@ -1931,7 +1788,7 @@ class NomadQueueTest {
             target.copy(template = target.template.copy(budget = ResourceBudget(8000, memoryMiB, 6)))
         })
         val declaration = WorkerPreparation(setOf("platform:mac", "arch:arm64"), WorkerBuildTarget("mac", "arm64"))
-        val id = job(ExperimentSpec("platform-bound", host = HostPlacement.AUTO, sessionVcpus = 3, simultaneousArms = true,
+        val id = job(ExperimentSpec("platform-bound", host = HostPlacement.AUTO, simultaneousArms = true,
             configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
         val admission = NomadQueue(config, store, backend, artifacts, policy, { true }, nativeAllowed = { true },
             source = { job, targets, _ ->
@@ -1959,7 +1816,7 @@ class NomadQueueTest {
         val native = settings.targets.single { it.native }
         val policy = settings.copy(sessionMemoryMiB = 512,
             targets = listOf(native.copy(template = native.template.copy(budget = nativeBudget))))
-        val id = job(ExperimentSpec("occupied-pair", host = HostPlacement.AUTO, sessionVcpus = 3, simultaneousArms = true,
+        val id = job(ExperimentSpec("occupied-pair", host = HostPlacement.AUTO, simultaneousArms = true,
             configs = listOf(mapOf("label" to "base"), mapOf("label" to "candidate"))))
         val admission = queue(policy = policy)
         admission.reconcile(); prepare(id, count = 1, caseMemoryMiB = 16384, requiredTags = setOf("platform:mac", "arch:arm64"))
@@ -1983,58 +1840,57 @@ class NomadQueueTest {
     }
 
     @ParameterizedTest @ValueSource(ints = [1, 4, 8])
-    fun `one vCPU cloud jobs reserve worker overhead per session and share nodes`(cap: Int) {
+    fun `cloud jobs auto-pack up to maxSessionVcpus and fan out within maxVcpusPerJob`(cap: Int) {
         val admission = queue(policy = settings.copy(maxVcpusPerJob = cap))
-        val id = job(ExperimentSpec("one-vcpu", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val id = job(ExperimentSpec("one-vcpu", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         admission.reconcile(); prepare(id, 8); backend.reconcile()
         repeat(3) { admission.reconcile() }
         val solves = liveSolves(id)
         val expected = when (cap) {
-            1 -> listOf(1500) // The single-case minimum includes the worker.
-            4 -> listOf(1500, 1500) // The final whole CPU cannot cover another worker.
-            else -> List(settings.maxSessionsPerJob) { 1500 }
+            1 -> listOf(ResourceBudget(1500, 768, 1)) // Single-case minimum includes 0.5 vCPU worker overhead.
+            4 -> listOf(ResourceBudget(4000, 1792, 3)) // One auto-packed 4-vCPU session runs 3 cases.
+            else -> listOf(ResourceBudget(4000, 1792, 3), ResourceBudget(4000, 1792, 3)) // Two 4-vCPU sessions = 6 cases.
         }
-        assertEquals(expected.map { ResourceBudget(it, 768, 1) }, solves.map { it.budget })
+        assertEquals(expected, solves.map { it.budget })
         assertTrue(solves.none { store.execution.submission(it.id).contains("node.unique.id") })
     }
 
     @ParameterizedTest @ValueSource(ints = [8, 16])
-    fun `a job spreads sessions as wide as its vCPUs over several workers up to the live total cap`(total: Int) {
-        val id = job(ExperimentSpec("spread", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 4, host = Experiments.AWS_HOST))
+    fun `a job spreads auto-packed sessions over several workers up to the live total cap`(total: Int) {
+        val id = job(ExperimentSpec("spread", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         val policy = settings.copy(maxVcpusPerJob = total)
-        queue(policy = policy).reconcile(); prepare(id, 8); backend.reconcile()
+        queue(policy = policy).reconcile(); prepare(id, 12); backend.reconcile()
         repeat(3) { queue(policy = policy).reconcile() }
         val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
         assertEquals(total / 4, solves.size)
-        assertTrue(solves.all { it.budget.cpuMillis == 4000 && it.budget.parallel == 3 }, "each session is as wide as the job's vCPUs")
+        assertTrue(solves.all { it.budget.cpuMillis == 4000 && it.budget.parallel == 3 }, "each session auto-packs to maxSessionVcpus")
         assertEquals(total * 1000, solves.sumOf { it.budget.cpuMillis })
         assertTrue(solves.none { store.execution.placement(it.id).native })
     }
 
-    @Test fun `on the native machine a scheduled job's sessions together hold no more than its vCPUs`() {
-        val id = job(ExperimentSpec("native-sweep@abc", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 2, host = Experiments.LAB_HOST))
+    @Test fun `on the native machine a scheduled job auto-packs and fans out across free local cores`() {
+        val id = job(ExperimentSpec("native-sweep@abc", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
         queue().reconcile(); prepare(id, 8); backend.reconcile()
         repeat(3) { queue().reconcile() }
         val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-        assertEquals(1, solves.size, "eight cores and a total cap of eight do not widen a scheduled run on one machine")
-        assertEquals(2000, solves.single().budget.cpuMillis)
-        assertTrue(store.execution.placement(solves.single().id).native)
+        assertEquals(2, solves.size, "scheduled runs fan out across 8 local cores with two 4-vCPU (3-case) sessions")
+        assertTrue(solves.all { store.execution.placement(it.id).native && it.budget == ResourceBudget(4000, 1792, 3) })
     }
 
-    @Test fun `on the native machine an ordinary submitted job scales multiple sessions across free local cores`() {
-        val id = job(ExperimentSpec("submitted-native", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
+    @Test fun `on the native machine an ordinary submitted job auto-packs and scales multiple sessions across free local cores`() {
+        val id = job(ExperimentSpec("submitted-native", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
         val policy = nativeSolveSettings().copy(maxSessionsPerJob = 8)
         queue(policy = policy).reconcile(); prepare(id, 8); backend.reconcile()
         repeat(3) { queue(policy = policy).reconcile() }
         val solves = liveSolves(id)
-        assertEquals(5, solves.size, "eight cores fit five 1.5-vCPU sessions (7.5 vCPUs total) within maxParallel=6")
-        assertTrue(solves.all { store.execution.placement(it.id).native && it.budget.cpuMillis == 1500 && it.budget.parallel == 1 })
-        assertEquals(7500L, store.execution.nativeReservation().first)
+        assertEquals(2, solves.size, "eight cores fit two 4-vCPU (3-case) sessions (6 cases total) within maxParallel=6")
+        assertTrue(solves.all { store.execution.placement(it.id).native && it.budget.cpuMillis == 4000 && it.budget.parallel == 3 })
+        assertEquals(8000L, store.execution.nativeReservation().first)
     }
 
     @Test fun `an ended job's unstopped native session no longer holds the native budget`() {
-        val ended = job(ExperimentSpec("ended-native", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
-        val live = job(ExperimentSpec("live-native", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
+        val ended = job(ExperimentSpec("ended-native", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
+        val live = job(ExperimentSpec("live-native", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
         queue(cores = 6).reconcile()
         assertEquals(6000L to 3072L, store.execution.nativeReservation())
         // Ended without its session being stopped, as when observing the job keeps failing.
@@ -2044,7 +1900,7 @@ class NomadQueueTest {
     }
 
     @Test fun `automatic preparation skips a native build pool smaller than three cores`() {
-        val id = job(ExperimentSpec("small-build-pool", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("small-build-pool", host = HostPlacement.AUTO))
         queue(of = config.copy(buildCores = 2)).reconcile()
         val session = store.execution.sessions(id).single()
         assertFalse(store.execution.placement(session.id).native)
@@ -2052,9 +1908,9 @@ class NomadQueueTest {
     }
 
     @Test fun `a pending cloud build that cannot fit the native build pool leaves native solves runnable`() {
-        val low = job(ExperimentSpec("native-solve", sessionVcpus = 1, host = Experiments.LAB_HOST))
+        val low = job(ExperimentSpec("native-solve", host = Experiments.LAB_HOST))
         queue().reconcile(); prepare(low, 4); backend.reconcile()
-        val high = job(ExperimentSpec("cloud-build", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val high = job(ExperimentSpec("cloud-build", host = HostPlacement.AUTO))
         store.setPriority(high, 20)
         val split = config.copy(buildCores = 2)
         val scheduler = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
@@ -2076,11 +1932,11 @@ class NomadQueueTest {
     @Test fun `preparations with cores of their own start beside solves that fill the performance cores`() {
         val policy = nativeSolveSettings()
         val split = config.copy(cores = 4, buildCores = 6)
-        val solving = job(ExperimentSpec("full-width", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        val solving = job(ExperimentSpec("full-width", host = Experiments.LAB_HOST))
         queue(policy = policy, of = split).reconcile(); prepare(solving, 6); backend.reconcile(); queue(policy = policy, of = split).reconcile()
         assertEquals(4000, liveSolves(solving).sumOf { it.budget.cpuMillis })
 
-        val building = job(ExperimentSpec("building", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        val building = job(ExperimentSpec("building", host = Experiments.LAB_HOST))
         queue(policy = policy, of = split).reconcile()
         val preparation = store.execution.sessions(building).single()
         assertEquals(ExecutionClass.PREPARE, preparation.executionClass)
@@ -2089,7 +1945,7 @@ class NomadQueueTest {
         assertEquals(3000L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
 
         // Two preparations fit alongside the full solve allocation.
-        val waiting = job(ExperimentSpec("waiting-build", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        val waiting = job(ExperimentSpec("waiting-build", host = Experiments.LAB_HOST))
         queue(policy = policy, of = split).reconcile()
         assertEquals(6000L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
         prepare(building, 6); backend.reconcile(); queue(policy = policy, of = split).reconcile()
@@ -2100,10 +1956,10 @@ class NomadQueueTest {
     }
 
     @Test fun `native preparations share CPU and memory budgets and overflow spills to Spot`() {
-        val first = job(ExperimentSpec("first-native", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
-        val second = job(ExperimentSpec("second-native", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
-        val waiting = job(ExperimentSpec("waiting-native", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.LAB_HOST))
-        val automatic = job(ExperimentSpec("automatic", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 1, host = Experiments.AUTO_HOST))
+        val first = job(ExperimentSpec("first-native", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
+        val second = job(ExperimentSpec("second-native", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
+        val waiting = job(ExperimentSpec("waiting-native", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST))
+        val automatic = job(ExperimentSpec("automatic", problems = listOf(mapOf("suite" to "s")), host = Experiments.AUTO_HOST))
         queue(cores = 6).reconcile()
         assertEquals(1, store.execution.sessions(first).size)
         assertEquals(1, store.execution.sessions(second).size)
@@ -2201,7 +2057,7 @@ class NomadQueueTest {
             cpuCapacity = NomadCpuCapacity(4000, 2), budget = ResourceBudget(2000, 3840, 1)))
         val policy = settings.copy(targets = listOf(native, cloud, tiny),
             preparationBudget = ResourceBudget(2000, 4096), sessionMemoryMiB = 512, maxVcpusPerJob = 5)
-        val spec = ExperimentSpec("mps-build-mem", bench = BenchSpec("bench.json"), sessionVcpus = 4, host = HostPlacement.AUTO)
+        val spec = ExperimentSpec("mps-build-mem", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val jobId = job(spec)
         val job = store.job(jobId)!!
         val plan = com.eignex.lab.bench.BenchPlan(listOf(com.eignex.lab.bench.BenchCase("c1",
@@ -2211,21 +2067,21 @@ class NomadQueueTest {
         val bundles = listOf(builtMac, sourceLinux)
 
         // A narrowed 1-slot cloud solve with a source build gets the job's preparation memory (8192 MiB), not 3584 MiB.
-        val cloudBuildMem = policy.solveBuildMemoryMiB(cloud, job, bundles)
+        val cloudBuildMem = policy.solveBuildMemoryMiB(cloud, bundles)
         assertEquals(8192, cloudBuildMem)
         val narrowed = assertNotNull(policy.solveBudget(cloud, job, plan, maxCases = 1, cpuCeiling = 1500, minMemoryMiB = cloudBuildMem))
         assertEquals(ResourceBudget(1500, 8192, 1), narrowed)
 
         // A same-platform prebuilt archive adds no build memory overhead.
-        assertEquals(0, policy.solveBuildMemoryMiB(native, job, bundles))
+        assertEquals(0, policy.solveBuildMemoryMiB(native, bundles))
         val prebuilt = assertNotNull(policy.solveBudget(native, job, plan, maxCases = 1, cpuCeiling = 1500, minMemoryMiB = 0))
         assertEquals(ResourceBudget(1500, 3584, 1), prebuilt)
 
         // A target smaller than preparationBudget.memoryMiB cannot host a source-building solve, though it fits prebuilt work.
-        val tinyBuildMem = policy.solveBuildMemoryMiB(tiny, job, bundles)
+        val tinyBuildMem = policy.solveBuildMemoryMiB(tiny, bundles)
         assertEquals(4096, tinyBuildMem)
         assertNull(policy.solveBudget(tiny, job, plan, maxCases = 1, minMemoryMiB = tinyBuildMem))
-        assertEquals(ResourceBudget(2000, 3584, 1),
+        assertEquals(ResourceBudget(1500, 3584, 1),
             policy.solveBudget(tiny, job, plan, maxCases = 1, minMemoryMiB = 0))
 
         // End-to-end: after Mac preparation with 3072 MiB cases, a narrowed one-slot cloud solve needing a source build gets 8192 MiB.
@@ -2238,26 +2094,27 @@ class NomadQueueTest {
         q.reconcile()
         val (claim, recipe) = preparing(jobId)
         val macPrepared = recipe.bundles.single { it.os == "mac" && it.arch == "arm64" }.copy(build = null)
-        val twoCases = com.eignex.lab.bench.BenchPlan(listOf(
+        val threeCases = com.eignex.lab.bench.BenchPlan(listOf(
             com.eignex.lab.bench.BenchCase("c1", resources = com.eignex.lab.bench.BenchResources(1, 3072, 60)),
             com.eignex.lab.bench.BenchCase("c2", resources = com.eignex.lab.bench.BenchResources(1, 3072, 60)),
+            com.eignex.lab.bench.BenchCase("c3", resources = com.eignex.lab.bench.BenchResources(1, 3072, 60)),
         ))
         store.execution.phase(claim.owner, "preparing")
-        val selected = backend.selectPreparation(claim.owner, listOf(twoCases.cases.map(BenchRuns::problem)))
+        val selected = backend.selectPreparation(claim.owner, listOf(threeCases.cases.map(BenchRuns::problem)))
         store.execution.phase(claim.owner, "uploading")
         backend.commit(claim.owner, IterationResult(emptyList(),
             artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
             preparation = PreparationResult(selected, listOf(macPrepared),
                 artifacts = mapOf("preparation/${macPrepared.commit}.zip" to macPrepared.sha256),
-                benchPlan = twoCases, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("mps", "mps"),
-                armPlans = recipe.arms.associate { it.arm.label to twoCases })))
-        // Native takes 3 vCPUs (leaving 2 vCPUs of maxVcpusPerJob=5 for cloud), forcing cloud to narrow to 1 solve slot.
+                benchPlan = threeCases, benchDescriptor = com.eignex.lab.bench.BenchDescriptor("mps", "mps"),
+                armPlans = recipe.arms.associate { it.arm.label to threeCases })))
+        // Native takes 3 vCPUs for 2 cases (leaving 2 vCPUs of maxVcpusPerJob=5 for cloud), forcing cloud to narrow to 1 solve slot.
         backend.reconcile()
         q.reconcile()
         val cloudSolve = store.execution.sessions(jobId).single {
             it.executionClass == ExecutionClass.SOLVE && store.execution.placement(it.id).enforcement == CpuEnforcement.HARD_QUOTA
         }
-        assertEquals(2000, cloudSolve.budget.cpuMillis)
+        assertEquals(1500, cloudSolve.budget.cpuMillis)
         assertEquals(1, cloudSolve.budget.parallel)
         assertEquals(8192, cloudSolve.budget.memoryMiB)
     }
@@ -2281,7 +2138,7 @@ class NomadQueueTest {
         // smallCloud (3584 MiB) fits the row's case memory but cannot fit the 4096 MiB source-build floor.
         // native is prebuilt (0 build floor) and fits 1 case (maxParallel = 1), so it cannot host a 2-arm paired row.
         val spec = ExperimentSpec("paired-build-mem", bench = BenchSpec("bench.json"),
-            grid = mapOf("arm" to listOf("a", "b")), sessionVcpus = 3, simultaneousArms = true, host = HostPlacement.AUTO)
+            grid = mapOf("arm" to listOf("a", "b")), simultaneousArms = true, host = HostPlacement.AUTO)
         val jobId = job(spec)
         val q = NomadQueue(config.copy(cores = 4, maxParallel = 1), store, backend, artifacts,
             policy, { true }, nativeAllowed = { true },
@@ -2312,7 +2169,7 @@ class NomadQueueTest {
     }
 
     @Test fun `cross-platform solve manifests carry planner-staged source inputs while same-platform archives omit them`() {
-        val spec = ExperimentSpec("staged-source-cross", bench = BenchSpec("bench.json"), sessionVcpus = 4, host = HostPlacement.AUTO)
+        val spec = ExperimentSpec("staged-source-cross", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val id = job(spec)
         val q = NomadQueue(config.copy(cores = 3, maxParallel = 1), store, backend, artifacts,
             settings.copy(maxVcpusPerJob = 4), { true }, nativeAllowed = { true },
@@ -2378,7 +2235,7 @@ class NomadQueueTest {
             putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "2000"); put("cpu.numcores", "2") }
             putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 6144) } }
         }
-        val wideId = job(ExperimentSpec("wide-prep", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 8, host = Experiments.AWS_HOST))
+        val wideId = job(ExperimentSpec("wide-prep", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         queue(policy = policy, capacity = capacity).reconcile()
         val widePrep = store.execution.sessions(wideId).single()
         assertEquals("gcp-general-spot", store.execution.placement(widePrep.id).nodeClass)
@@ -2386,8 +2243,7 @@ class NomadQueueTest {
 
         // A 2-vCPU job running a Kotlin/Native link task also skips the 6 GiB small node and reserves at least 8,192 MiB.
         val linkSpec = ExperimentSpec("kn-link",
-            profile = ProfileMain(script = "run.sh", buildTasks = listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")),
-            sessionVcpus = 2, host = Experiments.AWS_HOST)
+            profile = ProfileMain(script = "run.sh", buildTasks = listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")), host = Experiments.AWS_HOST)
         val linkId = job(linkSpec)
         val linkQueue = NomadQueue(config, store, backend, artifacts, policy, { true }, capacitySettings = capacity,
             source = { j, targets, _ ->
@@ -2438,7 +2294,7 @@ class NomadQueueTest {
             putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "3000"); put("cpu.numcores", "3") }
             putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 6144) } }
         }
-        val id = job(ExperimentSpec("cloud-retry-prep", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 2, host = Experiments.AWS_HOST))
+        val id = job(ExperimentSpec("cloud-retry-prep", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         queue(policy = initialPolicy).reconcile()
         val first = store.execution.sessions(id).single()
         assertEquals("gcp-general-small-spot", store.execution.placement(first.id).nodeClass)
@@ -2448,9 +2304,8 @@ class NomadQueueTest {
         store.execution.rejectBuild(claim.owner, "oom during linking")
         assertEquals(Status.FAILED, store.job(id)!!.status)
 
-        // Small node class is retired and job vcpus raised before manual retry; backend.reconcile must yield to NomadQueue.
+        // Small node class is retired before manual retry; backend.reconcile must yield to NomadQueue.
         control.nodeInventory.remove("warm-small")
-        store.setSessionVcpus(id, 8)
         assertTrue(store.retry(id))
         backend.reconcile()
         assertEquals(listOf(first.id), store.execution.sessions(id).map { it.id })
@@ -2474,9 +2329,9 @@ class NomadQueueTest {
             CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
         ), 16)
-        val high = job(ExperimentSpec("high-p20", sessionVcpus = 6, host = HostPlacement.AUTO))
+        val high = job(ExperimentSpec("high-p20", host = HostPlacement.AUTO))
         store.setPriority(high, 20)
-        val low = job(ExperimentSpec("low-p0", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val low = job(ExperimentSpec("low-p0", host = HostPlacement.AUTO))
         store.execution.queueRecipe(high, policy.copy(preparationBudget = ResourceBudget(6000, 3072)))
         // The warm node fits the three-vCPU minimum but not the high-priority job's six-vCPU build.
         control.nodeInventory["warm-amd"] = buildJsonObject {
@@ -2510,14 +2365,14 @@ class NomadQueueTest {
     }
 
     @Test fun `reprioritizing to p20 revokes lower priority unallocated cloud solves without touching bound workers`() {
-        val cloudOnly = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 2, maxVcpusPerJob = 4, localFirstMs = 0)
+        val cloudOnly = settings.copy(targets = settings.targets.filter { !it.native }, maxSessionsPerJob = 2, maxVcpusPerJob = 8, localFirstMs = 0)
         val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
             cloudPriority = CloudPriority(store, cloudOnly.targets, setOf("portable-spot"))::allows)
-        val low = job(ExperimentSpec("low", sessionVcpus = 2, host = HostPlacement.AUTO))
-        val promoted = job(ExperimentSpec("promoted", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val low = job(ExperimentSpec("low", host = HostPlacement.AUTO))
+        val promoted = job(ExperimentSpec("promoted", host = HostPlacement.AUTO))
         val admission = queue(policy = cloudOnly, capacity = pools(), admitting = cloudBackend, nativeFree = false)
         admission.reconcile()
-        prepare(low, 4); prepare(promoted, 4)
+        prepare(low, 6); prepare(promoted, 6)
         cloudBackend.reconcile()
         admission.reconcile()
         val lowSolves = store.execution.sessions(low).filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
@@ -2596,9 +2451,9 @@ class NomadQueueTest {
     }
 
     @Test fun `an unallocated cloud preparation hands off to the native worker without republishing source`() {
-        val high = job(ExperimentSpec("handoff-prep", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val high = job(ExperimentSpec("handoff-prep", host = HostPlacement.AUTO))
         store.setPriority(high, 20)
-        val low = job(ExperimentSpec("low-native", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val low = job(ExperimentSpec("low-native", host = Experiments.LAB_HOST))
 
         // Mac is busy initially: high admits an unallocated cloud prepare.
         queue(capacity = pools(), nativeFree = false).reconcile()
@@ -2629,7 +2484,7 @@ class NomadQueueTest {
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
         ), 16)
         var now = 1_000_000L
-        val id = job(ExperimentSpec("warm-move", sessionVcpus = 4, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("warm-move", host = HostPlacement.AUTO))
         store.setPriority(id, 20)
         val admission = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now })
         admission.reconcile(); prepare(id, 4); backend.reconcile()
@@ -2658,7 +2513,7 @@ class NomadQueueTest {
     @Test fun `a priority-retired cloud preparation returns to queue admission and can take an available native worker`() {
         val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
             cloudPriority = CloudPriority(store, settings.targets, setOf("portable-spot"))::allows)
-        val low = job(ExperimentSpec("low-auto", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val low = job(ExperimentSpec("low-auto", host = HostPlacement.AUTO))
         // Initially native is busy, so low opens an unallocated cloud preparation.
         queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
         val cloudPrep = store.execution.sessions(low).single()
@@ -2666,7 +2521,7 @@ class NomadQueueTest {
         assertEquals(1, publications)
 
         // A higher-priority cloud-only job arrives and takes cloud priority; reconciler retires low's cloud prepare.
-        val highCloud = job(ExperimentSpec("high-cloud-only", sessionVcpus = 2, host = Experiments.AWS_HOST))
+        val highCloud = job(ExperimentSpec("high-cloud-only", host = Experiments.AWS_HOST))
         store.setPriority(highCloud, 20)
         queue(capacity = pools(), admitting = cloudBackend, nativeFree = false).reconcile()
         assertEquals(1, store.execution.sessions(highCloud).size)
@@ -2682,33 +2537,15 @@ class NomadQueueTest {
         assertEquals(2, publications, "re-admitting the retired preparation reuses its frozen manifest")
     }
 
-    @Test fun `native solve sessions exceeding a lowered job sessionVcpus limit drain to nativeLimit`() {
-        val id = job(ExperimentSpec("shrink-native@abc", sessionVcpus = 4, host = Experiments.LAB_HOST,
+    @Test fun `scheduled sweep auto-packs and fans out across free native cores just like submitted jobs`() {
+        val id = job(ExperimentSpec("klause-sweep@abc", host = Experiments.LAB_HOST,
             problems = listOf(mapOf("suite" to "s")), configs = listOf(mapOf("label" to "a"), mapOf("label" to "b"))))
         val policy = nativeSolveSettings()
         val q = queue(policy = policy)
-        q.reconcile(); prepare(id, 4); backend.reconcile(); q.reconcile()
-        val solve = liveSolves(id).single()
-        assertEquals(4000, solve.budget.cpuMillis)
-        store.execution.bind(solve.id, solveToken(solve), "alloc-native", "native", "release")
-        assertTrue(store.setSessionVcpus(id, 1))
-        q.reconcile()
-        assertEquals(Desired.DRAIN, store.execution.session(solve.id)!!.desired)
-    }
-
-    @Test fun `submitted native solve sessions wider than a lowered sessionVcpus drain`() {
-        val id = job(ExperimentSpec("shrink-submitted", sessionVcpus = 4, host = Experiments.LAB_HOST,
-            problems = listOf(mapOf("suite" to "s")), configs = listOf(mapOf("label" to "a"), mapOf("label" to "b"))))
-        val policy = nativeSolveSettings()
-        val q = queue(policy = policy)
-        q.reconcile(); prepare(id, 4); backend.reconcile(); q.reconcile()
+        q.reconcile(); prepare(id, 6); backend.reconcile(); q.reconcile()
         val solves = liveSolves(id)
-        assertEquals(2, solves.size)
-        assertTrue(solves.all { it.budget.cpuMillis == 4000 })
-        solves.forEachIndexed { i, s -> store.execution.bind(s.id, solveToken(s), "alloc-$i", "native", "release") }
-        assertTrue(store.setSessionVcpus(id, 1))
-        q.reconcile()
-        assertTrue(solves.all { store.execution.session(it.id)!!.desired == Desired.DRAIN })
+        assertEquals(2, solves.size, "8 native cores with maxSessionVcpus=4 fit two 4-vCPU (3-case) sessions for 6 pending rows")
+        assertTrue(solves.all { it.budget == ResourceBudget(4000, 1792, 3) })
     }
 
     @Test fun `already-paid hourly warm cloud nodes beat cheaper per-second warm nodes while near-rollover nodes yield`() {
@@ -2744,7 +2581,7 @@ class NomadQueueTest {
 
         // 40 minutes remaining in Hetzner's paid hour: Hetzner wins preparation and solves over cheaper per-second GCP.
         val paidSnap = snapshot(hetznerLaunchedAt = now - 1_200_000L)
-        val paidJob = job(ExperimentSpec("use-paid-hourly", sessionVcpus = 2, host = Experiments.AWS_HOST))
+        val paidJob = job(ExperimentSpec("use-paid-hourly", host = Experiments.AWS_HOST))
         val paidQueue = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now }, snapshot = { paidSnap })
         paidQueue.reconcile()
         val paidPrep = store.execution.sessions(paidJob).single()
@@ -2757,7 +2594,7 @@ class NomadQueueTest {
 
         // 3 minutes remaining (inside the 5-minute retirement window): per-second GCP wins so Hetzner stays empty and retires.
         val rolloverSnap = snapshot(hetznerLaunchedAt = now - 3_420_000L)
-        val rolloverJob = job(ExperimentSpec("avoid-rollover-hourly", sessionVcpus = 2, host = Experiments.AWS_HOST))
+        val rolloverJob = job(ExperimentSpec("avoid-rollover-hourly", host = Experiments.AWS_HOST))
         val rolloverQueue = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now }, snapshot = { rolloverSnap })
         rolloverQueue.reconcile()
         val rolloverPrep = store.execution.sessions(rolloverJob).single()
@@ -2771,7 +2608,7 @@ class NomadQueueTest {
     @Test fun `auto preparation prefers warm cloud nodes over free Mac and does not hand off back to Mac`() {
         val policy = settings.copy(localFirstMs = 600_000)
         // Without any warm cloud node, an auto job still prepares on the free Mac.
-        val coldAuto = job(ExperimentSpec("cold-auto-mac", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val coldAuto = job(ExperimentSpec("cold-auto-mac", host = HostPlacement.AUTO))
         queue(policy = policy, capacity = pools(), nativeFree = true).reconcile()
         assertTrue(store.execution.placement(store.execution.sessions(coldAuto).single().id).native)
         store.requestCancel(coldAuto); backend.reconcile()
@@ -2783,7 +2620,7 @@ class NomadQueueTest {
             putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 8192) } }
         }
         val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
-        val warmAuto = job(ExperimentSpec("warm-auto-cloud", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val warmAuto = job(ExperimentSpec("warm-auto-cloud", host = HostPlacement.AUTO))
         val q = queue(policy = policy, capacity = pools(), admitting = freshBackend, nativeFree = true)
         q.reconcile()
         val cloudPrep = store.execution.sessions(warmAuto).single()
@@ -2818,7 +2655,7 @@ class NomadQueueTest {
         assertEquals(listOf(cloudPrep.id), store.execution.sessions(warmAuto).map { it.id })
 
         // Local-only jobs still prepare on the Mac even when cloud nodes are warm.
-        val localOnly = job(ExperimentSpec("local-only-mac", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val localOnly = job(ExperimentSpec("local-only-mac", host = Experiments.LAB_HOST))
         q.reconcile()
         assertTrue(store.execution.placement(store.execution.sessions(localOnly).single().id).native)
     }
@@ -2827,14 +2664,14 @@ class NomadQueueTest {
         val policy = settings.copy(localFirstMs = 0)
         val split = config.copy(cores = 2, buildCores = 4)
         // A local-only job fills both Mac performance cores while all 4 build cores remain free.
-        val filler = job(ExperimentSpec("local-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val filler = job(ExperimentSpec("local-filler", host = Experiments.LAB_HOST))
         val q = queue(policy = policy, capacity = pools(), of = split)
         q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
-        assertEquals(2000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertEquals(1500L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
         assertEquals(0L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
 
         // An auto job eligible for cold cloud prepares on cloud rather than trapping itself on the saturated Mac.
-        val autoJob = job(ExperimentSpec("auto-spill-prep", sessionVcpus = 2, host = HostPlacement.AUTO))
+        val autoJob = job(ExperimentSpec("auto-spill-prep", host = HostPlacement.AUTO))
         q.reconcile()
         val cloudPrep = store.execution.sessions(autoJob).single()
         assertEquals("portable-spot", store.execution.placement(cloudPrep.id).nodeClass)
@@ -2866,13 +2703,13 @@ class NomadQueueTest {
             putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 28672) } }
         }
         val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
-        val spec = ExperimentSpec("prebuilt-cloud-wins", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val spec = ExperimentSpec("prebuilt-cloud-wins", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val jobId = job(spec)
         val j = store.job(jobId)!!
         val linuxSource = input(jobId, "linux", "amd64").copy(build = WorkerBuild(benchManifest = "bench.json"))
         // Hard-quota cloud Gradle builds reserve 8,192 MiB on large nodes rather than thrashing in 6,144 MiB.
         assertEquals(8192, policy.cloudBuildMemoryFloorMiB(cloud, listOf(linuxSource)))
-        assertEquals(8192, policy.solveBuildMemoryMiB(cloud, j, listOf(linuxSource)))
+        assertEquals(8192, policy.solveBuildMemoryMiB(cloud, listOf(linuxSource)))
 
         val q = NomadQueue(config.copy(cores = 4), store, freshBackend, artifacts, policy, { true },
             nativeAllowed = { true }, capacitySettings = cap,
@@ -2919,7 +2756,7 @@ class NomadQueueTest {
         val q = queue(policy = policy, capacity = cap, nativeFree = false)
 
         // First job prepares on cheaper arm pool and leaves an unallocated pending solve waiting on arm.
-        val first = job(ExperimentSpec("arm-backlog", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val first = job(ExperimentSpec("arm-backlog", host = Experiments.AWS_HOST))
         q.reconcile()
         val firstPrep = store.execution.sessions(first).single()
         assertEquals("gcp-arm-spot", store.execution.placement(firstPrep.id).nodeClass)
@@ -2930,7 +2767,7 @@ class NomadQueueTest {
         })
 
         // Second job avoids piling onto the congested arm pool and prepares on uncongested x86 instead.
-        val second = job(ExperimentSpec("spill-to-x86", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val second = job(ExperimentSpec("spill-to-x86", host = Experiments.AWS_HOST))
         q.reconcile()
         val secondPrep = store.execution.sessions(second).single()
         assertEquals("hetzner-x86-spot", store.execution.placement(secondPrep.id).nodeClass)
@@ -2950,7 +2787,7 @@ class NomadQueueTest {
         val armSource = x86Source.copy(os = "linux", arch = "arm64")
         val builtBundle = WorkerBundle(builtSha, listOf(InputFile("app.jar", "2".repeat(64), 10)),
             Repositories.DEFAULT, sha, "linux", "amd64", "jdk25", build = null)
-        val spec = ExperimentSpec("reuse-x86", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = Experiments.AWS_HOST)
+        val spec = ExperimentSpec("reuse-x86", bench = BenchSpec("bench.json"), host = Experiments.AWS_HOST)
         val arms = Experiments.arms(spec).map { PlannedArm(it, sha) }
         val priorRecipe = WorkManifest("prior", policy.release, spec, arms, emptyList(), listOf(x86Source), ResourceBudget(3000, 8192),
             preparationTimeoutSec = 600)
@@ -2976,14 +2813,14 @@ class NomadQueueTest {
         val split = config.copy(cores = 2, buildCores = 4)
         val q = queue(policy = policy, capacity = pools(), of = split)
 
-        val first = job(ExperimentSpec("first-mac-prep", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val first = job(ExperimentSpec("first-mac-prep", host = HostPlacement.AUTO))
         q.reconcile()
         val firstPrep = store.execution.sessions(first).single()
         assertTrue(store.execution.placement(firstPrep.id).native)
 
         // First job's in-flight native prep reserves expected solve capacity (1.5 cores of 2.0), leaving < 1.5 cores
         // for a second job's solve — so the second auto job spills preparation to cloud instead of locking onto Mac.
-        val second = job(ExperimentSpec("second-auto-spill", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val second = job(ExperimentSpec("second-auto-spill", host = HostPlacement.AUTO))
         q.reconcile()
         val secondPrep = store.execution.sessions(second).single()
         assertEquals("portable-spot", store.execution.placement(secondPrep.id).nodeClass)
@@ -2993,15 +2830,15 @@ class NomadQueueTest {
         val policy = settings.copy(localFirstMs = 600_000)
         val split = config.copy(cores = 2, buildCores = 4)
         var now = 10_000_000L
-        val filler = job(ExperimentSpec("local-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val filler = job(ExperimentSpec("local-filler", host = Experiments.LAB_HOST))
         val q = queue(policy = policy, capacity = pools(), of = split, clock = { now })
         q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
-        assertEquals(2000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertEquals(1500L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
         assertEquals(0L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
 
         // New auto job arrives while Mac solve cores are full and cold cloud is deferred by localFirstMs:
         // must wait instead of falling through to Mac build cores and locking itself to macOS.
-        val autoJob = job(ExperimentSpec("auto-no-mac-trap", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val autoJob = job(ExperimentSpec("auto-no-mac-trap", host = HostPlacement.AUTO))
         now = store.job(autoJob)!!.createdAt
         q.reconcile()
         assertTrue(store.execution.sessions(autoJob).isEmpty(), "must not fall back to saturated Mac build cores")
@@ -3036,7 +2873,7 @@ class NomadQueueTest {
             nodes = listOf(CapacityNode("hetzner:h1", "hetzner", CapacityNodeState.READY, launchedAt = now - 600_000L)),
             failures = emptyMap(), pools = cap.pools, quotaLimitedPools = setOf("hetzner"),
         )
-        val id = job(ExperimentSpec("warm-quota-limited-hetzner", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val id = job(ExperimentSpec("warm-quota-limited-hetzner", host = HostPlacement.AUTO))
         val q = queue(policy = policy, capacity = cap, nativeFree = true, clock = { now }, snapshot = { snap })
         q.reconcile()
         val prep = store.execution.sessions(id).single()
@@ -3064,11 +2901,11 @@ class NomadQueueTest {
                     targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
             })
         // Fill Mac solve cores with a local-only job while Mac build cores remain free.
-        val filler = job(ExperimentSpec("mac-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val filler = job(ExperimentSpec("mac-filler", host = Experiments.LAB_HOST))
         q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
 
         // Auto job prepares on cheaper arm-spot (Mac solve cores are full).
-        val autoJob = job(ExperimentSpec("spot-short-prep", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val autoJob = job(ExperimentSpec("spot-short-prep", host = HostPlacement.AUTO))
         q.reconcile()
         val armPrep = store.execution.sessions(autoJob).single()
         assertEquals("arm-spot", store.execution.placement(armPrep.id).nodeClass)
@@ -3093,7 +2930,7 @@ class NomadQueueTest {
         val split = config.copy(cores = 4, buildCores = 4)
         val now = 10_000_000L
         val sha = "a".repeat(40)
-        val spec = ExperimentSpec("mac-pinned-fzn", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val spec = ExperimentSpec("mac-pinned-fzn", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val id = job(spec)
         val q = NomadQueue(split, store, backend, artifacts, policy, { true },
             nativeAllowed = { true }, capacitySettings = cap, clock = Clock { now },
@@ -3120,9 +2957,9 @@ class NomadQueueTest {
         backend.reconcile()
 
         // Higher-priority local-only job now fills all 4 Mac solve cores.
-        val blocker = job(ExperimentSpec("local-blocker", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        val blocker = job(ExperimentSpec("local-blocker", host = Experiments.LAB_HOST))
         store.setPriority(blocker, 10)
-        q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
+        q.reconcile(); prepare(blocker, 3); backend.reconcile(); q.reconcile()
         assertEquals(4000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
 
         // An idle paid Hetzner x86_64 node is ready: Mac-pinned job triggers supplemental preparation on Hetzner.
@@ -3192,7 +3029,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))), 16)
         val split = config.copy(cores = 4, buildCores = 4)
         val sha = "a".repeat(40)
-        val spec = ExperimentSpec("supp-fail-safe", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val spec = ExperimentSpec("supp-fail-safe", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val id = job(spec)
         val q = NomadQueue(split, store, backend, artifacts, policy, { true },
             nativeAllowed = { true }, capacitySettings = cap,
@@ -3207,7 +3044,7 @@ class NomadQueueTest {
         backend.reconcile()
 
         // Fill Mac solve cores and let supplemental prep start on Hetzner.
-        val blocker = job(ExperimentSpec("local-blocker", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        val blocker = job(ExperimentSpec("local-blocker", host = Experiments.LAB_HOST))
         store.setPriority(blocker, 10)
         q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
 
@@ -3238,7 +3075,7 @@ class NomadQueueTest {
         ), 32)
         val now = 10_000_000L
         val sha = "a".repeat(40)
-        val spec = ExperimentSpec("arm-node-closed-fzn", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val spec = ExperimentSpec("arm-node-closed-fzn", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val id = job(spec)
 
         // First reconcile fills maxSessionsPerJob = 1 with a pending arm64 solve while no x86 node is warm yet.
@@ -3339,7 +3176,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))), 16)
         val split = config.copy(cores = 4, buildCores = 4)
         val sha = "a".repeat(40)
-        val spec = ExperimentSpec("supp-input-validation", bench = BenchSpec("bench.json"), sessionVcpus = 1, host = HostPlacement.AUTO)
+        val spec = ExperimentSpec("supp-input-validation", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val id = job(spec)
         val q = NomadQueue(split, store, backend, artifacts, policy, { true },
             nativeAllowed = { true }, capacitySettings = cap,
@@ -3393,7 +3230,7 @@ class NomadQueueTest {
         backend.reconcile()
 
         // Fill Mac solve cores so supplemental prep starts on Hetzner.
-        val blocker = job(ExperimentSpec("local-blocker", sessionVcpus = 4, host = Experiments.LAB_HOST))
+        val blocker = job(ExperimentSpec("local-blocker", host = Experiments.LAB_HOST))
         store.setPriority(blocker, 10)
         q.reconcile(); prepare(blocker, 2); backend.reconcile(); q.reconcile()
         val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
@@ -3485,21 +3322,21 @@ class NomadQueueTest {
                     targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
             })
         // Fill Mac solve cores with a local-only job while Mac build cores remain free.
-        val filler = job(ExperimentSpec("mac-filler", sessionVcpus = 2, host = Experiments.LAB_HOST))
+        val filler = job(ExperimentSpec("mac-filler", host = Experiments.LAB_HOST))
         q.reconcile(); prepare(filler, 2); backend.reconcile(); q.reconcile()
-        assertEquals(2000L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
+        assertEquals(1500L, store.execution.nativeReservation(NativeCpu.SOLVES).first)
         assertEquals(0L, store.execution.nativeReservation(NativeCpu.BUILDS).first)
 
         // All cloud pools are quota-limited with no warm nodes: auto job uses saturated Mac build cores directly
         // instead of deferring to quota-limited cloud and ping-ponging via placement-native-capacity.
-        val direct = job(ExperimentSpec("auto-direct-native", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val direct = job(ExperimentSpec("auto-direct-native", host = HostPlacement.AUTO))
         q.reconcile(); q.reconcile(); q.reconcile()
         val directSessions = store.execution.sessions(direct)
         assertEquals(1, directSessions.size, "must not churn preparation sessions across reconciles")
         assertTrue(store.execution.placement(directSessions.single().id).native)
 
         // Now both Mac solve cores AND Mac build cores are busy: a second auto job queues on quota-limited cloud.
-        val queuedCloud = job(ExperimentSpec("auto-queued-cloud", sessionVcpus = 1, host = HostPlacement.AUTO))
+        val queuedCloud = job(ExperimentSpec("auto-queued-cloud", host = HostPlacement.AUTO))
         q.reconcile()
         val cloudPrep = store.execution.sessions(queuedCloud).single()
         assertFalse(store.execution.placement(cloudPrep.id).native)
@@ -3530,7 +3367,7 @@ class NomadQueueTest {
         ), 64)
         var now = 10_000_000L
         // First job prepares on arm-spot and leaves an unallocated solve waiting there, marking arm-spot congested.
-        val first = job(ExperimentSpec("arm-congested", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val first = job(ExperimentSpec("arm-congested", host = Experiments.AWS_HOST))
         val q = NomadQueue(config, store, backend, artifacts, policy, { true },
             nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now },
             source = { job, targets, _ ->
@@ -3558,7 +3395,7 @@ class NomadQueueTest {
                     targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
             })
 
-        val second = job(ExperimentSpec("cold-uncongested-amd", sessionVcpus = 1, host = Experiments.AWS_HOST))
+        val second = job(ExperimentSpec("cold-uncongested-amd", host = Experiments.AWS_HOST))
         freshQueue.reconcile()
         val amdPrep = store.execution.sessions(second).single()
         assertEquals("amd-spot", store.execution.placement(amdPrep.id).nodeClass)
@@ -3573,7 +3410,7 @@ class NomadQueueTest {
     @Test fun `solve admission stops mid-loop when unclaimed work finishes before the next enqueue`() {
         val cloud = target(NomadPlatform.LINUX, "cloud-spot").copy(tags = setOf("arch:x86_64"))
         val policy = settings.copy(targets = listOf(cloud), maxSessionsPerJob = 4, localFirstMs = 0)
-        val spec = ExperimentSpec("finish-mid-admit", sessionVcpus = 1, host = Experiments.AWS_HOST)
+        val spec = ExperimentSpec("finish-mid-admit", host = Experiments.AWS_HOST)
         val id = job(spec)
         val q = NomadQueue(config, store, backend, artifacts, policy, { true }, nativeAllowed = { false },
             source = { job, targets, _ ->
@@ -3604,7 +3441,7 @@ class NomadQueueTest {
     @Test fun `admission stops scanning lower-priority backlog as soon as higher-priority source publication completes`() {
         val cloud = target(NomadPlatform.LINUX, "cloud-spot").copy(tags = setOf("arch:x86_64"))
         val policy = settings.copy(targets = listOf(cloud), maxSessionsPerJob = 4, localFirstMs = 0)
-        val low = job(ExperimentSpec("low-prepared", sessionVcpus = 1, priority = -2, host = Experiments.AWS_HOST))
+        val low = job(ExperimentSpec("low-prepared", priority = -2, host = Experiments.AWS_HOST))
         store.setPriority(low, -2)
         val prepQueue = NomadQueue(config, store, backend, artifacts, policy, { true }, nativeAllowed = { false },
             source = { job, targets, _ ->
@@ -3616,7 +3453,7 @@ class NomadQueueTest {
         backend.reconcile()
 
         // High-priority job defers once on async source publication; simulate completion mid-pass before low gets all 4 solves.
-        val high = job(ExperimentSpec("high-new", sessionVcpus = 1, priority = 0, host = Experiments.AWS_HOST))
+        val high = job(ExperimentSpec("high-new", priority = 0, host = Experiments.AWS_HOST))
         var generation = 0L
         val interruptingBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") }, changed = {
             generation++

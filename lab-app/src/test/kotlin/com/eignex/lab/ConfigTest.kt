@@ -57,7 +57,6 @@ class ConfigTest {
                 "LAB_MAX_PARALLEL" to "zero",
                 "LAB_MIN_FREE_GB" to "-1",
                 "LAB_REQUIRE_DOCKER" to "maybe",
-                "LAB_DEFAULT_PARALLEL" to "9",
                 "LAB_TRIM_CRITICAL_FREE_GB" to "30",
                 "LAB_JOBS_TARGET_FREE_GB" to "20",
                 "LAB_RETRY_BASE_SEC" to "600",
@@ -65,7 +64,7 @@ class ConfigTest {
         }
         val named = failure.problems.joinToString("\n")
         for (variable in listOf("LAB_CORES=0", "LAB_MAX_PARALLEL=zero", "LAB_MIN_FREE_GB=-1", "LAB_REQUIRE_DOCKER=maybe",
-            "LAB_DEFAULT_PARALLEL=9", "LAB_TRIM_CRITICAL_FREE_GB (30) must not exceed LAB_JOBS_TARGET_FREE_GB (20)",
+            "LAB_TRIM_CRITICAL_FREE_GB (30) must not exceed LAB_JOBS_TARGET_FREE_GB (20)",
             "LAB_RETRY_BASE_SEC must not exceed LAB_RETRY_MAX_SEC")) {
             assertTrue(variable in named, named)
         }

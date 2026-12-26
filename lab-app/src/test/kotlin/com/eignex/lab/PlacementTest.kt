@@ -118,35 +118,22 @@ class PlacementTest {
     }
 
     @Test
-    fun `cores and vcpus over the local machine's are cut down to it, so such a job goes local first like any other`() {
+    fun `processors over the local machine's cores are cut down to it, so such a job goes local first like any other`() {
         val config = config()
-        val big = spec.copy(base = mapOf("processors" to "12"), sessionVcpus = 12)
+        val big = spec.copy(base = mapOf("processors" to "12"))
         val grid = spec.copy(configs = listOf(mapOf("label" to "a"), mapOf("label" to "b", "processors" to "20")),
             grid = mapOf("processors" to listOf("4", "12", "16")))
 
         val capped = Experiments.capToLocal(big, config.cores)
         val gridCapped = Experiments.capToLocal(grid, config.cores)
 
-        assertEquals(listOf("8", 8), listOf(capped.base["processors"], capped.sessionVcpus))
-        assertEquals(listOf("sessionVcpus=12 was asked, capped at the local machine's 8 cores", "processors=12 was asked, capped at the local machine's 8 cores"), capped.capped)
-        assertEquals(spec.copy(sessionVcpus = 8), Experiments.capToLocal(spec.copy(sessionVcpus = 8), config.cores))
+        assertEquals("8", capped.base["processors"])
+        assertEquals(listOf("processors=12 was asked, capped at the local machine's 8 cores"), capped.capped)
         assertEquals(Experiments.AUTO_HOST, Placement.host(capped, "e", config.workers))
         assertEquals(listOf("4", "8"), gridCapped.grid["processors"])
         assertEquals(8, Experiments.arms(gridCapped).maxOf { it.cores })
         assertEquals(spec, Experiments.capToLocal(spec, config.cores))
         assertEquals(Experiments.fingerprint(capped), Experiments.fingerprint(capped.copy(capped = emptyList())))
-    }
-
-    @Test
-    fun `a job a cloud node may run keeps vcpus wider than the local machine, and one that stays local does not`() {
-        val config = config().copy(cores = 4)
-        val paired = spec.copy(sessionVcpus = 5, simultaneousArms = true)
-        val width = Placement.widthLimit(paired, config.workers, staysLocal = false)
-
-        assertTrue(width >= 5, "the cloud target is wider than four")
-        assertEquals(paired, Experiments.capToLocal(paired, config.cores, width))
-        assertEquals(4, Placement.widthLimit(paired, config.workers, staysLocal = true))
-        assertEquals(4, Experiments.capToLocal(paired, config.cores, 4).sessionVcpus)
     }
 
     private fun committed(file: String) = ExperimentSpec(file.removeSuffix(".json"), host = Experiments.AUTO_HOST, bench = BenchSpec("bench.json"))

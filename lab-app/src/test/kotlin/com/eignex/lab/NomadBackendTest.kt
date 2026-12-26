@@ -1034,7 +1034,7 @@ class NomadBackendTest {
         var allowRow = true
         val cloudBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
             cloudPriority = { _, _ -> allowRow }, cloudMayClaim = { _, _ -> allowRow })
-        val id = setup(problems = 3, spec = spec, platform = NomadPlatform.LINUX, admitting = cloudBackend)
+        val id = setup(problems = 3, spec = spec, platform = NomadPlatform.LINUX, admitting = cloudBackend, parallel = 2)
         store.setup(id, "a".repeat(40))
         register()
         val first = "1".repeat(32); val second = "2".repeat(32)
@@ -1422,7 +1422,7 @@ class NomadBackendTest {
         val payload = Json.parseToJsonElement(store.execution.submission(session.id)).jsonObject
         assertTrue(payload.getValue("Constraints").jsonArray.any { it.jsonObject["LTarget"]?.jsonPrimitive?.content == "${'$'}{attr.cpu.usablecompute}" &&
             it.jsonObject["RTarget"]?.jsonPrimitive?.content == "6000" })
-        assertEquals(ResourceBudget(2000, 1024, 2), store.execution.manifest(session.id).budget)
+        assertEquals(ResourceBudget(2000, 1024, 1), store.execution.manifest(session.id).budget)
     }
 
     @Test fun `CPU recalibration leaves an already bound allocation untouched`() {
@@ -1565,7 +1565,7 @@ class NomadBackendTest {
 
     @ParameterizedTest @ValueSource(booleans = [false, true])
     fun `registration keeps coordinator-only experiment fields off the worker wire`(preparation: Boolean) = testApplication {
-        setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, sessionVcpus = 5, host = HostPlacement.AUTO),
+        setup(spec = ExperimentSpec("pass-sweep", repeats = 3, repeatOrder = RepeatOrder.PASS, host = HostPlacement.AUTO),
             preparation = preparation)
         application { workerApi(store, backend(), artifacts) { true } }
 
@@ -1583,11 +1583,10 @@ class NomadBackendTest {
         assertFalse("repeatOrder" in experiment)
         assertFalse("sessionVcpus" in experiment)
         assertFalse("parallel" in experiment)
-        assertEquals(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM, sessionVcpus = null)),
+        assertEquals(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM)),
             Json.decodeFromString<WorkManifest>(body))
         val stored = store.execution.manifest(session.id).experiment
         assertEquals(RepeatOrder.PASS, stored.repeatOrder)
-        assertEquals(5, stored.sessionVcpus)
     }
 
     private val root = testDir("nomad-backend")
@@ -1623,7 +1622,7 @@ class NomadBackendTest {
     private lateinit var session: ExecutionSession
     private lateinit var token: String
     private lateinit var manifest: WorkManifest
-    private fun setup(problems: Int = 2, spec: ExperimentSpec = ExperimentSpec("test", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("a", "b")), seeds = listOf(1), host = HostPlacement.AUTO), name: String = spec.name, platform: NomadPlatform = NomadPlatform.LINUX, preparation: Boolean = false, sessionId: String = "session", admitting: NomadBackend = backend()): Long {
+    private fun setup(problems: Int = 2, spec: ExperimentSpec = ExperimentSpec("test", problems = listOf(mapOf("suite" to "s")), grid = mapOf("x" to listOf("a", "b")), seeds = listOf(1), host = HostPlacement.AUTO), name: String = spec.name, platform: NomadPlatform = NomadPlatform.LINUX, preparation: Boolean = false, sessionId: String = "session", admitting: NomadBackend = backend(), parallel: Int = 1): Long {
         val spec = if (preparation && !spec.isProfile && spec.work.bench == null) spec.copy(problems = emptyList(), bench = BenchSpec("bench.json",
             referenceFilter = spec.problems.firstOrNull()?.get("reference")?.let { ReferenceFilterMode.valueOf(it.uppercase()) } ?: ReferenceFilterMode.ANY)) else spec
         val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
@@ -1633,10 +1632,10 @@ class NomadBackendTest {
                 resources = com.eignex.lab.bench.BenchResources(cpus = 1, memoryMiB = 512, timeoutSeconds = 5)))
             else Problem("s", "p$index")
         }
-        val id = store.create(name, "main", emptyList(), sessionVcpus = 2, experiment = spec)
+        val id = store.create(name, "main", emptyList(), experiment = spec)
         if (!preparation) store.plan(id, arms, plannedProblems, cases, cases.map { "true" to 5L })
         val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)), Repositories.DEFAULT, "a".repeat(40), "linux", "amd64", "test")
-        manifest = WorkManifest(sessionId, "release", spec, arms, if (preparation) emptyList() else cases.mapIndexed { index, case -> WorkCase(index, case.arm, plannedProblems[case.problem], case.seed, case.repeat, 5) }, listOf(bundle), ResourceBudget(2000, 1024, 2), preparationTimeoutSec = if (preparation) 60 else null)
+        manifest = WorkManifest(sessionId, "release", spec, arms, if (preparation) emptyList() else cases.mapIndexed { index, case -> WorkCase(index, case.arm, plannedProblems[case.problem], case.seed, case.repeat, 5) }, listOf(bundle), ResourceBudget(2000, 1024, parallel), preparationTimeoutSec = if (preparation) 60 else null)
         val command = if (platform == NomadPlatform.LINUX) listOf("worker") else listOf("/releases/fixture/bin/eignex-lab", "worker")
         val image = if (platform == NomadPlatform.LINUX) "registry/worker@sha256:" + "d".repeat(64) else null
         session = admitting.enqueue(id, manifest, NomadBatchJob("placeholder", platform, "fixture", NomadCpuCapacity(4000, 4), manifest.budget, command, image), "http://127.0.0.1:8091")
@@ -2758,7 +2757,7 @@ class NomadBackendTest {
     }
 
     @Test fun `named claims over the worker API run rows side by side while unnamed replies keep their old shape`() = testApplication {
-        setup(3, ExperimentSpec("single-arm", problems = listOf(mapOf("suite" to "s")), seeds = listOf(1), host = HostPlacement.AUTO))
+        setup(3, ExperimentSpec("single-arm", problems = listOf(mapOf("suite" to "s")), seeds = listOf(1), host = HostPlacement.AUTO), parallel = 2)
         application { workerApi(store, backend(), artifacts) { true } }
         client.post("/worker/v1/sessions/session/register") { credentials(); setBody(Json.encodeToString(WorkerRegistration("release"))) }
         suspend fun claim(name: String?) = client.post("/worker/v1/sessions/session/claim") {

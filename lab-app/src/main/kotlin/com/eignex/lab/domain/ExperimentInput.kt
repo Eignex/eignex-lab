@@ -14,8 +14,8 @@ import kotlinx.serialization.json.JsonElement
 
 /** Read historical recording and placement fields without accepting those fields in new submissions. */
 internal fun storedExperiment(text: String): ExperimentSpec {
-    // Retired placement and hours-confirmation bookkeeping a historical recipe may carry; the lab no longer reads them.
-    val body = JsonObject(Json.parseToJsonElement(text).jsonObject - setOf("auto", "machines", "confirm"))
+    // Retired placement, hours-confirmation and session-width bookkeeping a historical recipe may carry; the lab no longer reads them.
+    val body = JsonObject(Json.parseToJsonElement(text).jsonObject - setOf("auto", "machines", "confirm", "sessionVcpus"))
     val retired = setOf("profileCli", "measureCliResources", "profileCompilation")
     if (retired.none { it in body }) return Json.decodeFromJsonElement(ExperimentSpec.serializer(), body)
     fun enabled(key: String): Boolean = body[key]?.takeUnless { it == JsonNull }?.let {
@@ -56,24 +56,15 @@ internal fun experimentInput(body: JsonObject): JsonObject {
     require(retired.isEmpty()) { "unsupported placement fields: ${retired.sorted().joinToString()}; use tags: [\"arch:x86_64\", \"!spot\"], or omit tags for auto placement" }
     val retiredVcpus = body.keys.intersect(RETIRED_SESSION_VCPUS)
     require(retiredVcpus.isEmpty()) {
-        "unknown field ${retiredVcpus.sorted().joinToString()}; omit $SESSION_VCPUS for ordinary jobs (default 1), " +
-            "or use $SESSION_VCPUS (simultaneousArms defaults to arms × case CPUs + 1 when omitted)"
+        "unknown field ${retiredVcpus.sorted().joinToString()}; sessions are sized automatically from per-case CPUs (and simultaneousArms when enabled)"
     }
     require("confirm" !in body) { "confirm is retired; experiments no longer require hours confirmation" }
     val selector = inputTags(body["tags"])
-    var canonical = JsonObject((body - "tags") +
+    return JsonObject((body - "tags") +
         if (NodeTags.labels(selector).isEmpty()) emptyMap() else mapOf("nodeTags" to Json.encodeToJsonElement(NodeSelector.serializer(), selector)))
-    // Recording modes default to one session vCPU, so one case at a time.
-    val input = canonical["measurement"] ?: return canonical
-    val mode = Json.decodeFromJsonElement(Measurement.serializer(), input)
-    val explicit = canonical[SESSION_VCPUS]?.takeUnless { it == JsonNull }
-    if (mode != Measurement.NONE && explicit == null) canonical = JsonObject(canonical + (SESSION_VCPUS to JsonPrimitive(1)))
-    return canonical
 }
 
-/** The public and stored field: [ExperimentSpec.sessionVcpus]. */
-private const val SESSION_VCPUS = "sessionVcpus"
-private val RETIRED_SESSION_VCPUS = setOf("parallel", "vcpus")
+private val RETIRED_SESSION_VCPUS = setOf("parallel", "vcpus", "sessionVcpus")
 
 /** Schedules use exactly the same input vocabulary as immediate runs. */
 internal fun scheduleInput(body: JsonObject): JsonObject {

@@ -63,38 +63,25 @@ The examples below use `7` as the job ID. Use `deploy/lab show 7` for job-level 
 for the recorded artifacts. `base` supplies shared arm values, `configs` overrides them and `grid` crosses sets
 of values for experiments with several configurations.
 
-For ordinary single-threaded jobs, omit **`"sessionVcpus"`** (or submit **`"sessionVcpus": 1`**). Each native or cloud
-solve session gets one case slot and reserves 1.5 vCPUs, including 0.5 for the worker JVM and helpers. A worker
-needs the full reservation to start. Paired arms run sequentially in the same attempt at this width. For
-simultaneous timing comparisons, use `simultaneousArms` below.
-
-`sessionVcpus` is a positive integer that sizes each worker session (not the job's total vCPUs). A session runs
-`max(1, sessionVcpus - 1)` cases at once, divided by a case's CPUs when it needs more than one (at least one case). A
-session claims whole rows until they fill those case slots.
-While rows wait, the lab adds sessions of that width, on other nodes when one is full, until the job's sessions
-together reach the queue's `maxVcpusPerJob`; a session wider than a worker can hold is narrowed to fit. On the local
-machine, ordinary submitted jobs also scale multiple sessions across free local cores up to `maxVcpusPerJob` and
-`LAB_MAX_PARALLEL`, while scheduled runs and confirmations stay limited to their session width (with room for at least
-one worker) so timed measurements keep isolation and lower-priority work can backfill.
+Experiments declare only per-case CPUs (through the bench plan's `resources.cpus` or a reference arm's `processors`)
+and optionally `"simultaneousArms": true`; there is no user-specified `sessionVcpus` knob. The coordinator sizes each
+solve session automatically, packing concurrent cases up to `maxSessionVcpus` (default `4` vCPUs, which runs three
+1-CPU cases per session with 1 vCPU of worker overhead, and shrinks down to `1.5` vCPUs for a single 1-CPU case or a
+smaller remaining gap). A session claims whole rows until they fill its case slots.
+While rows wait, the lab fans out across additional sessions—on free local cores and across cloud nodes—until the job's
+solve sessions together reach the queue's `maxVcpusPerJob` (and `LAB_MAX_PARALLEL` cases combined on the local machine).
+Recording modes (`resources`, `jfr`, `compilation`, `compilation+log`) keep one case per session.
 Preparation reserves at least 3 vCPUs independently of solve width. A cloud preparation can use additional idle
 capacity on a running node up to its share per compiler slot, leaving capacity for placed and pending solves.
-Local-only jobs have `sessionVcpus` capped at `LAB_CORES`, the Mac's performance cores. Other jobs keep up to
-the widest worker's capacity, and their local sessions are narrowed. Without `sessionVcpus`, the lab's default
-(`LAB_DEFAULT_PARALLEL`, 1) applies — or `arms × case CPUs + 1` when `simultaneousArms` is true with multiple arms;
-recording modes always default to 1.
-`lab session-vcpus <id> <n>` changes it for a running job. Pending solve requests are issued again at the new width.
-Bound workers keep their grants, and accepted rows and preparation remain available.
 
-A session narrowed by remaining capacity can hold fewer slots than a row has arms; the row then still runs whole
-in one attempt, but its later arms start as earlier ones finish, so arms see different contention by launch
-position. For paired timing comparisons, set `"simultaneousArms": true`. Omitting `sessionVcpus` sizes each session to
-`arms × case CPUs + 1` automatically (for example `3` for two CPU1 arms, or `5` for four CPU1 arms — more than the
-Mac's four performance cores, so a cloud node runs such a job); set `sessionVcpus` explicitly when a bench planner
-declares more CPUs per case than the spec. Automatic placement then admits a solve
-session only when its granted CPU and memory hold a whole row, and otherwise waits for such a grant instead of
-starting narrower. A worker never starts a row its free slots cannot hold, so every arm of a row starts at once.
-A job whose `sessionVcpus` or the lab's limits can never grant that many slots is refused with the `sessionVcpus` it needs;
-lowering `sessionVcpus` below that on a running job is refused.
+By default (`simultaneousArms` false), arms of a paired row run sequentially in one slot on the same worker attempt.
+For paired timing comparisons, set `"simultaneousArms": true`. The coordinator automatically sizes each session to hold
+at least one whole row (`arms × case CPUs + 1` vCPUs, rounded to whole multiples of the row width, overriding
+`maxSessionVcpus` upward when a single row needs more—for example `5` vCPUs for four 1-CPU arms, which runs on a cloud
+node when wider than the Mac's four performance cores). Automatic placement admits a solve session only when its
+granted CPU and memory hold a whole row, and otherwise waits for such a grant instead of starting narrower. A worker
+never starts a row its free slots cannot hold, so every arm of a row starts at once. A job whose simultaneous row
+cannot fit any configured worker's CPU, memory or per-host limit is refused at admission.
 
 A worker keeps its case slots full: each row runs as its own attempt, all arms together, and as soon as one
 row ends the worker claims the next row whose arms all fit the slots it has free, while its other rows keep
@@ -161,9 +148,9 @@ Lower-priority local workers yield between iterations when compatible higher-pri
 reprioritized, whether either job is automatic or local-only. Running paired iterations finish and accepted results
 are kept when the job resumes; cloud workers continue. Higher-priority work that is bound and preparing on a cloud node, or whose
 rows cloud workers are running, does not hold the local machine idle: lower-priority local work keeps it until that
-job waits for a worker again. Nor does higher-priority work already running locally at its full width (its local
-sessions hold its `sessionVcpus`, such as a one-vCPU sweep or confirmation): lower-priority work backfills the rest of the
-machine, and yields between rows again when that job needs more room. While a scheduled run ranked above it runs
+job waits for a worker again. Nor does higher-priority work already running locally at its full capacity (holding all
+local slots or CPU it can fit beside non-preemptible work): lower-priority work backfills any remaining cores, and yields
+between rows again when that job needs more room. While a scheduled run ranked above it runs
 locally, backfill leaves `nativeHeadroomCores` cores free; beside a confirmation, which decides whether a regression is
 real, it leaves `confirmationHeadroomCores`. Both default to 0: local solves together never hold more than the Mac's
 performance cores, and local builds run at a lower priority beside them.
@@ -180,13 +167,9 @@ bench documentation for manifests and request parameters.
 A request with `bench.frozenCases` fixes the workload count. The lab rejects an impossible simultaneous row
 before queueing preparation if even the smallest valid case resources could not fit. Reference arms supply CPU
 and timeout through their arm settings. Bench planners still determine their cases' actual resources and
-runtime requirements, which the lab checks after preparation. These checks use the configured workers and
-keep the lab's automatic placement.
-
-If the accepted plan needs a wider session and a compatible worker can supply it, the job pauses before any
-solves start. Run `deploy/lab session-vcpus <id> <n>` with the width in the job message, then `deploy/lab resume <id>`.
-The job keeps its accepted preparation and the active time already charged to its whole-run limit. It can still be
-cancelled. `deploy/lab wait` reports a held admission and exits with status 1 so the caller can act on the message.
+runtime requirements, which the lab checks after preparation. Solve sessions size automatically to fit each
+accepted plan — including wider simultaneous rows when a compatible worker and `maxVcpusPerJob` can supply them —
+and fail cleanly after preparation if no compatible worker can fit the plan.
 
 ## Profiles
 
@@ -560,7 +543,7 @@ See the [bench adapter contract](../lab-bench/README.md#scheduled-regressions) f
 `deploy/lab schedules --json` lists saved recipes. `deploy/lab reschedule <id> <experiment.json>` updates one
 while preserving its ID and job history. `deploy/lab rename-schedule <id> <name>` also preserves cadence and
 the last revision. The [Klause sweep recipe](../deploy/schedules/klause-sweep.json) selects the repository's
-`sweep-v2` roster and runs on the native Mac one case at a time.
+`sweep-v2` roster and runs on the native Mac.
 
 ## Corpus catalog metadata
 

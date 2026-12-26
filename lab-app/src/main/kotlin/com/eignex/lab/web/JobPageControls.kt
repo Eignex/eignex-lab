@@ -81,22 +81,6 @@ private fun FlowContent.activeControls(job: Job) {
             attributes["aria-label"] = "Set priority"
             text("set")
         }
-        label {
-            text("session vCPUs ")
-            input {
-                attributes["aria-label"] = "Job session vCPUs"
-                attributes["id"] = "session-vcpus"
-                attributes["type"] = "number"
-                attributes["min"] = "1"
-                attributes["value"] = job.sessionVcpus.toString()
-            }
-        }
-        button {
-            attributes["onclick"] =
-                "act('/jobs/${id}/session-vcpus', {sessionVcpus: +document.getElementById('session-vcpus').value})"
-            attributes["aria-label"] = "Set session vCPUs"
-            text("set")
-        }
         if (!job.cancelRequested) {
             button(classes = "danger") {
                 attributes["onclick"] =

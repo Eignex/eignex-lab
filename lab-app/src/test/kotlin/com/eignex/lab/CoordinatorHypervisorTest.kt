@@ -33,7 +33,7 @@ class CoordinatorHypervisorTest {
         val arms = Experiments.arms(spec).map { PlannedArm(it, "a".repeat(40)) }
         val cases = Experiments.cases(problems, arms.size, spec.seeds)
         val plannedProblems = List(problems) { index -> Problem("s", "p$index") }
-        val id = store.create(spec.name, "main", emptyList(), sessionVcpus = 2, experiment = spec)
+        val id = store.create(spec.name, "main", emptyList(), experiment = spec)
         store.setPriority(id, priority)
         store.plan(id, arms, plannedProblems, cases, cases.map { "true" to 5L })
         val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)),

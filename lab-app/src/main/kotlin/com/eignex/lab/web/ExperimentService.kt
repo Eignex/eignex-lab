@@ -71,27 +71,22 @@ class ExperimentService internal constructor(
             .withWork(Work.Bench(bench.copy(frozenCases = frozen, replayJobs = emptyMap()))))
     }
 
-    private fun width(spec: ExperimentSpec): Int =
-        Placement.widthLimit(spec, config.workers, staysLocal = Placement.localOnly(spec, JobOrigin.Submitted(spec.name)))
-
     private suspend fun queue(recipe: ExperimentSpec): Submission {
         // Jobs eligible for the local machine are capped to it; cloud-only tag requests use compatible cloud capacity.
         val submitted = recipe.copy(capped = emptyList())
         val given = if (NodeTags.matches(submitted.nodeTags, config.localNodeTags))
-            Experiments.capToLocal(submitted, config.cores, width(submitted)) else submitted
+            Experiments.capToLocal(submitted, config.cores) else submitted
         val origin = JobOrigin.Submitted(given.name)
         val spec = given.copy(host = placement.resolve(given, origin, checked = false))
         requireDescription(spec)
         placement.requireFits(spec)
         val coreLimit = placement.coreLimit(spec)
-        val maxVcpus = if (spec.host == Experiments.AWS_HOST) coreLimit else width(spec)
-        Experiments.validate(spec, maxVcpus, coreLimit)
+        Experiments.validate(spec, coreLimit)
         spec.work.analysis?.let { return analysis(spec, it) }
         val arms = Experiments.arms(spec)
-        val sessionVcpus = Experiments.defaultSessionVcpus(spec, config.defaultParallel, maxVcpus)
-        requireFrozenAdmission(config, spec, origin, sessionVcpus, arms)
+        requireFrozenAdmission(config, spec, origin, arms)
         for (ref in arms.map { it.ref }.distinct()) requireRef(ref, Repositories.source(spec.repository), trust(spec.repository))
-        val id = withContext(Dispatchers.IO) { store.create(spec.name, arms.first().ref, emptyList(), sessionVcpus, spec.priority, spec) }
+        val id = withContext(Dispatchers.IO) { store.create(spec.name, arms.first().ref, emptyList(), spec.priority, spec) }
         val notes = (if (spec.isProfile) {
             listOf("time limit: ${Experiments.profileLimitText(spec)}, at most ${Experiments.duration(Experiments.PROFILE_MAX_TIMEOUT_MS)}") +
                 Experiments.profileCaps(spec).map { "capped: $it" }
@@ -114,7 +109,7 @@ class ExperimentService internal constructor(
             is AnalyzeTarget.OfArchive -> "archive ${target.archive}"
         }
         if (refusal != null) return Submission.Refused("cannot analyse $what: $refusal")
-        val id = withContext(Dispatchers.IO) { store.create(spec.name, DEFAULT_REF, emptyList(), 1, spec.priority, spec) }
+        val id = withContext(Dispatchers.IO) { store.create(spec.name, DEFAULT_REF, emptyList(), spec.priority, spec) }
         val note = when (target) {
             is AnalyzeTarget.OfJob -> if (target.kind == AnalyzeTarget.Kind.CHECK) "checks job ${target.job}'s solution claims again on the local machine; no solver runs"
                 else "analyses job ${target.job}'s retained captures on the local machine; no solver runs"

@@ -84,15 +84,6 @@ class JobService internal constructor(private val config: Config, private val st
         else Action.Refused("only a queued job that has not been planned or admitted can change tags")
     }
 
-    /** Set job [id]'s session vCPUs within the limit a submission has: the local machine's cores when only it may run
-     *  the job, else the widest worker's that may. */
-    fun setSessionVcpus(id: Long, sessionVcpus: Int): Action {
-        val job = store.job(id) ?: return Action.Missing("no such job")
-        val limit = Placement.resizeLimit(job.experiment, config.workers)
-        require(sessionVcpus in 1..limit) { "sessionVcpus must be between 1 and $limit" }
-        return if (store.setSessionVcpus(id, sessionVcpus)) Action.Done("sessionVcpus $sessionVcpus") else Action.Missing("no such job")
-    }
-
     fun setPriority(id: Long, priority: Int): Action =
         if (store.setPriority(id, priority)) Action.Done("priority $priority") else Action.Missing("no such job")
 

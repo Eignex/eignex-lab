@@ -150,8 +150,8 @@ fun Application.workerApi(
                         call.response.header(RequestEncoding.ACCEPT_HEADER, RequestEncoding.ZSTD)
                         call.response.header(RecordTransfer.HEADER, "${RecordTransfer.COMPACT}, ${RecordTransfer.PEAK_MEMORY}")
                     } else call.response.header(RecordTransfer.HEADER, RecordTransfer.PEAK_MEMORY)
-                    // Row ordering and session width belong to the coordinator (workers read manifest.budget); pinned workers decode strictly.
-                    call.respond(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM, sessionVcpus = null)))
+                    // Row ordering belongs to the coordinator (workers read manifest.budget); pinned workers decode strictly.
+                    call.respond(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM)))
                 }
             }
             // Gradle's HTTP build cache protocol, proxied by the worker: 404 is a miss, and a refused write is not an error.

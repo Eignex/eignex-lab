@@ -11,37 +11,14 @@ import kotlinx.serialization.json.Json
  * the store's job tables know nothing of the execution tables, and the execution sees a job only through the store.
  */
 
-/** Change the session width and fence unbound solves sized from the old value in the same transaction. */
-fun Store.setSessionVcpus(jobId: Long, sessionVcpus: Int): Boolean = executionTransaction { db ->
-    val (current, backend) = db.sqlRows("SELECT session_vcpus, backend FROM jobs WHERE id = ?", jobId) {
-        it.getInt(1) to Backend.of(it.getString(2))
-    }.singleOrNull() ?: return@executionTransaction false
-    if (current != sessionVcpus) {
-        db.sqlUpdate("UPDATE jobs SET session_vcpus = ? WHERE id = ?", sessionVcpus, jobId)
-        if (backend == Backend.NOMAD) execution.resizeSolves(db, jobId, now())
-    }
-    true
-}
-
 /**
- * Resume a paused job after any outstanding admission decision. Width is checked under the same
- * write lock as clearing the pause. The original preparation manifest keeps the submitted recipe.
- * Returns a refusal message, or null on success.
+ * Resume a paused job. Returns a refusal message, or null on success.
  */
 fun Store.resume(jobId: Long): String? = executionTransaction { db ->
-    val (sessionVcpus, message, hold) = db.sqlRows("""SELECT session_vcpus, error, prepared_admission_hold FROM jobs
-        WHERE id = ? AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0""", jobId) { row ->
-        Triple(row.getInt(1), row.getString(2), row.getString(3)?.let { Json.decodeFromString<PreparedAdmissionHold>(it) })
-    }.singleOrNull() ?: return@executionTransaction "no unfinished job"
-    when (hold) {
-        is PreparedAdmissionHold.Width -> if (sessionVcpus < hold.minSessionVcpus) return@executionTransaction checkNotNull(message)
-        null -> Unit
-    }
-    db.sqlUpdate("""UPDATE jobs SET paused = 0, prepared_admission_hold = NULL,
-        error = CASE WHEN prepared_admission_hold IS NOT NULL THEN NULL ELSE error END WHERE id = ?""",
-        jobId)
-    if (hold != null) execution.note(jobId, null, "admission-width-corrected:$sessionVcpus")
-    null
+    val changed = db.sqlUpdate("""UPDATE jobs SET paused = 0, prepared_admission_hold = NULL,
+        error = CASE WHEN prepared_admission_hold IS NOT NULL THEN NULL ELSE error END
+        WHERE id = ? AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0""", jobId)
+    if (changed == 1) null else "no unfinished job"
 }
 
 /** Cancel job [jobId]: one Nomad runs is cancelled with its execution; a legacy one queued is cancelled, a running one asked to stop. */

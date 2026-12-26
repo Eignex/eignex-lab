@@ -69,21 +69,21 @@ class QueueEfficiencyTest {
         assertEquals(1000L to 3072L, store.execution.nativeReservation())
     }
 
-    @Test fun `racing native solve sessions for a width-capped confirmation cannot exceed its sessionVcpus limit and replacement skips when live`() {
+    @Test fun `confirmation fans out native solve sessions up to native CPU budget while replacement skips when live`() {
         val store = Store(testDir("native-per-job").resolve("lab.db"))
-        val spec = ExperimentSpec("sweep~confirm@abc", sessionVcpus = 1, host = Experiments.LAB_HOST, profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
-        val job = store.create("sweep~confirm@abc", "main", emptyList(), sessionVcpus = 1, experiment = spec)
+        val spec = ExperimentSpec("sweep~confirm@abc", host = Experiments.LAB_HOST, profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
+        val job = store.create("sweep~confirm@abc", "main", emptyList(), experiment = spec)
         val budget = ResourceBudget(1500, 3584)
-        val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), budget,
-            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
-        val threads = Executors.newFixedThreadPool(2)
+        val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4), budget,
+            listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(4000, 16384)).render().toString()
+        val threads = Executors.newFixedThreadPool(3)
         try {
-            val results = threads.invokeAll((1..2).map { i -> Callable {
+            val results = threads.invokeAll((1..3).map { i -> Callable {
                 runCatching { store.execution.createSession("solve-$i", job, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload) }.isSuccess
             } }).map { it.get() }
-            assertEquals(1, results.count { it }, "a 1-vCPU confirmation must never hold two 1.5-vCPU native solve sessions at once")
-            assertEquals(1500L to 3584L, store.execution.nativeReservation())
-            val live = store.execution.sessions(job).single()
+            assertEquals(2, results.count { it }, "four native cores fit two 1.5-vCPU sessions for a confirmation too")
+            assertEquals(3000L to 7168L, store.execution.nativeReservation())
+            val live = store.execution.sessions(job).first()
             assertFailsWith<IllegalStateException>("replacement must not duplicate an already-live solve session") {
                 store.execution.createSession("replacement", job, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload, replacingSolve = live.id)
             }
@@ -92,8 +92,8 @@ class QueueEfficiencyTest {
 
     @Test fun `submitted job may hold multiple native solve sessions up to the native CPU budget`() {
         val store = Store(testDir("native-submitted-multi").resolve("lab.db"))
-        val spec = ExperimentSpec("submitted-multi", sessionVcpus = 1, host = Experiments.AUTO_HOST, profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
-        val job = store.create("submitted-multi", "main", emptyList(), sessionVcpus = 1, experiment = spec)
+        val spec = ExperimentSpec("submitted-multi", host = Experiments.AUTO_HOST, profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
+        val job = store.create("submitted-multi", "main", emptyList(), experiment = spec)
         val budget = ResourceBudget(1500, 3584)
         val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 4), budget,
             listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(4000, 16384)).render().toString()

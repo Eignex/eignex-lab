@@ -494,11 +494,6 @@ internal fun progress(job: Job): Html = buildHtml {
         emit(job.done)
         text("/")
         emit(job.total)
-        if (job.sessionVcpus > 1) {
-            text(" · ")
-            emit(job.sessionVcpus)
-            text(" vCPU/session")
-        }
     }
 }
 

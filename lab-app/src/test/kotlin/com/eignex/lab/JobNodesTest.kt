@@ -145,8 +145,8 @@ class JobNodesTest {
     }
 
     @Test fun `queue, job, and execution pages show parallel runs across multi-session cloud nodes`() = testApplication {
-        val spec = ExperimentSpec("multi-session", host = Experiments.AUTO_HOST, sessionVcpus = 1)
-        val id = store.create(spec.name, "main", emptyList(), sessionVcpus = 1, experiment = spec)
+        val spec = ExperimentSpec("multi-session", host = Experiments.AUTO_HOST)
+        val id = store.create(spec.name, "main", emptyList(), experiment = spec)
         val arms = listOf(PlannedArm(Arm("a", emptyMap()), "abc"))
         val problems = (1..6).map { Problem("s", "p$it") }
         val plan = Experiments.cases(problems.size, arms.size, emptyList())

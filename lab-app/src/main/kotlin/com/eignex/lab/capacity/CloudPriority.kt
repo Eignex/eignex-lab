@@ -112,7 +112,7 @@ internal class CloudPriority(
         return snapshot.pending.none { waiting ->
             val other = snapshot.byId[waiting.jobId] ?: return@none false
             if (other.id == job.id || other.priority <= job.priority) return@none false
-            if (other.paused || other.cancelRequested || other.preparedAdmissionHold != null) return@none false
+            if (other.paused || other.cancelRequested) return@none false
             if (waiting.executionClass == ExecutionClass.SOLVE &&
                 snapshot.unclaimed.getOrPut(other.id) { store.unclaimed(other.id) } == 0) return@none false
             if (activeNodeClasses != null && waiting.nodeClass !in activeNodeClasses) return@none false
@@ -162,7 +162,9 @@ internal class CloudPriority(
                 policy.sizedPreparationTargets(compatibleCloud, prepMemoryFloor, bundles).any { it.template.nodeClass == nodeClass }
             } else {
                 val minCases = if (!spec.simultaneousArms) 1 else casesSummary?.maxSimultaneousRowWidth ?: 1
-                val minMemory = if (manifest != null) policy.solveBuildMemoryMiB(candidateTarget, other, bundles) else 0
+                val caseCpus = casesSummary?.resources?.cpus ?: Experiments.caseCpus(spec)
+                val minMemory = if (manifest != null) policy.solveBuildMemoryMiB(candidateTarget, bundles,
+                    sessionCpuMillis = maxOf(Math.multiplyExact(policy.maxSessionVcpus, 1000), sessionCpuMillis(minCases, caseCpus))) else 0
                 policy.solveBudgetForResources(candidateTarget, other, casesSummary?.resources, minCases = minCases, minMemoryMiB = minMemory) != null
             }
         }

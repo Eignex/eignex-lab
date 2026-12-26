@@ -19,7 +19,7 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
         ).use {
             it.setString(1, name)
             it.setString(2, ref)
-            it.setInt(3, experiment.sessionVcpus ?: 0)
+            it.setInt(3, 0)
             it.setInt(4, experiment.priority)
             it.setLong(5, intervalSec)
             it.setString(6, Json.encodeToString(experiment))
@@ -33,11 +33,11 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
             statement.executeQuery().use { rows ->
                 generateSequence {
                     if (!rows.next()) return@generateSequence null
-                    // Parallel and priority are the experiment's own; the columns copy them for older readers.
+                    // Priority is the experiment's own; the columns copy it for older readers.
                     val experiment = storedExperiment(rows.getString("experiment"))
                     Schedule(
                         rows.getLong("id"), rows.getString("name"), rows.getString("ref"), experiment,
-                        experiment.sessionVcpus ?: 0, experiment.priority,
+                        experiment.priority,
                         rows.getLong("interval_sec"), rows.getString("last_sha"), rows.longOrNull("last_job"),
                         rows.longOrNull("checked_at"), rows.getInt("launch") == 1,
                     )
@@ -105,11 +105,11 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
                 val effective = if (name == null) experiment else experiment.copy(name = name)
                 // Compared as the schedule runs them ([ValidationRequest.scheduled]), so saving the validation request a
                 // schedule already gets queues no extra run.
-                val changed = old == null || effective.isBench && effective.sessionVcpus != old.sessionVcpus ||
+                val changed = old == null ||
                     Experiments.fingerprint(ValidationRequest.scheduled(old)) != Experiments.fingerprint(ValidationRequest.scheduled(effective))
                 update(
                     "UPDATE schedules SET experiment = ?, session_vcpus = ?, priority = ?" + (if (changed) ", last_sha = NULL" else "") + " WHERE id = ?",
-                    Json.encodeToString(effective), effective.sessionVcpus ?: 0, effective.priority, id,
+                    Json.encodeToString(effective), 0, effective.priority, id,
                 )
             }
             // A schedule is due one interval after its last check, so its next check sets the last one back by an interval.

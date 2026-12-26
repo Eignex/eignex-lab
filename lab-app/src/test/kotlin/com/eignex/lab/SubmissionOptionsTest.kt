@@ -129,7 +129,7 @@ class SubmissionOptionsTest {
     fun `CLI instrumentation belongs to the repository request while native capture is worker owned`() {
         val bench = BenchSpec("bench.json", com.eignex.lab.bench.BenchRequest(mapOf("measurement" to "jfr")))
         for (mode in Measurement.entries) {
-            val experiment = ExperimentSpec("e", bench = bench, measurement = mode, sessionVcpus = 4)
+            val experiment = ExperimentSpec("e", bench = bench, measurement = mode)
             if (mode == Measurement.NONE || mode == Measurement.NATIVE_STARTUP) Experiments.validate(experiment, 4)
             else assertFailsWith<IllegalArgumentException> { Experiments.validate(experiment, 4) }
         }
@@ -161,11 +161,10 @@ class SubmissionOptionsTest {
         assertEquals("resources", store.active().single().experiment!!.work.bench!!.request.parameters["measurement"])
         val updated = client.post("/schedules/$schedule") {
             contentType(ContentType.Application.Json)
-            setBody("""{"experiment":{"name":"e","description":"record compilations","bench":{"manifest":"bench.json","request":{"parameters":{"measurement":"compilation+log"}}},"sessionVcpus":4}}""")
+            setBody("""{"experiment":{"name":"e","description":"record compilations","bench":{"manifest":"bench.json","request":{"parameters":{"measurement":"compilation+log"}}}}}""")
         }
         assertEquals(HttpStatusCode.OK, updated.status)
         assertEquals("compilation+log", store.schedules.all().single().experiment.work.bench!!.request.parameters["measurement"])
-        assertEquals(4, store.schedules.all().single().experiment.sessionVcpus)
         val rejected = client.post("/experiments") {
             contentType(ContentType.Application.Json)
             setBody("""{"name":"bad","description":"d","bench":{"manifest":"bench.json"},"measurement":"jfr"}""")
@@ -182,31 +181,36 @@ class SubmissionOptionsTest {
         val store = Store(config.database)
         application { api(config, store, HostReport("test", 4, "java")) }
 
-        suspend fun submit(sessionVcpus: Int?, frozen: Boolean = true, simultaneous: Boolean = true) = client.post("/experiments") {
+        suspend fun submit(extra: String = "", frozen: Boolean = true, simultaneous: Boolean = true, arms: List<String> = listOf("before", "after")) = client.post("/experiments") {
             val cases = if (frozen) """[{"id":"one","resources":{"cpus":8,"memoryMiB":65536,"timeoutSeconds":360000,
                 "requiredTags":["simd:sve"]}}]""" else "[]"
+            val armJson = arms.joinToString(",") { "\"$it\"" }
             contentType(ContentType.Application.Json)
             setBody("""{"name":"frozen","description":"check resource admission","simultaneousArms":$simultaneous,
-                "sessionVcpus":$sessionVcpus,"base":{"ref":"0123456789abcdef"},"grid":{"param.mode":["before","after"]},
+                ${extra}"base":{"ref":"0123456789abcdef"},"grid":{"param.mode":[$armJson]},
                 "bench":{"manifest":"bench.json","frozenCases":$cases}}""")
         }
-        val narrow = submit(2)
-        assertEquals(HttpStatusCode.BadRequest, narrow.status)
-        assertContains(narrow.bodyAsText(), "raise sessionVcpus to at least 3")
+        val retired = submit(extra = "\"sessionVcpus\":2,")
+        assertEquals(HttpStatusCode.BadRequest, retired.status)
+        assertContains(retired.bodyAsText(), "sessionVcpus")
         assertTrue(store.active().isEmpty())
 
-        val exact = submit(null)
+        // Too many simultaneous arms for any configured worker (6 arms need 7 vCPUs > 6-vCPU cloud worker).
+        val tooWide = submit(arms = (1..6).map { "a$it" })
+        assertEquals(HttpStatusCode.BadRequest, tooWide.status)
+        assertContains(tooWide.bodyAsText(), "requires 7 vCPUs")
+        assertTrue(store.active().isEmpty())
+
+        val exact = submit()
         assertEquals(HttpStatusCode.Created, exact.status, exact.bodyAsText())
         val job = store.active().single()
         assertEquals(HostPlacement.AUTO, job.experiment.host)
-        assertEquals(3, job.sessionVcpus)
         assertTrue(store.execution.sessions(job.id).isEmpty())
 
-        val sequential = submit(null, simultaneous = false)
+        val sequential = submit(simultaneous = false)
         assertEquals(HttpStatusCode.Created, sequential.status, sequential.bodyAsText())
-        assertEquals(1, store.active().last().sessionVcpus)
 
-        for (deferred in listOf(submit(2, frozen = false), submit(2, simultaneous = false)))
+        for (deferred in listOf(submit(frozen = false), submit(simultaneous = false, arms = (1..6).map { "a$it" })))
             assertEquals(HttpStatusCode.Created, deferred.status, deferred.bodyAsText())
     }
 
@@ -223,7 +227,7 @@ class SubmissionOptionsTest {
                 val cases = """[{"id":"one","attributes":{"seed":"5"}},{"id":"two","attributes":{"seed":"9"}}]"""
                 contentType(ContentType.Application.Json)
                 setBody("""{"name":"hours","description":"check long submission","repeats":2,"repeatOrder":"pass",
-                    "sessionVcpus":3,$extra"base":{"ref":"0123456789abcdef"},
+                    ${extra}"base":{"ref":"0123456789abcdef"},
                     "configs":[{"label":"before","backend":"reference","solver":"kissat","timeout":"$timeoutMs"},
                         {"label":"after","backend":"reference","solver":"kissat","timeout":"$timeoutMs"}],
                     "bench":{"manifest":"bench.json","frozenCases":$cases}}""")

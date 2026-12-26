@@ -161,8 +161,8 @@ class CloudPriorityTest {
         val small = amd // 8 vCPU
         val check = CloudPriority(store, listOf(large, small), setOf("amd-16", "amd-spot"))
         val low = job("low", 0)
-        val high = store.create("high-16", "main", emptyList(), sessionVcpus = 16, priority = 20,
-            experiment = ExperimentSpec("high-16", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 16, host = Experiments.AUTO_HOST))
+        val high = store.create("high-16", "main", emptyList(), priority = 20,
+            experiment = ExperimentSpec("high-16", problems = listOf(mapOf("suite" to "s")), host = Experiments.AUTO_HOST))
         markPreparedWithUnclaimed(high)
         pendingSession(high, large, ExecutionClass.SOLVE, ResourceBudget(16_000, 16_384, 15))
 
@@ -207,8 +207,8 @@ class CloudPriorityTest {
             preparationBudget = ResourceBudget(2000, 4096, 1))
         val check = CloudPriority(store, policy.targets, setOf("gcp-general-spot", "gcp-general-small-spot"))
         val low = job("low-2vcpu", 0)
-        val high = store.create("high-8vcpu", "main", emptyList(), sessionVcpus = 8, priority = 20,
-            experiment = ExperimentSpec("high-8vcpu", problems = listOf(mapOf("suite" to "s")), sessionVcpus = 8, host = Experiments.AWS_HOST))
+        val high = store.create("high-8vcpu", "main", emptyList(), priority = 20,
+            experiment = ExperimentSpec("high-8vcpu", problems = listOf(mapOf("suite" to "s")), host = Experiments.AWS_HOST))
         store.execution.queueRecipe(high, policy)
         pendingSession(high, large, ExecutionClass.PREPARE, ResourceBudget(8000, 16384, 1))
 

@@ -321,6 +321,49 @@ class Overhaul5WorkerTest {
     }
 
     @Test
+    fun `default paired rows serialize arms within a row while running distinct rows concurrently`() = withSupervisor { socket ->
+        val root = testDir("overhaul5-sequential-arms")
+        try {
+            val script = """
+                #!/usr/bin/env bash
+                set -eu
+                sleep 0.25
+                echo "done"
+            """.trimIndent() + "\n"
+            val (bundle, bytes) = zipBundle(mapOf("run.sh" to script))
+            val spec = ExperimentSpec("seq-arms", simultaneousArms = false, profile = ProfileMain(script = "run.sh"))
+            val arms = listOf("a", "b").map { PlannedArm(Arm(it, mapOf("arm" to it)), bundle.commit) }
+            val p0 = Problem("s", "p0")
+            val p1 = Problem("s", "p1")
+            val cases = listOf(
+                WorkCase(0, 0, p0, null, 0, 5),
+                WorkCase(1, 1, p0, null, 0, 5),
+                WorkCase(2, 0, p1, null, 0, 5),
+                WorkCase(3, 1, p1, null, 0, 5),
+            )
+            // Two row slots: p0 and p1 run side by side, while each row's arms (0->1 and 2->3) stay strictly sequential.
+            val manifest = WorkManifest("sess", "rel", spec, arms, cases, listOf(bundle), ResourceBudget(3000, 1024, 2))
+            val dir = root.resolve("attempt")
+            val executor = IterationExecutor(
+                ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),
+                { _, _ -> ByteArrayInputStream(bytes) }, "unused", bundle.os, bundle.arch,
+            )
+            val result = executor.run(manifest, listOf(0, 1, 2, 3), dir, "host", 1) { 60_000 }
+            val byIndex = result.cases.associateBy { it.index }
+            assertEquals(listOf(0, 0, 0, 0), result.cases.map { it.exitCode })
+            assertTrue(byIndex.getValue(0).finishedAt <= byIndex.getValue(1).startedAt,
+                "row p0 arms must run sequentially: arm0=${byIndex[0]}, arm1=${byIndex[1]}")
+            assertTrue(byIndex.getValue(2).finishedAt <= byIndex.getValue(3).startedAt,
+                "row p1 arms must run sequentially: arm0=${byIndex[2]}, arm1=${byIndex[3]}")
+            assertTrue(byIndex.getValue(2).startedAt < byIndex.getValue(1).finishedAt &&
+                byIndex.getValue(0).startedAt < byIndex.getValue(3).finishedAt,
+                "distinct rows p0 and p1 must overlap concurrently across the two slots")
+        } finally {
+            deleteTree(root)
+        }
+    }
+
+    @Test
     fun `NativeExecutionLock stays fenced while an unrecovered owner marker exists`() {
         val root = testDir("overhaul5-nativelock")
         try {

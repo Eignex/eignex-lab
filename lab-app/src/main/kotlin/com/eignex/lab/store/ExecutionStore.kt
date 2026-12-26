@@ -449,7 +449,7 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     /** The coordinator chooses the credential before persisting intent; a retry must supply identical inputs. */
     fun createSession(id: String, jobId: Long, executionClass: ExecutionClass, release: String, budget: ResourceBudget,
-                      token: String, payload: String, at: Long = now(), manifest: String? = null, expectedSessionVcpus: Int? = null,
+                      token: String, payload: String, at: Long = now(), manifest: String? = null,
                       replacingSolve: String? = null, expectedPreparationRetry: Long? = null): ExecutionSession = store.executionTransaction { db ->
         require(id.matches(Regex("[a-z0-9-]{1,64}")))
         require(release.isNotBlank() && token.length >= 32)
@@ -462,9 +462,6 @@ class ExecutionStore internal constructor(private val store: Store) {
             require(db.sqlRows("SELECT payload FROM execution_outbox WHERE id = ?", "$id:submit") { it.getString(1) }.single() == payload)
             return@executionTransaction old
         }
-        check(job.preparedAdmissionHold == null) { "job is awaiting a prepared admission decision" }
-        check(expectedSessionVcpus == null || job.sessionVcpus == expectedSessionVcpus) { "job width changed during admission" }
-        check(replacingSolve == null || !db.solveWidthChanged(jobId, replacingSolve)) { "job width changed before replacement" }
         check(replacingSolve == null || !hasLiveSession(db, jobId, ExecutionClass.SOLVE)) { "a live solve session already exists" }
         val placement = SessionPlacement.of(payload)
         if (executionClass == ExecutionClass.PREPARE) {
@@ -487,13 +484,6 @@ class ExecutionStore internal constructor(private val store: Store) {
             else {
                 val held = nativeReservation(db, NativeCpu.of(executionClass, pool.buildsApart))
                 check(held.first + budget.cpuMillis <= limit.first && held.second + budget.memoryMiB <= limit.second) { "native CPU or memory budget exhausted" }
-            }
-            if (executionClass == ExecutionClass.SOLVE && job.nativeWidthCapped) {
-                val jobNativeCpu = nativeSolveReservation(db, jobId)
-                val jobLimit = maxOf(MIN_SOLVE_CPU_MILLIS.toLong(), Math.multiplyExact(job.sessionVcpus.toLong(), 1000L))
-                check(jobNativeCpu == 0L || jobNativeCpu + budget.cpuMillis <= jobLimit) {
-                    "job native CPU budget exhausted"
-                }
             }
         }
         db.sqlUpdate("INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, 'run', ?, ?)",
@@ -604,15 +594,17 @@ class ExecutionStore internal constructor(private val store: Store) {
             val slots = minOf(free, perHost?.let { (it - heldParallel).coerceAtLeast(0) } ?: free)
             if (slots <= 0) return@executionTransaction null
             // Whole rows only: every arm of a row runs here, in this one attempt, and a lost attempt gives all its rows
-            // back. A named claim takes the next row alone, once the free slots hold all its arms or nothing else runs;
-            // an unnamed one takes rows until they fill the slots. One row keeps its own key. With simultaneous arms
-            // every claimed arm starts at once: no row is taken unless the free slots hold all of it.
-            val simultaneous = job.experiment.simultaneousArms == true
+            // back. Unless simultaneousArms is enabled, a row's arms run sequentially (1 slot per row) while distinct
+            // rows run side by side across the session's slots. With simultaneousArms every claimed arm starts at once:
+            // no row is taken unless the free slots hold all of its arms.
+            val simultaneous = job.experiment.simultaneousArms
             val rows = mutableListOf(rowsFree.first())
-            if ((simultaneous || claimId != null && running.isNotEmpty()) && rows.single().value.size > slots) return@executionTransaction null
+            if (simultaneous && rows.single().value.size > slots) return@executionTransaction null
             if (claimId == null) for (row in rowsFree.drop(1)) {
-                val taken = rows.sumOf { it.value.size }
-                if (taken >= slots || simultaneous && taken + row.value.size > slots) break
+                if (simultaneous) {
+                    val taken = rows.sumOf { it.value.size }
+                    if (taken + row.value.size > slots) break
+                } else if (rows.size >= slots) break
                 rows += row
             }
             val iteration = rows.singleOrNull()?.key ?: rows.map { it.key }.let { keys ->
@@ -621,7 +613,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             val generation = db.sqlRows("SELECT COALESCE(MAX(generation), 0) + 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ?", session.jobId, iteration) { it.getInt(1) }.single()
             val claimToken = claimToken(token, iteration, generation)
             val indices = rows.flatMap { row -> row.value.map { it.index } }
-            val parallel = minOf(slots, indices.size)
+            val parallel = if (simultaneous) minOf(slots, indices.size) else minOf(slots, rows.size)
             db.sqlUpdate("INSERT INTO iteration_attempts (job_id, iteration_id, generation, session_id, allocation_id, token_hash, lease_until, state, indices, started_at, parallel_limit, claim_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?)",
                 session.jobId, iteration, generation, id, allocation, digest(claimToken), at + leaseMs, Json.encodeToString(indices), at, parallel, claimId)
             for (index in indices) db.sqlUpdate("UPDATE commands SET host = ? WHERE job_id = ? AND idx = ?", session.node, session.jobId, index)
@@ -900,25 +892,6 @@ class ExecutionStore internal constructor(private val store: Store) {
             db.retireUnbound(pending, reason, at)
             true
         }
-
-    internal fun resizeSolves(db: Tx, job: Long, at: Long) {
-        // Queue admission can rebuild solve manifests only for jobs with a committed preparation.
-        if (db.sqlRows("SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'",
-                job, PREPARATION) { true }.isEmpty()) return
-        db.event(job, null, SOLVE_WIDTH_CHANGED, at)
-        val pending = db.sqlRows("""SELECT $SESSION_COLUMNS FROM execution_sessions
-            WHERE job_id = ? AND execution_class = 'solve' AND desired != 'stop' AND allocation_id IS NULL""", job, map = ::sessionRow)
-        for (session in pending) db.retireUnbound(session, SOLVE_WIDTH_CHANGED, at)
-    }
-
-    /** A stopped solve can also carry an old budget, even if it retired before the resize. */
-    internal fun solveWidthChanged(session: ExecutionSession): Boolean =
-        store.executionRead { it.solveWidthChanged(session.jobId, session.id) }
-
-    private fun Tx.solveWidthChanged(job: Long, session: String): Boolean =
-        sqlRows("""SELECT 1 FROM execution_events WHERE job_id = ? AND detail = ? AND id > COALESCE(
-            (SELECT MAX(id) FROM execution_events WHERE job_id = ? AND session_id = ? AND detail = 'session-created'), 0)
-            LIMIT 1""", job, SOLVE_WIDTH_CHANGED, job, session) { true }.isNotEmpty()
 
     private fun Tx.retireUnbound(session: ExecutionSession, reason: String, at: Long) {
         sqlUpdate("UPDATE execution_sessions SET desired = 'stop', observation = ? WHERE id = ?", reason.take(1024), session.id)
@@ -1417,26 +1390,13 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun pauseClock(job: Long) = store.executionTransaction { db ->
         db.pauseClockIfStopped(job, now())
     }
-    /** Hold only before the first solve, while the evaluated width and the user's pause still match. */
-    internal fun holdPreparedAdmission(job: Long, hold: PreparedAdmissionHold, message: String, expectedSessionVcpus: Int) =
-        store.executionTransaction { db ->
-            val held = db.sqlUpdate("""UPDATE jobs SET paused = 1, error = ?, prepared_admission_hold = ?
-                WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING')
-                AND paused = 0 AND cancel_requested = 0 AND session_vcpus = ?
-                AND EXISTS (SELECT 1 FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed')
-                AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND execution_class = 'solve')""",
-                message, Json.encodeToString(hold), job, expectedSessionVcpus, job, PREPARATION, job)
-            if (held == 1) db.event(job, null, "admission-held:$message", now())
-        }
+    fun failIfActive(job: Long, error: String) =
+        store.executionTransaction { db -> db.failActive(job, error, now()) }
 
-    fun failIfActive(job: Long, error: String, expectedSessionVcpus: Int? = null) =
-        store.executionTransaction { db -> db.failActive(job, error, now(), expectedSessionVcpus) }
-
-    private fun Tx.failActive(job: Long, error: String, at: Long, expectedSessionVcpus: Int? = null) {
+    private fun Tx.failActive(job: Long, error: String, at: Long) {
         val changed = sqlUpdate("""UPDATE jobs SET status = 'FAILED', error = ?, finished_at = ?,
             run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL, local = 0, paused = 0, prepared_admission_hold = NULL
-            WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0
-            AND (? IS NULL OR session_vcpus = ?)""", error, at, at, job, expectedSessionVcpus, expectedSessionVcpus)
+            WHERE id = ? AND backend = 'nomad' AND status IN ('QUEUED', 'RUNNING') AND cancel_requested = 0""", error, at, at, job)
         if (changed == 0) return
         stopWork(job, "failed", at)
         event(job, null, "failed:${error.take(1024)}", at)
@@ -1635,7 +1595,6 @@ class ExecutionStore internal constructor(private val store: Store) {
     private fun Tx.event(job: Long, session: String?, detail: String, at: Long) =sqlUpdate("INSERT INTO execution_events (job_id, session_id, detail, at) VALUES (?, ?, ?, ?)", job, session, detail, at)
 
     companion object {
-        private const val SOLVE_WIDTH_CHANGED = "solve-width-changed"
         private const val SUPPLEMENTAL_REJECTED_PREFIX = "supplemental-preparation-rejected:"
         private const val OBSERVED_REFRESH_MS = 30_000L
         const val LEASE_MS = 90_000L

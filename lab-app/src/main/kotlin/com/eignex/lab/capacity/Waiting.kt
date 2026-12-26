@@ -54,8 +54,6 @@ data class JobPlacement(
     val doing: String? = null,
     /** Each host's part of a running job, wherever its cases ran ([HostProgress]): a shared job may run on several. */
     val hosts: List<HostProgress> = emptyList(),
-    /** The job's session vCPUs ([Job.sessionVcpus]); [requestedParallel] is the cases a session of them runs at once. */
-    val sessionVcpus: Int = 1,
     val requestedParallel: Int = 1,
     val executingParallel: Int = 0,
     val pendingParallel: Int = 0,
@@ -92,7 +90,6 @@ object Waiting {
 
     fun waiting(job: Job, view: QueueView, nomad: NomadWaitDiagnosis? = null): String = when {
         job.cancelRequested -> "cancel requested: it ends without running"
-        job.preparedAdmissionHold != null -> job.error ?: "waiting for a prepared admission decision"
         job.paused -> "paused: no worker takes it until resumed (lab resume ${job.id})"
         view.diskHeld != null -> "queue held: ${view.diskHeld}"
         view.journalHeld != null && job.experiment.isAnalysis != true -> "solve held: ${view.journalHeld}"
@@ -316,7 +313,7 @@ object Waiting {
             .map { job ->
                 val jobNodes = assignments[job.id].orEmpty()
                 val activity = jobActivity(job, jobNodes)
-                val needsDiagnosis = !job.paused && !job.cancelRequested && job.preparedAdmissionHold == null &&
+                val needsDiagnosis = !job.paused && !job.cancelRequested &&
                     (job.status == Status.QUEUED || activity == "WAITING")
                 val nomad = if (needsDiagnosis) diagnoseNomadWait(status, store, job, view, activePreps, pendingCloud, snapshot, ready, nativeSnapshot, priorityByPolicy) else null
                 placement(status, job, view, positions[job.id], history, progress[job.id].orEmpty(), jobNodes, parallelism[job.id] ?: JobParallelism(), nomad)
@@ -333,22 +330,21 @@ object Waiting {
         val host = job.experiment.host
         val estimate = if (job.status.isActive) Estimates.estimate(job, history, status.local.cores, status.local.maxParallel) else null
         val activity = nodes?.let { jobActivity(job, it) }
-        val awaitingAdmission = job.preparedAdmissionHold != null
-        val requested = Experiments.caseConcurrency(job.sessionVcpus, Experiments.caseCpus(job.experiment))
+        val requested = if (job.experiment.simultaneousArms) runCatching { Experiments.arms(job.experiment).size }.getOrDefault(1).coerceAtLeast(1) else 1
         return JobPlacement(job.id, job.name, job.status, Placement.where(host), host.word, job.priority,
             job.paused, job.cancelRequested, position.takeIf { job.status == Status.QUEUED },
             view.localQueue.indexOf(job.id).takeIf { it >= 0 }?.plus(1),
             estimate?.let { PlacementEstimate(it.cases, it.coreHours, it.localHours, it.note) },
-            if (awaitingAdmission || job.status == Status.QUEUED || activity == "WAITING") waiting(job, view, nomad) else null,
+            if (job.status == Status.QUEUED || activity == "WAITING") waiting(job, view, nomad) else null,
             if (job.status == Status.RUNNING) when {
-                awaitingAdmission || activity == "WAITING" -> null
+                activity == "WAITING" -> null
                 activity == "CHECKING" -> "ingesting results and checking outputs"
                 activity == "PREPARING" -> "preparing inputs"
                 job.experiment.isAnalysis == true -> "analysing retained results"
                 !nodes.isNullOrEmpty() -> "running on ${nodes.joinToString { it.name }}"
                 else -> "Nomad sessions; accepted results and source checks determine completion"
             } else null,
-            hosts, job.sessionVcpus, requested, parallelism.executing, parallelism.pending,
+            hosts, requested, parallelism.executing, parallelism.pending,
             if (!job.status.isActive || job.paused || job.cancelRequested || parallelism.executing >= requested) null else when {
                 !job.setupDone -> "Worker slots await input preparation"
                 parallelism.pending > 0 -> "${parallelism.pending} worker slots await a compatible allocation"

@@ -685,7 +685,7 @@ class PortableWorkerTest {
             "bench.json" to com.eignex.lab.bench.BenchProtocol.json.encodeToString(com.eignex.lab.bench.BenchEntryPoint.serializer(), entry),
             "gradlew" to "mkdir -p build/classes; javac -d build/classes Bench.java"))
         val built = source.copy(build = WorkerBuild(listOf("installDist")))
-        val spec = ExperimentSpec("shared-tree", bench = BenchSpec("bench.json"))
+        val spec = ExperimentSpec("shared-tree", simultaneousArms = true, bench = BenchSpec("bench.json"))
         val case = com.eignex.lab.bench.BenchCase("shared", resources = com.eignex.lab.bench.BenchResources(timeoutSeconds = 30))
         val arms = listOf("a", "b").map { PlannedArm(Arm(it, mapOf("variant" to it)), source.commit) }
         val manifest = WorkManifest("shared-tree", "release", spec, arms,

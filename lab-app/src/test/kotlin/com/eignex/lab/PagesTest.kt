@@ -282,7 +282,7 @@ class PagesTest {
 
     /** A finished compilation measurement A/B whose two cases have compilation reports from the committed HotSpot log sample. */
     private fun instrumentedJob(config: Config, store: Store): Long {
-        val spec = ExperimentSpec("compile-ab", listOf(mapOf("suite" to "s")), sessionVcpus = 1, measurement = Measurement.COMPILATION_LOG)
+        val spec = ExperimentSpec("compile-ab", listOf(mapOf("suite" to "s")), measurement = Measurement.COMPILATION_LOG)
         val id = store.create("compile-ab", "main", emptyList(), experiment = spec)
         val arms = listOf(PlannedArm(Arm("baseline", emptyMap()), "abc"), PlannedArm(Arm("candidate", emptyMap()), "def"))
         store.plan(id, arms, listOf(Problem("s", "p")), Experiments.cases(1, 2, emptyList()), listOf("true" to 1L, "true" to 1L))
@@ -458,25 +458,30 @@ class PagesTest {
     }
 
     @Test
-    fun `vcpus are capped at the widest worker that may run the job without rewriting opaque repository CPU settings`() {
+    fun `opaque repository CPU settings are preserved without rewriting while retired sessionVcpus is rejected`() {
         val config = lab(cores = 8).copy(maxParallel = 6)
         val store = Store(config.database)
         testApplication {
             application { api(config, store, host) }
 
-            val created = client.post("/experiments") {
+            val rejected = client.post("/experiments") {
                 header(HttpHeaders.ContentType, "application/json")
                 setBody("""{"name": "e", "description": "d", "bench":{"manifest":"bench.json"},
                     "base": {"ref": "0123456789abcdef", "param.cpus": "12"}, "sessionVcpus": 40}""")
             }
+            assertEquals(HttpStatusCode.BadRequest, rejected.status)
+            assertContains(rejected.bodyAsText(), "sessionVcpus")
+
+            val created = client.post("/experiments") {
+                header(HttpHeaders.ContentType, "application/json")
+                setBody("""{"name": "e", "description": "d", "bench":{"manifest":"bench.json"},
+                    "base": {"ref": "0123456789abcdef", "param.cpus": "12"}}""")
+            }
             val body = Json.parseToJsonElement(created.bodyAsText()).jsonObject
             val job = store.job(body["id"]!!.jsonPrimitive.content.toLong())!!
-            val notes = body["notes"]!!.jsonArray.map { it.jsonPrimitive.content }
 
             assertEquals(HttpStatusCode.Created, created.status)
-            assertEquals(listOf(Experiments.AUTO_HOST, "12", "16"), listOf(job.experiment!!.host, job.experiment!!.base["param.cpus"], "${job.sessionVcpus}"))
-            assertEquals(listOf("capped: sessionVcpus=40 was asked, capped at the 16 the largest worker offers"), notes)
-            assertContains(jobPage(config.status, job, failedOnly = false), "sessionVcpus=40 was asked")
+            assertEquals(listOf(Experiments.AUTO_HOST, "12"), listOf(job.experiment.host, job.experiment.base["param.cpus"]))
         }
     }
 
@@ -488,7 +493,7 @@ class PagesTest {
     }
 
     private fun work(id: Long, host: HostPlacement, cases: Int, done: Int = 0, status: Status = Status.QUEUED, priority: Int = 0) = Job(
-        id, "e$id", "main", status = status, cancelRequested = false, setupDone = true, createdAt = 0, sessionVcpus = 5, priority = priority,
+        id, "e$id", "main", status = status, cancelRequested = false, setupDone = true, createdAt = 0, priority = priority,
         experiment = ExperimentSpec("e", listOf(mapOf("suite" to "s")), base = mapOf("timeout" to "360000"), host = host),
         counts = CommandCounts(cases, done, 0, 0),
     )
@@ -515,11 +520,11 @@ class PagesTest {
 
         val page = indexPage(config.status, host, listOf(measured, unplanned), emptyList(), emptyList(), 50, null, null, history)
 
-        // 80 cases of a minute, four at once.
-        assertContains(page, "≈1.3 core-h · ~20 min locally <span class=\"muted\">(measured)</span></div>")
-        // 977 cases of 9.6 s, four at once: 2.6 core-h and 40 min.
-        assertContains(page, "≈2.6 core-h · ~40 min locally <span class=\"muted\">(from run 6659)</span></div>")
-        assertContains(page, "~1 h for the local machine alone")
+        // 80 cases of a minute, six at once (two auto-packed 4-vCPU sessions on 8 cores).
+        assertContains(page, "≈1.3 core-h · ~14 min locally <span class=\"muted\">(measured)</span></div>")
+        // 977 cases of 9.6 s, six at once: 2.6 core-h and 27 min (rounded up to the minute).
+        assertContains(page, "≈2.6 core-h · ~27 min locally <span class=\"muted\">(from run 6659)</span></div>")
+        assertContains(page, "~40 min for the local machine alone")
     }
 
     @Test

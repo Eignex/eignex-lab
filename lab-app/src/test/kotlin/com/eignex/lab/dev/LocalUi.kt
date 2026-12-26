@@ -76,7 +76,7 @@ internal class LocalUi(val root: Path, port: Int = 8080, private val clock: () -
         Files.writeString(queueFile, Json.encodeToString(NomadQueueSettings("local-preview", "http://127.0.0.1:$port", targets)))
         config = Config(dataDir = root, corpusDir = root.resolve("corpus"), volumesRoot = root.resolve("volumes"),
             port = port, auth = Auth.Disabled, repoUrl = "https://github.com/Eignex/klause", minFreeBytes = 0,
-            cores = 8, maxParallel = 8, defaultParallel = 4, updateCheckSec = 0, dockerCleanupDays = 0,
+            cores = 8, maxParallel = 8, updateCheckSec = 0, dockerCleanupDays = 0,
             cpuCapabilities = CpuCapabilities("arm64", setOf("asimd"), "Simulated preview node", true),
             nomadQueueSettings = queueFile, nomadCapacitySettings = capacityFile)
         store = Store(config.database)

@@ -114,7 +114,7 @@ class NomadQueue(
         passSchedules = schedules
         invalidatePrioritySnapshot()
         try {
-        val backlog = active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested && it.preparedAdmissionHold == null }
+        val backlog = active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
         val boundJobs = store.execution.boundJobs()
         publishedSources.retain(active)
         active.map { it.id }.toSet().let { ids -> recordedBuilds.retainAll { it.first in ids }; waitingForBuild.keys.retainAll(ids) }
@@ -126,12 +126,10 @@ class NomadQueue(
             // stop scanning lower-priority backlog so the next pass (already woken) admits the higher-priority job first.
             if (deferredPriority != null && listed.priority < deferredPriority && asyncGeneration() != passGeneration) return
             var job = listed
-            var evaluatedSessionVcpus = job.sessionVcpus
             try {
                 val queueRecipe = store.execution.queueRecipe(job.id, this.settings)
                 // A tags edit may have won before the admission transaction; read the frozen input afterwards.
                 job = store.jobHeader(job.id) ?: continue
-                evaluatedSessionVcpus = job.sessionVcpus
                 if (job.paused || job.cancelRequested || job.status.isTerminal) continue
                 val spec = checkNotNull(job.experiment)
                 // Persisted jobs predate submission validation; refuse retired recipes before publishing or allocating.
@@ -173,9 +171,10 @@ class NomadQueue(
                 // The native worker shares the local machine: its sessions run at most the cases its memory allows
                 // ([Config.maxParallel]), and neither they nor its preparation hold more than its cores.
                 fun solveBudget(target: NomadQueueTarget, of: Job, minMemoryMiB: Int = 0,
-                                resources: com.eignex.lab.bench.BenchResources? = preparationForTarget(target)?.caseResources ?: preparedResources) = if (target.native)
-                    settings.solveBudgetForResources(target, of, resources, config.maxParallel, config.cores * 1000, minMemoryMiB = minMemoryMiB)
-                else settings.solveBudgetForResources(target, of, resources, minMemoryMiB = minMemoryMiB)
+                                resources: com.eignex.lab.bench.BenchResources? = preparationForTarget(target)?.caseResources ?: preparedResources,
+                                minCases: Int = 1) = if (target.native)
+                    settings.solveBudgetForResources(target, of, resources, config.maxParallel, config.cores * 1000, minCases = minCases, minMemoryMiB = minMemoryMiB)
+                else settings.solveBudgetForResources(target, of, resources, minCases = minCases, minMemoryMiB = minMemoryMiB)
                 // Count still-pending reservations before growing a cloud preparation into idle capacity.
                 val idle = mutableMapOf<String, List<Pair<Long, Long>>>()
                 fun preparationBudget(target: NomadQueueTarget, minMemoryMiB: Int = 0,
@@ -338,7 +337,6 @@ class NomadQueue(
                     continue
                 }
                 val current = store.jobHeader(job.id) ?: continue
-                evaluatedSessionVcpus = current.sessionVcpus
                 if (!current.setupDone || current.cancelRequested || current.paused || current.status.isTerminal) continue
                 if (store.unclaimed(job.id) == 0) continue
                 val firstSolve = sessions.none { it.executionClass == ExecutionClass.SOLVE }
@@ -361,17 +359,13 @@ class NomadQueue(
                 }
                 val pending = store.plans.pendingRowCount(job.id)
                 val caseCpus = preparedResources?.cpus ?: recipeSummary.arms.maxOf { it.arm.cores }
-                val minimumCpu = maxOf(MIN_SOLVE_CPU_MILLIS, Math.multiplyExact(caseCpus, 1000))
-                // The job's vCPUs are the width of each of its sessions ([NomadQueueSettings.solveBudget]); the live
-                // maxVcpusPerJob caps all of them together, so a job wider than one worker spreads over several nodes.
-                // Both hold at least its largest single case and the minimum worker reservation.
-                val cpuLimit = maxOf(Math.multiplyExact(this.settings.maxVcpusPerJob, 1000), minimumCpu)
-                // Scheduled runs and confirmations stay at their session width on the native worker so timed measurements
-                // keep isolation and let lower-priority work backfill; submitted jobs scale across free local cores up to cpuLimit.
-                val sessionCpuLimit = maxOf(Math.multiplyExact(current.sessionVcpus, 1000), minimumCpu)
-                val nativeLimit = if (current.nativeWidthCapped) sessionCpuLimit else cpuLimit
                 // Simultaneous arms: every session holds a slot per arm of the widest row, or waits for one that does.
                 val rowWidth = if (!spec.simultaneousArms) 1 else store.plans.maxRowWidth(job.id) ?: 1
+                val singleCaseCpu = sessionCpuMillis(1, caseCpus)
+                val minimumCpu = sessionCpuMillis(rowWidth, caseCpus)
+                // Solve sessions auto-pack up to maxSessionVcpus (overridden upward for wide cases or simultaneous rows)
+                // and fan out across local cores and cloud nodes up to the live maxVcpusPerJob ceiling.
+                val cpuLimit = maxOf(Math.multiplyExact(this.settings.maxVcpusPerJob, 1000), singleCaseCpu)
                 val perHostParallel = this.settings.perHostParallel
                 val preparedBundles = acceptedPreparations.flatMap { it.bundles }
                 val summaryBundles: List<BundleDescriptor> = if (buildTarget != null) preparation.bundles else
@@ -390,16 +384,17 @@ class NomadQueue(
                         }
                     }
                 }
+                val sessionBuildCpu = maxOf(Math.multiplyExact(settings.maxSessionVcpus, 1000), minimumCpu)
                 fun buildMemory(target: NomadQueueTarget): Int = settings.solveBuildMemoryMiB(
-                    target, current, summaryBundles, cpuCeiling = if (target.native) config.cores * 1000 else Int.MAX_VALUE)
+                    target, summaryBundles, sessionCpuMillis = sessionBuildCpu,
+                    cpuCeiling = if (target.native) config.cores * 1000 else Int.MAX_VALUE)
                 if (rowWidth > 1) {
                     val resources = preparedResources
-                    val resizeLimit = if (firstSolve) Placement.resizeLimit(spec, config.workers) else 0
-                    requirePairedRowFits(config, settings, targets, current.sessionVcpus, resources,
+                    requirePairedRowFits(config, settings, targets, resources,
                         resources?.cpus ?: Experiments.caseCpus(spec), rowWidth, cpuLimit, perHostParallel, buildTarget, prepared = true,
-                        resizeLimit = resizeLimit, minMemoryMiB = ::buildMemory)
+                        minMemoryMiB = ::buildMemory)
                 }
-                targets = targets.filter { solveBudget(it, current, buildMemory(it)) != null }
+                targets = targets.filter { solveBudget(it, current, buildMemory(it), minCases = rowWidth) != null }
                 require(targets.isNotEmpty()) { "no configured Nomad worker can run this experiment within its resource budget" }
                 if (!mayStartSolve) continue
                 // Existing sessions may have shrunk to fit prior capacity. Admit by actual remaining resources below,
@@ -407,11 +402,11 @@ class NomadQueue(
                 val limit = minOf(this.settings.maxSessionsPerJob, pending)
                 // [ceiling] is the most the native worker may hold in all with this session ([nativeCeiling]).
                 fun fittingNative(target: NomadQueueTarget, ceiling: Long, remainingCpu: Int, reservedCpu: Long, reservedMemory: Long,
-                                  jobNativeCpu: Long, jobNativeParallel: Int): ResourceBudget? {
+                                  jobNativeParallel: Int, maxSlots: Int): ResourceBudget? {
                     val maxNativeParallel = perHostParallel?.let { minOf(config.maxParallel, it) } ?: config.maxParallel
-                    val remainingParallel = (maxNativeParallel - jobNativeParallel).coerceAtLeast(0)
+                    val remainingParallel = minOf((maxNativeParallel - jobNativeParallel).coerceAtLeast(0), maxSlots)
                     return settings.solveBudgetForResources(target, current, preparationForTarget(target)?.caseResources ?: preparedResources, remainingParallel,
-                        cpuCeiling = minOf(remainingCpu.toLong(), ceiling - reservedCpu, nativeLimit - jobNativeCpu)
+                        cpuCeiling = minOf(remainingCpu.toLong(), ceiling - reservedCpu)
                             .coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
                         memoryCeiling = (target.template.budget.memoryMiB - reservedMemory).coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
                         minCases = rowWidth, minMemoryMiB = buildMemory(target))
@@ -430,8 +425,8 @@ class NomadQueue(
                     val liveSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                     val (nativeSolves, cloudSolves) = liveSolves.partition { store.execution.placement(it.id).native }
                     var jobCpu = liveSolves.sumOf { it.budget.cpuMillis }
-                    var jobNativeCpu = nativeSolves.sumOf { it.budget.cpuMillis.toLong() }
                     var jobNativeParallel = nativeSolves.sumOf { it.budget.parallel }
+                    var coveredRows = liveSolves.sumOf { (it.budget.parallel / rowWidth).coerceAtLeast(1) }
                     for (waiting in cloudSolves.filter { it.desired == Desired.RUN && it.allocation == null }) {
                         if (!nativePrebuilt) {
                             val placement = store.execution.placement(waiting.id)
@@ -443,63 +438,68 @@ class NomadQueue(
                                 continue
                             }
                         }
+                        val waitingRows = (waiting.budget.parallel / rowWidth).coerceAtLeast(1)
+                        val replacementSlots = ((pending - (coveredRows - waitingRows)).coerceAtLeast(1)) * rowWidth
                         val budget = fittingNative(nativeTarget, ceiling, cpuLimit - jobCpu + waiting.budget.cpuMillis, reservedCpu, reservedMemory,
-                            jobNativeCpu, jobNativeParallel) ?: continue
+                            jobNativeParallel, replacementSlots) ?: continue
                         if (store.execution.loseUnallocatedSession(waiting.id, "placement-native-capacity")) {
                             invalidatePrioritySnapshot()
                             reservedCpu += budget.cpuMillis
                             reservedMemory += budget.memoryMiB
                             jobCpu += budget.cpuMillis - waiting.budget.cpuMillis
-                            jobNativeCpu += budget.cpuMillis
                             jobNativeParallel += budget.parallel
+                            coveredRows += (budget.parallel / rowWidth).coerceAtLeast(1) - waitingRows
                         }
                     }
                     sessions = store.execution.sessions(job.id)
                 }
-                leaveShortage(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
-                leaveQuotaLimited(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
-                moveToWarmCloud(current, targets, sessions, settings) { checkNotNull(solveBudget(it, current, buildMemory(it))) }?.let { sessions = it }
+                leaveShortage(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }?.let { sessions = it }
+                leaveQuotaLimited(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }?.let { sessions = it }
+                moveToWarmCloud(current, targets, sessions, settings) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }?.let { sessions = it }
                 val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                 var keptCpu = 0
-                var keptNativeCpu = 0L
                 var keptWorkers = 0
                 for (session in active.filter { it.desired == Desired.RUN }) {
-                    val isNative = store.execution.placement(session.id).native
-                    val exceedsNative = isNative && (session.budget.cpuMillis > sessionCpuLimit || keptNativeCpu + session.budget.cpuMillis > nativeLimit)
-                    if (keptWorkers >= limit || keptCpu + session.budget.cpuMillis > cpuLimit || exceedsNative) store.execution.drain(session.id)
+                    if (keptWorkers >= limit || keptCpu + session.budget.cpuMillis > cpuLimit) store.execution.drain(session.id)
                     else {
                         keptWorkers++
                         keptCpu += session.budget.cpuMillis
-                        if (isNative) keptNativeCpu += session.budget.cpuMillis
                     }
                 }
                 var admittedSolve = false
                 if (active.size < limit) {
-                    val ordered = orderedForSolve(targets, { buildMemory(it) == 0 }) { checkNotNull(solveBudget(it, current, buildMemory(it))) }
+                    val ordered = orderedForSolve(targets, { buildMemory(it) == 0 }) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }
                     fun solving(enforcement: CpuEnforcement) = sessions.filter { session -> session.executionClass == ExecutionClass.SOLVE &&
                         session.desired != Desired.STOP && store.execution.placement(session.id).enforcement == enforcement }
                     fun cloudSessions() = solving(CpuEnforcement.HARD_QUOTA)
                     for (index in active.size until limit) {
                         if (!backend.mayStartSolve()) break
                         if (deferredPriority != null && current.priority < deferredPriority && asyncGeneration() != passGeneration) return
+                        var livePending = pending
                         if (index > active.size) {
                             val refreshed = store.jobHeader(job.id) ?: break
                             if (!refreshed.setupDone || refreshed.cancelRequested || refreshed.paused || refreshed.status.isTerminal) break
                             if (store.unclaimed(job.id) == 0) break
+                            livePending = store.plans.pendingRowCount(job.id)
                             val liveCount = sessions.count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-                            if (liveCount >= minOf(this.settings.maxSessionsPerJob, store.plans.pendingRowCount(job.id))) break
+                            if (liveCount >= minOf(this.settings.maxSessionsPerJob, livePending)) break
                         }
-                        val remainingCpu = cpuLimit - sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }.sumOf { it.budget.cpuMillis }
+                        val liveSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
+                        val coveredRows = liveSolves.sumOf { (it.budget.parallel / rowWidth).coerceAtLeast(1) }
+                        val remainingRows = livePending - coveredRows
+                        if (remainingRows <= 0) break
+                        val remainingSlots = remainingRows * rowWidth
+                        val remainingCpu = cpuLimit - liveSolves.sumOf { it.budget.cpuMillis }
                         val reserved = store.execution.nativeReservation(nativeCpu(ExecutionClass.SOLVE))
                         val nativeSessions = solving(CpuEnforcement.ADVISORY_NATIVE)
-                        val jobNativeCpu = nativeSessions.sumOf { it.budget.cpuMillis.toLong() }
                         val jobNativeParallel = nativeSessions.sumOf { it.budget.parallel }
                         val ceilings = ordered.filter { it.native }.associateWith { nativeCeiling(job.id, it) }
+                        val cloudMaxCases = perHostParallel?.let { minOf(remainingSlots, it) } ?: remainingSlots
                         fun fitting(target: NomadQueueTarget): ResourceBudget? = if (!target.native)
                             settings.solveBudgetForResources(target, current, preparationForTarget(target)?.caseResources ?: preparedResources,
-                                cpuCeiling = remainingCpu, minCases = rowWidth, minMemoryMiB = buildMemory(target))
+                                maxCases = cloudMaxCases, cpuCeiling = remainingCpu, minCases = rowWidth, minMemoryMiB = buildMemory(target))
                         else
-                            ceilings[target]?.let { fittingNative(target, it, remainingCpu, reserved.first, reserved.second, jobNativeCpu, jobNativeParallel) }
+                            ceilings[target]?.let { fittingNative(target, it, remainingCpu, reserved.first, reserved.second, jobNativeParallel, remainingSlots) }
                         val available = ordered.mapNotNull { target -> fitting(target)?.takeIf { it.cpuMillis <= remainingCpu }?.let { target to it } }
                             .filter { (target, _) ->
                                 // A per-host cap needs the previous cloud placement bound before deciding which hosts still have
@@ -535,7 +535,7 @@ class NomadQueue(
                             }.keys
                         backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target, ExecutionClass.SOLVE),
                             nativeBuildsApart = target.native && config.buildCores > 0, excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
-                            settings.workerApi, expectedSessionVcpus = current.sessionVcpus)
+                            settings.workerApi)
                         invalidatePrioritySnapshot()
                         sessions = store.execution.sessions(job.id)
                         admittedSolve = true
@@ -563,15 +563,8 @@ class NomadQueue(
                 }
             } catch (failure: Exception) {
                 if (failure is InterruptedException) throw failure
-                if (failure is PreparedAdmissionRequired) {
-                    val instruction = when (val hold = failure.hold) {
-                        is PreparedAdmissionHold.Width -> "run lab session-vcpus ${job.id} ${hold.minSessionVcpus}, then lab resume ${job.id}"
-                    }
-                    store.execution.holdPreparedAdmission(job.id, failure.hold,
-                        "Nomad admission: ${failure.message}; $instruction", expectedSessionVcpus = evaluatedSessionVcpus)
-                } else if (failure is IllegalArgumentException && failure.rejectsAdmission) {
-                    store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message?.take(1024)}",
-                        expectedSessionVcpus = evaluatedSessionVcpus)
+                if (failure is IllegalArgumentException && failure.rejectsAdmission) {
+                    store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message?.take(1024)}")
                 } else System.err.println("nomad queue job ${job.id}: ${describeFailure(failure)}; will retry")
             }
         }

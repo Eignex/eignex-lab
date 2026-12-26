@@ -6,7 +6,7 @@ import com.eignex.lab.domain.NomadPlatform
 
 /**
  * Where a job may run, decided by the lab: ordinary jobs go to the local machine first, then a cloud node
- * (Nomad workers). Jobs eligible for the local machine have cores and `vcpus` capped to it at submit
+ * (Nomad workers). Jobs eligible for the local machine have per-arm `processors` capped to it at submit
  * ([Experiments.capToLocal]); explicit node selectors can instead require a compatible cloud node. Its
  * [ExperimentSpec.host] records the decision for the queue: `lab` for a job only the local machine runs, `auto` for one
  * the local machine and cloud nodes share, each running whole iterations of it, or `aws` for cloud-only work.
@@ -134,20 +134,6 @@ object Placement {
     /** The most cores a case of [spec] can have where it may run: the local machine's when its tags match it. */
     fun coreLimit(spec: ExperimentSpec, workers: Workers): Int =
         if (NodeTags.matches(spec.nodeTags, workers.local.tags)) workers.local.cores else cloudCoreLimit(spec, workers)
-
-    /**
-     * The most `vcpus` a job of [spec] may have: the local machine's cores when only it may run the job, else the widest
-     * worker's that may. A paired row too wide for the local machine's performance cores then still runs, on a cloud node.
-     */
-    fun widthLimit(spec: ExperimentSpec, workers: Workers, staysLocal: Boolean, cloudSchedule: Boolean = false): Int {
-        if (!NodeTags.matches(spec.nodeTags, workers.local.tags)) return cloudCoreLimit(spec, workers, cloudSchedule)
-        return if (staysLocal) workers.local.cores else maxOf(workers.local.cores, cloudCoreLimit(spec, workers, cloudSchedule))
-    }
-
-    /** The vCPU ceiling used by a job's resize control. */
-    fun resizeLimit(spec: ExperimentSpec, workers: Workers): Int =
-        if (spec.host == Experiments.AWS_HOST) coreLimit(spec, workers)
-        else widthLimit(spec, workers, staysLocal = spec.host == Experiments.LAB_HOST)
 
     /** A job that may run on a cloud node needs the lab's cloud settings, runs repository-owned work, and fits a node. */
     fun requireFits(spec: ExperimentSpec, workers: Workers) {
