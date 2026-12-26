@@ -676,7 +676,7 @@ ${'$'}| = 1; print "ok\n";
         val self = ProcessHandle.current().pid()
         val result = HashMap<Long, String>()
         if (mac) {
-            val text = try { runBoundedTool("/bin/ps", "-A", "-o", "pid=,pgid=") } catch (_: Exception) { return emptyMap() }
+            val text = runBoundedTool("/bin/ps", "-A", "-o", "pid=,pgid=")
             for (line in text.lines()) {
                 val parts = line.trim().split(Regex("\\s+"))
                 if (parts.size == 2) {
