@@ -558,7 +558,10 @@ run_watchdog() {
               WHERE p.job_id = j.id), json('[]'))
           )), '[]')
           FROM jobs j
-          WHERE j.backend='nomad' AND j.status IN ('QUEUED','RUNNING') AND j.paused=0 AND j.cancel_requested=0;")"; then
+          WHERE j.backend='nomad' AND j.status IN ('QUEUED','RUNNING') AND j.paused=0 AND j.cancel_requested=0
+            AND (j.setup_done = 0 OR EXISTS (
+              SELECT 1 FROM commands c WHERE c.job_id = j.id AND c.status = 'QUEUED' AND c.host IS NULL
+            ));")"; then
           if jq -e --argjson targets "$idle_targets_json" '
             any(.[];
               (.host // "auto") as $host

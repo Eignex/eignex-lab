@@ -415,6 +415,27 @@ JSON
   check "names hung source publication" grep -q 'loop-stalled:nomad-source-publication' <<< "$(jq -r '.lastRestartReason' <<< "$out")"
 }
 
+test_excludes_jobs_only_awaiting_result_validation_from_starvation() {
+  setup
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[{"ID":"n-mac","Name":"mac-1","NodeClass":"mac-arm64","Status":"ready","SchedulingEligibility":"eligible","Meta":{}}]
+JSON
+  # Job is RUNNING with setup_done=1 and all commands already DONE (no unclaimed runnable work; only checks remain).
+  sqlite3 "$data/lab.db" "
+    INSERT INTO jobs (id, name, ref, status, setup_done, created_at, backend, host) VALUES (1, 'validating', 'main', 'RUNNING', 1, 100, 'nomad', 'lab');
+    INSERT INTO commands (job_id, idx, cmd, timeout_sec, status) VALUES (1, 0, 'true', 60, 'DONE');
+  "
+  write_heartbeats 1000000 100000 '{"nomad-admission":{"inProgress":false,"passes":10,"ok":true}}'
+  local out
+  out="$(run_wd --now 1000 --starvation-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "pass 1 does not restart"
+
+  write_heartbeats 1400000 100000 '{"nomad-admission":{"inProgress":false,"passes":12,"ok":true}}'
+  out="$(run_wd --now 1400 --starvation-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "never restarts when job only awaits result validation"
+  equal 0 "$(jq '.stalls | length' <<< "$out")" "no false starvation stall when zero unclaimed cases remain"
+}
+
 test_skips_cleanly_when_no_coordinator_configured() {
   setup
   rm -f "$data/nomad/coordinator.json"

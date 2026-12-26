@@ -211,6 +211,36 @@ class CoordinatorHypervisorTest {
         assertEquals(2, store.execution.checksComplete(oldJob).size, "pass 3 finishes remaining check of older full-scan job")
     }
 
+    @Test fun `reconcile retains failing full-scan job for retry without immediate wakeup spin`() {
+        val wakeCount = AtomicInteger(0)
+        var failCheck = true
+        val backend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            checkCase = { _, _ ->
+                if (failCheck) error("transient check error")
+                "ok"
+            },
+            observeBudgetMs = 2_000L,
+            wakeReconcile = { wakeCount.incrementAndGet() })
+        val (oldJob, oldManifest, oldTemplate) = jobSetup(1, priority = 0, sessionId = "fail-scan")
+        val sOld = backend.enqueue(oldJob, oldManifest, oldTemplate, "http://127.0.0.1:8091")
+        commitCases(backend, sOld, "alloc-fail")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${root.resolve("lab.db")}").use { conn ->
+            conn.createStatement().executeUpdate(
+                "UPDATE jobs SET status = 'CANCELLED', finished_at = ${now() - 2 * 3_600_000L}, running_since = NULL, local = 0, paused = 0 WHERE id = $oldJob")
+        }
+        wakeCount.set(0)
+
+        // Pass 1 fails observation: job stays retained in full-scan backlog, but must NOT trigger an immediate wakeup spin.
+        backend.reconcile()
+        assertEquals(0, store.execution.checksComplete(oldJob).size)
+        assertEquals(0, wakeCount.get(), "failed observation must back off instead of immediately waking reconciler")
+
+        // Next scheduled pass retries the retained job and completes its check once healthy.
+        failCheck = false
+        backend.reconcile()
+        assertEquals(1, store.execution.checksComplete(oldJob).size)
+    }
+
     @Test fun `heartbeats and watchdog reports are written and exposed on health endpoint`() = testApplication {
         val clock = AtomicLong(1_700_000_000_000L)
         var volumeIssue: String? = null

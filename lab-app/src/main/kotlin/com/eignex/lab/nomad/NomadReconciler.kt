@@ -120,7 +120,6 @@ internal class NomadReconciler(
             observedCount += 1
         }
         if (!moreWork && observedCount == toObserve.size) observedInCycle.clear()
-        if (pendingFullScanJobs.isNotEmpty()) moreWork = true
         onPlacedPending(placedPendingByJob.values.flatten().toSet())
         pendingLogs += logJobs
         pendingLogs.removeAll { job -> writeLog(job) { projectLog(job) } }
