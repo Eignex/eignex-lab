@@ -13,13 +13,13 @@ object Yices2Reference {
         val identity = ReferenceIdentity.native(binary, budget.timeoutMillis)
         return CorpusFiles.withPlainFile(instance.model) { file ->
             val expectedQueries = SmtLibScript.countCheckSats(file)
-            val incremental = expectedQueries > 1
+            val incrementalFlag = expectedQueries > 1 || SmtLibScript.hasStackCommands(file)
             val remaining = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
             check(remaining > 0) { "yices2 identity exhausted the reference case budget" }
             val timeoutSec = ((remaining + 999) / 1000).coerceAtLeast(1)
             val cmd = buildList {
                 add(identity.executable)
-                if (incremental) add("--incremental")
+                if (incrementalFlag) add("--incremental")
                 add("--timeout=$timeoutSec")
                 add(file.absolutePath)
             }
@@ -33,7 +33,11 @@ object Yices2Reference {
                 killed = proc.timedOut,
                 expectedQueries = expectedQueries,
             )
-            val versionTag = if (incremental) "--incremental|yices2-incremental-v1" else "yices2-reference-v1"
+            val versionTag = when {
+                expectedQueries > 1 -> "--incremental|yices2-incremental-v1"
+                incrementalFlag -> "--incremental|yices2-reference-v1"
+                else -> "yices2-reference-v1"
+            }
             result.copy(stats = result.stats + identity.stats +
                 ("referenceVersion" to "${identity.stats.getValue("referenceVersion")}|$versionTag"))
         }

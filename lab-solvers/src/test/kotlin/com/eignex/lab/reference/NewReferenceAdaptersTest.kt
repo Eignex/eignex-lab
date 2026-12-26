@@ -31,25 +31,42 @@ class NewReferenceAdaptersTest {
     }
 
     @Test
-    fun `OpenSmtReference captures stderr version banner and solves SMT-LIB`() {
+    fun `OpenSmtReference captures stderr version banner, stages non-smt2 suffix, and enforces strict deadline`() {
         val dir = testDir("opensmt-ref").toFile()
         val fake = script(dir, "opensmt", """
             #!/bin/sh
             if [ "${'$'}1" = "--version" ]; then echo "v2.9.2" >&2; exit 0; fi
-            echo "unsat"
+            case "${'$'}1" in
+              *.smt2) echo "unsat" ;;
+              *) echo "(error \"extension not recognized\")"; exit 1 ;;
+            esac
         """.trimIndent())
-        val smt = File(dir, "m.smt2").apply {
+        val smt = File(dir, "model_without_ext").apply {
             writeText("(set-logic QF_LIA)\n(check-sat)\n")
         }
         val res = OpenSmtReference.run(Instance("m", Format.SMTLIB, smt), Budget(5_000), binary = fake.path)
         assertEquals(false, res.feasible)
         assertTrue(res.proven)
+        assertTrue(res.command.endsWith(".smt2"))
         assertTrue(res.stats["referenceVersion"].orEmpty().startsWith("v2.9.2|sha256="))
         assertTrue(res.stats["referenceVersion"].orEmpty().endsWith("|opensmt-reference-v1"))
+
+        val slow = script(dir, "opensmt-slow", """
+            #!/bin/sh
+            if [ "${'$'}1" = "--version" ]; then echo "v2.9.2" >&2; exit 0; fi
+            sleep 10
+            echo "sat"
+        """.trimIndent())
+        val timedOut = OpenSmtReference.run(Instance("slow", Format.SMTLIB, smt), Budget(500), binary = slow.path)
+        assertNull(timedOut.feasible)
+        assertFalse(timedOut.proven)
+        assertEquals("timeout", timedOut.stats["referenceStatus"])
+        assertEquals("true", timedOut.stats["referenceWatchdogKilled"])
+        assertTrue((timedOut.elapsedMs ?: Long.MAX_VALUE) < 5_000L)
     }
 
     @Test
-    fun `Yices2Reference passes incremental flag on multi-query scripts`() {
+    fun `Yices2Reference passes incremental flag on multi-query and single-query push-pop scripts`() {
         val dir = testDir("yices2-ref").toFile()
         val fake = script(dir, "yices-smt2", """
             #!/bin/sh
@@ -67,6 +84,20 @@ class NewReferenceAdaptersTest {
         assertTrue("--timeout=" in res.command)
         assertTrue(res.stats["referenceVersion"].orEmpty().startsWith("Yices 2.8.0|sha256="))
         assertTrue(res.stats["referenceVersion"].orEmpty().endsWith("|--incremental|yices2-incremental-v1"))
+
+        val singleFake = script(dir, "yices-smt2-single", """
+            #!/bin/sh
+            if [ "${'$'}1" = "--version" ]; then echo "Yices 2.8.0"; exit 0; fi
+            echo "sat"
+        """.trimIndent())
+        val pushPopSingle = File(dir, "pushpop.smt2").apply {
+            writeText("(set-logic QF_LIA)\n(push 1)\n(check-sat)\n(pop 1)\n")
+        }
+        val singleRes = Yices2Reference.run(Instance("pp", Format.SMTLIB, pushPopSingle), Budget(5_000), binary = singleFake.path)
+        assertEquals(true, singleRes.feasible)
+        assertTrue(singleRes.proven)
+        assertTrue("--incremental" in singleRes.command)
+        assertTrue(singleRes.stats["referenceVersion"].orEmpty().endsWith("|--incremental|yices2-reference-v1"))
     }
 
     @Test
@@ -235,6 +266,17 @@ class NewReferenceAdaptersTest {
         assertEquals(false, inf.result.feasible)
         assertTrue(inf.result.proven)
         assertNull(inf.result.objective)
+
+        // Gap-limited optimal status (primal=1e9, dual=999999950 -> relative gap 5e-8 > 1e-9) stays unproven.
+        val gapLimited = ShotReference.reported(
+            stdout = " Objective function direction: minimize\n Globally optimal primal solution found.\n Objective bound (minimization) [dual, primal]: [999999950, 1000000000].\n",
+            stderr = "", exitCode = 0, elapsedMs = 5, timedOut = false,
+            osrlXml = null, command = "SHOT", optimize = true, nlVariables = 1, evidence = emptyMap(),
+        )
+        assertEquals(true, gapLimited.result.feasible)
+        assertFalse(gapLimited.result.proven)
+        assertEquals(1_000_000_000.0, gapLimited.result.objective)
+        assertTrue(gapLimited.result.stats["proof"].orEmpty().startsWith("gap-limited"))
     }
 
     @Test

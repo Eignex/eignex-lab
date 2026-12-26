@@ -35,14 +35,16 @@ internal class WatchedProcess private constructor(val process: Process) : AutoCl
             builder: ProcessBuilder,
             timeoutMillis: Long,
             input: ((Writer) -> Unit)? = null,
+            strictTimeout: Boolean = false,
             onTimeout: () -> Unit = {},
         ): WatchedProcess = startBytes(builder, timeoutMillis,
-            input?.let { write -> { output -> output.bufferedWriter().use(write) } }, onTimeout)
+            input?.let { write -> { output -> output.bufferedWriter().use(write) } }, strictTimeout, onTimeout)
 
         fun startBytes(
             builder: ProcessBuilder,
             timeoutMillis: Long,
             input: ((OutputStream) -> Unit)?,
+            strictTimeout: Boolean = false,
             onTimeout: () -> Unit,
         ): WatchedProcess {
             val watched = WatchedProcess(builder.start())
@@ -52,11 +54,17 @@ internal class WatchedProcess private constructor(val process: Process) : AutoCl
             } else {
                 watched.writer = daemon { runCatching { process.outputStream.use(input) } }
             }
+            val deadlineMillis = if (strictTimeout) timeoutMillis.coerceAtLeast(1) else timeoutMillis * 2 + GRACE_MS
             watched.watchdog = daemon {
                 runCatching {
-                    if (!process.waitFor(timeoutMillis * 2 + GRACE_MS, TimeUnit.MILLISECONDS)) {
+                    if (!process.waitFor(deadlineMillis, TimeUnit.MILLISECONDS)) {
                         watched.timedOutFlag.set(true)
-                        try { onTimeout() } finally { process.destroyForcibly() }
+                        try {
+                            onTimeout()
+                        } finally {
+                            process.descendants().forEach { it.destroyForcibly() }
+                            process.destroyForcibly()
+                        }
                     }
                 }
             }

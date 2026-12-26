@@ -21,7 +21,7 @@ object ShotReference {
     private const val INFINITY = 1e100
     private val controls = linkedMapOf(
         "Termination.ObjectiveGap.Absolute" to "1e-7",
-        "Termination.ObjectiveGap.Relative" to "1e-7",
+        "Termination.ObjectiveGap.Relative" to "0",
         "Output.File.LogLevel" to "0",
     )
 
@@ -133,8 +133,9 @@ object ShotReference {
             exitCode != 0 -> "error"
             else -> "unknown"
         }
+        // Match MpsReference.result's stricter 1e-9 relative closure tolerance so gap-limited optima stay unproven.
         val closed = primal != null && dual != null &&
-            abs(primal - dual) <= max(1e-6, 1e-6 * max(abs(primal), abs(dual)))
+            abs(primal - dual) <= max(1e-6, 1e-9 * max(abs(primal), abs(dual)))
         val assignment = parsedOsrl?.variables
             ?.takeIf { status !in setOf("error", "infeasible") && (nlVariables == null || it.size == nlVariables) }
             ?.entries?.sortedBy { it.key }
