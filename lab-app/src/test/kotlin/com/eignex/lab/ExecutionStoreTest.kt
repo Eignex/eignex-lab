@@ -392,9 +392,9 @@ class ExecutionStoreTest {
         store.plan(id, Experiments.arms(spec).map { PlannedArm(it, "sha") }, List(problems) { Problem("s", "p$it") }, cases, cases.map { "true" to 10L })
         return id
     }
-    private fun bind(id: Long, name: String = "s", s: Store = store): ExecutionSession {
-        s.execution.createSession(name, id, ExecutionClass.SOLVE, "release-1", budget, token, "{}", 1000)
-        return s.execution.bind(name, token, "alloc-$name", "node-$name", "release-1", 1000)
+    private fun bind(id: Long, name: String = "s", s: Store = store, at: Long = 1000): ExecutionSession {
+        s.execution.createSession(name, id, ExecutionClass.SOLVE, "release-1", budget, token, "{}", at)
+        return s.execution.bind(name, token, "alloc-$name", "node-$name", "release-1", at)
     }
     private fun result(claim: IterationClaim, at: Long = 1010) = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, at, at + 10, "{}") })
     private fun commit(claim: IterationClaim, at: Long = 1010) {
@@ -563,8 +563,9 @@ class ExecutionStoreTest {
         val failedManifest = kotlinx.serialization.json.Json.encodeToString(WorkManifest.serializer(),
             WorkManifest("f-latest", "r1", benchSpec, listOf(arm), emptyList(), listOf(bundle), budget, preparationTimeoutSec = 60))
         store.execution.createSession("f-old", failed, ExecutionClass.PREPARE, "r1", budget, token, "{}", 1000, manifest = "{}")
+        store.execution.loseSession("f-old", "stop")
         store.execution.createSession("f-latest", failed, ExecutionClass.PREPARE, "r1", budget, token, "{}", 1001, manifest = failedManifest)
-        store.execution.loseSession("f-old", "stop"); store.execution.loseSession("f-latest", "stop")
+        store.execution.loseSession("f-latest", "stop")
         store.finish(failed, Status.FAILED, "boom")
 
         assertEquals(2, store.executionMaintenance.dropEndedManifests(doneBefore = Long.MAX_VALUE, cancelledBefore = Long.MAX_VALUE, failedBefore = Long.MAX_VALUE))
@@ -706,7 +707,7 @@ class ExecutionStoreTest {
         val id = bench(); bind(id)
         store.execution.claim("s", token, "alloc-s", 1100)!!
         store.execution.loseSession("s", "infrastructure:lost", 1300)
-        bind(id, "replacement")
+        bind(id, "replacement", at = 1300)
         assertEquals(200L, Store(file).execution.remainingRunMs("replacement", 1800))
         store.execution.expireRunDeadlines(2000)
         assertEquals(Status.FAILED, store.job(id)!!.status)
@@ -811,7 +812,7 @@ class ExecutionStoreTest {
         val first = store.execution.claim("first", token, "alloc-first", 1100)!!
         assertEquals(800, store.execution.remainingRunMs("first", 1200))
         store.execution.loseSession("first", "infrastructure:lost", 1300)
-        bind(id, "second")
+        bind(id, "second", at = 1300)
         assertEquals(200, Store(file).execution.remainingRunMs("second", 1800))
         store.execution.claim("second", token, "alloc-second", 1800)!!
         assertFailsWith<ExecutionFenced> { store.execution.runTimedOut(first.owner, 1801) }

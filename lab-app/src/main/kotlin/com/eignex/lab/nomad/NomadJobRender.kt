@@ -69,12 +69,10 @@ internal fun NomadBatchJob.render(priority: Int = 0): JsonObject = buildJsonObje
                 put("Interval", 86_400_000_000_000L)
                 put("Delay", 15_000_000_000L)
             }
+            // The coordinator manages replacement sessions explicitly; Nomad must not spawn duplicate allocations
+            // on a stopped or superseded session.
             putJsonObject("ReschedulePolicy") {
-                put("Attempts", 3)
-                put("Interval", 3_600_000_000_000L)
-                put("Delay", 15_000_000_000L)
-                put("DelayFunction", "exponential")
-                put("MaxDelay", 120_000_000_000L)
+                put("Attempts", 0)
                 put("Unlimited", false)
             }
             putJsonArray("Tasks") { add(task()) }
