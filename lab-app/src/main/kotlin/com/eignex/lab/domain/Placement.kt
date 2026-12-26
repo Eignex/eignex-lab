@@ -19,13 +19,21 @@ object Placement {
     val CLOUD_REFERENCE_SOLVERS = setOf(
         "z3",
         "cvc5",
+        "bitwuzla",
+        "opensmt",
+        "yices2",
         "kissat",
         "clasp",
+        "uwrmaxsat",
+        "roundingsat",
         "highs",
         "scip",
+        "shot",
         "cp-sat",
         "chuffed",
         "gecode",
+        "choco",
+        "pumpkin",
     )
 
     /** Ordinary jobs may borrow idle native capacity, but cannot pin themselves to it. */
