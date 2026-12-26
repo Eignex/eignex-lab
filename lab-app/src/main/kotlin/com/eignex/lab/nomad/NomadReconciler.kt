@@ -74,7 +74,8 @@ internal class NomadReconciler(
         logJobs += store.execution.pendingProjectionJobs(if (full) null else at - FULL_PROJECTION_SCAN_MS)
         if (full) fullProjectionScanAt = at
         val placedPending = HashSet<String>()
-        for (job in store.jobsByIds(logJobs.toList()).filter { it.runsOnNomad }) {
+        for (job in store.jobsByIds(logJobs.toList()).filter { it.runsOnNomad }
+            .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })) {
             try { observe(job, placedPending) }
             catch (failure: Exception) { println("nomad job ${job.id} observation failed: ${describeFailure(failure)}") }
         }
@@ -111,29 +112,36 @@ internal class NomadReconciler(
     }
 
     private fun observe(job: Job, placedPending: MutableSet<String>) {
-        val checked = store.execution.checksComplete(job.id)
+        val checked = store.execution.checksComplete(job.id).toMutableSet()
         val ingested = store.execution.ingested(job.id)
         val acceptedIndices = store.execution.acceptedIndices(job.id)
         val prepared = acceptedIndices.any { it.first == ExecutionStore.PREPARATION }
-        // Results are large: read only those an iteration still needs, its projection or a case check.
-        for ((iteration, indices) in acceptedIndices) {
-            if (iteration in ingested && indices.all { it in checked }) continue
-            val result = store.execution.accepted(job.id, iteration) ?: continue
-            if (iteration !in ingested) {
-                if (!projectResult(job.id, iteration) { project(job.id, iteration, result) }) continue
-                store.execution.markIngested(job.id, iteration)
+        val completedChecks = mutableListOf<Pair<Int, String>>()
+        // Results are large: read them only inside background projection work when ingestion is still pending;
+        // already-ingested iterations already carry their exact committed case indices here.
+        try {
+            for ((iteration, indices) in acceptedIndices) {
+                if (iteration in ingested && indices.all { it in checked }) continue
+                if (iteration !in ingested) {
+                    if (!projectResult(job.id, iteration) {
+                        val result = store.execution.accepted(job.id, iteration) ?: return@projectResult
+                        project(job.id, iteration, result)
+                    }) continue
+                    store.execution.markIngested(job.id, iteration)
+                }
+                for (index in indices) if (index !in checked) {
+                    val detail = checkCase(job.id, index) ?: continue
+                    completedChecks += index to detail
+                    checked += index
+                }
             }
-            for (case in result.cases) if (case.index !in checked) {
-                val detail = checkCase(job.id, case.index) ?: continue
-                store.execution.checkComplete(job.id, case.index, detail)
-            }
+        } finally {
+            if (completedChecks.isNotEmpty()) store.execution.checkCompleteBatch(job.id, completedChecks)
         }
-        val current = store.job(job.id)!!
+        val current = store.jobSummary(job.id) ?: return
         if (current.status.isTerminal) return
-        if (current.planned && current.commands.all { it.status in setOf(Status.DONE, Status.FAILED) } &&
-            // Read once, after the checks above added to it, not once per command.
-            store.execution.checksComplete(job.id).let { done -> current.commands.all { it.index in done } }) {
-            // finishIfComplete rechecks cancellation and projections under the store's write lock.
+        if (current.planned && current.done == current.total && checked.size >= current.total) {
+            // finishIfComplete rechecks cancellation, command statuses, checks and projections under the store's write lock.
             if (store.execution.finishIfComplete(job.id)) {
                 for (s in store.execution.sessions(job.id).filter { it.desired != Desired.STOP }) store.execution.loseSession(s.id, "completed")
             }
@@ -228,7 +236,7 @@ internal class NomadReconciler(
                 placedPending += s.id
             }
         }
-        if (store.job(job.id)?.status?.isActive != true) return
+        if (store.jobStatus(job.id)?.isActive != true) return
         val sessions = store.execution.sessions(job.id)
         val stopped = sessions.isNotEmpty() && sessions.all { it.desired == Desired.STOP }
         // Every real worker must have retired first. Retain elapsed allowance, then stop charging idle
@@ -265,7 +273,7 @@ internal class NomadReconciler(
     }
 
     private fun projectLog(job: Long) {
-        val current = store.job(job) ?: return
+        val current = store.jobHeader(job) ?: return
         val marker = Triple(store.execution.lastEventId(job), current.status, current.error)
         if (projectedLogs[job] == marker) return
         val events = store.execution.events(job)

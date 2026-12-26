@@ -56,6 +56,8 @@ class NomadQueue(
     private val spotShortages: () -> Set<String> = { emptySet() },
     /** Latest capacity snapshot, used for Spot shortages and quota-group headroom. */
     private val capacitySnapshot: () -> CapacitySnapshot? = { null },
+    /** Monotonic counter bumped whenever async source publication or preparation planning completes. */
+    private val asyncGeneration: () -> Long = { 0L },
 ) {
     private val publishedSources = QueueSourcePublications()
     private val acceptedBuilds = AcceptedBuilds(config.dataDir.resolve("nomad/accepted-builds"))
@@ -76,14 +78,19 @@ class NomadQueue(
         val boundJobs = store.execution.boundJobs()
         publishedSources.retain(active)
         active.map { it.id }.toSet().let { ids -> recordedBuilds.retainAll { it.first in ids }; waitingForBuild.keys.retainAll(ids) }
+        val passGeneration = asyncGeneration()
+        var deferredPriority: Int? = null
         for (listed in active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
             .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })) {
+            // If a higher-priority job waited on async source publication or planning and async work just finished,
+            // stop scanning lower-priority backlog so the next pass (already woken) admits the higher-priority job first.
+            if (deferredPriority != null && listed.priority < deferredPriority && asyncGeneration() != passGeneration) return
             var job = listed
             var evaluatedSessionVcpus = job.sessionVcpus
             try {
                 val queueRecipe = store.execution.queueRecipe(job.id, this.settings)
                 // A tags edit may have won before the admission transaction; read the frozen input afterwards.
-                job = store.job(job.id) ?: continue
+                job = store.jobHeader(job.id) ?: continue
                 evaluatedSessionVcpus = job.sessionVcpus
                 if (job.paused || job.cancelRequested || job.status.isTerminal) continue
                 val spec = checkNotNull(job.experiment)
@@ -168,7 +175,12 @@ class NomadQueue(
                     } else {
                         val sourceTargets = (targets + candidates).distinctBy { it.template.nodeClass }
                         val key = QueueSourceKey(job.id, spec, sourceTargets, settings)
-                        publishedSources.get(key) ?: source(job, sourceTargets, settings)?.also { publishedSources.put(key, it) } ?: continue
+                        val found = publishedSources.get(key) ?: source(job, sourceTargets, settings)?.also { publishedSources.put(key, it) }
+                        if (found == null) {
+                            deferredPriority = maxOf(deferredPriority ?: Int.MIN_VALUE, job.priority)
+                            continue
+                        }
+                        found
                     }
                     val (arms, bundles) = publication
                     val contracts = bundles.map { it.build?.preparation }.distinct()
@@ -269,8 +281,11 @@ class NomadQueue(
                     } }
                     if (!preparedSimultaneous) require(targets.isNotEmpty()) { "accepted cross build has no compatible execution worker" }
                 }
-                if (!job.setupDone && !preparationPlan(job.id) { plan(job, fullRecipeLazy.value, fullPreparation(ExecutionStore.PREPARATION)) }) continue
-                val current = store.job(job.id) ?: continue
+                if (!job.setupDone && !preparationPlan(job.id) { plan(job, fullRecipeLazy.value, fullPreparation(ExecutionStore.PREPARATION)) }) {
+                    deferredPriority = maxOf(deferredPriority ?: Int.MIN_VALUE, job.priority)
+                    continue
+                }
+                val current = store.jobHeader(job.id) ?: continue
                 evaluatedSessionVcpus = current.sessionVcpus
                 if (!current.setupDone || current.cancelRequested || current.paused || current.status.isTerminal) continue
                 if (store.unclaimed(job.id) == 0) continue
@@ -283,7 +298,7 @@ class NomadQueue(
                     val sourcePrep = fullPreparation(prepIter)
                     val fullRecipe = fullRecipeLazy.value
                     val arms = fullRecipe.arms.withIndex().associate { (index, arm) -> arm.arm.label to index }
-                    val timeouts = current.commands.associate { it.index to it.timeoutSec }
+                    val timeouts = store.commandTimeouts(job.id)
                     val executions = sourcePrep.armPlans.mapValues { (_, plan) -> plan.cases.groupBy { BenchCases.key(it) } }
                     val fallbackExecutions = if (sourcePrep.armPlans.isEmpty()) sourcePrep.benchPlan?.cases?.groupBy { BenchCases.key(it) } else null
                     store.plans.casePlan(job.id).map { row ->
@@ -413,6 +428,14 @@ class NomadQueue(
                     fun cloudSessions() = solving(CpuEnforcement.HARD_QUOTA)
                     for (index in active.size until limit) {
                         if (!backend.mayStartSolve()) break
+                        if (deferredPriority != null && current.priority < deferredPriority && asyncGeneration() != passGeneration) return
+                        if (index > active.size) {
+                            val refreshed = store.jobHeader(job.id) ?: break
+                            if (!refreshed.setupDone || refreshed.cancelRequested || refreshed.paused || refreshed.status.isTerminal) break
+                            if (store.unclaimed(job.id) == 0) break
+                            val liveCount = sessions.count { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
+                            if (liveCount >= minOf(this.settings.maxSessionsPerJob, store.plans.pendingRowCount(job.id))) break
+                        }
                         val remainingCpu = cpuLimit - sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }.sumOf { it.budget.cpuMillis }
                         val reserved = store.execution.nativeReservation(nativeCpu(ExecutionClass.SOLVE))
                         val nativeSessions = solving(CpuEnforcement.ADVISORY_NATIVE)

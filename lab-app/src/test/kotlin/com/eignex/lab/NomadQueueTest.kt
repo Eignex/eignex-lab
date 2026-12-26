@@ -3569,4 +3569,73 @@ class NomadQueueTest {
         assertEquals(Desired.RUN, store.execution.session(amdPrep.id)!!.desired)
         assertEquals(listOf(amdPrep.id), store.execution.sessions(second).map { it.id })
     }
+
+    @Test fun `solve admission stops mid-loop when unclaimed work finishes before the next enqueue`() {
+        val cloud = target(NomadPlatform.LINUX, "cloud-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(cloud), maxSessionsPerJob = 4, localFirstMs = 0)
+        val spec = ExperimentSpec("finish-mid-admit", sessionVcpus = 1, host = Experiments.AWS_HOST)
+        val id = job(spec)
+        val q = NomadQueue(config, store, backend, artifacts, policy, { true }, nativeAllowed = { false },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
+            })
+        q.reconcile()
+        prepare(id, 4, session = store.execution.sessions(id).single())
+        backend.reconcile()
+
+        // Simulate all remaining rows finishing right as the first solve session is admitted.
+        var completedRows = false
+        val finishingBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") }, changed = {
+            if (!completedRows) {
+                completedRows = true
+                store.executionTransaction { db ->
+                    db.sqlUpdate("UPDATE commands SET status = 'DONE', exit_code = 0 WHERE job_id = ?", id)
+                }
+            }
+        })
+        val finishingQueue = NomadQueue(config, store, finishingBackend, artifacts, policy, { true }, nativeAllowed = { false })
+        finishingQueue.reconcile()
+
+        val solves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE }
+        assertEquals(1, solves.size, "must stop admitting additional solve sessions once unclaimed rows hit 0")
+    }
+
+    @Test fun `admission stops scanning lower-priority backlog as soon as higher-priority source publication completes`() {
+        val cloud = target(NomadPlatform.LINUX, "cloud-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(cloud), maxSessionsPerJob = 4, localFirstMs = 0)
+        val low = job(ExperimentSpec("low-prepared", sessionVcpus = 1, priority = -2, host = Experiments.AWS_HOST))
+        store.setPriority(low, -2)
+        val prepQueue = NomadQueue(config, store, backend, artifacts, policy, { true }, nativeAllowed = { false },
+            source = { job, targets, _ ->
+                Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
+            })
+        prepQueue.reconcile()
+        prepare(low, 4, session = store.execution.sessions(low).single())
+        backend.reconcile()
+
+        // High-priority job defers once on async source publication; simulate completion mid-pass before low gets all 4 solves.
+        val high = job(ExperimentSpec("high-new", sessionVcpus = 1, priority = 0, host = Experiments.AWS_HOST))
+        var generation = 0L
+        val interruptingBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") }, changed = {
+            generation++
+        })
+        val q = NomadQueue(config, store, interruptingBackend, artifacts, policy, { true }, nativeAllowed = { false },
+            source = { job, targets, _ ->
+                if (generation == 0L) null
+                else Experiments.arms(job.experiment).map { PlannedArm(it, "a".repeat(40)) } to
+                    targets.distinctBy { it.os to it.arch }.map { input(job.id, it.os, it.arch) }
+            },
+            asyncGeneration = { generation })
+
+        // First pass: high defers on source(), low admits only 1 solve before generation bumps and pass returns early.
+        q.reconcile()
+        assertEquals(0, store.execution.sessions(high).size)
+        assertEquals(1, store.execution.sessions(low).count { it.executionClass == ExecutionClass.SOLVE })
+
+        // Next pass immediately admits high's preparation.
+        q.reconcile()
+        assertEquals(1, store.execution.sessions(high).count { it.executionClass == ExecutionClass.PREPARE })
+    }
 }

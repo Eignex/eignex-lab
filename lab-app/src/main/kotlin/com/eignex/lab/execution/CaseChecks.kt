@@ -117,7 +117,7 @@ class CaseChecks(
     }
 
     private fun checkRecord(jobId: Long, index: Int, problem: Problem, record: JsonObject): LabCheck? {
-        val revision = store.plans.caseSha(jobId, index)?.let { Revision(jobId, it, checkerRepository(store.job(jobId)?.experiment)) }
+        val revision = store.plans.caseSha(jobId, index)?.let { Revision(jobId, it, checkerRepository(store.jobHeader(jobId)?.experiment)) }
         val inputs = store.execution.acceptedPreparationSharedInputs(jobId)
         val lease = if (inputs.isNotEmpty()) try {
             val required = (listOfNotNull(problem.model, problem.data) + problem.includeDirs)

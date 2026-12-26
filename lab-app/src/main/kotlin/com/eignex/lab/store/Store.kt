@@ -242,6 +242,19 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         }.singleOrNull()
     }
 
+    /** Job [id]'s row alone, without loading its commands or scanning them for [Job.counts]. */
+    fun jobHeader(id: Long): Job? = reading {
+        rows("SELECT * FROM jobs WHERE id = ?", id) { job(it) }.firstOrNull()
+    }
+
+    /** Job [id] without its commands, with its [Job.counts]. */
+    fun jobSummary(id: Long): Job? = jobsByIds(listOf(id)).singleOrNull()
+
+    /** Each command's timeout for [jobId], without reading command strings or execution columns. */
+    internal fun commandTimeouts(jobId: Long): Map<Int, Long> = reading {
+        rows("SELECT idx, timeout_sec FROM commands WHERE job_id = ?", jobId) { it.getInt(1) to it.getLong(2) }.toMap()
+    }
+
     /** Job [id] with its commands, both read from one snapshot. */
     fun job(id: Long): Job? = reading {
         rows("SELECT * FROM jobs WHERE id = ?", id) { job(it) }.firstOrNull()?.let { it.copy(commands = commands(it.id)) }

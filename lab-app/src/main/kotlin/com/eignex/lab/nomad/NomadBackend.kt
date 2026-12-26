@@ -97,23 +97,24 @@ class NomadBackend(
         admit(manifest, template)
         require(if (template.platform == NomadPlatform.LINUX) template.command == listOf("worker") else template.command.size == 2 && template.command[1] == "worker")
         if (template.platform == NomadPlatform.MAC) require(Path.of(template.command.first()).isAbsolute && "current" !in Path.of(template.command.first()).map { it.toString() }) { "native workers require a pinned release launcher" }
-        val job = store.job(jobId) ?: error("missing experiment")
+        val job = store.jobHeader(jobId) ?: error("missing experiment")
+        val timeouts = store.commandTimeouts(jobId)
+        val jobPlanned = timeouts.isNotEmpty()
         if (manifest.preparationTimeoutSec != null) Experiments.requireExecutable(manifest.experiment)
         require(job.backend == Backend.NOMAD && job.experiment == manifest.experiment)
         Placement.refusal(template.platform, manifest.experiment, job.origin, Placement.cloudSchedule(job.origin, store.schedules.all()))
             ?.let { throw IllegalArgumentException(it) }
         if (manifest.preparationTimeoutSec == null) {
             require(preparationIteration == null)
-            require(store.plans.arms(jobId) == manifest.arms && job.commands.map { it.index }.toSet() == manifest.cases.map { it.index }.toSet())
+            require(store.plans.arms(jobId) == manifest.arms && timeouts.keys == manifest.cases.map { it.index }.toSet())
         } else if (preparationIteration == null) {
-            require(!job.setupDone && !job.planned && manifest.arms.map { it.arm } == Experiments.arms(manifest.experiment))
+            require(!job.setupDone && !jobPlanned && manifest.arms.map { it.arm } == Experiments.arms(manifest.experiment))
         } else {
             require(ExecutionStore.isSupplementalPreparation(preparationIteration)) { "invalid supplemental preparation iteration $preparationIteration" }
-            require(job.setupDone && job.planned && store.plans.arms(jobId) == manifest.arms)
+            require(job.setupDone && jobPlanned && store.plans.arms(jobId) == manifest.arms)
         }
         require(template.budget == manifest.budget)
         val planned = store.plans.casePlan(jobId).associateBy { it.index }
-        val timeouts = job.commands.associate { it.index to it.timeoutSec }
         for (case in manifest.cases) {
             val old = planned.getValue(case.index)
             require(old.problem == case.problem && old.seed == case.seed && old.repeat == case.repeat && old.arm == manifest.arms[case.arm].arm.label)
@@ -486,7 +487,7 @@ class NomadBackend(
             }
         }
         val jobId = "lab-${previous.jobId}-${previous.executionClass}-$id-1"
-        val priority = nomadPriority(store.job(previous.jobId)?.priority ?: 0)
+        val priority = nomadPriority(store.jobHeader(previous.jobId)?.priority ?: 0)
         val job = authenticatedJob(JsonObject(original + mapOf("ID" to JsonPrimitive(jobId), "Name" to JsonPrimitive(jobId),
             "Priority" to JsonPrimitive(priority), "TaskGroups" to JsonArray(groups), "Meta" to JsonObject(originalMeta))), id, manifest.release)
         if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
