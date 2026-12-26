@@ -28,18 +28,11 @@ data class ExperimentSpec(
     /** Whether repetitions stay beside each workload or make separate passes through the full inventory. */
     val repeatOrder: RepeatOrder = RepeatOrder.PROBLEM,
     /**
-     * vCPUs per worker session: each solve session runs `max(1, sessionVcpus - 1)` cases at once (divided by a case's
-     * CPUs, at least one), reserving at least 1.5 vCPUs including worker overhead.
-     * Preparation has a separate minimum of 3 vCPUs. Unset, the lab defaults to `LAB_DEFAULT_PARALLEL` (1), or
-     * `arms × caseCpus + 1` when [simultaneousArms] is enabled with multiple arms.
-     */
-    val sessionVcpus: Int? = null,
-    /**
-     * Every arm of a paired row starts at once, each in its own case slot. A solve session is admitted only when its
-     * granted slots hold a whole row, and otherwise waits for capacity rather than starting narrower; a session never
-     * starts a row its free slots cannot hold. When [sessionVcpus] is omitted, it defaults to `arms × caseCpus + 1` for
-     * multi-arm jobs; when set, it must leave a slot per arm. Off, a row may run on fewer slots than it has arms,
-     * its later arms starting as earlier ones finish.
+     * Every arm of a paired row starts at once, each in its own case slot. The lab sizes each solve session
+     * automatically to hold a whole row (`arms × caseCpus + 1` vCPUs, or more whole rows when capacity allows),
+     * admitting a session only when its granted CPU and memory hold at least one full row. A worker never starts a row
+     * its free slots cannot hold, so every arm of a row starts at once. Off, arms of a row run sequentially in one slot
+     * and the coordinator packs concurrent rows up to the queue's session width limit.
      */
     val simultaneousArms: Boolean = false,
     val priority: Int = 0,

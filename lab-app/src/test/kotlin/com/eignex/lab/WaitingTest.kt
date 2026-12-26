@@ -69,8 +69,8 @@ class WaitingTest {
     @Test fun `placement diagnoses auto job bound to native worker by preparation and blocked by native job`() {
         val config = Config(dataDir = testDir("waiting-native-bound"), minFreeBytes = 0, cores = 8, maxParallel = 4)
         val store = Store(config.database)
-        val blockerSpec = ExperimentSpec("blocker-local", host = Experiments.LAB_HOST, priority = 1, sessionVcpus = 8)
-        val blocker = store.create(blockerSpec.name, "main", emptyList(), priority = 1, sessionVcpus = 8, experiment = blockerSpec)
+        val blockerSpec = ExperimentSpec("blocker-local", host = Experiments.LAB_HOST, priority = 1)
+        val blocker = store.create(blockerSpec.name, "main", emptyList(), priority = 1, experiment = blockerSpec)
         val waitingSpec = ExperimentSpec("auto-prepared-mac", host = Experiments.AUTO_HOST, priority = 0)
         val waitingJob = store.create(waitingSpec.name, "main", emptyList(), priority = 0, experiment = waitingSpec)
 

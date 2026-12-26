@@ -34,13 +34,9 @@ data class Config(
     /** The address the API listens on: loopback, behind the proxy, unless `LAB_HOST` opens it (`0.0.0.0` for every
      *  interface), which sends the password over plain HTTP to whoever can reach the port. */
     val host: String = Defaults.HOST,
-    /** The most cases one native worker session runs at once, whatever vCPUs its job has: each holds its own solve
-     *  heap, so memory bounds this, where [cores] bounds the threads and a job's `vcpus`. */
+    /** The most cases one native worker session runs at once: each holds its own solve heap, so memory bounds this,
+     *  where [cores] bounds the threads and session CPU reservations. */
     val maxParallel: Int = Defaults.MAX_PARALLEL,
-    /** vCPUs for an experiment that sets no `vcpus` (unless `simultaneousArms` sizes it to a whole row): 1 by default,
-     *  so ordinary single-threaded jobs pack densely on cloud nodes while scaling across sessions up to
-     *  `maxVcpusPerJob`. */
-    val defaultParallel: Int = Defaults.DEFAULT_PARALLEL.coerceAtMost(maxParallel),
     /** Cores the running cases may hold together, a case holding its arm's `processors`: a Mac's performance cores, so
      *  that no case is pushed to an efficiency core ([Defaults.cores]). */
     val cores: Int = Defaults.cores(),
@@ -116,7 +112,7 @@ data class Config(
     /** Where the lab keeps its files. */
     val paths: DataPaths get() = DataPaths(dataDir, jobsDir, corpusDir, volumesRoot, volumeAccess, jobsArchive, artifactArchive)
     /** The local machine as the lab schedules work on it. */
-    val local: LocalNode get() = LocalNode(cores, maxParallel, defaultParallel, localNodeTags)
+    val local: LocalNode get() = LocalNode(cores, maxParallel, localNodeTags)
     /** What the status pages and the queue's read side show of the settings. */
     val status: StatusSettings get() = StatusSettings(repoUrl, paths, local, minFreeBytes, nomadCapacitySettings,
         runCatching { nomadQueue }.getOrNull(), buildCores)
@@ -176,7 +172,6 @@ data class Config(
                 port = read.int("LAB_PORT", Defaults.PORT, 1..65535),
                 host = read.string("LAB_HOST", Defaults.HOST),
                 maxParallel = maxParallel,
-                defaultParallel = read.int("LAB_DEFAULT_PARALLEL", Defaults.DEFAULT_PARALLEL.coerceAtMost(maxParallel), 1..maxParallel.coerceAtLeast(1)),
                 cores = read.int("LAB_CORES", Defaults.cores(), 1..4096),
                 buildCores = read.int("LAB_BUILD_CORES", Defaults.buildCores(), 0..4096),
                 sourceDir = read.optionalPath("LAB_SOURCE"),
@@ -307,7 +302,7 @@ data class DockerPolicy(val required: Boolean, val keep: Set<String>, val cleanu
 data class ArchiveLimits(val maxBytes: Long, val maxUnpackedBytes: Long)
 
 /** The local machine as the lab schedules work on it ([Config.local]). */
-data class LocalNode(val cores: Int, val maxParallel: Int, val defaultParallel: Int, val tags: Set<String>)
+data class LocalNode(val cores: Int, val maxParallel: Int, val tags: Set<String>)
 
 /** How the lab keeps its disks from filling ([Config.disk]): the queue's floor and the trim's thresholds ([JobTrim]). */
 data class DiskPolicy(
@@ -323,7 +318,6 @@ object Defaults {
     const val PORT = 8420
     const val HOST = "127.0.0.1"
     const val MAX_PARALLEL = 6
-    const val DEFAULT_PARALLEL = 1
     const val UPDATE_CHECK_SEC = 300L
     const val MIN_FREE_GB = 10L
     const val TRIM_GRACE_HOURS = 6L

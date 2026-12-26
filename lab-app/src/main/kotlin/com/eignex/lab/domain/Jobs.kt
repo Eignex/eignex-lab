@@ -51,13 +51,6 @@ data class CaseCommand(val cmd: String, val timeoutSec: Long, val cores: Int = 1
 data class CommandCounts(val total: Int, val done: Int, val failed: Int, val running: Int, val timed: Int = 0, val timedMs: Long = 0)
 
 @Serializable
-sealed interface PreparedAdmissionHold {
-    @Serializable
-    @SerialName("width")
-    data class Width(val minSessionVcpus: Int) : PreparedAdmissionHold
-}
-
-@Serializable
 data class Job(
     val id: Long,
     val name: String,
@@ -70,9 +63,6 @@ data class Job(
     val startedAt: Long? = null,
     val finishedAt: Long? = null,
     val error: String? = null,
-    /** vCPUs per worker session ([ExperimentSpec.sessionVcpus]), the stored `session_vcpus` column. The queue rereads
-     *  it, so it can change mid-job. */
-    val sessionVcpus: Int = 1,
     /** The runner takes the highest priority first, the oldest first within one. */
     val priority: Int = 0,
     /** A paused job is not started, and a running one stops starting commands and goes back to the queue. */
@@ -93,8 +83,6 @@ data class Job(
     val backend: Backend = Backend.NOMAD,
     /** Why the job exists ([JobOrigin]); a job built without one, in a test, reads it from its [name]. */
     val origin: JobOrigin = JobOrigin.of(name),
-    /** A committed preparation awaiting an explicit admission decision. The job remains paused and active. */
-    val preparedAdmissionHold: PreparedAdmissionHold? = null,
 ) {
     init { require(counts == null || commands.isEmpty()) { "a job carries its commands or their counts, not both" } }
 
@@ -198,8 +186,7 @@ data class Schedule(
     val name: String,
     val ref: String,
     val experiment: ExperimentSpec,
-    /** [experiment]'s session vCPUs (0 when it leaves them to the lab) and priority, which the schedule's runs take. */
-    val sessionVcpus: Int,
+    /** [experiment]'s priority, which the schedule's runs take. */
     val priority: Int,
     val intervalSec: Long,
     val lastSha: String? = null,
@@ -263,8 +250,3 @@ enum class Backend(val stored: String) {
 
 /** Whether Nomad workers run [this] job: a Nomad job that is not one of the lab's own analysis jobs, which the runner runs. */
 val Job.runsOnNomad: Boolean get() = backend == Backend.NOMAD && experiment.isAnalysis != true
-
-/** Whether [this] caps all of its native solve sessions combined to [Job.sessionVcpus]: scheduled runs and confirmations
- *  keep their configured width on the local machine so timed measurements stay isolated and lower-priority work can
- *  backfill; submitted jobs scale multiple sessions across free local cores up to `maxVcpusPerJob` like cloud jobs. */
-val Job.nativeWidthCapped: Boolean get() = origin is JobOrigin.Scheduled || origin is JobOrigin.Confirmation

@@ -11,7 +11,7 @@ internal fun NomadQueueSettings.solveTargets(spec: ExperimentSpec, origin: JobOr
  * A frozen selection fixes the workload count, but its resource values describe a prior plan. Test only what
  * follows from the expanded arms, configured workers and the minimum resources a successful plan can declare.
  */
-internal fun requireFrozenAdmission(config: Config, spec: ExperimentSpec, origin: JobOrigin, vcpus: Int, arms: List<Arm>) {
+internal fun requireFrozenAdmission(config: Config, spec: ExperimentSpec, origin: JobOrigin, arms: List<Arm>) {
     if (spec.work.bench?.frozenCases.isNullOrEmpty() || !spec.simultaneousArms || arms.size <= 1) return
     val policy = config.nomadQueue ?: return
     val minimumResources = arms.map { arm ->
@@ -21,27 +21,24 @@ internal fun requireFrozenAdmission(config: Config, spec: ExperimentSpec, origin
             timeoutSeconds = if (reference) Experiments.caseTimeoutSec(arm) else 1)
     }
     val resources = minimumResources.maxBy { it.cpus }
-    val cpuLimit = maxOf(policy.maxVcpusPerJob, resources.cpus) * 1000
+    val cpuLimit = maxOf(policy.maxVcpusPerJob * 1000, sessionCpuMillis(1, resources.cpus))
     // Build outputs and runtime tags may further narrow this set. Occupancy does not constrain it.
-    requirePairedRowFits(config, policy, policy.solveTargets(spec, origin), vcpus,
+    requirePairedRowFits(config, policy, policy.solveTargets(spec, origin),
         resources, resources.cpus, arms.size, cpuLimit, policy.perHostParallel)
 }
 
-internal class PreparedAdmissionRequired(val hold: PreparedAdmissionHold, message: String) : IllegalArgumentException(message)
-
 /** Check the configured shape at idle. Active reservations are considered later when placing a solve. */
 internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, targets: List<NomadQueueTarget>,
-                                  vcpus: Int, resources: BenchResources?, caseCpus: Int, rowWidth: Int, cpuLimit: Int,
+                                  resources: BenchResources?, caseCpus: Int, rowWidth: Int, cpuLimit: Int,
                                   perHostParallel: Int?, buildTarget: WorkerBuildTarget? = null, prepared: Boolean = false,
-                                  resizeLimit: Int = 0, minMemoryMiB: (NomadQueueTarget) -> Int = { 0 }) {
+                                  minMemoryMiB: (NomadQueueTarget) -> Int = { 0 }) {
     val perHost = perHostParallel ?: Int.MAX_VALUE
     fun parallelLimit(target: NomadQueueTarget) = if (target.native) minOf(config.maxParallel, perHost) else perHost
     fun cpuCeiling(target: NomadQueueTarget) = if (target.native) minOf(config.cores * 1000, cpuLimit) else cpuLimit
-    fun fits(width: Int) = targets.any {
-        policy.solveBudget(it, width, resources, caseCpus, parallelLimit(it), cpuCeiling(it), minCases = rowWidth,
+    if (targets.any {
+        policy.solveBudget(it, resources, caseCpus, parallelLimit(it), cpuCeiling(it), minCases = rowWidth,
             minMemoryMiB = minMemoryMiB(it)) != null
-    }
-    if (fits(vcpus)) return
+    }) return
 
     val requiredTags = resources?.requiredTags.orEmpty()
     val capabilities = requiredTags + buildTarget?.tags.orEmpty()
@@ -64,11 +61,7 @@ internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, ta
         parallelFits.maxOf { minOf(it.template.budget.cpuMillis, cpuCeiling(it)) / 1000 } < neededVcpus ->
             "the row requires $neededVcpus vCPUs, but the configured CPU limits cannot supply them on a worker matching $placement. " +
                 "Use a compatible worker and a lab CPU limit that allow $neededVcpus vCPUs."
-        vcpus < neededVcpus -> "the row requires $neededVcpus session vCPUs; raise sessionVcpus to at least $neededVcpus."
         else -> "no configured worker can fit the whole row with $source. $compatibleWorker"
     }
-    val message = "simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason"
-    if (neededVcpus > vcpus && neededVcpus <= resizeLimit && fits(neededVcpus.toInt()))
-        throw PreparedAdmissionRequired(PreparedAdmissionHold.Width(neededVcpus.toInt()), message)
-    throw AdmissionRejected(message)
+    throw AdmissionRejected("simultaneousArms needs $rowWidth case slots per session, one per arm of a row; $reason")
 }

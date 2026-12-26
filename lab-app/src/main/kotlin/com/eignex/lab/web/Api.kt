@@ -26,10 +26,6 @@ import io.ktor.server.request.httpMethod
 import io.ktor.server.routing.routing
 import kotlinx.serialization.Serializable
 
-/** A job's new session vCPUs. */
-@Serializable
-data class SessionVcpusSpec(val sessionVcpus: Int)
-
 @Serializable
 data class PrioritySpec(val priority: Int)
 

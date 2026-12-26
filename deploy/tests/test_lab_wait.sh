@@ -48,13 +48,6 @@ test_transport_failures_server_errors_and_running_answers_are_retried() {
   equal 4 "$(calls)" "requests"
 }
 
-test_a_prepared_job_waiting_for_a_decision_reports_the_action() {
-  setup
-  wait_for '0 200 {"status":"RUNNING","preparedAdmissionHold":{"type":"width","minSessionVcpus":5},"error":"run lab session-vcpus 7 5, then lab resume 7"}'
-  ended_refused "$?"
-  check "gives the action" grep -q "lab session-vcpus 7 5" "$root/err"
-}
-
 test_missing_local_password_fails_without_retrying() {
   setup
   # Bound a regression that would otherwise retry forever.

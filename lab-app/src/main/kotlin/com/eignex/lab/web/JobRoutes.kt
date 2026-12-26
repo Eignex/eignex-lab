@@ -97,7 +97,7 @@ internal fun Route.jobRoutes(services: ApiServices) {
             if (ready || now() >= deadline) {
                 val job = io { store.job(id) } ?: throw ApiError.NotFound("no such job $id")
                 // A retry or resume can land between the scalar check and the full read.
-                if (job.status.isTerminal || job.preparedAdmissionHold != null || now() >= deadline) return@get call.respond(job)
+                if (job.status.isTerminal || now() >= deadline) return@get call.respond(job)
             }
             delay(WAIT_POLL_MS)
         }
@@ -106,10 +106,6 @@ internal fun Route.jobRoutes(services: ApiServices) {
     post("/jobs/{id}/retry") { call.respondAction(io { jobs.retry(call.longParam()) }) }
     // Its directory goes too, and any worktree a failed setup left; the mirror forgets those at its next prune.
     post("/jobs/{id}/delete") { call.respondAction(io { jobs.delete(call.longParam()) }) }
-    post("/jobs/{id}/session-vcpus") {
-        val id = call.longParam()
-        call.respondAction(io { jobs.setSessionVcpus(id, call.receive<SessionVcpusSpec>().sessionVcpus) })
-    }
     post("/jobs/{id}/tags") {
         val id = call.longParam()
         val body = call.receive<JsonObject>()

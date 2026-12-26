@@ -99,7 +99,7 @@ class NomadBackend(
         preparationAdmission.place(placementPolicy(pendingPlacement(PreparationAdmission.clear(job), budget))), budget)
 
     /** Admission is operator-only until source preparation and the canary gates are connected to normal submissions. */
-    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String, expectedSessionVcpus: Int? = null,
+    fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String,
                 expectedPreparationRetry: Long? = null, preparationIteration: String? = null): ExecutionSession = synchronized(admissionLock) {
         check(workAllowed())
         if (manifest.preparationTimeoutSec != null && store.execution.session(manifest.session) == null)
@@ -153,7 +153,7 @@ class NomadBackend(
         val payload = authenticatedJob(JsonObject(calibrated + ("Namespace" to JsonPrimitive(nomad.namespace))), id, manifest.release)
         if (executionClass == ExecutionClass.SOLVE) check(mayStartSolve()) { "waiting for result journal drain" }
         store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(),
-            manifest = Json.encodeToString(manifest), expectedSessionVcpus = expectedSessionVcpus,
+            manifest = Json.encodeToString(manifest),
             expectedPreparationRetry = expectedPreparationRetry).also {
             if (template.platform == NomadPlatform.LINUX) {
                 cpuPlacement.recordPending(template.nodeClass, template.cpuCapacity.logicalCpus, template.excludedNodes, manifest.budget)
@@ -469,8 +469,7 @@ class NomadBackend(
     private fun replace(previous: ExecutionSession, expectedPreparationRetry: Long? = null) = synchronized(admissionLock) {
         if (!workAllowed()) return@synchronized
         val replacingSolve = previous.id.takeIf { previous.executionClass == ExecutionClass.SOLVE }
-        // Queue admission recalculates the grant from the accepted plan and the new job width.
-        if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return@synchronized
+        if (replacingSolve != null && !mayStartSolve()) return@synchronized
         // Admission and reconciliation run on separate loops: if admission already opened a live session
         // after our snapshot saw every previous session stopped, do not create a duplicate replacement.
         if ((replacingSolve != null || (previous.executionClass == ExecutionClass.PREPARE && expectedPreparationRetry == null)) &&

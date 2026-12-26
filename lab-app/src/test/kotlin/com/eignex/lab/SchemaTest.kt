@@ -198,15 +198,15 @@ class SchemaTest {
                 val arm = PlannedArm(Arm("base", emptyMap()), sha)
                 val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)),
                     Repositories.DEFAULT, sha, "linux", "amd64", "test")
-                val oldSpec = ExperimentSpec("old-job", sessionVcpus = 5, bench = BenchSpec("bench.json"))
+                val oldSpec = ExperimentSpec("old-job", bench = BenchSpec("bench.json"))
                 val m1 = kotlinx.serialization.json.Json.encodeToString(
                     WorkManifest.serializer(),
                     WorkManifest("s1", "r1", oldSpec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(2000, 4096, 1), preparationTimeoutSec = 60),
-                ).replace("\"sessionVcpus\":5", "\"parallel\":5")
+                ).replace("\"name\":\"old-job\"", "\"name\":\"old-job\",\"parallel\":5")
                 val m2 = kotlinx.serialization.json.Json.encodeToString(
                     WorkManifest.serializer(),
                     WorkManifest("s2", "r1", oldSpec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(5000, 4096, 4), preparationTimeoutSec = 60),
-                ).replace("\"sessionVcpus\":5", "\"parallel\":5")
+                ).replace("\"name\":\"old-job\"", "\"name\":\"old-job\",\"parallel\":5")
                 s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at, manifest)
                     VALUES ('s1', 1, 1, 'prepare', 'r1', '{"cpuMillis":2000,"memoryMiB":4096,"parallel":1}', 'nomad-1', 'stop', 'tok', 0, '$m1')""")
                 s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at)
@@ -223,55 +223,55 @@ class SchemaTest {
         assertEquals(Schema.version, version(file))
 
         val job = store.job(1)!!
-        assertEquals(5, job.sessionVcpus)
-        assertEquals(5, job.experiment.sessionVcpus)
-        assertEquals(PreparedAdmissionHold.Width(5), job.preparedAdmissionHold)
+        assertEquals("old-job", job.experiment.name)
+        assertFalse(job.paused)
 
         val schedule = store.schedules.all().single()
-        assertEquals(1, schedule.sessionVcpus)
-        assertEquals(1, schedule.experiment.sessionVcpus)
+        assertEquals("sweep", schedule.experiment.name)
 
-        assertEquals(5, store.execution.manifest("s1").experiment.sessionVcpus)
-        assertEquals(5, store.execution.manifest("s2").experiment.sessionVcpus)
+        assertEquals("old-job", store.execution.manifest("s1").experiment.name)
+        assertEquals("old-job", store.execution.manifest("s2").experiment.name)
         assertTrue(store.trendPoints.load(listOf(1)).isEmpty())
     }
 
     @Test
-    fun `step 26 strips retired confirm fields and releases hours admission holds`() {
+    fun `step 26 and step 33 strip retired confirm and sessionVcpus fields and release admission holds`() {
         val file = file()
         Store(file)
         DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
             c.createStatement().use { s ->
                 s.execute("""INSERT INTO jobs (id, name, ref, status, created_at, session_vcpus, priority, paused, error, experiment, prepared_admission_hold)
                     VALUES (1, 'hours-held', 'main', 'RUNNING', 0, 3, 0, 1, 'Nomad admission: 100 cases could take 50 h; run lab resume 1 --confirm',
-                    '{"name":"hours-held","confirm":true,"bench":{"manifest":"bench.json"}}',
+                    '{"name":"hours-held","confirm":true,"sessionVcpus":3,"bench":{"manifest":"bench.json"}}',
                     '{"type":"hours"}')""")
                 s.execute("""INSERT INTO jobs (id, name, ref, status, created_at, session_vcpus, priority, paused, error, experiment, prepared_admission_hold)
                     VALUES (2, 'width-held', 'main', 'RUNNING', 0, 3, 0, 1, 'Nomad admission: needs 5 vCPUs',
-                    '{"name":"width-held","confirm":true,"bench":{"manifest":"bench.json"}}',
+                    '{"name":"width-held","confirm":true,"sessionVcpus":3,"bench":{"manifest":"bench.json"}}',
                     '{"type":"width","minSessionVcpus":5}')""")
                 s.execute("""INSERT INTO schedules (id, name, ref, session_vcpus, priority, interval_sec, experiment)
                     VALUES (1, 'sweep', 'main', 1, 100, 3600,
-                    '{"name":"sweep","confirm":true,"bench":{"manifest":"bench.json"}}')""")
+                    '{"name":"sweep","confirm":true,"sessionVcpus":1,"bench":{"manifest":"bench.json"}}')""")
                 val sha = "a".repeat(40)
                 val arm = PlannedArm(Arm("base", emptyMap()), sha)
                 val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("bin/bench", "c".repeat(64), 5)),
                     Repositories.DEFAULT, sha, "linux", "amd64", "test")
-                val spec = ExperimentSpec("hours-held", sessionVcpus = 3, bench = BenchSpec("bench.json"))
+                val spec = ExperimentSpec("hours-held", bench = BenchSpec("bench.json"))
                 val m1 = kotlinx.serialization.json.Json.encodeToString(
                     WorkManifest.serializer(),
                     WorkManifest("s1", "r1", spec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(2000, 4096, 1), preparationTimeoutSec = 60),
-                ).replace("\"name\":\"hours-held\"", "\"name\":\"hours-held\",\"confirm\":true")
+                ).replace("\"name\":\"hours-held\"", "\"name\":\"hours-held\",\"confirm\":true,\"sessionVcpus\":3")
                 val m2 = kotlinx.serialization.json.Json.encodeToString(
                     WorkManifest.serializer(),
                     WorkManifest("s2", "r1", spec, listOf(arm), emptyList(), listOf(bundle), ResourceBudget(3000, 4096, 2), preparationTimeoutSec = 60),
-                ).replace("\"name\":\"hours-held\"", "\"name\":\"hours-held\",\"confirm\":true")
+                ).replace("\"name\":\"hours-held\"", "\"name\":\"hours-held\",\"confirm\":true,\"sessionVcpus\":3")
                 s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at, manifest)
                     VALUES ('s1', 1, 1, 'prepare', 'r1', '{"cpuMillis":2000,"memoryMiB":4096,"parallel":1}', 'nomad-1', 'stop', 'tok', 0, '$m1')""")
                 s.execute("""INSERT INTO execution_sessions (id, job_id, generation, execution_class, release, budget, nomad_job_id, desired, token_hash, created_at)
                     VALUES ('s2', 1, 1, 'solve', 'r1', '{"cpuMillis":3000,"memoryMiB":4096,"parallel":2}', 'nomad-2', 'stop', 'tok', 0)""")
                 s.execute("""INSERT INTO execution_manifests (session_id, manifest)
                     VALUES ('s2', '$m2')""")
+                s.execute("""INSERT INTO trend_points (job_id, version, reference_stamp, computed_at, run, problems)
+                    VALUES (1, 'v1', NULL, 0, NULL, '[]')""")
                 s.execute("PRAGMA user_version = 25")
             }
         }
@@ -281,18 +281,18 @@ class SchemaTest {
 
         val released = store.job(1)!!
         assertFalse(released.paused)
-        assertNull(released.preparedAdmissionHold)
         assertNull(released.error)
         assertEquals("hours-held", released.experiment.name)
 
-        val kept = store.job(2)!!
-        assertTrue(kept.paused)
-        assertEquals(PreparedAdmissionHold.Width(5), kept.preparedAdmissionHold)
-        assertEquals("Nomad admission: needs 5 vCPUs", kept.error)
+        val widthReleased = store.job(2)!!
+        assertFalse(widthReleased.paused)
+        assertNull(widthReleased.error)
+        assertEquals("width-held", widthReleased.experiment.name)
 
         assertEquals("sweep", store.schedules.all().single().experiment.name)
         assertEquals("hours-held", store.execution.manifest("s1").experiment.name)
         assertEquals("hours-held", store.execution.manifest("s2").experiment.name)
+        assertTrue(store.trendPoints.load(listOf(1)).isEmpty())
     }
 
     @Test
@@ -369,12 +369,12 @@ class SchemaTest {
         assertFailsWith<IllegalStateException> {
             store.executionTransaction { db ->
                 db.sqlUpdate("UPDATE jobs SET priority = 9 WHERE id = ?", id)
-                store.executionTransaction { inner -> inner.sqlUpdate("UPDATE jobs SET session_vcpus = 7 WHERE id = ?", id) }
+                store.executionTransaction { inner -> inner.sqlUpdate("UPDATE jobs SET paused = 1 WHERE id = ?", id) }
                 error("abort both")
             }
         }
         val job = store.job(id)!!
-        assertEquals(0 to 1, job.priority to job.sessionVcpus)
+        assertEquals(0 to false, job.priority to job.paused)
         assertEquals(1, store.reading { store.job(id)!!.commands.size })
     }
 }

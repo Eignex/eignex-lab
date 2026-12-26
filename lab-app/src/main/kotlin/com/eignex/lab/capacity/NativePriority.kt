@@ -71,6 +71,7 @@ internal class NativePriority(
                 .groupBy { it.jobId }
         }
         private val unclaimedCache = HashMap<Long, Int>()
+        private val pendingRowsCache = HashMap<Long, Int>()
         private val recipeCache = HashMap<Long, NomadQueueSettings?>()
         private val acceptedPrepsCache = HashMap<Long, List<PreparationSummary>>()
         private val prepManifestCache = HashMap<Long, Result<Pair<ManifestSummary, List<BundleSummary>>>>()
@@ -78,6 +79,7 @@ internal class NativePriority(
         private val pendingRetryCache = HashMap<Long, PreparationRetry?>()
 
         fun unclaimed(jobId: Long): Int = unclaimedCache.getOrPut(jobId) { store.unclaimed(jobId) }
+        fun pendingRows(jobId: Long): Int = pendingRowsCache.getOrPut(jobId) { store.plans.pendingRowCount(jobId) }
         fun recipe(jobId: Long): NomadQueueSettings? = recipeCache.getOrPut(jobId) { store.execution.storedQueueRecipe(jobId) }
         fun acceptedPreps(jobId: Long): List<PreparationSummary> = acceptedPrepsCache.getOrPut(jobId) {
             store.execution.acceptedPreparationSummaries(jobId)
@@ -142,10 +144,9 @@ internal class NativePriority(
                 it.experiment.isAnalysis -> true
                 !it.setupDone -> it.id !in cloud.first && !cloudOnlyPreparation(it.id)
                 it.id in cloud.second || (snapshot?.unclaimed(it.id) ?: store.unclaimed(it.id)) == 0 -> false
-                // A scheduled run or confirmation caps its native solve width at sessionVcpus, while submitted jobs
-                // scale across free native cores; either stops blocking backfill once its own cap is met or another
-                // minimum session cannot fit beside non-preemptible native work (e.g. a peer local-only job holding
-                // cores a 4-CPU scheduled run cannot fit alongside).
+                // Every job scales across free native cores up to maxVcpusPerJob and per-host parallel limits; it stops
+                // blocking backfill once its own cap is met or another minimum session cannot fit beside non-preemptible
+                // native work (e.g. a peer local-only job holding cores a 4-CPU run cannot fit alongside).
                 else -> {
                     val held = native[it.id] ?: ExecutionStore.NativeJobWork()
                     val recipe by lazy { if (snapshot != null) snapshot.recipe(it.id) else store.execution.storedQueueRecipe(it.id) }
@@ -158,8 +159,11 @@ internal class NativePriority(
                             (if (snapshot != null) snapshot.maxRowWidth(it.id) else store.plans.maxRowWidth(it.id))
                                 ?: runCatching { Experiments.arms(it.experiment).size }.getOrDefault(1).coerceAtLeast(1)
                         } else 1
-                        val jobMaxVcpus = maxVcpusPerJob ?: queueSettings?.maxVcpusPerJob ?: recipe?.maxVcpusPerJob
-                        val cpuCap = if (it.nativeWidthCapped) listOfNotNull(it.sessionVcpus, jobMaxVcpus).minOrNull() else jobMaxVcpus
+                        val coveredRows = if (held.solveSessions > 0) maxOf(held.solveSessions, held.solveParallel / minCases) else 0
+                        if (held.solveSessions > 0 && (snapshot?.pendingRows(it.id) ?: store.plans.pendingRowCount(it.id)) <= coveredRows) {
+                            false
+                        } else {
+                        val cpuCap = maxVcpusPerJob ?: queueSettings?.maxVcpusPerJob ?: recipe?.maxVcpusPerJob
                         val nativeTarget = (policy?.targets ?: queueSettings?.targets)?.firstOrNull { target ->
                             target.native && (tags == null || NodeTags.matches(it.experiment.nodeTags, target.capabilities))
                         }
@@ -219,7 +223,8 @@ internal class NativePriority(
                                         preparedBundles.lastOrNull { b -> b.commit == orig.commit && b.os == orig.os && b.arch == orig.arch } ?: orig
                                     }
                                     val buildMemoryMiB = if (bundles.isEmpty()) 0 else policy.solveBuildMemoryMiB(
-                                        nativeTarget, it, bundles,
+                                        nativeTarget, bundles,
+                                        sessionCpuMillis = maxOf(Math.multiplyExact(policy.maxSessionVcpus, 1000), sessionCpuMillis(minCases, caseCpus)),
                                         cpuCeiling = nativeSolveCpuCapacity?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: Int.MAX_VALUE)
                                     val remainingParallel = parallelCap?.let { cap -> (cap - held.solveParallel).coerceAtLeast(0) } ?: Int.MAX_VALUE
                                     val jobCpuCeiling = cpuCap?.let { cap -> maxOf(minCaseCpu, cap * 1000L) - held.solveCpuMillis } ?: Long.MAX_VALUE
@@ -246,6 +251,7 @@ internal class NativePriority(
                                     (nativeMemoryCapacityMiB == null || minSessionMemoryMiB == null ||
                                         nonPreemptibleMem + minSessionMemoryMiB <= nativeMemoryCapacityMiB)
                             }
+                        }
                         }
                     }
                 }

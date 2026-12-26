@@ -15,7 +15,7 @@ object Experiments {
 
     /**
      * What [spec] measures, as a short hash: its problems, arms, seeds and repeats. Its name, the ref a schedule pins
-     * on each run, and how it is run (sessionVcpus, priority) are left out, so every run of an unchanged schedule
+     * on each run, and how it is run (priority) are left out, so every run of an unchanged schedule
      * shares one fingerprint and an edited one starts another. Where it runs ([ExperimentSpec.host]) is left out
      * too: a schedule moved between the local machine and the cloud, or a run taken
      * by either, still measures the same thing, and a stored spec that names any host matches one that names another.
@@ -24,7 +24,7 @@ object Experiments {
      */
     fun fingerprint(spec: ExperimentSpec): String = fingerprint(spec, sweep = false)
 
-    /** Keep the measurement keys already stored for sweep history, including controlled CPU-width changes. */
+    /** Keep the measurement keys already stored for sweep history. */
     fun sweepFingerprint(spec: ExperimentSpec): String = fingerprint(spec, sweep = true)
 
     private fun fingerprint(spec: ExperimentSpec, sweep: Boolean): String {
@@ -37,7 +37,6 @@ object Experiments {
             base = measured(spec.base - "ref"),
             configs = spec.configs.map(::measured),
             grid = spec.grid.toSortedMap(),
-            sessionVcpus = spec.sessionVcpus.takeIf { series },
             simultaneousArms = spec.simultaneousArms && (!sweep || series),
             priority = 0,
             host = LAB_HOST,
@@ -48,7 +47,7 @@ object Experiments {
                 ?.takeIf { it.require.isNotEmpty() || it.exclude.isNotEmpty() },
         )
         val text = Json.encodeToString(ExperimentSpec.serializer(), measured)
-        return hash(if (series && (spec.sessionVcpus ?: 1) > 1) "$text\nsessionVcpus" else text)
+        return hash(text)
     }
 
     /** Cases a worker session of [vcpus] vCPUs runs at once, each holding [caseCpus]: all but one vCPU, which the
@@ -58,20 +57,6 @@ object Experiments {
 
     /** The CPUs [spec]'s largest arm asks of a case, before a bench plan states its own; one for a spec without arms. */
     fun caseCpus(spec: ExperimentSpec): Int = arms(spec).maxOfOrNull { it.cores } ?: 1
-
-    /**
-     * Effective session vCPUs for [spec]: its explicit [ExperimentSpec.sessionVcpus], or the default for its shape when
-     * omitted. Ordinary jobs use [defaultParallel]; [ExperimentSpec.simultaneousArms] jobs with multiple arms default
-     * to `arms × caseCpus + 1` so a session holds a whole row, bounded by [maxSessionVcpus].
-     */
-    fun defaultSessionVcpus(spec: ExperimentSpec, defaultParallel: Int, maxSessionVcpus: Int = Int.MAX_VALUE): Int {
-        spec.sessionVcpus?.let { return it }
-        val limit = maxSessionVcpus.coerceAtLeast(1)
-        val arms = arms(spec)
-        if (!spec.simultaneousArms || arms.size <= 1) return defaultParallel.coerceIn(1, limit)
-        val needed = Math.addExact(Math.multiplyExact(arms.size.toLong(), arms.maxOf { it.cores }.toLong()), 1L)
-        return needed.coerceAtMost(limit.toLong()).toInt()
-    }
 
     /** What a run of [spec] measured over [problems], the ones it planned: its [sweepFingerprint] and its problem set,
      *  so a named set redrawn or a selection the reference filter shifts tells runs apart as an edited spec does. */
@@ -131,13 +116,11 @@ object Experiments {
     }
 
     /**
-     * [spec] cut down to fit the local machine, which every job the lab accepts must: each `processors` over [cores]
-     * becomes [cores], and `vcpus` over [width] becomes [width], which is wider than [cores] for a job a cloud node may
-     * run ([Placement.widthLimit]): the local machine narrows its sessions. The cloud is only overflow for the
-     * local machine's queue, so no case needs a node. A grid axis whose values the cap makes equal keeps one of them.
-     * What was cut is added to [ExperimentSpec.capped], which the submit response, the job log and the job page show.
+     * [spec] cut down to fit the local machine, which every locally-eligible job must: each `processors` over [cores]
+     * becomes [cores]. A grid axis whose values the cap makes equal keeps one of them. What was cut is added to
+     * [ExperimentSpec.capped], which the submit response, the job log and the job page show.
      */
-    fun capToLocal(spec: ExperimentSpec, cores: Int, width: Int = cores): ExperimentSpec {
+    fun capToLocal(spec: ExperimentSpec, cores: Int): ExperimentSpec {
         val notes = mutableListOf<String>()
         fun capCores(value: String): String {
             val asked = value.toIntOrNull()?.takeIf { it > cores } ?: return value
@@ -147,12 +130,7 @@ object Experiments {
         fun cap(values: Map<String, String>): Map<String, String> =
             values["processors"]?.let { values + ("processors" to capCores(it)) } ?: values
         val grid = spec.grid.mapValues { (key, values) -> if (key == "processors") values.map(::capCores).distinct() else values }
-        val sessionVcpus = spec.sessionVcpus?.takeIf { it > width }?.let {
-            notes += if (width == cores) "sessionVcpus=$it was asked, capped at the local machine's $cores cores"
-                else "sessionVcpus=$it was asked, capped at the $width the largest worker offers"
-            width
-        } ?: spec.sessionVcpus
-        val capped = spec.copy(base = cap(spec.base), configs = spec.configs.map(::cap), grid = grid, sessionVcpus = sessionVcpus)
+        val capped = spec.copy(base = cap(spec.base), configs = spec.configs.map(::cap), grid = grid)
         return if (notes.isEmpty()) spec else capped.copy(capped = spec.capped + notes.distinct())
     }
 
@@ -173,14 +151,14 @@ object Experiments {
     }
 
     /** Refuse a spec the runner could not turn into commands; the message names the first problem. */
-    fun validate(spec: ExperimentSpec, maxVcpus: Int, cores: Int = Int.MAX_VALUE) {
+    fun validate(spec: ExperimentSpec, cores: Int = Int.MAX_VALUE) {
         require(spec.measurement != Measurement.NATIVE_STARTUP || spec.isBench) { "native-startup measurement requires a repository bench" }
         require(spec.name.isNotBlank()) { "name is required" }
         NodeTags.validate(spec.nodeTags)
         if (!spec.isAnalysis) Repositories.requireAllowed(spec.repository)
         requireExecutable(spec)
         when (val work = spec.work) {
-            is Work.Bench -> validateBench(spec, work, maxVcpus)
+            is Work.Bench -> validateBench(spec, work)
             is Work.Analysis -> { requireOptions(spec); validateAnalysis(spec, work.spec) }
             is Work.Profile -> { requireOptions(spec); validateProfile(spec, work.main, cores) }
             // Refused by [requireExecutable] above.
@@ -188,7 +166,7 @@ object Experiments {
         }
     }
 
-    private fun validateBench(spec: ExperimentSpec, work: Work.Bench, maxVcpus: Int) {
+    private fun validateBench(spec: ExperimentSpec, work: Work.Bench) {
         val bench = work.spec
         require(!spec.measuresCli) {
             "bench jobs refuse measurement ${Measurement.serializer().descriptor.getElementName(spec.measurement.ordinal)}: a bench asks for CLI measurement in bench.request.parameters.measurement; " +
@@ -227,7 +205,6 @@ object Experiments {
                 require(arm.values["fixed"] == null || arm.values["fixed"]?.toBooleanStrictOrNull() != null) { "reference arm ${arm.label}: fixed must be true or false" }
             }
         }
-        require(spec.sessionVcpus == null || spec.sessionVcpus in 1..maxVcpus) { "sessionVcpus must be between 1 and $maxVcpus" }
     }
 
     private fun validateAnalysis(spec: ExperimentSpec, analyze: AnalyzeSpec) {

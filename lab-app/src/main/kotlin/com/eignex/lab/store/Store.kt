@@ -55,7 +55,6 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         name: String,
         ref: String,
         commands: List<Pair<String, Long>>,
-        sessionVcpus: Int = 1,
         priority: Int = 0,
         experiment: ExperimentSpec,
         origin: JobOrigin = JobOrigin.of(name),
@@ -64,7 +63,7 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         val id = connection.sqlInsert(
             "INSERT INTO jobs (name, ref, status, created_at, session_vcpus, priority, experiment, backend, host, analysis, bench, measurement, " +
                 "origin, series) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            name, ref, Status.QUEUED.name, now(), sessionVcpus, priority, Json.encodeToString(experiment), "nomad",
+            name, ref, Status.QUEUED.name, now(), 1, priority, Json.encodeToString(experiment), "nomad",
             columns.host, if (columns.analysis) 1 else 0, if (columns.bench) 1 else 0, columns.measurement, origin.kind, origin.series,
         )
         plans.insertCommands(id, commands.map { (cmd, timeout) -> CaseCommand(cmd, timeout) })
@@ -78,13 +77,12 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         schedule: Schedule,
         sha: String,
         spec: ExperimentSpec,
-        sessionVcpus: Int,
         checkedAt: Long? = null,
     ): Long? = transaction {
         val current = schedules.all().singleOrNull { it.id == schedule.id } ?: return@transaction null
         if (current != schedule) return@transaction null
         if (current.lastJob?.let(::jobStatus)?.isActive == true) return@transaction null
-        val id = create(spec.name, sha, emptyList(), sessionVcpus, spec.priority, spec, JobOrigin.Scheduled(current.name))
+        val id = create(spec.name, sha, emptyList(), spec.priority, spec, JobOrigin.Scheduled(current.name))
         schedules.ran(current.id, sha, id)
         if (checkedAt != null) schedules.checked(current.id, checkedAt)
         id
@@ -238,10 +236,10 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         rows("SELECT status FROM jobs WHERE id = ?", id) { Status.valueOf(it.getString(1)) }.firstOrNull()
     }
 
-    /** A terminal job or a prepared job awaiting a decision releases waiters immediately. */
+    /** A terminal job releases waiters immediately. */
     fun jobWaitReady(id: Long): Boolean? = reading {
-        rows("SELECT status, prepared_admission_hold IS NOT NULL FROM jobs WHERE id = ?", id) {
-            Status.valueOf(it.getString(1)).isTerminal || it.getBoolean(2)
+        rows("SELECT status FROM jobs WHERE id = ?", id) {
+            Status.valueOf(it.getString(1)).isTerminal
         }.singleOrNull()
     }
 
@@ -405,7 +403,7 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         rows.getLong("id"), rows.getString("name"), rows.getString("ref"), rows.getString("sha"),
         Status.valueOf(rows.getString("status")), rows.getInt("cancel_requested") == 1, rows.getInt("setup_done") == 1,
         rows.getLong("created_at"), rows.longOrNull("started_at"), rows.longOrNull("finished_at"),
-        rows.getString("error"), rows.getInt("session_vcpus"), rows.getInt("priority"), rows.getInt("paused") == 1,
+        rows.getString("error"), rows.getInt("priority"), rows.getInt("paused") == 1,
         storedExperiment(rows.getString("experiment")),
         runMs = rows.getLong("run_ms"),
         runningSince = rows.longOrNull("running_since"),
@@ -413,7 +411,6 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         local = rows.getInt("local") == 1,
         backend = Backend.of(rows.getString("backend")),
         origin = JobOrigin.stored(rows.getString("origin"), rows.getString("series") ?: rows.getString("name")),
-        preparedAdmissionHold = rows.getString("prepared_admission_hold")?.let { Json.decodeFromString<PreparedAdmissionHold>(it) },
     )
 
     val execution = ExecutionStore(this)

@@ -702,18 +702,19 @@ Runtime pruning is documented in [setup](../SETUP.md#runtime-pruning). Keep acti
 immutable and retain frozen retry recipes. Reconciliation delivers cancellation and stop intents before allocation
 state is considered disposable; historical job results and provenance are never runtime-pruning candidates.
 
-Job `sessionVcpus` sets the width of each solve session (default `1`, or `arms × case CPUs + 1` with
-`simultaneousArms`). For `sessionVcpus: 1` with single-CPU cases, each session reserves
-1,500 mCPU, including 500 mCPU for the worker. The full reservation counts toward `maxVcpusPerJob`.
+The coordinator sizes each solve session automatically from the case's CPUs (`resources.cpus` / `processors`),
+`simultaneousArms`, and the queue's `maxSessionVcpus` (default `4` vCPUs). A single 1-CPU case reserves 1,500 mCPU
+(0.5 vCPU for the worker), a single multi-CPU case reserves `caseCpus × 1,000` mCPU, and multi-case sessions reserve
+`cases × caseCpus + 1` vCPUs so worker overhead is amortized across concurrent cases (for example 4,000 mCPU for 3
+1-CPU cases, leaving room beside a 3-vCPU build on an 8-vCPU cloud node and filling the 4 performance cores on an M4
+Mac in one worker JVM). For `simultaneousArms`, the minimum for one full row (`rowWidth × caseCpus + 1` vCPUs)
+overrides `maxSessionVcpus` upward and granted slots are rounded to whole multiples of `rowWidth`. Recording modes
+(`measuresCli`) keep one case per session. Every full reservation counts toward `maxVcpusPerJob`.
 The scheduler skips smaller targets and waits if the remaining budget is too small. Native reservations
-control admission and cloud quotas also enforce the limit at runtime. Each session runs
-`max(1, sessionVcpus - 1)` cases at once divided by the largest case's CPUs, claiming whole paired rows
-to fill them. A target template's `parallel` does not limit that. While rows wait, the
-queue adds sessions of that width until all of the job's solve sessions together reach the operator's `maxVcpusPerJob`
-(default 16), so a job spreads over several nodes; `maxSessionsPerJob` and the pending rows bound the count too. On the
-native worker, ordinary submitted jobs likewise add sessions across free local cores up to `maxVcpusPerJob` and
-`LAB_MAX_PARALLEL` cases combined, while scheduled runs and confirmations hold at most their `sessionVcpus` (or the
-minimum for one worker, whichever is larger).
+control admission and cloud quotas also enforce the limit at runtime. A target template's `parallel` does not limit
+that. While rows wait, the queue fans out across additional sessions—both on free local cores (up to `LAB_MAX_PARALLEL`
+cases combined) and across cloud nodes—until all of the job's solve sessions together reach `maxVcpusPerJob` (default
+16); `maxSessionsPerJob` and uncovered pending rows bound the count too.
 Preparation reserves at least 3 vCPUs independently of solve width. The default `preparationBudget` is
 3 vCPUs and 6,144 MiB. Larger configured CPU budgets apply in full. Smaller ones scale up to 3 vCPUs with
 memory scaled proportionally up to the target's limit. A cloud preparation grows further into what one

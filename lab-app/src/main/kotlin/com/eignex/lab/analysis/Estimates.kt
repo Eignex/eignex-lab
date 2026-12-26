@@ -55,12 +55,26 @@ object Estimates {
     const val MIN_MEASURED = 10
     private const val MS_PER_HOUR = 3_600_000.0
 
-    /** Cases of [spec] that run at once on a host of [cores] cores: those the job's [vcpus] run
-     *  ([Experiments.caseConcurrency]) within [maxParallel], as long as its largest case's cores fit beside each other;
-     *  one case always may run. */
-    fun concurrency(spec: ExperimentSpec, vcpus: Int, cores: Int, maxParallel: Int = Int.MAX_VALUE): Int {
-        val caseCores = Experiments.arms(spec).maxOf { it.cores }
-        return minOf(Experiments.caseConcurrency(vcpus, caseCores).coerceAtMost(maxParallel.coerceAtLeast(1)), (cores / caseCores).coerceAtLeast(1))
+    /** Cases of [spec] that run at once on a local host of [cores] cores, within [maxParallel], packing sessions up to
+     *  [maxSessionVcpus] ([sessionCpuMillis]) just as the Nomad queue does; one case always may run. Recording modes
+     *  pack one case per session. */
+    fun concurrency(spec: ExperimentSpec, cores: Int, maxParallel: Int = Int.MAX_VALUE,
+                    maxSessionVcpus: Int = DEFAULT_MAX_SESSION_VCPUS): Int {
+        val caseCores = Experiments.arms(spec).maxOf { it.cores }.coerceAtLeast(1)
+        val singleCaseSession = spec.measuresCli && !spec.simultaneousArms
+        val minSessionMillis = sessionCpuMillis(1, caseCores)
+        val sessionCapMillis = maxOf(Math.multiplyExact(maxSessionVcpus, 1000), minSessionMillis)
+        var remaining = Math.multiplyExact(cores.coerceAtLeast(1), 1000)
+        var total = 0
+        while (remaining >= minSessionMillis) {
+            val available = minOf(remaining, sessionCapMillis)
+            val cases = if (singleCaseSession) 1 else maxOf(1, ((available / 1000) - 1) / caseCores)
+            val cpu = sessionCpuMillis(cases, caseCores)
+            if (cpu > available) break
+            total += cases
+            remaining -= cpu
+        }
+        return total.coerceAtLeast(1).coerceAtMost(maxParallel.coerceAtLeast(1)).coerceAtMost((cores / caseCores).coerceAtLeast(1))
     }
 
     /** The mean wall time [job], a finished run, measured a case: its finished cases' own times, or else its running
@@ -70,7 +84,7 @@ object Estimates {
         if (job.total == 0) return null
         val mean = when {
             job.timed > 0 -> job.timedMs.toDouble() / job.timed
-            job.runMs > 0 -> runCatching { job.runMs.toDouble() * concurrency(spec, job.sessionVcpus, cores) / job.total }.getOrNull()
+            job.runMs > 0 -> runCatching { job.runMs.toDouble() * concurrency(spec, cores) / job.total }.getOrNull()
             else -> null
         }
         return CaseHistory(job.id, job.total, mean)
@@ -115,7 +129,7 @@ object Estimates {
             }.coerceAtLeast(0)
             val fromEarlier = earlier?.takeIf { !planned && !spec.isProfile || it.meanCaseMs != null }
             val guessed = !planned && fromEarlier == null && !exact(spec)
-            val concurrent = concurrency(spec, job.sessionVcpus, cores, maxParallel)
+            val concurrent = concurrency(spec, cores, maxParallel)
             val (ms, source) = when {
                 measured != null -> measured to EstimateSource.MEASURED
                 earlier?.meanCaseMs != null -> earlier.meanCaseMs to EstimateSource.HISTORY
