@@ -315,16 +315,17 @@ ${'$'}| = 1; print "ok\n";
             }
         }
 
-        /** Wait without holding [launchLock] or [ownerLock] until any in-progress reservation cleanups finish. */
-        private fun awaitReservationCleanups(deadlineNanos: Long) {
+        /** Wait without holding [launchLock] or [ownerLock] until any in-progress reservation cleanups finish or [deadlineNanos] passes. */
+        private fun awaitReservationCleanups(deadlineNanos: Long): Boolean {
             cleaningLock.lock()
             try {
                 while (cleaningReservations > 0) {
                     check(!stopping) { "service stopping" }
                     val remainingNs = deadlineNanos - System.nanoTime()
-                    if (remainingNs <= 0L) throw java.util.concurrent.TimeoutException("reservation cleanup still in progress")
+                    if (remainingNs <= 0L) return false
                     cleaningFinished.awaitNanos(minOf(remainingNs, 100_000_000L))
                 }
+                return true
             } finally {
                 cleaningLock.unlock()
             }
@@ -457,33 +458,46 @@ ${'$'}| = 1; print "ok\n";
                 }
                 val argv = (request["argv"] as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
                 require(argv != null && argv.isNotEmpty() && argv.all { it != null && '\u0000' !in it }) { "invalid argv" }
-                var timeout = request.number("timeoutSec")
-                require(timeout > 0 && timeout <= 604800) { "invalid timeout" }
-                var graceMs = if ("graceMs" in request) request.number("graceMs") else 10000.0
+                val requestedTimeout = request.number("timeoutSec")
+                require(requestedTimeout > 0 && requestedTimeout <= 604800) { "invalid timeout" }
+                val requestedGraceMs = if ("graceMs" in request) request.number("graceMs") else 10000.0
                 val runMs = request["runRemainingMs"]?.takeIf { it !is JsonNull }?.let { request.number("runRemainingMs") }
-                var runLimited = false
-                if (runMs != null) {
-                    require(runMs > 0 && runMs <= 604800000) { "invalid profile deadline" }
-                    // Reserve shutdown and cleanup/transfer time inside the total active-time allowance.
-                    graceMs = minOf(graceMs, Math.floor(runMs / 10))
-                    val workMs = maxOf(0.0, runMs - graceMs - minOf(30000.0, Math.floor(runMs / 10)))
-                    runLimited = workMs < timeout * 1000
-                    timeout = minOf(timeout, workMs / 1000)
-                }
+                if (runMs != null) require(runMs > 0 && runMs <= 604800000) { "invalid profile deadline" }
                 val environment = (request["environment"] as? JsonObject ?: throw IllegalArgumentException("invalid environment"))
                     .mapValues { (_, value) -> (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw IllegalArgumentException("invalid environment") }
                     .plus(MARKER to marker)
                 val leaseMs = request.number("leaseMs")
                 require(leaseMs > 0 && leaseMs <= 80000) { "invalid lease" }
+                val requestReceivedNs = System.nanoTime()
+                val leaseExpiryNs = requestReceivedNs + (leaseMs * 1e6).toLong()
+                val runExpiryNs = runMs?.let { requestReceivedNs + (it * 1e6).toLong() }
                 val stdout = privateOutput(request.text("stdout"))
                 val stderr = privateOutput(request.text("stderr"))
                 val directory = File(request.text("directory"))
-                // Gate new launches until any in-progress reservation cleanup finishes and any prior cleanup failures recover.
-                val launchWaitDeadline = System.nanoTime() + minOf(leaseMs.toLong(), 10_000L) * 1_000_000L
+                var timeout = requestedTimeout
+                var graceMs = requestedGraceMs
+                var runLimited = false
+                var launchAtNs = requestReceivedNs
+                // Gate new launches until any in-progress reservation cleanup finishes and any prior cleanup failures recover,
+                // charging any wait time against both the lease and run allowances.
+                val launchWaitDeadline = minOf(leaseExpiryNs, runExpiryNs ?: Long.MAX_VALUE, requestReceivedNs + 10_000_000_000L)
                 while (true) {
-                    awaitReservationCleanups(launchWaitDeadline)
+                    val cleanupsDone = awaitReservationCleanups(launchWaitDeadline)
+                    if (runExpiryNs != null && System.nanoTime() >= runExpiryNs) {
+                        cleaned = true
+                        connection.send("{\"exitCode\": 124, \"runTimedOut\": true, \"signal\": 0, \"maxRssKiB\": null}\n")
+                        channel.shutdownOutput()
+                        try {
+                            while (true) { if ((connection.receive(64, 5000) ?: break).isEmpty()) break }
+                        } catch (_: java.io.IOException) {
+                        }
+                        return
+                    }
+                    if (System.nanoTime() >= leaseExpiryNs) throw java.util.concurrent.TimeoutException("lease expired")
+                    if (!cleanupsDone) throw java.util.concurrent.TimeoutException("reservation cleanup still in progress")
                     if (pendingRecovery.isNotEmpty()) check(recoverPending()) { "supervisor fencing launches until prior cleanup recovers" }
                     var launched = false
+                    var expiredBeforeLaunch = false
                     synchronized(launchLock) {
                         if (cleaningReservations > 0) return@synchronized
                         check(pendingRecovery.isEmpty()) { "supervisor fencing launches until prior cleanup recovers" }
@@ -491,6 +505,20 @@ ${'$'}| = 1; print "ok\n";
                             require(experiment in owners) { "native reservation ended before launch" }
                         }
                         check(!stopping) { "service stopping" }
+                        launchAtNs = System.nanoTime()
+                        if (runExpiryNs != null && launchAtNs >= runExpiryNs) {
+                            expiredBeforeLaunch = true
+                            return@synchronized
+                        }
+                        if (launchAtNs >= leaseExpiryNs) throw java.util.concurrent.TimeoutException("lease expired")
+                        if (runExpiryNs != null) {
+                            val remainingRunMs = (runExpiryNs - launchAtNs) / 1_000_000.0
+                            // Reserve shutdown and cleanup/transfer time inside the remaining active-time allowance.
+                            graceMs = minOf(requestedGraceMs, Math.floor(remainingRunMs / 10))
+                            val workMs = maxOf(0.0, remainingRunMs - graceMs - minOf(30000.0, Math.floor(remainingRunMs / 10)))
+                            runLimited = workMs < requestedTimeout * 1000
+                            timeout = minOf(requestedTimeout, workMs / 1000)
+                        }
                         Files.writeString(Files.createFile(registry.resolve(marker), privateFile), marker)
                         experimentMarkers[marker] = experiment
                         val builder = ProcessBuilder(listOf(PERL, "-e", LAUNCHER, status.toString()) + argv.map { it!! })
@@ -502,12 +530,22 @@ ${'$'}| = 1; print "ok\n";
                         experimentPgids[marker] = process!!.pid()
                         launched = true
                     }
+                    if (expiredBeforeLaunch) {
+                        cleaned = true
+                        connection.send("{\"exitCode\": 124, \"runTimedOut\": true, \"signal\": 0, \"maxRssKiB\": null}\n")
+                        channel.shutdownOutput()
+                        try {
+                            while (true) { if ((connection.receive(64, 5000) ?: break).isEmpty()) break }
+                        } catch (_: java.io.IOException) {
+                        }
+                        return
+                    }
                     if (launched) break
                 }
                 val started = process!!
                 val pgid = started.pid()
-                val deadline = System.nanoTime() + (timeout * 1e9).toLong()
-                var lease = System.nanoTime() + (leaseMs * 1e6).toLong()
+                val deadline = launchAtNs + (timeout * 1e9).toLong()
+                var lease = leaseExpiryNs
                 var code: Int? = null
                 var runTimedOut = false
                 while (started.isAlive) {
