@@ -2887,4 +2887,36 @@ class NomadBackendTest {
         assertFailsWith<IllegalArgumentException> { store.execution.rejectBuild(solveClaim.owner, "not a preparation") }
         assertEquals(Status.RUNNING, store.job(solveId)!!.status)
     }
+
+    @Test fun `reconcile observes higher-priority jobs before lower-priority check backlogs`() {
+        val lowId = setup(1, sessionId = "low-session")
+        val lowSession = session
+        val lowToken = token
+        store.setPriority(lowId, -1)
+        control.allocations["alloc-low"] = NomadAllocation("alloc-low", lowSession.nomadJobId, "node-1", "running", "run")
+        store.execution.bind(lowSession.id, lowToken, "alloc-low", "node-1", "release")
+        val lowClaim = backend().claim(lowSession.id, lowToken, "alloc-low")!!
+        store.execution.phase(lowClaim.owner, "uploading")
+        backend().commit(lowClaim.owner, IterationResult(lowClaim.indices.map { ExecutionCaseResult(it, 0, now() - 1, now(), "{}") }))
+
+        val highId = setup(1, sessionId = "high-session")
+        val highSession = session
+        val highToken = token
+        store.setPriority(highId, 100)
+        control.allocations["alloc-high"] = NomadAllocation("alloc-high", highSession.nomadJobId, "node-1", "running", "run")
+        store.execution.bind(highSession.id, highToken, "alloc-high", "node-1", "release")
+        val highClaim = backend().claim(highSession.id, highToken, "alloc-high")!!
+        store.execution.phase(highClaim.owner, "uploading")
+        backend().commit(highClaim.owner, IterationResult(highClaim.indices.map { ExecutionCaseResult(it, 0, now() - 1, now(), "{}") }))
+
+        val checkedOrder = mutableListOf<Long>()
+        val ordered = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") }, checkCase = { id, _ ->
+            checkedOrder += id
+            "valid"
+        })
+        ordered.reconcile()
+        assertEquals(listOf(highId, lowId), checkedOrder.distinct())
+        assertEquals(Status.DONE, store.job(highId)!!.status)
+        assertEquals(Status.DONE, store.job(lowId)!!.status)
+    }
 }

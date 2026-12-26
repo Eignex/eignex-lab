@@ -52,6 +52,7 @@ data class NomadNodeSummary(
     val status: String?,
     val eligible: Boolean,
     val draining: Boolean,
+    val createIndex: Long = 0,
 )
 
 /** Narrow Nomad node management port used by [HetznerCapacityAdapter] to drain empty workers before deleting servers. */
@@ -91,6 +92,7 @@ class NomadHttpNodeDrain(
                 eligible = full["SchedulingEligibility"]?.jsonPrimitive?.contentOrNull != "ineligible",
                 draining = full["Drain"]?.jsonPrimitive?.booleanOrNull == true ||
                     full["DrainStrategy"]?.let { it != JsonNull } == true,
+                createIndex = full["CreateIndex"]?.jsonPrimitive?.longOrNull ?: 0L,
             )
         }
     }
@@ -497,7 +499,17 @@ object HetznerCapacityAdapter {
         // 4. Scale in: only drain and delete registered Nomad nodes that are completely empty.
         val excess = (liveServers.size - desired).coerceAtLeast(0)
         if (excess > 0) {
-            val nomadByCapacityId = nomad.nodes(pool.nodeClass).associateBy { it.capacityId }
+            val nomadByCapacityId = nomad.nodes(pool.nodeClass).groupBy { it.capacityId }.mapValues { (_, matches) ->
+                matches.maxWith(compareBy<NomadNodeSummary>({ it.createIndex }, {
+                    when {
+                        it.status == "ready" && it.eligible && !it.draining -> 4
+                        it.status == "ready" -> 3
+                        it.status == "initializing" -> 2
+                        it.status == "disconnected" -> 1
+                        else -> 0
+                    }
+                }))
+            }
             // The grant may have dropped unused launches. Unregistered servers cannot substitute for
             // the registered workers the policy kept, including those still inside a paid billing block.
             val registered = liveServers.count { HetznerLabels.capacityId(it.id) in nomadByCapacityId }

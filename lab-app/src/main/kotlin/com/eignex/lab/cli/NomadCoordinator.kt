@@ -84,12 +84,18 @@ internal class NomadCoordinator(
 
     // Admission.
     // Git mirror publication stays serial; it must not block admission of already prepared experiments.
-    private val sourceWork = closing(CoordinatorWork<QueueSourceKey, Pair<List<PlannedArm>, List<WorkerBundle>>>("nomad-source-publication", 1, admissionSignal::wake))
-    private val planWork = closing(CoordinatorWork<Long, Unit>("nomad-preparation-plan", completed = admissionSignal::wake))
+    private val admissionAsyncGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private fun admissionAsyncDone() {
+        admissionAsyncGeneration.incrementAndGet()
+        admissionSignal.wake()
+    }
+    private val sourceWork = closing(CoordinatorWork<QueueSourceKey, Pair<List<PlannedArm>, List<WorkerBundle>>>("nomad-source-publication", 1, ::admissionAsyncDone))
+    private val planWork = closing(CoordinatorWork<Long, Unit>("nomad-preparation-plan", completed = ::admissionAsyncDone))
     private val sources = SourcePublication(sourceWork, TrustedQueueSources(config, artifacts, store))
     private val queue = NomadQueue(config, store, backend, artifacts, queueSettings, disk::allowsWork,
         source = sources::poll, preparationPlan = { job, work -> planWork.poll(job, work) != null }, capacitySettings = cluster.capacity,
-        capacitySnapshot = { runCatching { capacity?.snapshot() }.getOrNull() })
+        capacitySnapshot = { runCatching { capacity?.snapshot() }.getOrNull() },
+        asyncGeneration = admissionAsyncGeneration::get)
     private val buildVolumes = NomadBuildVolumes(nomad, queueSettings)
 
     // The maintenance loops.
@@ -180,7 +186,7 @@ internal class NomadCoordinator(
     private fun backend(): NomadBackend {
         val snapshot = { runCatching { capacity?.snapshot() }.getOrNull() }
         val spotFallback = NomadSpotFallback(cluster, snapshot,
-            { store.job(it)?.experiment }, store.execution::preparationInterruptions)
+            { store.jobHeader(it)?.experiment }, store.execution::preparationInterruptions)
         val billingAffinity = NomadBillingAffinity(snapshot)
         val placedPending = java.util.concurrent.atomic.AtomicReference<Set<String>>(emptySet())
         val cloudPriority = CloudPriority(store, queueSettings.targets,

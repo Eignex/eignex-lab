@@ -238,6 +238,95 @@ class CaseChecksTest {
             assertEquals(1, checked)
         } finally { root.toFile().deleteRecursively() }
     }
+
+    @Test fun `coordinator case checks fast-path non-validated jobs and let higher-priority jobs claim freed slots`() {
+        val root = testDir("coordinator-checks-")
+        try {
+            val model = root.resolve("model.txt").also { Files.writeString(it, "source") }
+            val store = Store(root.resolve("lab.db"))
+            val benchCase = BenchCase("p1", attributes = mapOf("recordSchema" to "solver-v1"))
+            val problem = Problem("bench", "p1", format = "FIXTURE", model = model.toString(), benchCase = benchCase)
+            val resultJson = BenchRuns.record(
+                BenchProtocol.json.encodeToString(
+                    BenchResult.serializer(),
+                    BenchResult(benchCase.id, details = buildJsonObject {
+                        put("solver", "klause"); put("feasible", true); put("finalWitness", "witness")
+                        putJsonObject("sourceHashes") { put("model", hashFile(model)) }
+                    }),
+                ),
+                benchCase,
+                0,
+            )
+
+            // Low-priority job requesting validation with >64 cases so it fills MAX_PENDING.
+            val slowSpec = ExperimentSpec("slow-validated", bench = BenchSpec("bench.json", sourceValidation = true), priority = -1)
+            val slowJob = store.create("slow-validated", "main", emptyList(), experiment = slowSpec, priority = -1)
+            val slowCases = (0 until 80).map { Case(0, 0, it.toLong()) }
+            store.plan(slowJob, listOf(PlannedArm(Arm("base", emptyMap()), "a".repeat(40))), listOf(problem), slowCases,
+                slowCases.map { "true" to 10L })
+            for (i in 0 until 80) store.caseRecord(slowJob, i, resultJson)
+
+            // High-priority job also requesting validation.
+            val highSpec = ExperimentSpec("high-validated", bench = BenchSpec("bench.json", sourceValidation = true), priority = 100)
+            val highJob = store.create("high-validated", "main", emptyList(), experiment = highSpec, priority = 100)
+            store.plan(highJob, listOf(PlannedArm(Arm("base", emptyMap()), "a".repeat(40))), listOf(problem), listOf(Case(0, 0, 0L)),
+                listOf("true" to 10L))
+            store.caseRecord(highJob, 0, resultJson)
+
+            // Unvalidated job that must return not-required immediately even while MAX_PENDING is full.
+            val plainSpec = ExperimentSpec("plain", bench = BenchSpec("bench.json", sourceValidation = false), priority = 0)
+            val plainJob = store.create("plain", "main", emptyList(), experiment = plainSpec)
+            store.plan(plainJob, listOf(PlannedArm(Arm("base", emptyMap()), "a".repeat(40))), listOf(problem), listOf(Case(0, 0, 0L)),
+                listOf("true" to 10L))
+
+            val firstEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseFirst = java.util.concurrent.CountDownLatch(1)
+            val secondEntered = java.util.concurrent.CountDownLatch(1)
+            val releaseRest = java.util.concurrent.CountDownLatch(1)
+            val seen = java.util.concurrent.atomic.AtomicInteger(0)
+            val adapter = object : FormatChecker {
+                override val format = "FIXTURE"
+                override val policy = "fixture-v1"
+                override val checker = "fixture"
+                override fun check(case: CheckCase, work: File): Verdict {
+                    val n = seen.incrementAndGet()
+                    if (n == 1) {
+                        firstEntered.countDown()
+                        releaseFirst.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    } else if (n == 2) {
+                        secondEntered.countDown()
+                        releaseRest.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    return Verdict(LabCheck.VALID, "accepted")
+                }
+            }
+            val checks = CaseChecks(store, { SourceChecker(listOf(adapter), SourceLocator(root.toFile()), root.resolve("scratch").toFile()) }) { _, _ -> }
+            val woken = java.util.concurrent.Semaphore(0)
+            CoordinatorCaseChecks(store, checks, { _, _ -> }, woken::release).use { coordinator ->
+                // Fill all 64 async slots with slowJob.
+                for (i in 0 until 80) assertNull(coordinator.check(slowJob, i))
+                assertTrue(firstEntered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+
+                // Plain (non-validated) job still completes synchronously even with 64 async checks pending.
+                assertEquals("not-required", coordinator.check(plainJob, 0))
+                // High-priority validated job waits while all 64 slots are unfinished.
+                assertNull(coordinator.check(highJob, 0))
+
+                // Let the first slowJob check finish (without harvesting slowJob[0] yet): highJob observed first can claim the freed slot.
+                releaseFirst.countDown()
+                assertTrue(woken.tryAcquire(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue(secondEntered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertNull(coordinator.check(highJob, 0), "highJob submits into the freed slot")
+
+                // Harvest slowJob[0] while the remaining checks finish.
+                assertNotNull(coordinator.check(slowJob, 0))
+                releaseRest.countDown()
+                while (coordinator.check(highJob, 0) == null) {
+                    assertTrue(woken.tryAcquire(10, java.util.concurrent.TimeUnit.SECONDS))
+                }
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
 }
 
 /** Case [index] of [job] through the coordinator's check of a finished case ([CoordinatorCaseChecks]): its verdict, once done. */

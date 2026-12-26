@@ -82,6 +82,42 @@ internal object CapacityObservation {
     fun activeJobs(allocations: Collection<AllocationView>): Set<String> = allocations.filter { it.active }.mapTo(hashSetOf()) { it.job }
 
     /**
+     * The latest Nomad node for each `(NodeClass, lab_capacity_id)` pair. Cloud groups (such as GCP MIGs) recreate
+     * preempted instances under the same instance id while Nomad retains older `down` or `disconnected` node entries;
+     * prefer the highest `CreateIndex` (never `ModifyIndex`, which heartbeat misses keep advancing on dead nodes),
+     * breaking ties by live status rank so a ready replacement is never masked by a stale record.
+     */
+    fun latestNodesByInstance(nodes: List<JsonObject>): Map<Pair<String, String>, NodeView> {
+        val selected = LinkedHashMap<Pair<String, String>, Pair<Long, NodeView>>()
+        for (node in nodes) {
+            val nodeClass = node["NodeClass"]?.jsonPrimitive?.contentOrNull ?: continue
+            val capacityId = (node["Meta"] as? JsonObject)?.get(CapacityWire.CAPACITY_ID_META)?.jsonPrimitive?.contentOrNull ?: continue
+            val key = nodeClass to capacityId
+            val view = NodeView.of(node)
+            val createIndex = node["CreateIndex"]?.jsonPrimitive?.longOrNull ?: 0L
+            val prior = selected[key]
+            if (prior == null || isNewerNode(createIndex, view, prior.first, prior.second)) {
+                selected[key] = createIndex to view
+            }
+        }
+        return selected.mapValues { it.value.second }
+    }
+
+    private fun isNewerNode(createIndex: Long, candidate: NodeView, priorIndex: Long, prior: NodeView): Boolean =
+        when {
+            createIndex != priorIndex -> createIndex > priorIndex
+            else -> nodeStatusRank(candidate) > nodeStatusRank(prior)
+        }
+
+    private fun nodeStatusRank(node: NodeView): Int = when {
+        node.status == "ready" && node.eligible && !node.draining -> 4
+        node.status == "ready" -> 3
+        node.status == "initializing" -> 2
+        node.status == "disconnected" -> 1
+        else -> 0
+    }
+
+    /**
      * Each provider instance as a [CapacityNode]: its state from its Nomad node ([byInstance], by node class and instance
      * id), and what the allocations on it hold. Returns the nodes and when each ready, empty one became idle.
      */
@@ -242,10 +278,7 @@ class CapacityCollector(
         require(instances.all { it.pool in pools } && instances.map { it.pool to it.id }.distinct().size == instances.size)
         val classes = instances.map { pools.getValue(it.pool).nodeClass }.toSet()
         val nodes = nomadNodes(classes)
-        val byInstance = nodes.filter { (it["Meta"] as? JsonObject)?.get(CapacityWire.CAPACITY_ID_META) != null }.associate {
-            (it.getValue("NodeClass").jsonPrimitive.content to it.getValue("Meta").jsonObject.getValue(CapacityWire.CAPACITY_ID_META).jsonPrimitive.content) to
-                CapacityObservation.NodeView.of(it)
-        }
+        val byInstance = CapacityObservation.latestNodesByInstance(nodes)
         // Only the sessions this decision reads: those owning the nodes' allocations, and those not yet stopped.
         val allocations = byInstance.values.associate { node -> node.id to nomad.nodeAllocations(node.id).map(CapacityObservation.AllocationView::of) }
         val byJob = store.execution.sessionsOfNomadJobs(allocations.values.flatten().map { it.job }).associateBy { it.nomadJobId }
@@ -274,10 +307,10 @@ class CapacityCollector(
         }
         // A job already seen active on a capacity node needs no per-job lookup; others (native, unplaced) still ask Nomad.
         val active = CapacityObservation.activeJobs(allocations.values.flatten())
-        val pending = store.execution.liveSessions().filter { s -> s.desired == Desired.RUN && (s.executionClass != ExecutionClass.SOLVE || store.unclaimed(s.jobId) > 0) && store.job(s.jobId)?.let { it.status.isActive && !it.paused && !it.cancelRequested } == true &&
+        val pending = store.execution.liveSessions().filter { s -> s.desired == Desired.RUN && (s.executionClass != ExecutionClass.SOLVE || store.unclaimed(s.jobId) > 0) && store.jobHeader(s.jobId)?.let { it.status.isActive && !it.paused && !it.cancelRequested } == true &&
             s.nomadJobId !in active && !nomad.hasActiveAllocation(s.nomadJobId) }
         val demands = pending.mapNotNull { s ->
-            val job = store.job(s.jobId) ?: return@mapNotNull null
+            val job = store.jobHeader(s.jobId) ?: return@mapNotNull null
             val (budget, placementTags) = store.execution.manifestDemand(s.id)
             CapacityObservation.deriveDemand(s, budget, store.execution.placement(s.id), job, settings, localTags, placementTags)
         }.filter { it.pool !in stalePools }

@@ -671,4 +671,38 @@ class CapacityCollectorTest {
         collector.collect()
         assertEquals(1, collector.snapshot().decision.desired[quick.id])
     }
+
+    @Test fun `duplicate Nomad nodes for a recreated instance pick the highest CreateIndex over stale disconnected or down records`() {
+        val capacityId = "projects/test/zones/europe-north1-a/instances/lab-gcp-sve2-spot-7c36"
+        val readyNode = buildJsonObject {
+            put("ID", "node-live"); put("NodeClass", pool.nodeClass); put("Status", "ready")
+            put("SchedulingEligibility", "eligible"); put("CreateIndex", 1289473); put("ModifyIndex", 1289506)
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, capacityId) }
+        }
+        val disconnectedNode = buildJsonObject {
+            put("ID", "node-old-disconnected"); put("NodeClass", pool.nodeClass); put("Status", "disconnected")
+            put("SchedulingEligibility", "ineligible"); put("CreateIndex", 1287381); put("ModifyIndex", 1290063)
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, capacityId) }
+        }
+        val downNode = buildJsonObject {
+            put("ID", "node-oldest-down"); put("NodeClass", pool.nodeClass); put("Status", "down")
+            put("SchedulingEligibility", "ineligible"); put("CreateIndex", 1285000); put("ModifyIndex", 1286000)
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, capacityId) }
+        }
+        // Nomad returns newest-first, so stale down/disconnected records appear after the live node.
+        val multiControl = object : ClusterNodes {
+            val all = listOf(readyNode, disconnectedNode, downNode)
+            override fun nodes() = all
+            override fun node(id: String) = all.firstOrNull { it.getValue("ID").jsonPrimitive.content == id }
+            override fun nodeAllocations(id: String) = emptyList<JsonObject>()
+            override fun hasActiveAllocation(job: String) = false
+        }
+        val settings = CapacitySettings(listOf(pool), 16)
+        Files.writeString(inventory, Json.encodeToString(CapacityInventory(at, setOf(pool.id), listOf(CapacityInstance(capacityId, pool.id)))))
+        val collector = CapacityCollector(settings, listOf(inventory), tokenFile, state, store, multiControl, { true }, setOf("local"), { at }, { nanos })
+        collector.collect()
+        val observed = collector.snapshot().nodes.single()
+        assertEquals(CapacityNodeState.READY, observed.state)
+        assertNotNull(observed.emptySince, "ready empty node must track idle retirement")
+    }
 }

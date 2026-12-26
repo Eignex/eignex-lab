@@ -453,7 +453,7 @@ class ExecutionStore internal constructor(private val store: Store) {
                       replacingSolve: String? = null, expectedPreparationRetry: Long? = null): ExecutionSession = store.executionTransaction { db ->
         require(id.matches(Regex("[a-z0-9-]{1,64}")))
         require(release.isNotBlank() && token.length >= 32)
-        val job = store.job(jobId) ?: error("missing experiment")
+        val job = store.jobHeader(jobId) ?: error("missing experiment")
         require(job.backend == Backend.NOMAD && !job.cancelRequested && job.status.isActive)
         val nomadId = "lab-$jobId-$executionClass-$id-1"
         db.session(id)?.let { old ->
@@ -544,11 +544,12 @@ class ExecutionStore internal constructor(private val store: Store) {
         return store.executionTransaction { db ->
             require(leaseMs in 1..LEASE_MS)
             val session = db.authenticate(id, token, allocation)
-            if (store.job(session.jobId)!!.runRemainingMs(at)?.let { it <= 0 } == true) {
+            val job = store.jobHeader(session.jobId)!!
+            if (job.runRemainingMs(at)?.let { it <= 0 } == true) {
                 db.failRunDeadline(session.jobId, at)
                 return@executionTransaction null
             }
-            if (store.job(session.jobId)!!.paused || session.desired != Desired.RUN) return@executionTransaction null
+            if (job.paused || session.desired != Desired.RUN) return@executionTransaction null
             // An HTTP retry of a claim returns the existing ownership, never a second attempt for the same request.
             val running = db.sqlRows("SELECT * FROM iteration_attempts WHERE session_id = ? AND state IN $ACTIVE_ATTEMPTS ORDER BY generation DESC, started_at DESC", id) { attemptRow(it) }
             val replay = if (claimId == null) running.firstOrNull() else running.firstOrNull { it.claim == claimId }
@@ -581,7 +582,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             if (session.executionClass == ExecutionClass.PREPARE) {
                 if (running.isNotEmpty()) return@executionTransaction null
                 val iteration = db.sessionPlacement(id).preparationIteration ?: PREPARATION
-                if (iteration == PREPARATION && store.job(session.jobId)!!.setupDone) return@executionTransaction null
+                if (iteration == PREPARATION && job.setupDone) return@executionTransaction null
                 if (db.isPreparationCommitted(session.jobId, iteration)) return@executionTransaction null
                 val generation = db.sqlRows(
                     "SELECT COALESCE(MAX(generation), 0) + 1 FROM iteration_attempts WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?)",
@@ -605,7 +606,7 @@ class ExecutionStore internal constructor(private val store: Store) {
             // back. A named claim takes the next row alone, once the free slots hold all its arms or nothing else runs;
             // an unnamed one takes rows until they fill the slots. One row keeps its own key. With simultaneous arms
             // every claimed arm starts at once: no row is taken unless the free slots hold all of it.
-            val simultaneous = store.job(session.jobId)!!.experiment.simultaneousArms == true
+            val simultaneous = job.experiment.simultaneousArms == true
             val rows = mutableListOf(rowsFree.first())
             if ((simultaneous || claimId != null && running.isNotEmpty()) && rows.single().value.size > slots) return@executionTransaction null
             if (claimId == null) for (row in rowsFree.drop(1)) {
@@ -636,7 +637,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     }
 
     fun remainingRunMs(session: String, at: Long = now()): Long? = store.executionRead { db ->
-        val job = store.job(requireNotNull(db.session(session)).jobId) ?: throw ExecutionFenced("missing experiment")
+        val job = store.jobHeader(requireNotNull(db.session(session)).jobId) ?: throw ExecutionFenced("missing experiment")
         job.runRemainingMs(at)
     }
 
@@ -644,9 +645,9 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     fun runTimedOut(owner: AttemptOwner, at: Long = now()) = store.executionTransaction { db ->
         val prior = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
-        if (store.job(prior.jobId)?.error == RunDeadlineExceeded.ERROR) return@executionTransaction
+        if (store.jobHeader(prior.jobId)?.error == RunDeadlineExceeded.ERROR) return@executionTransaction
         val attempt = db.attempt(owner, at)
-        require(store.job(attempt.jobId)?.experiment?.let(Experiments::runTimeoutSec) != null)
+        require(store.jobHeader(attempt.jobId)?.experiment?.let(Experiments::runTimeoutSec) != null)
         db.failRunDeadline(attempt.jobId, at)
     }
 
@@ -711,7 +712,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun rejectBuild(owner: AttemptOwner, detail: String, at: Long = now()) = store.executionTransaction { db ->
         val reason = "source-build: " + detail.take(16_384)
         val prior = db.findAttempt(owner) ?: throw ExecutionFenced("unknown attempt")
-        if (store.job(prior.jobId)?.let { it.status == Status.FAILED && it.error == reason } == true) return@executionTransaction
+        if (store.jobHeader(prior.jobId)?.let { it.status == Status.FAILED && it.error == reason } == true) return@executionTransaction
         val attempt = db.attempt(owner, at)
         require(attempt.state in setOf(AttemptState.CLAIMED, AttemptState.PREPARING) ||
             (isPreparationIteration(attempt.iteration) && attempt.state == AttemptState.UPLOADING)) { "build failure outside preparation" }
@@ -800,9 +801,10 @@ class ExecutionStore internal constructor(private val store: Store) {
             return@executionTransaction true
         }
         db.attempt(owner, at)
-        if (store.job(a.jobId)!!.runRemainingMs(at)?.let { it <= 0 } == true) throw RunDeadlineExceeded()
+        val job = store.jobHeader(a.jobId)!!
+        if (job.runRemainingMs(at)?.let { it <= 0 } == true) throw RunDeadlineExceeded()
         require(isPreparationIteration(a.iteration) == (result.preparation != null))
-        require(!result.runTimedOut || store.job(a.jobId)?.experiment?.let(Experiments::runTimeoutSec) != null)
+        require(!result.runTimedOut || job.experiment.let(Experiments::runTimeoutSec) != null)
         require(a.state == AttemptState.UPLOADING) { "attempt is not uploading" }
         require(result.cases.map { it.index }.sorted() == a.indices.sorted()) { "all arms must be committed together, exactly once" }
         val node = db.session(owner.session)!!.node!!
@@ -961,7 +963,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     internal fun authorizeDeadlineDiagnostics(owner: AttemptOwner, at: Long = now()): Pair<Long, List<Int>> = store.executionTransaction { db ->
         val attempt = db.findAttempt(owner) ?: throw ExecutionFenced("unknown diagnostic attempt")
         // The worker may notice expiry before the reconciliation pass. Apply the same deadline fence first.
-        if (attempt.state.isActive && store.job(attempt.jobId)?.runRemainingMs(at)?.let { it <= 0 } == true)
+        if (attempt.state.isActive && store.jobHeader(attempt.jobId)?.runRemainingMs(at)?.let { it <= 0 } == true)
             db.failRunDeadline(attempt.jobId, at)
         val ended = db.sqlRows("SELECT state, finished_at FROM iteration_attempts WHERE session_id = ? AND iteration_id = ? AND generation = ?",
             owner.session, owner.iteration, owner.generation) { it.getString(1) to it.getLong(2) }.single()
@@ -1343,6 +1345,15 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun checkComplete(job: Long, index: Int, detail: String) = store.executionTransaction { db ->
         db.sqlUpdate("INSERT OR REPLACE INTO execution_checks (job_id, idx, detail) VALUES (?, ?, ?)", job, index, detail.take(1024))
     }
+
+    fun checkCompleteBatch(job: Long, checks: List<Pair<Int, String>>) {
+        if (checks.isEmpty()) return
+        store.executionTransaction { db ->
+            for ((index, detail) in checks) {
+                db.sqlUpdate("INSERT OR REPLACE INTO execution_checks (job_id, idx, detail) VALUES (?, ?, ?)", job, index, detail.take(1024))
+            }
+        }
+    }
     fun pauseClock(job: Long) = store.executionTransaction { db ->
         db.sqlUpdate("UPDATE jobs SET run_ms = run_ms + COALESCE(? - running_since, 0), running_since = NULL WHERE id = ? AND backend = 'nomad' AND status = 'RUNNING' AND NOT EXISTS (SELECT 1 FROM execution_sessions WHERE job_id = ? AND desired != 'stop')", now(), job, job)
     }
@@ -1435,7 +1446,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun queueRecipe(job: Long, proposed: NomadQueueSettings): NomadQueueSettings = store.executionTransaction { db ->
         val prior = db.sqlRows("SELECT settings FROM execution_queue_recipes WHERE job_id = ?", job) { it.getString(1) }.singleOrNull()
         if (prior != null) return@executionTransaction Json.decodeFromString(prior)
-        require(store.job(job)?.backend == Backend.NOMAD)
+        require(store.jobHeader(job)?.backend == Backend.NOMAD)
         db.sqlUpdate("INSERT INTO execution_queue_recipes (job_id, settings) VALUES (?, ?)", job, Json.encodeToString(proposed))
         proposed
     }
@@ -1486,7 +1497,7 @@ class ExecutionStore internal constructor(private val store: Store) {
         val hash = sqlRows("SELECT token_hash FROM execution_sessions WHERE id = ?", id) { it.getString(1) }.single()
         if (!MessageDigest.isEqual(hash.toByteArray(), digest(token).toByteArray())) throw ExecutionFenced("invalid credential")
         if (s.desired == Desired.STOP || (allocation != null && s.allocation != allocation)) throw ExecutionFenced("session fenced")
-        val job = store.job(s.jobId)!!
+        val job = store.jobHeader(s.jobId)!!
         if (job.backend != Backend.NOMAD || job.cancelRequested || job.status.isTerminal) throw ExecutionFenced("experiment fenced")
         return s
     }
@@ -1498,7 +1509,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     private fun Tx.attempt(o: AttemptOwner, at: Long): Attempt {
         val a = findAttempt(o) ?: throw ExecutionFenced("unknown attempt")
         val s = session(o.session) ?: throw ExecutionFenced("unknown session")
-        val job = store.job(a.jobId)!!
+        val job = store.jobHeader(a.jobId)!!
         if (s.desired == Desired.STOP || s.allocation != o.allocation || !a.state.isActive || a.leaseUntil <= at || job.cancelRequested || job.backend != Backend.NOMAD || job.status !in setOf(Status.RUNNING, Status.QUEUED)) throw ExecutionFenced("attempt fenced")
         return a
     }
