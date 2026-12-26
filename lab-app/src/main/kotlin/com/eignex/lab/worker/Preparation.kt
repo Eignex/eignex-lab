@@ -287,9 +287,9 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                 descriptor = current
                 val planFile = directory.resolve("bench-plan-$index.jsonl")
                 run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString(), offline = true), planFile, planEnv)
-                // Arms share one corpus, so whichever arm planned can materialize local files without network access.
+                // Arms share one corpus, so whichever arm planned can materialize unstored declared inputs on first use.
                 materialize = {
-                    run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString(), offline = true), directory.resolve("bench-materialized-plan.jsonl"), offlineEnv)
+                    run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString()), directory.resolve("bench-materialized-plan.jsonl"), env)
                 }
                 val plan = com.eignex.lab.bench.BenchProtocol.json.decodeFromString<com.eignex.lab.bench.BenchPlan>(Files.readString(planFile))
                 BenchCases.resources(plan)

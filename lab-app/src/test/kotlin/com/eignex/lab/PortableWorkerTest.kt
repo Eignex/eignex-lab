@@ -1586,4 +1586,80 @@ class PortableWorkerTest {
             server.stop(0)
         }
     }
+
+    @Test fun `missing declared inputs materialize with network access while plan stays offline`(): Unit = service { socket ->
+        val modelBytes = "var 1..3: x; solve satisfy;\n".toByteArray()
+        val modelSha = sha256Hex(modelBytes)
+        val hits = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/corpus/model.mzn") { ex ->
+            hits.incrementAndGet()
+            ex.sendResponseHeaders(200, modelBytes.size.toLong())
+            ex.responseBody.use { it.write(modelBytes) }
+        }
+        server.start()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/corpus/model.mzn"
+            val program = """package fixture;
+                import java.io.*;
+                import java.net.*;
+                import java.nio.file.*;
+                public class Bench {
+                    public static void main(String[] args) throws Exception {
+                        if ("describe".equals(args[0])) {
+                            System.out.print("{\"id\":\"fixture\",\"description\":\"materialize fallback\"}");
+                        } else if ("plan".equals(args[0])) {
+                            if ("true".equals(System.getenv("LAB_DECLARED_INPUTS"))) {
+                                if (!"127.0.0.1".equals(System.getProperty("http.proxyHost"))) {
+                                    throw new Exception("plan must remain offline");
+                                }
+                            } else {
+                                Path dest = Path.of(System.getenv("LAB_CORPUS")).resolve("mzn/model.mzn");
+                                Files.createDirectories(dest.getParent());
+                                HttpURLConnection conn = (HttpURLConnection) URI.create("$url").toURL().openConnection();
+                                conn.setConnectTimeout(2000);
+                                conn.setReadTimeout(2000);
+                                try (InputStream in = conn.getInputStream()) {
+                                    Files.write(dest, in.readAllBytes());
+                                }
+                            }
+                            System.out.print("{\"cases\":[{\"id\":\"p\",\"inputs\":[{\"path\":\"mzn/model.mzn\",\"root\":\"CORPUS\",\"role\":\"model\",\"sha256\":\"$modelSha\"}]}]}");
+                        }
+                    }
+                }
+            """.trimIndent()
+            val (input, bytes) = bundle(mapOf("Bench.java" to program,
+                "bench.json" to """{"main":"fixture.Bench","classpath":["build/classes"],"buildTasks":["installDist"]}""",
+                "gradlew" to "mkdir -p build/classes; javac -d build/classes Bench.java"))
+            val source = input.copy(build = WorkerBuild(listOf("installDist")))
+            val spec = ExperimentSpec("materialize-fallback", bench = BenchSpec("bench.json"))
+            val manifest = WorkManifest("materialize-fallback", "release", spec, Experiments.arms(spec).map { PlannedArm(it, source.commit) },
+                emptyList(), listOf(source), ResourceBudget(1000, 2048), preparationTimeoutSec = 60)
+            val uploaded = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+            val transport = object : InputTransport {
+                override fun stored(key: String, sha: String): Long? = uploaded[key]?.size?.toLong()
+                override fun matches(key: String, file: InputFile, md5: String) = false
+                override fun put(key: String, source: Path, sha: String) {
+                    uploaded[key] = Files.readAllBytes(source)
+                }
+                override fun get(key: String, destination: Path, maxBytes: Long) {
+                    Files.write(destination, requireNotNull(uploaded[key]) { "missing blob $key" })
+                }
+            }
+            val workerCorpus = Files.createDirectories(root.resolve("materialize-corpus"))
+            val result = PreparationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),
+                WorkerBuildCache(root.resolve("builds"), ProcessSupervisor(socket)), { ByteArrayInputStream(bytes) },
+                source.os, source.arch, shared = SharedInputs(workerCorpus, transport))
+                .run(manifest, root.resolve("materialize-dir"), { null }, { 80000 }) { hashFile(it) }
+
+            assertEquals(1, hits.get(), "materialize should fetch unstored declared input once")
+            assertEquals(
+                listOf(SharedInput(InputFile("mzn/model.mzn", modelSha, modelBytes.size.toLong()), "input-blobs/$modelSha")),
+                result.sharedInputs,
+            )
+            assertTrue(uploaded.containsKey("input-blobs/$modelSha"))
+        } finally {
+            server.stop(0)
+        }
+    }
 }
