@@ -3,7 +3,10 @@ package com.eignex.lab
 import com.eignex.lab.capacity.*
 import com.eignex.lab.cloud.CapacityGrants
 import com.eignex.lab.cloud.CapacityRejected
+import com.eignex.lab.cloud.ProviderHttp
+import com.eignex.lab.cloud.ProviderResponse
 import com.eignex.lab.cloud.gcp.GcpCloud
+import com.eignex.lab.cloud.gcp.GcpRestCloud
 import com.eignex.lab.cloud.hetzner.HetznerCloud
 import com.eignex.lab.cloud.hetzner.HetznerCreateSpec
 import com.eignex.lab.cloud.hetzner.HetznerExpiry
@@ -23,31 +26,56 @@ class Overhaul4CapacityTest {
 
     @AfterTest fun cleanup() { root.toFile().deleteRecursively() }
 
-    @Test fun `GCP inventory populates launchedAt from creationTimestamp and marks STOPPED or RECREATING Spot VMs draining`() {
-        val created = "2026-12-26T10:00:00Z"
-        val items = """[
-            {"name": "vm-ok", "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-ok", "currentAction": "NONE", "instanceStatus": "RUNNING", "creationTimestamp": "$created"},
-            {"name": "vm-preempted", "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-preempted", "currentAction": "RECREATING", "instanceStatus": "STOPPED", "creationTimestamp": "$created"}
-        ]"""
-        val cloud = object : GcpCloud {
-            override val config = mapOf("POOL" to "gcp-spot")
-            override fun owned() = Json.parseToJsonElement("""{"targetSize": 2}""").jsonObject
-            override fun managedInstances() = Json.parseToJsonElement(items).jsonArray.map { it.jsonObject }
-            override fun signingKey() = error("unused")
-            override fun writeLease(until: Long) = error("unused")
-            override fun readLease() = error("unused")
-            override fun renewIam(until: Long) = error("unused")
-            override fun close() = error("unused")
+    @Test fun `GCP inventory fetches launchedAt from Compute instances endpoint and marks STOPPED or RECREATING Spot VMs draining`() {
+        val created = "2026-12-26T10:00:00.123-08:00"
+        val expectedMs = java.time.OffsetDateTime.parse(created).toInstant().toEpochMilli()
+        val listCalls = AtomicInteger(0)
+        val http = object : ProviderHttp() {
+            override fun exchange(
+                method: String,
+                uri: java.net.URI,
+                body: ByteArray,
+                timeout: java.time.Duration,
+                transient: (ProviderResponse) -> Boolean,
+                prepare: () -> Map<String, String>,
+            ): ProviderResponse = when {
+                method == "GET" && uri.path.endsWith("/instanceGroupManagers/mig-spot") ->
+                    ProviderResponse(200, emptyMap(), """{"targetSize": 2, "description": "own-spot"}""".toByteArray())
+                method == "POST" && uri.path.endsWith("/listManagedInstances") ->
+                    ProviderResponse(200, emptyMap(), """{"managedInstances": [
+                        {"id": "101", "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-ok", "currentAction": "NONE", "instanceStatus": "RUNNING"},
+                        {"id": "102", "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-preempted", "currentAction": "RECREATING", "instanceStatus": "STOPPED"}
+                    ]}""".toByteArray())
+                method == "GET" && uri.path.endsWith("/zones/z/instances") -> {
+                    listCalls.incrementAndGet()
+                    ProviderResponse(200, emptyMap(), """{"items": [
+                        {"id": "101", "selfLink": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-ok", "creationTimestamp": "$created"},
+                        {"id": "102", "selfLink": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-preempted", "creationTimestamp": "$created"}
+                    ]}""".toByteArray())
+                }
+                else -> error("unexpected $method $uri")
+            }
         }
+        val cloud = GcpRestCloud(
+            mapOf("PROJECT" to "p", "ZONE" to "z", "GROUP" to "mig-spot", "POOL" to "gcp-spot", "OWNERSHIP" to "own-spot", "BUCKET" to "b"),
+            token = { "tok" },
+            http = http,
+        )
         val (invJson, _) = GcpCapacityAdapter.inventory(cloud, previousShortageAt = null) { 1_798_280_000_000L }
         val inv = Json.decodeFromString<CapacityInventory>(invJson.toString())
         val ok = inv.instances.single { it.id.endsWith("/vm-ok") }
         val preempted = inv.instances.single { it.id.endsWith("/vm-preempted") }
-        assertEquals(Instant.parse(created).toEpochMilli(), ok.launchedAt)
+        assertEquals(expectedMs, ok.launchedAt)
         assertFalse(ok.draining)
         assertTrue(ok.countedInTarget)
         assertTrue(preempted.draining, "STOPPED/RECREATING Spot VM must be marked draining for SpotReclaims")
         assertFalse(preempted.countedInTarget)
+        assertEquals(1, listCalls.get())
+
+        // Second pass with unchanged instance IDs hits the creationTimestamp cache without re-listing Compute instances.
+        val (invJson2, _) = GcpCapacityAdapter.inventory(cloud, previousShortageAt = null) { 1_798_280_010_000L }
+        assertEquals(expectedMs, Json.decodeFromString<CapacityInventory>(invJson2.toString()).instances.single { it.id.endsWith("/vm-ok") }.launchedAt)
+        assertEquals(1, listCalls.get(), "cached instance creationTimestamps must avoid redundant instances.list calls")
     }
 
     @Test fun `GCP renewal debounces steady-state calls and immediately renews when desired grows or debounce window elapses`() {
@@ -117,13 +145,19 @@ class Overhaul4CapacityTest {
         val labels = HetznerLabels.serverLabels("dep", "hetzner-hel1", "own", now / 1000L + 1500)
         val servers = mutableListOf(
             HetznerServer(1L, "off-srv", "off", "cx43", "hel1", now - 60_000L, labels),
-            HetznerServer(2L, "aging-srv", "running", "cx43", "hel1", now - HetznerExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L + 60_000L, labels),
-            HetznerServer(3L, "zombie-srv", "running", "cx43", "hel1", now - 600_000L, labels),
+            HetznerServer(2L, "aging-busy-srv", "running", "cx43", "hel1", now - HetznerExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L + 60_000L, labels),
+            HetznerServer(3L, "aging-empty-srv", "running", "cx43", "hel1", now - HetznerExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L + 60_000L, labels),
+            HetznerServer(4L, "zombie-srv", "running", "cx43", "hel1", now - 600_000L, labels),
         )
         val deleted = mutableListOf<Long>()
+        val created = mutableListOf<Long>()
+        var nextId = 100L
         val cloud = object : HetznerCloud {
             override fun listServers(labelSelector: String) = servers.toList()
-            override fun createServer(spec: HetznerCreateSpec) = error("no create expected")
+            override fun createServer(spec: HetznerCreateSpec): HetznerServer {
+                val srv = HetznerServer(nextId++, spec.name, "initializing", spec.serverType, spec.location, now, spec.labels)
+                servers += srv; created += srv.id; return srv
+            }
             override fun deleteServer(id: Long) { deleted += id; servers.removeAll { it.id == id } }
             override fun updateLabels(id: Long, labels: Map<String, String>) = Unit
         }
@@ -133,25 +167,27 @@ class Overhaul4CapacityTest {
             override fun nodes(nodeClass: String) = listOf(
                 NomadNodeSummary("n-1", "hetzner/1", "down", eligible = false, draining = false),
                 NomadNodeSummary("n-2", "hetzner/2", "ready", eligible = true, draining = false),
-                NomadNodeSummary("n-3", "hetzner/3", "ready", eligible = false, draining = false),
+                NomadNodeSummary("n-3", "hetzner/3", "ready", eligible = true, draining = false),
+                NomadNodeSummary("n-4", "hetzner/4", "ready", eligible = false, draining = false),
             )
-            override fun hasActiveAllocations(nodeId: String) = false
+            override fun hasActiveAllocations(nodeId: String) = nodeId == "n-2"
             override fun setEligibility(nodeId: String, eligible: Boolean) { eligibility += nodeId to eligible }
             override fun drain(nodeId: String, deadlineSeconds: Long) = Unit
             override fun purge(nodeId: String) { purged += nodeId }
         }
         val grant = CapacityGrants.sign(buildJsonObject {
-            put("schemaVersion", 1); put("pool", "hetzner-hel1"); put("maxNodes", 4); put("desired", 2); put("issuedAt", now)
+            put("schemaVersion", 1); put("pool", "hetzner-hel1"); put("maxNodes", 4); put("desired", 3); put("issuedAt", now)
         }.toString().toByteArray(), key)
 
         val outcome = HetznerCapacityAdapter.reconcilePool(
             pool = pool, grant = grant, key = key, cloud = cloud, nomad = nomad,
-            issueBootstrapToken = { error("unused") }, nowMs = { now },
+            issueBootstrapToken = { "tok-replacement" }, nowMs = { now },
         )
-        assertEquals(listOf(1L), outcome.deleted, "powered-off server must be reaped")
-        assertEquals(listOf("n-1"), purged)
-        assertTrue(("n-2" to false) in eligibility, "aging server nearing 6h cap must be cordoned")
-        assertTrue(("n-3" to true) in eligibility, "zombie ineligible healthy node must be restored when desired >= live")
+        assertEquals(listOf(1L, 3L), outcome.deleted, "powered-off and empty aging servers must be retired")
+        assertEquals(listOf("n-1", "n-3"), purged)
+        assertEquals(listOf(100L), outcome.launched, "retired empty aging server must be replaced immediately within desired target")
+        assertTrue(("n-2" to false) in eligibility, "busy aging server nearing 6h cap must be cordoned without killing active work")
+        assertTrue(("n-4" to true) in eligibility, "zombie ineligible healthy node must be restored when desired >= live")
     }
 
     @Test fun `HostBootstrapTokens persists across restarts and enforces expectedPool when provided`() {

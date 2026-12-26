@@ -28,6 +28,11 @@ interface GcpCloud {
     fun owned(): JsonObject
     /** Every page of the group's managed instances. */
     fun managedInstances(): List<JsonObject>
+    /**
+     * Creation timestamps (epoch ms) for the given `(normalizedInstancePath, managedInstanceId?)` entries,
+     * obtained from Compute Engine instance resources (since `listManagedInstances` omits `creationTimestamp`).
+     */
+    fun instanceCreationTimes(instances: List<Pair<String, String?>>): Map<String, Long> = emptyMap()
     fun signingKey(): String
     fun writeLease(until: Long)
     /** The lease's expiry in epoch seconds; 0 when there is none or it is unreadable. */
@@ -46,10 +51,12 @@ interface GcpCloud {
 class GcpRestCloud(override val config: Map<String, String>, private val token: () -> String,
                    private val http: ProviderHttp = ProviderHttp.shared,
                    private val pause: (Long) -> Unit = Thread::sleep) : GcpCloud {
-    val group = "https://compute.googleapis.com/compute/v1/projects/${config.getValue("PROJECT")}/zones/${config.getValue("ZONE")}/instanceGroupManagers/${config.getValue("GROUP")}"
+    private val group = "https://compute.googleapis.com/compute/v1/projects/${config.getValue("PROJECT")}/zones/${config.getValue("ZONE")}/instanceGroupManagers/${config.getValue("GROUP")}"
+    private val zoneInstances = "https://compute.googleapis.com/compute/v1/projects/${config.getValue("PROJECT")}/zones/${config.getValue("ZONE")}/instances"
     private val iam = "https://cloudresourcemanager.googleapis.com/v1/projects/${config.getValue("PROJECT")}"
     private val leaseName = "leases/${config.getValue("POOL")}.json"
     private val lease = "https://storage.googleapis.com/storage/v1/b/${config.getValue("BUCKET")}/o/${query(leaseName)}"
+    private val creationTimeCache = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, Long>()
 
     /** [method] [url] with [parameters] and a JSON [body]: the response object (empty for an empty answer); [ProviderError] unless 2xx. */
     fun request(method: String, url: String, parameters: Map<String, String> = emptyMap(), body: String? = null,
@@ -80,6 +87,46 @@ class GcpRestCloud(override val config: Map<String, String>, private val token: 
             token = (page["nextPageToken"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
         } while (token != null)
         return items
+    }
+
+    override fun instanceCreationTimes(instances: List<Pair<String, String?>>): Map<String, Long> {
+        val wanted = instances.filter { !it.first.startsWith("booting-") }
+        if (wanted.isEmpty()) {
+            creationTimeCache.clear()
+            return emptyMap()
+        }
+        val liveKeys = wanted.mapNotNull { (path, id) -> id?.let { path to it } }.toSet()
+        creationTimeCache.keys.retainAll(liveKeys)
+        val result = HashMap<String, Long>(wanted.size)
+        var needFetch = false
+        for ((path, id) in wanted) {
+            val cached = id?.let { creationTimeCache[path to it] }
+            if (cached != null) result[path] = cached else needFetch = true
+        }
+        if (!needFetch) return result
+        val wantedPaths = wanted.mapTo(hashSetOf()) { it.first }
+        var pageToken: String? = null
+        do {
+            val params = buildMap {
+                put("fields", "items(id,selfLink,creationTimestamp),nextPageToken")
+                pageToken?.let { put("pageToken", it) }
+            }
+            val page = request("GET", zoneInstances, params)
+            (page["items"] as? JsonArray).orEmpty().forEach { element ->
+                val obj = element as? JsonObject ?: return@forEach
+                val selfLink = (obj["selfLink"] as? JsonPrimitive)?.content
+                    ?.removePrefix("https://www.googleapis.com/compute/v1/") ?: return@forEach
+                if (selfLink !in wantedPaths) return@forEach
+                val raw = (obj["creationTimestamp"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() } ?: return@forEach
+                val createdMs = runCatching { java.time.OffsetDateTime.parse(raw).toInstant().toEpochMilli() }.getOrNull()
+                    ?: return@forEach
+                result[selfLink] = createdMs
+                val numericId = (obj["id"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
+                if (numericId != null) creationTimeCache[selfLink to numericId] = createdMs
+            }
+            pageToken = (page["nextPageToken"] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
+        } while (pageToken != null)
+        return result
     }
 
     override fun signingKey(): String {

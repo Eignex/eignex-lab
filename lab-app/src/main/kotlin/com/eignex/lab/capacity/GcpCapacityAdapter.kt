@@ -84,16 +84,16 @@ object GcpCapacityAdapter {
         val group = cloud.owned()
         val items = cloud.managedInstances()
         val targetSize = group.getValue("targetSize").jsonPrimitive.content.toInt()
-        val launchedById = HashMap<String, Long>()
+        val instanceLookups = ArrayList<Pair<String, String?>>(items.size)
         val instances = items.mapIndexed { index, item ->
             fun text(name: String) = (item[name] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
             val id = (text("instance") ?: ("booting-" + (text("name") ?: index.toString()))).removePrefix("https://www.googleapis.com/compute/v1/")
             val draining = text("currentAction") in DRAINING_ACTIONS || text("instanceStatus") in DRAINING_INSTANCE_STATUSES
-            val createdRaw = text("creationTimestamp")
-                ?: ((item["version"] as? JsonObject)?.get("creationTimestamp") as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
-            createdRaw?.let { raw -> runCatching { java.time.Instant.parse(raw).toEpochMilli() }.getOrNull() }
-                ?.let { launchedById[id] = it }
+            if (!id.startsWith("booting-")) instanceLookups += id to text("id")
             id to draining
+        }
+        val launchedById = if (instanceLookups.isEmpty()) emptyMap() else {
+            runCatching { cloud.instanceCreationTimes(instanceLookups) }.getOrDefault(emptyMap())
         }
         val attemptErrors = items.flatMap { item ->
             val attempt = item["lastAttempt"] as? JsonObject

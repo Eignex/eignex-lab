@@ -480,10 +480,25 @@ object HetznerCapacityAdapter {
             runCatching { latestNomadNodes(nomad, pool.nodeClass) }.getOrNull()
         } else null
         if (nomadByCapForHealth != null) {
-            for (server in liveServers) {
+            for (server in liveServers.toList()) {
                 val node = nomadByCapForHealth[HetznerLabels.capacityId(server.id)] ?: continue
                 if (server.id in agingIds) {
-                    if (node.eligible && !node.draining) try { nomad.setEligibility(node.id, false) } catch (_: Exception) {}
+                    if (node.eligible && !node.draining) {
+                        try { nomad.setEligibility(node.id, false) } catch (_: Exception) { continue }
+                    }
+                    // Once an aging server drains empty (verified after cordoning), retire it immediately so Step 3
+                    // can launch a fresh replacement instead of stranding the pool at maxNodes until hard expiry.
+                    if (!nomad.hasActiveAllocations(node.id)) {
+                        drainingNodes[server.id] = node.id
+                        drainingIds += server.id
+                        nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
+                        awaitEmptyDrain(node.id)
+                        cloud.deleteServer(server.id)
+                        try { nomad.purge(node.id) } catch (_: Exception) {}
+                        drainingNodes.remove(server.id)
+                        liveServers.removeAll { it.id == server.id }
+                        deleted += server.id
+                    }
                 } else if (desired >= liveServers.size && node.status == "ready" && !node.eligible && !node.draining) {
                     // Recover a zombie ineligible node left behind if the adapter crashed between cordoning and rollback.
                     try { nomad.setEligibility(node.id, true) } catch (_: Exception) {}
