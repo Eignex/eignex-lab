@@ -331,13 +331,28 @@ class PortableWorkerTest {
         val environment = mapOf("HOME" to "/home/worker", "LAB_WORKER_CACHE_ROOT" to "/lab-cache", "UNRELATED_SECRET" to "private")
         assertEquals("/lab-cache/consumer", workerEnvironment(false, environment)["XDG_CACHE_HOME"])
         assertNull(workerEnvironment(true, environment)["XDG_CACHE_HOME"])
-        val input = workerEnvironment(false, environment + mapOf("LAB_SHARED_INPUT_ROOT" to "/inputs", "LAB_CORPUS_MIRROR" to "https://inputs.invalid/packs"))
+        val input = workerEnvironment(false, environment + mapOf(
+            "LAB_SHARED_INPUT_ROOT" to "/inputs",
+            "LAB_CORPUS_MIRROR" to "https://inputs.invalid/packs",
+            "LAB_CORPUS_MAX_GB" to "16",
+        ))
         assertEquals("true", input["LAB_CORPUS_KEEP_PACKED"])
         assertEquals("https://inputs.invalid/packs", input["LAB_CORPUS_MIRROR"])
+        assertEquals("16", input["LAB_CORPUS_MAX_GB"])
         for (mac in listOf(false, true)) {
             assertEquals("/custom", workerEnvironment(mac, environment + ("XDG_CACHE_HOME" to "/custom"))["XDG_CACHE_HOME"])
             assertFalse("UNRELATED_SECRET" in workerEnvironment(mac, environment))
         }
+    }
+
+    @Test fun `bounded preparation stderr keeps both opening error lines and trailing stack trace`() {
+        assertEquals("short error", boundedPreparationStderr("short error", limit = 100, head = 30))
+        val text = "unxz: No space left on device\n" + "x".repeat(20_000) + "\nat CorpusFetcher.runCmd(CorpusFetcher.kt:537)\n"
+        val bounded = boundedPreparationStderr(text, limit = 8192, head = 2048)
+        assertTrue(bounded.length <= 8192, "expected length <= 8192, got ${bounded.length}")
+        assertTrue(bounded.startsWith("unxz: No space left on device\n"))
+        assertTrue(bounded.endsWith("at CorpusFetcher.runCmd(CorpusFetcher.kt:537)\n"))
+        assertTrue("chars truncated" in bounded)
     }
 
     private val root = testDir("portable-worker").toAbsolutePath()

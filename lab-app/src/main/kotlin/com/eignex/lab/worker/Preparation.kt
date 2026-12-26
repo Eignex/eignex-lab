@@ -20,7 +20,7 @@ import java.nio.file.Path
 internal fun workerEnvironment(mac: Boolean, environment: Map<String, String> = System.getenv()): Map<String, String> {
     val cache = environment["XDG_CACHE_HOME"] ?: if (mac) null else environment["LAB_WORKER_CACHE_ROOT"]?.let { "$it/consumer" }
     return environment.filterKeys {
-        it in setOf("PATH", "HOME", "TMPDIR", "JAVA_HOME", "LANG", "LC_ALL", "LAB_CORPUS_MIRROR", "LAB_CORPUS_MIRROR_WRITE", "LAB_MAVEN_CENTRAL_MIRROR") || mac && it == "DOCKER_HOST"
+        it in setOf("PATH", "HOME", "TMPDIR", "JAVA_HOME", "LANG", "LC_ALL", "LAB_CORPUS_MIRROR", "LAB_CORPUS_MIRROR_WRITE", "LAB_CORPUS_MAX_GB", "LAB_MAVEN_CENTRAL_MIRROR") || mac && it == "DOCKER_HOST"
     } + (cache?.let { mapOf("XDG_CACHE_HOME" to it) } ?: emptyMap()) +
         (if (environment["LAB_SHARED_INPUT_ROOT"] != null) mapOf("LAB_CORPUS_KEEP_PACKED" to "true") else emptyMap())
 }
@@ -47,6 +47,18 @@ internal const val MATERIALIZE_INPUTS = "LAB_MATERIALIZE_INPUTS"
  * [MATERIALIZE_INPUTS], allowing a bench to materialize only those unstored inputs instead of every selected collection.
  */
 internal const val MATERIALIZE_INPUTS_FILE = "LAB_MATERIALIZE_INPUTS_FILE"
+
+/** Keep both opening tool errors and trailing stack traces when preparation stderr exceeds [limit] chars. */
+internal fun boundedPreparationStderr(text: String, limit: Int = 8192, head: Int = 2048): String {
+    if (text.length <= limit) return text
+    val markerTemplate = "\n... (%d chars truncated) ...\n"
+    val maxMarker = markerTemplate.format(text.length).length
+    if (limit <= maxMarker) return text.takeLast(limit)
+    val headChars = head.coerceIn(0, limit - maxMarker)
+    val tailChars = (limit - headChars - maxMarker).coerceAtLeast(0)
+    val omitted = text.length - headChars - tailChars
+    return text.take(headChars) + markerTemplate.format(omitted) + text.takeLast(tailChars)
+}
 
 /** Where a cloud preparation reads accepted build archives ([ReusableBuild]): the regional store, by content hash. */
 internal interface AcceptedBuildStore {
@@ -151,7 +163,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                 val summary = BuildDiagnostics.describe(exit, termination, manifest.budget,
                     memoryBefore = memoryBefore, memoryAfter = memoryAfter)
                 checkPreparationExit(exit, signal = termination?.signal, oomKilled = oomKilled) {
-                    "preparation command failed ($summary): " + Files.readString(errors).takeLast(8192)
+                    "preparation command failed ($summary): " + boundedPreparationStderr(Files.readString(errors))
                 }
             }
         }
