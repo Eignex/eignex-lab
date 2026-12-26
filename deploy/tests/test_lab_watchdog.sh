@@ -390,6 +390,31 @@ test_concurrent_watchdog_invocation_skips_while_lock_is_held() {
   wait "$holder" 2>/dev/null || true
 }
 
+test_defers_starvation_while_source_publication_is_in_flight_within_grace() {
+  setup
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[{"ID":"n-mac","Name":"mac-1","NodeClass":"mac-arm64","Status":"ready","SchedulingEligibility":"eligible","Meta":{}}]
+JSON
+  sqlite3 "$data/lab.db" "INSERT INTO jobs (id, name, ref, status, created_at, backend, host) VALUES (1, 'cold-pub', 'main', 'QUEUED', 100, 'nomad', 'lab');"
+
+  # Source publication running for 400s (> starvation-sec=300, < async-work-grace-sec=1200) must NOT trigger starvation!
+  write_heartbeats 1000000 100000 '{"nomad-admission":{"inProgress":false,"passes":10,"ok":true},"nomad-source-publication":{"inProgress":true,"inProgressMs":100000,"passes":0,"ok":true}}'
+  local out
+  out="$(run_wd --now 1000 --starvation-sec 300 --async-work-grace-sec 1200)"
+  equal false "$(jq '.restarted' <<< "$out")" "pass 1 does not restart"
+
+  write_heartbeats 1400000 100000 '{"nomad-admission":{"inProgress":false,"passes":14,"ok":true},"nomad-source-publication":{"inProgress":true,"inProgressMs":500000,"passes":0,"ok":true}}'
+  out="$(run_wd --now 1400 --starvation-sec 300 --async-work-grace-sec 1200)"
+  equal false "$(jq '.restarted' <<< "$out")" "defers queue starvation while source publication is in flight"
+  equal 0 "$(jq '.stalls | length' <<< "$out")" "no stall within async-work grace"
+
+  # If source publication stays wedged past async-work-grace-sec (1300s > 1200s), watchdog recovers it.
+  write_heartbeats 2300000 100000 '{"nomad-admission":{"inProgress":false,"passes":20,"ok":true},"nomad-source-publication":{"inProgress":true,"inProgressMs":1300000,"passes":0,"ok":true}}'
+  out="$(run_wd --now 2300 --starvation-sec 300 --async-work-grace-sec 1200)"
+  equal true "$(jq '.restarted' <<< "$out")" "restarts if source publication wedges past async-work grace"
+  check "names hung source publication" grep -q 'loop-stalled:nomad-source-publication' <<< "$(jq -r '.lastRestartReason' <<< "$out")"
+}
+
 test_skips_cleanly_when_no_coordinator_configured() {
   setup
   rm -f "$data/nomad/coordinator.json"

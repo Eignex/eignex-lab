@@ -46,13 +46,14 @@ internal class CoordinatorHeartbeats(
     private val loops = ConcurrentHashMap<String, LoopState>()
 
     private class LoopState {
-        @Volatile var inProgress = false
-        @Volatile var lastStartedAt: Long? = null
-        @Volatile var lastFinishedAt: Long? = null
-        @Volatile var lastDurationMs: Long? = null
-        @Volatile var passes = 0L
-        @Volatile var ok = true
-        @Volatile var lastError: String? = null
+        var activeCount = 0
+        var activeSince: Long? = null
+        var lastStartedAt: Long? = null
+        var lastFinishedAt: Long? = null
+        var lastDurationMs: Long? = null
+        var passes = 0L
+        var ok = true
+        var lastError: String? = null
     }
 
     /** Ensure [name] appears in [snapshot] even before its first pass begins. */
@@ -60,14 +61,17 @@ internal class CoordinatorHeartbeats(
         loops.computeIfAbsent(name) { LoopState() }
     }
 
-    /** Run [block] while recording pass liveness, duration and error status under [name]. */
-    fun track(name: String, block: () -> Unit) {
+    /** Run [block] while recording pass liveness, duration and error status under [name]. Safe for concurrent tasks. */
+    fun <T> track(name: String, block: () -> T): T {
         val state = loops.computeIfAbsent(name) { LoopState() }
         val began = clock()
-        state.lastStartedAt = began
-        state.inProgress = true
+        synchronized(state) {
+            state.lastStartedAt = began
+            if (state.activeCount == 0) state.activeSince = began
+            state.activeCount += 1
+        }
         var failure: Throwable? = null
-        try {
+        return try {
             block()
         } catch (interrupted: InterruptedException) {
             throw interrupted
@@ -76,16 +80,19 @@ internal class CoordinatorHeartbeats(
             throw thrown
         } finally {
             val ended = clock()
-            state.inProgress = false
-            state.lastFinishedAt = ended
-            state.lastDurationMs = (ended - began).coerceAtLeast(0)
-            state.passes += 1
-            if (failure == null) {
-                state.ok = true
-                state.lastError = null
-            } else {
-                state.ok = false
-                state.lastError = describeFailure(failure)
+            synchronized(state) {
+                state.activeCount = (state.activeCount - 1).coerceAtLeast(0)
+                if (state.activeCount == 0) state.activeSince = null
+                state.lastFinishedAt = ended
+                state.lastDurationMs = (ended - began).coerceAtLeast(0)
+                state.passes += 1
+                if (failure == null) {
+                    state.ok = true
+                    state.lastError = null
+                } else {
+                    state.ok = false
+                    state.lastError = describeFailure(failure)
+                }
             }
         }
     }
@@ -93,19 +100,21 @@ internal class CoordinatorHeartbeats(
     fun snapshot(at: Long = clock()): CoordinatorHeartbeatsReport {
         val map = sortedMapOf<String, CoordinatorLoopStatus>()
         for ((name, state) in loops) {
-            val inProgress = state.inProgress
-            val lastStarted = state.lastStartedAt
-            val inProgressMs = if (inProgress && lastStarted != null) (at - lastStarted).coerceAtLeast(0) else 0L
-            map[name] = CoordinatorLoopStatus(
-                inProgress = inProgress,
-                inProgressMs = inProgressMs,
-                lastStartedAt = lastStarted,
-                lastFinishedAt = state.lastFinishedAt,
-                lastDurationMs = state.lastDurationMs,
-                passes = state.passes,
-                ok = state.ok,
-                lastError = state.lastError,
-            )
+            map[name] = synchronized(state) {
+                val inProgress = state.activeCount > 0
+                val since = state.activeSince
+                val inProgressMs = if (inProgress && since != null) (at - since).coerceAtLeast(0) else 0L
+                CoordinatorLoopStatus(
+                    inProgress = inProgress,
+                    inProgressMs = inProgressMs,
+                    lastStartedAt = state.lastStartedAt,
+                    lastFinishedAt = state.lastFinishedAt,
+                    lastDurationMs = state.lastDurationMs,
+                    passes = state.passes,
+                    ok = state.ok,
+                    lastError = state.lastError,
+                )
+            }
         }
         return CoordinatorHeartbeatsReport(
             generatedAt = at, pid = pid, startedAt = startedAt, loops = map,

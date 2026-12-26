@@ -92,9 +92,13 @@ internal class NomadCoordinator(
     }
     private val sourceWork = closing(CoordinatorWork<QueueSourceKey, Pair<List<PlannedArm>, List<WorkerBundle>>>("nomad-source-publication", 1, ::admissionAsyncDone))
     private val planWork = closing(CoordinatorWork<Long, Unit>("nomad-preparation-plan", completed = ::admissionAsyncDone))
-    private val sources = SourcePublication(sourceWork, TrustedQueueSources(config, artifacts, store))
+    private val sources = SourcePublication(sourceWork, TrustedQueueSources(config, artifacts, store)) { work ->
+        heartbeats.track("nomad-source-publication", work)
+    }
     private val queue = NomadQueue(config, store, backend, artifacts, queueSettings, disk::allowsWork,
-        source = sources::poll, preparationPlan = { job, work -> planWork.poll(job, work) != null }, capacitySettings = cluster.capacity,
+        source = sources::poll,
+        preparationPlan = { job, work -> planWork.poll(job) { heartbeats.track("nomad-preparation-plan", work) } != null },
+        capacitySettings = cluster.capacity,
         capacitySnapshot = { runCatching { capacity?.snapshot() }.getOrNull() },
         asyncGeneration = admissionAsyncGeneration::get)
     private val buildVolumes = NomadBuildVolumes(nomad, queueSettings)
@@ -109,6 +113,8 @@ internal class NomadCoordinator(
         val cleanup = NomadAllocationCleanup(nomad, store, queueSettings)
         loop("nomad-allocation-cleanup", 300_000) { cleanup.reconcile() }
         loop("nomad-reconcile", reconcileSignal::await, ::reconcile)
+        heartbeats.register("nomad-source-publication")
+        heartbeats.register("nomad-preparation-plan")
         // Independent heartbeat writer: stays fresh even if admission, reconciliation or journal status wedges.
         val heartbeatsFile = config.dataDir.resolve("nomad/coordinator-heartbeats.json")
         runCatching { writeCoordinatorHeartbeats(heartbeatsFile, heartbeats) }
@@ -271,12 +277,13 @@ internal class NomadCoordinator(
 internal class SourcePublication(
     private val work: CoordinatorWork<QueueSourceKey, Pair<List<PlannedArm>, List<WorkerBundle>>>,
     private val sources: TrustedQueueSources,
+    private val runPublish: (() -> Pair<List<PlannedArm>, List<WorkerBundle>>) -> Pair<List<PlannedArm>, List<WorkerBundle>> = { it() },
 ) {
     /** [job]'s published sources for [targets] under [settings], or null while their publication runs. */
     fun poll(job: Job, targets: List<NomadQueueTarget>, settings: NomadQueueSettings): Pair<List<PlannedArm>, List<WorkerBundle>>? {
         val key = QueueSourceKey(job.id, checkNotNull(job.experiment), targets, settings)
         work.retainWhere { it.job != job.id || it == key }
-        return work.poll(key) { sources.publish(job, targets, settings) }
+        return work.poll(key) { runPublish { sources.publish(job, targets, settings) } }
     }
 
     /** Keep only publications of [active] jobs that are neither paused nor cancelled, for the experiment each has now. */

@@ -31,7 +31,7 @@ usage() {
   echo "usage: lab-watchdog.sh --data DIR [--coordinator-config FILE] [--queue-settings FILE] [--nomad-addr URL]" >&2
   echo "  [--nomad-token-file FILE] [--nomad-cacert FILE] [--nomad-cert FILE] [--nomad-key FILE]" >&2
   echo "  [--loop-stall-sec N] [--outbox-stall-sec N] [--starvation-sec N] [--stale-node-sec N]" >&2
-  echo "  [--idle-nudge-sec N] [--startup-grace-sec N] [--cooldown-sec N] [--max-restarts-per-hour N]" >&2
+  echo "  [--async-work-grace-sec N] [--idle-nudge-sec N] [--startup-grace-sec N] [--cooldown-sec N] [--max-restarts-per-hour N]" >&2
   echo "  [--now N] [--quiet]" >&2
   [[ -z "${1:-}" ]] || echo "lab-watchdog.sh: error: $1" >&2
   exit 2
@@ -96,6 +96,7 @@ parse() {
   outbox_stall_sec="${LAB_WATCHDOG_OUTBOX_STALL_SEC:-120}"
   starvation_sec="${LAB_WATCHDOG_STARVATION_SEC:-300}"
   stale_node_sec="${LAB_WATCHDOG_STALE_NODE_SEC:-600}"
+  async_work_grace_sec="${LAB_WATCHDOG_ASYNC_WORK_GRACE_SEC:-1200}"
   idle_nudge_sec="${LAB_WATCHDOG_IDLE_NUDGE_SEC:-600}"
   startup_grace_sec="${LAB_WATCHDOG_STARTUP_GRACE_SEC:-120}"
   cooldown_sec="${LAB_WATCHDOG_COOLDOWN_SEC:-300}"
@@ -109,7 +110,7 @@ parse() {
     --quiet) quiet=1; shift; continue ;;
     --*=*) value="${option#*=}"; option="${option%%=*}"; shift ;;
     --data | --coordinator-config | --queue-settings | --nomad-addr | --nomad-token-file | --nomad-cacert | --nomad-cert | --nomad-key | \
-    --loop-stall-sec | --outbox-stall-sec | --starvation-sec | --stale-node-sec | --idle-nudge-sec | \
+    --loop-stall-sec | --outbox-stall-sec | --starvation-sec | --stale-node-sec | --async-work-grace-sec | --idle-nudge-sec | \
     --startup-grace-sec | --cooldown-sec | --max-restarts-per-hour | --now)
       (( $# >= 2 )) || usage "argument $option: expected one argument"
       value="$2"; shift 2 ;;
@@ -128,6 +129,7 @@ parse() {
     --outbox-stall-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --outbox-stall-sec: $value"; outbox_stall_sec="$(integer "$value")" ;;
     --starvation-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --starvation-sec: $value"; starvation_sec="$(integer "$value")" ;;
     --stale-node-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --stale-node-sec: $value"; stale_node_sec="$(integer "$value")" ;;
+    --async-work-grace-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --async-work-grace-sec: $value"; async_work_grace_sec="$(integer "$value")" ;;
     --idle-nudge-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --idle-nudge-sec: $value"; idle_nudge_sec="$(integer "$value")" ;;
     --startup-grace-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --startup-grace-sec: $value"; startup_grace_sec="$(integer "$value")" ;;
     --cooldown-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --cooldown-sec: $value"; cooldown_sec="$(integer "$value")" ;;
@@ -410,7 +412,7 @@ run_watchdog() {
 
   # 2. Per-loop coordinator heartbeats.
   local hb_file="$data/nomad/coordinator-heartbeats.json"
-  local coord_started_sec=0 volume_held=0
+  local coord_started_sec=0 volume_held=0 async_admission_active=0
   if [[ -r "$hb_file" ]] && jq -e 'type == "object" and has("generatedAt")' "$hb_file" >/dev/null 2>&1; then
     local hb_gen_sec hb_age hb_pid hb_vol_prob
     hb_gen_sec="$(jq -r '(.generatedAt // 0) / 1000 | floor' "$hb_file")"
@@ -433,6 +435,20 @@ run_watchdog() {
         (.loops // {}) | to_entries[]
         | select(.key == "nomad-admission" or .key == "nomad-reconcile" or .key == "nomad-capacity"
                  or .key == "nomad-volume-health" or .key == "nomad-result-journal-status")
+        | select(.value.inProgress == true)
+        | [.key, (((.value.inProgressMs // 0) / 1000 | floor) | tostring)] | join("|")' "$hb_file")
+      # Asynchronous admission work (source mirror/export publication and preparation plan adoption) legitimately defers
+      # session creation while running, up to async_work_grace_sec; beyond that bound, treat it as stalled.
+      while IFS='|' read -r loop_name in_prog_sec; do
+        [[ -n "$loop_name" ]] || continue
+        if (( in_prog_sec > async_work_grace_sec )); then
+          add_stall "loop-stalled:${loop_name}:${in_prog_sec}s"
+        else
+          async_admission_active=1
+        fi
+      done < <(jq -r '
+        (.loops // {}) | to_entries[]
+        | select(.key == "nomad-source-publication" or .key == "nomad-preparation-plan")
         | select(.value.inProgress == true)
         | [.key, (((.value.inProgressMs // 0) / 1000 | floor) | tostring)] | join("|")' "$hb_file")
     fi
@@ -563,7 +579,7 @@ run_watchdog() {
         fi
       fi
 
-      if (( nomad_ok == 1 && journal_held == 0 && volume_held == 0 && active_jobs > 0 && active_attempts == 0 && compatible_idle == 1 )); then
+      if (( nomad_ok == 1 && journal_held == 0 && volume_held == 0 && async_admission_active == 0 && active_jobs > 0 && active_attempts == 0 && compatible_idle == 1 )); then
         if [[ "$cur_wm" == "$starvation_wm" && "$starvation_since" -gt 0 ]]; then
           if (( now - starvation_since >= starvation_sec )); then
             add_stall "queue-starved:${active_jobs}-jobs-0-attempts-$((now - starvation_since))s"
