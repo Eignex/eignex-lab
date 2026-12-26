@@ -53,4 +53,15 @@ class NomadCoordinatorTest {
         // The journal gave up its ownership: the next coordinator over the same data starts.
         NomadCoordinator(settings, config) { nomad }.close()
     }
+
+    @Test fun `the coordinator still boots under a low-disk hold so archivers can reclaim space`() {
+        val nomad = RecordingNomad()
+        val archive = Files.createDirectories(root.resolve("jobs-archive"))
+        val lowDisk = config.copy(minFreeBytes = Long.MAX_VALUE, hotTargetFreeBytes = Long.MAX_VALUE, jobsArchive = archive)
+        val coordinator = NomadCoordinator(settings, lowDisk) { nomad }
+        coordinator.use {
+            assertTrue(it.started.any { t -> t.name == "nomad-job-archive" && t.isAlive })
+            assertTrue(Files.isRegularFile(lowDisk.dataDir.resolve("nomad/coordinator-heartbeats.json")))
+        }
+    }
 }
