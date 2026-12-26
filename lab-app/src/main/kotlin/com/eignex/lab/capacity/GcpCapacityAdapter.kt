@@ -84,16 +84,13 @@ object GcpCapacityAdapter {
         val group = cloud.owned()
         val items = cloud.managedInstances()
         val targetSize = group.getValue("targetSize").jsonPrimitive.content.toInt()
-        val instanceLookups = ArrayList<Pair<String, String?>>(items.size)
+        // Note: GCP Cloud Run renew functions intentionally refuse schema-2 startupRetirements (MIG autohealing owns
+        // VM replacement on GCP), so GCP inventory omits launchedAt and never triggers unsupported startup retirement grants.
         val instances = items.mapIndexed { index, item ->
             fun text(name: String) = (item[name] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
             val id = (text("instance") ?: ("booting-" + (text("name") ?: index.toString()))).removePrefix("https://www.googleapis.com/compute/v1/")
             val draining = text("currentAction") in DRAINING_ACTIONS || text("instanceStatus") in DRAINING_INSTANCE_STATUSES
-            if (!id.startsWith("booting-")) instanceLookups += id to text("id")
             id to draining
-        }
-        val launchedById = if (instanceLookups.isEmpty()) emptyMap() else {
-            runCatching { cloud.instanceCreationTimes(instanceLookups) }.getOrDefault(emptyMap())
         }
         val attemptErrors = items.flatMap { item ->
             val attempt = item["lastAttempt"] as? JsonObject
@@ -108,14 +105,6 @@ object GcpCapacityAdapter {
         val now = at()
         val pool = cloud.config.getValue("POOL")
         val observed = CapacityAdapter.observation(pool, instances, targetSize, messages.joinToString("; "), now)
-        val enrichedInstances = if (launchedById.isEmpty()) observed.getValue("instances") else JsonArray(
-            (observed.getValue("instances") as JsonArray).map { element ->
-                val obj = element.jsonObject
-                val id = obj.getValue("id").jsonPrimitive.content
-                val launchedAt = launchedById[id]
-                if (launchedAt != null) JsonObject(obj + ("launchedAt" to JsonPrimitive(launchedAt))) else obj
-            }
-        )
         val retainedShortage = previousShortageAt?.takeIf { now - it in 0..SpotFallback.RETRY_SPOT_MS }
         val shortageAt = when {
             hasSpotShortage -> retainedShortage ?: now
@@ -125,7 +114,7 @@ object GcpCapacityAdapter {
         val capacityErrors = if (shortageAt != null) {
             buildJsonObject { put(pool, buildJsonObject { put("code", "UnfulfillableCapacity"); put("at", shortageAt) }) }
         } else JsonObject(emptyMap())
-        return JsonObject(observed + ("instances" to enrichedInstances) + ("capacityErrors" to capacityErrors)) to GroupState(targetSize, items.size)
+        return JsonObject(observed + ("capacityErrors" to capacityErrors)) to GroupState(targetSize, items.size)
     }
 
     fun publish(cloud: GcpCloud, inventoryFile: Path) {

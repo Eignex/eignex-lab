@@ -26,10 +26,7 @@ class Overhaul4CapacityTest {
 
     @AfterTest fun cleanup() { root.toFile().deleteRecursively() }
 
-    @Test fun `GCP inventory fetches launchedAt from Compute instances endpoint and marks STOPPED or RECREATING Spot VMs draining`() {
-        val created = "2026-12-26T10:00:00.123-08:00"
-        val expectedMs = java.time.OffsetDateTime.parse(created).toInstant().toEpochMilli()
-        val listCalls = AtomicInteger(0)
+    @Test fun `GCP inventory marks STOPPED or RECREATING Spot VMs draining without emitting unsupported launchedAt`() {
         val http = object : ProviderHttp() {
             override fun exchange(
                 method: String,
@@ -46,13 +43,6 @@ class Overhaul4CapacityTest {
                         {"id": "101", "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-ok", "currentAction": "NONE", "instanceStatus": "RUNNING"},
                         {"id": "102", "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-preempted", "currentAction": "RECREATING", "instanceStatus": "STOPPED"}
                     ]}""".toByteArray())
-                method == "GET" && uri.path.endsWith("/zones/z/instances") -> {
-                    listCalls.incrementAndGet()
-                    ProviderResponse(200, emptyMap(), """{"items": [
-                        {"id": "101", "selfLink": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-ok", "creationTimestamp": "$created"},
-                        {"id": "102", "selfLink": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-preempted", "creationTimestamp": "$created"}
-                    ]}""".toByteArray())
-                }
                 else -> error("unexpected $method $uri")
             }
         }
@@ -65,17 +55,11 @@ class Overhaul4CapacityTest {
         val inv = Json.decodeFromString<CapacityInventory>(invJson.toString())
         val ok = inv.instances.single { it.id.endsWith("/vm-ok") }
         val preempted = inv.instances.single { it.id.endsWith("/vm-preempted") }
-        assertEquals(expectedMs, ok.launchedAt)
+        assertNull(ok.launchedAt, "GCP must not emit launchedAt while GcpRenewFunction refuses schema-2 startupRetirements")
         assertFalse(ok.draining)
         assertTrue(ok.countedInTarget)
         assertTrue(preempted.draining, "STOPPED/RECREATING Spot VM must be marked draining for SpotReclaims")
         assertFalse(preempted.countedInTarget)
-        assertEquals(1, listCalls.get())
-
-        // Second pass with unchanged instance IDs hits the creationTimestamp cache without re-listing Compute instances.
-        val (invJson2, _) = GcpCapacityAdapter.inventory(cloud, previousShortageAt = null) { 1_798_280_010_000L }
-        assertEquals(expectedMs, Json.decodeFromString<CapacityInventory>(invJson2.toString()).instances.single { it.id.endsWith("/vm-ok") }.launchedAt)
-        assertEquals(1, listCalls.get(), "cached instance creationTimestamps must avoid redundant instances.list calls")
     }
 
     @Test fun `GCP renewal debounces steady-state calls and immediately renews when desired grows or debounce window elapses`() {
