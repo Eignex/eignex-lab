@@ -134,17 +134,23 @@ object OptimumClaims {
         return assess(cases, points(cases) + comparable.flatMap { evidence(it).points })
     }
 
-    /** The retained evidence of [claim]'s problem as [store] keeps it. */
+    /** The retained evidence of [claim]'s problem as [store] keeps it, served from the materialized `problem_evidence` index once populated. */
     fun retained(store: Store, claim: CaseResult): Evidence = claim.problem.referenceKey.let { key ->
-        evidence(claim, store.problemRuns(key.collection, key.problem, withWitness = true))
+        Evidence(store.plans.problemEvidence(key.collection, key.problem))
     }
 
+    @Serializable
     internal data class Scope(val sources: JsonObject, val semantics: String, val maximize: Boolean,
                              val units: String, val objective: String, val assumptions: JsonArray)
     private data class Mapping(val scale: Q, val offset: Q) {
         fun apply(value: Q) = scale * value + offset
     }
     internal data class Point(val scope: Scope, val objective: Q, val witness: String, val policy: String, val job: Long?, val index: Int)
+
+    internal fun extractPoint(problem: Problem, status: Status, record: JsonElement?, jobId: Long?, index: Int): Point? {
+        if (status != Status.DONE) return null
+        return point(CaseResult(index, status, problem, "", record = record, origin = jobId?.let { CaseOrigin(it, null) }))
+    }
 
     private fun nativeOptimum(record: JsonObject): Boolean = text(record, "kind") == "optimize" &&
         (text(record, "proven") == "true" || text(record["stats"] as? JsonObject, "reportedProven") == "true") &&

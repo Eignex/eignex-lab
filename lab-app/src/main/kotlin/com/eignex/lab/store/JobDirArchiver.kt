@@ -85,7 +85,9 @@ class JobDirArchiver(
         if (!Files.isDirectory(retired, NOFOLLOW_LINKS)) return
         val target = archive.resolve(job.toString())
         check(Files.isDirectory(target, NOFOLLOW_LINKS)) { "archive copy missing for $job" }
-        if (copyMissing(retired, target, verified = null, alreadyCopied = verified, copyStartedAt = copyStartedAt) > 0 || recovering) flush(target)
+        val changed = copyMissing(retired, target, verified = null, alreadyCopied = verified, copyStartedAt = copyStartedAt)
+        val removedTrimmed = !Files.exists(retired.resolve(JobFileNames.TRIMMED)) && Files.deleteIfExists(target.resolve(JobFileNames.TRIMMED))
+        if (changed > 0 || removedTrimmed || recovering) flush(target)
         deleteTree(retired, ignoreMissing = true)
         log("job $job archived to $target")
     }
@@ -147,7 +149,7 @@ class JobDirArchiver(
             if (!attrs.isRegularFile) continue
             val name = entry.fileName.toString()
             val snapshot = relative.startsWith(JobFileNames.PREPARED_TREES) && relative.nameCount > 4 && relative.getName(3).toString() == "tree"
-            if (name.endsWith(".lock") && !snapshot) continue
+            if (!snapshot && (name.endsWith(".lock") || name.endsWith(".partial") || name.startsWith(".archiving-"))) continue
             if (alreadyCopied != null) {
                 val prev = alreadyCopied[relative]
                 if (prev != null) {
