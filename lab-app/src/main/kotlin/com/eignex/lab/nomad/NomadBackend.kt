@@ -51,7 +51,17 @@ class NomadBackend(
     private val nativeCaseMemoryMiB: Int? = null,
     private val nativeSessionMemoryMiB: Int? = null,
     private val queueSettings: NomadQueueSettings? = null,
+    private val observeBudgetMs: Long = DEFAULT_OBSERVE_BUDGET_MS,
+    private val nanoTime: () -> Long = System::nanoTime,
+    private val wakeReconcile: () -> Unit = changed,
 ) {
+    /**
+     * Separate locks isolate queue admission ([enqueue] / [replace]) from long-running reconciliation passes
+     * ([reconcile]). Lock order is strictly [reconcileLock] -> [admissionLock] when [reconcile] calls [replace];
+     * [enqueue] acquires only [admissionLock] and never waits behind job observation or source checks.
+     */
+    private val admissionLock = Any()
+    private val reconcileLock = Any()
     val logs = WorkerLogs(store, jobDirectory)
     internal val diagnostics = WorkerDiagnostics(store, jobDirectory)
     private val identities = NomadIdentity(nomad::jwks, nomad.namespace)
@@ -65,6 +75,7 @@ class NomadBackend(
     private val reconciler = NomadReconciler(
         store, nomad, jobDirectory, workAllowed, checkCase, placementPolicy, projectResult, writeLog, { nativePriority.allows(it, nativeNodeTags) },
         ::mayStartSolve, ::placement, ::project, { replace(it) }, cloudPriority, onPlacedPending,
+        observeBudgetMs = observeBudgetMs, nanoTime = nanoTime, onMoreWork = wakeReconcile,
     )
 
     /** Separate from volume/acceptance health: a hold never revokes already-owned work. */
@@ -88,9 +99,8 @@ class NomadBackend(
         preparationAdmission.place(placementPolicy(pendingPlacement(PreparationAdmission.clear(job), budget))), budget)
 
     /** Admission is operator-only until source preparation and the canary gates are connected to normal submissions. */
-    @Synchronized
     fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String, expectedSessionVcpus: Int? = null,
-                expectedPreparationRetry: Long? = null, preparationIteration: String? = null): ExecutionSession {
+                expectedPreparationRetry: Long? = null, preparationIteration: String? = null): ExecutionSession = synchronized(admissionLock) {
         check(workAllowed())
         if (manifest.preparationTimeoutSec != null && store.execution.session(manifest.session) == null)
             check(canPrepare(template)) { "waiting for preparation placement" }
@@ -122,7 +132,7 @@ class NomadBackend(
         }
         store.execution.session(manifest.session)?.let { existing ->
             require(existing.jobId == jobId && store.execution.manifest(existing.id) == manifest)
-            return existing
+            return@synchronized existing
         }
         val token = ExecutionStore.token()
         val id = manifest.session
@@ -142,7 +152,7 @@ class NomadBackend(
         val calibrated = placement(preparation, manifest.budget)
         val payload = authenticatedJob(JsonObject(calibrated + ("Namespace" to JsonPrimitive(nomad.namespace))), id, manifest.release)
         if (executionClass == ExecutionClass.SOLVE) check(mayStartSolve()) { "waiting for result journal drain" }
-        return store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(),
+        store.execution.createSession(id, jobId, executionClass, manifest.release, manifest.budget, token, payload.toString(),
             manifest = Json.encodeToString(manifest), expectedSessionVcpus = expectedSessionVcpus,
             expectedPreparationRetry = expectedPreparationRetry).also { changed() }
     }
@@ -396,8 +406,7 @@ class NomadBackend(
      * second pass at once would only start a case's check again, never lose or mix one, but it would race the first on
      * every intent it delivers.
      */
-    @Synchronized
-    fun reconcile() = reconciler.reconcile()
+    fun reconcile() = synchronized(reconcileLock) { reconciler.reconcile() }
 
     private fun nativeCpu(executionClass: ExecutionClass): NativeCpu = NativeCpu.of(executionClass, nativeBuildCores > 0)
 
@@ -435,27 +444,26 @@ class NomadBackend(
         replace(previous, expectedPreparationRetry = retry.event)
     }
 
-    @Synchronized
-    private fun replace(previous: ExecutionSession, expectedPreparationRetry: Long? = null) {
-        if (!workAllowed()) return
+    private fun replace(previous: ExecutionSession, expectedPreparationRetry: Long? = null) = synchronized(admissionLock) {
+        if (!workAllowed()) return@synchronized
         val replacingSolve = previous.id.takeIf { previous.executionClass == ExecutionClass.SOLVE }
         // Queue admission recalculates the grant from the accepted plan and the new job width.
-        if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return
+        if (replacingSolve != null && (!mayStartSolve() || store.execution.solveWidthChanged(previous))) return@synchronized
         // Admission and reconciliation run on separate loops: if admission already opened a live session
         // after our snapshot saw every previous session stopped, do not create a duplicate replacement.
         if ((replacingSolve != null || (previous.executionClass == ExecutionClass.PREPARE && expectedPreparationRetry == null)) &&
-            store.execution.sessions(previous.jobId).any { it.executionClass == previous.executionClass && it.desired != Desired.STOP }) return
+            store.execution.sessions(previous.jobId).any { it.executionClass == previous.executionClass && it.desired != Desired.STOP }) return@synchronized
         val previousPool = store.execution.placement(previous.id).pool
         if (previousPool is WorkerPool.Native) {
             val cpu = nativeCpu(previous.executionClass)
             // Headroom keeps solves' cores free; a preparation on cores of its own takes none of them.
-            val headroom = (nativeHeadroom(previous.jobId) ?: return).takeUnless { cpu == NativeCpu.BUILDS } ?: 0L
+            val headroom = (nativeHeadroom(previous.jobId) ?: return@synchronized).takeUnless { cpu == NativeCpu.BUILDS } ?: 0L
             val limit = nativeLimits(previousPool, previous.executionClass)
             if (limit == null) {
-                if (store.execution.nativeOwnedByAnother(previous.jobId)) return
+                if (store.execution.nativeOwnedByAnother(previous.jobId)) return@synchronized
             } else {
                 val held = store.execution.nativeReservation(cpu)
-                if (held.first + previous.budget.cpuMillis + headroom > limit.first || held.second + previous.budget.memoryMiB > limit.second) return
+                if (held.first + previous.budget.cpuMillis + headroom > limit.first || held.second + previous.budget.memoryMiB > limit.second) return@synchronized
             }
         }
         val submitted = Json.parseToJsonElement(store.execution.submission(previous.id)).jsonObject
@@ -468,9 +476,9 @@ class NomadBackend(
         val original = placement(preparation, previous.budget)
         // A Spot fallback uses the destination pool's compiler slots.
         val target = SessionPlacement.of(original)
-        if (target.pool is WorkerPool.Cloud && !cloudPriority(previous.jobId, target.nodeClass)) return
+        if (target.pool is WorkerPool.Cloud && !cloudPriority(previous.jobId, target.nodeClass)) return@synchronized
         if (previous.executionClass == ExecutionClass.PREPARE &&
-            !preparationAdmission.allows(target.nodeClass, target.native, limit)) return
+            !preparationAdmission.allows(target.nodeClass, target.native, limit)) return@synchronized
         val groups = original.getValue("TaskGroups").jsonArray.map { group -> JsonObject(group.jsonObject + ("Tasks" to JsonArray(group.jsonObject.getValue("Tasks").jsonArray.map { task ->
             val t = task.jsonObject
             JsonObject(t + ("Env" to JsonObject(t.getValue("Env").jsonObject + mapOf("LAB_WORKER_SESSION" to JsonPrimitive(id), "LAB_WORKER_TOKEN" to JsonPrimitive(token)))))
@@ -490,9 +498,10 @@ class NomadBackend(
         val priority = nomadPriority(store.jobHeader(previous.jobId)?.priority ?: 0)
         val job = authenticatedJob(JsonObject(original + mapOf("ID" to JsonPrimitive(jobId), "Name" to JsonPrimitive(jobId),
             "Priority" to JsonPrimitive(priority), "TaskGroups" to JsonArray(groups), "Meta" to JsonObject(originalMeta))), id, manifest.release)
-        if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
+        if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return@synchronized
         store.execution.createSession(id, previous.jobId, previous.executionClass, manifest.release, previous.budget, token, job.toString(),
             manifest = Json.encodeToString(manifest), replacingSolve = replacingSolve, expectedPreparationRetry = expectedPreparationRetry)
+        Unit
     }
 
     /**
@@ -660,6 +669,8 @@ class NomadBackend(
     companion object {
         /** How often projection scans every job rather than only active and recently ended ones. */
         internal const val FULL_PROJECTION_SCAN_MS = 3_600_000L
+        /** Soft per-pass time budget on non-critical observation/checking so intent delivery stays responsive. */
+        internal const val DEFAULT_OBSERVE_BUDGET_MS = 2_000L
         /** Delivery attempts after which an intent Nomad keeps refusing is recorded and given up on. */
         internal const val MAX_INTENT_ATTEMPTS = 20
 

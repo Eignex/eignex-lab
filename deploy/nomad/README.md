@@ -9,6 +9,15 @@ cannot delay the 30-second freshness gate. Node details are cached by Nomad's `M
 the cache. The capacity adapter also publishes inventory independently of pool renewals. Renewal failures identify the
 pool and error code without logging signed grants or response bodies.
 
+An independent out-of-process watchdog (`deploy/lab-watchdog.sh`, run every minute by `com.eignex.lab.watchdog` on the
+Mac and also invoked from `deploy/host-maintenance.sh`) monitors per-loop coordinator heartbeats
+(`$LAB_DATA/nomad/coordinator-heartbeats.json`), unacknowledged intents in `execution_outbox`, end-to-end queue
+starvation against Nomad's ready nodes, and stale `down`/`disconnected` Nomad nodes. It purges empty stale Nomad nodes,
+nudges a wedged autoscaler when cloud nodes stay idle with no active jobs or leases, and on a coordinator stall captures
+a `jstack` dump to `$LAB_DATA/logs/` before restarting only `nomad-coordinator` on the current release (never rolling
+back and never restarting Nomad agents or the process supervisor). Both the loop heartbeats and the watchdog report
+(`$LAB_DATA/maintenance/watchdog.json`) are surfaced on `/health`.
+
 Every five minutes, the coordinator asks Nomad to garbage collect this lab's native allocations that have been
 `complete` or `failed` for at least one hour. This removes disposable allocation workspaces and task logs, while
 accepted results, job files, shared corpus and build caches remain in their own stores. Active, unknown, recent,

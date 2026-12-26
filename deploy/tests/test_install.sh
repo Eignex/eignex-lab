@@ -25,7 +25,7 @@ install() {
   setup
   local project="$root/checkout" home="$root/home" name launcher expected units role unit plist
   mkdir -p "$project/deploy" "$home/.config/eignex-lab"
-  for name in install.sh release.sh preflight.sh launchd.sh lab.env.example host-maintenance.sh public-address.sh; do
+  for name in install.sh release.sh preflight.sh launchd.sh lab.env.example host-maintenance.sh public-address.sh lab-watchdog.sh; do
     cp -p "$deploy/$name" "$project/deploy/$name"
   done
   # An indented comment with a setting in it stays a comment.
@@ -69,6 +69,14 @@ install() {
     equal "$(jq -cn --arg script "$project/deploy/host-maintenance.sh" --arg data "$expected" \
       '["/bin/bash", $script, "--data", $data, "--quiet", "--cache-gib", "2", "--log-mib", "20"]')" \
       "$(jq -c .ProgramArguments <<< "$plist")" "maintenance command"
+    plist="$(plist_json "$units/com.eignex.lab.watchdog.plist")"
+    equal 60 "$(jq .StartInterval <<< "$plist")" "watchdog interval"
+    equal false "$(jq .KeepAlive <<< "$plist")" "watchdog is not kept alive"
+    equal true "$(jq .RunAtLoad <<< "$plist")" "watchdog runs at load"
+    check "watchdog runs an existing script" test -f "$(jq -r '.ProgramArguments[1]' <<< "$plist")"
+    equal "$(jq -cn --arg script "$project/deploy/lab-watchdog.sh" --arg data "$expected" \
+      '["/bin/bash", $script, "--data", $data, "--quiet"]')" \
+      "$(jq -c .ProgramArguments <<< "$plist")" "watchdog command"
     plist="$(plist_json "$units/com.eignex.lab.spotlight-off.plist")"
     equal "root" "$(jq -r .UserName <<< "$plist")" "spotlight guard runs as root"
     equal "/" "$(jq -r .WorkingDirectory <<< "$plist")" "spotlight guard working directory"

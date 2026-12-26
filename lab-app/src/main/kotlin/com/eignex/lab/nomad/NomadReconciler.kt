@@ -29,6 +29,9 @@ internal class NomadReconciler(
     private val replace: (ExecutionSession) -> Unit,
     private val cloudPriority: (Long, String?) -> Boolean = { _, _ -> true },
     private val onPlacedPending: (Set<String>) -> Unit = {},
+    private val observeBudgetMs: Long = NomadBackend.DEFAULT_OBSERVE_BUDGET_MS,
+    private val nanoTime: () -> Long = System::nanoTime,
+    private val onMoreWork: () -> Unit = {},
 ) {
     private val pendingLogs = mutableSetOf<Long>()
     /** What each job.log last projected: its newest event, status and error. Unchanged jobs skip the event read and
@@ -37,6 +40,12 @@ internal class NomadReconciler(
     /** Consecutive refusals of each unacknowledged intent, until [MAX_INTENT_ATTEMPTS] abandons it. */
     private val intentFailures = mutableMapOf<String, Int>()
     private var fullProjectionScanAt = 0L
+    /** Older jobs discovered by a full projection scan; retained across budgeted passes until completely observed. */
+    private val pendingFullScanJobs = mutableSetOf<Long>()
+    /** Jobs that already received an observation slice in the current cycle when [observeBudgetMs] split the scan. */
+    private val observedInCycle = mutableSetOf<Long>()
+    /** Last observed placed-pending sessions per job, preserved across partial budgeted passes. */
+    private val placedPendingByJob = mutableMapOf<Long, Set<String>>()
 
     /** One pass of [NomadBackend.reconcile], which serializes passes. */
     fun reconcile() {
@@ -69,19 +78,52 @@ internal class NomadReconciler(
         }
         if (!workAllowed()) return
         // Recently ended and active jobs each pass; every job at startup and hourly, which covers the rest.
+        // Older jobs from a full scan stay queued across budgeted passes until their observation finishes without yielding.
         val at = System.currentTimeMillis()
         val full = at - fullProjectionScanAt >= FULL_PROJECTION_SCAN_MS
-        logJobs += store.execution.pendingProjectionJobs(if (full) null else at - FULL_PROJECTION_SCAN_MS)
-        if (full) fullProjectionScanAt = at
-        val placedPending = HashSet<String>()
-        for (job in store.jobsByIds(logJobs.toList()).filter { it.runsOnNomad }
-            .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })) {
-            try { observe(job, placedPending) }
-            catch (failure: Exception) { println("nomad job ${job.id} observation failed: ${describeFailure(failure)}") }
+        if (full) {
+            pendingFullScanJobs += store.execution.pendingProjectionJobs(null)
+            fullProjectionScanAt = at
+        } else {
+            logJobs += store.execution.pendingProjectionJobs(at - FULL_PROJECTION_SCAN_MS)
         }
-        onPlacedPending(placedPending)
+        logJobs += pendingFullScanJobs
+        val jobs = store.jobsByIds(logJobs.toList()).filter { it.runsOnNomad }
+            .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })
+        val activeIds = jobs.mapTo(HashSet()) { it.id }
+        pendingFullScanJobs.retainAll(activeIds)
+        placedPendingByJob.keys.retainAll(activeIds)
+        observedInCycle.retainAll(activeIds)
+        val remaining = jobs.filter { it.id !in observedInCycle }
+        val toObserve = if (remaining.isNotEmpty()) remaining else {
+            observedInCycle.clear()
+            jobs
+        }
+        val deadlineNs = if (observeBudgetMs <= 0L || observeBudgetMs == Long.MAX_VALUE) Long.MAX_VALUE
+            else nanoTime() + observeBudgetMs * 1_000_000L
+        var moreWork = false
+        var observedCount = 0
+        for (job in toObserve) {
+            if (observedCount > 0 && deadlineNs != Long.MAX_VALUE && nanoTime() >= deadlineNs) {
+                moreWork = true
+                break
+            }
+            val jobPlacedPending = HashSet<String>()
+            try {
+                val yielded = observe(job, jobPlacedPending, deadlineNs)
+                if (yielded) moreWork = true else pendingFullScanJobs.remove(job.id)
+                placedPendingByJob[job.id] = jobPlacedPending
+            } catch (failure: Exception) {
+                println("nomad job ${job.id} observation failed: ${describeFailure(failure)}")
+            }
+            observedInCycle += job.id
+            observedCount += 1
+        }
+        if (!moreWork && observedCount == toObserve.size) observedInCycle.clear()
+        onPlacedPending(placedPendingByJob.values.flatten().toSet())
         pendingLogs += logJobs
         pendingLogs.removeAll { job -> writeLog(job) { projectLog(job) } }
+        if (moreWork) onMoreWork()
     }
 
     /** Deliver [intent] to Nomad and acknowledge it; returns without acknowledging while work is held. */
@@ -111,18 +153,26 @@ internal class NomadReconciler(
         store.execution.acknowledge(intent.id)
     }
 
-    private fun observe(job: Job, placedPending: MutableSet<String>) {
+    /** Returns true if non-critical projection/check work yielded on [deadlineNs] and needs another pass. */
+    private fun observe(job: Job, placedPending: MutableSet<String>, deadlineNs: Long): Boolean {
         val checked = store.execution.checksComplete(job.id).toMutableSet()
         val ingested = store.execution.ingested(job.id)
         val acceptedIndices = store.execution.acceptedIndices(job.id)
         val prepared = acceptedIndices.any { it.first == ExecutionStore.PREPARATION }
         val completedChecks = mutableListOf<Pair<Int, String>>()
+        var yielded = false
+        var workItems = 0
         // Results are large: read them only inside background projection work when ingestion is still pending;
         // already-ingested iterations already carry their exact committed case indices here.
         try {
-            for ((iteration, indices) in acceptedIndices) {
+            outer@ for ((iteration, indices) in acceptedIndices) {
                 if (iteration in ingested && indices.all { it in checked }) continue
+                if (workItems > 0 && deadlineNs != Long.MAX_VALUE && nanoTime() >= deadlineNs) {
+                    yielded = true
+                    break@outer
+                }
                 if (iteration !in ingested) {
+                    workItems += 1
                     if (!projectResult(job.id, iteration) {
                         val result = store.execution.accepted(job.id, iteration) ?: return@projectResult
                         project(job.id, iteration, result)
@@ -130,6 +180,11 @@ internal class NomadReconciler(
                     store.execution.markIngested(job.id, iteration)
                 }
                 for (index in indices) if (index !in checked) {
+                    if (workItems > 0 && deadlineNs != Long.MAX_VALUE && nanoTime() >= deadlineNs) {
+                        yielded = true
+                        break@outer
+                    }
+                    workItems += 1
                     val detail = checkCase(job.id, index) ?: continue
                     completedChecks += index to detail
                     checked += index
@@ -138,14 +193,14 @@ internal class NomadReconciler(
         } finally {
             if (completedChecks.isNotEmpty()) store.execution.checkCompleteBatch(job.id, completedChecks)
         }
-        val current = store.jobSummary(job.id) ?: return
-        if (current.status.isTerminal) return
+        val current = store.jobSummary(job.id) ?: return yielded
+        if (current.status.isTerminal) return yielded
         if (current.planned && current.done == current.total && checked.size >= current.total) {
             // finishIfComplete rechecks cancellation, command statuses, checks and projections under the store's write lock.
             if (store.execution.finishIfComplete(job.id)) {
                 for (s in store.execution.sessions(job.id).filter { it.desired != Desired.STOP }) store.execution.loseSession(s.id, "completed")
             }
-            return
+            return yielded
         }
         for (s in store.execution.sessions(job.id).filter { it.desired != Desired.STOP }) {
             if (s.executionClass == ExecutionClass.PREPARE) {
@@ -236,40 +291,41 @@ internal class NomadReconciler(
                 placedPending += s.id
             }
         }
-        if (store.jobStatus(job.id)?.isActive != true) return
+        if (store.jobStatus(job.id)?.isActive != true) return yielded
         val sessions = store.execution.sessions(job.id)
         val stopped = sessions.isNotEmpty() && sessions.all { it.desired == Desired.STOP }
         // Every real worker must have retired first. Retain elapsed allowance, then stop charging idle
         // queue/projection time; a later bind starts the same clock again, without refunding any costs.
         if (stopped) store.execution.pauseClock(job.id)
-        if (current.paused && stopped) return
+        if (current.paused && stopped) return yielded
         if (!current.paused && (store.unclaimed(job.id) > 0 || !current.setupDone && !prepared && sessions.any { it.executionClass == ExecutionClass.PREPARE }) && stopped) {
             // Once preparation is accepted, only admission may create the first solve session. Replacing a
             // stopped preparation here races plan publication and recreates already accepted preparation.
             val phase = if (!prepared && !current.setupDone && sessions.any { it.executionClass == ExecutionClass.PREPARE })
                 ExecutionClass.PREPARE else ExecutionClass.SOLVE
-            val previous = store.execution.latestSession(job.id, phase)?.takeIf { it.desired == Desired.STOP } ?: return
+            val previous = store.execution.latestSession(job.id, phase)?.takeIf { it.desired == Desired.STOP } ?: return yielded
             if (previous.executionClass == ExecutionClass.PREPARE) {
-                if (store.execution.pendingPreparationRetry(job.id) != null) return
+                if (store.execution.pendingPreparationRetry(job.id) != null) return yielded
                 try { Experiments.requireExecutable(store.execution.manifestSummary(previous.id).experiment) }
                 catch (failure: IllegalArgumentException) {
                     store.execution.failIfActive(job.id, "Nomad preparation/admission: ${failure.message}")
-                    return
+                    return yielded
                 }
             }
             // Queue admission owns intentional handoffs (native, warm cloud, Spot alternative) and priority-retired
             // solves; do not recreate the original cloud intent in between.
             val observation = store.execution.reports(job.id).firstOrNull { it.session.id == previous.id }?.observation
             if (previous.executionClass == ExecutionClass.SOLVE &&
-                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return
+                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return yielded
             if (previous.executionClass == ExecutionClass.PREPARE &&
-                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE)) return
+                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE)) return yielded
             // pauseClock above has retained all accrued allowance once every real session stopped.
-            if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return
+            if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return yielded
             // Worker/node loss revokes ownership, never the experiment. Keep its frozen inputs and
             // accepted results, and let a fresh session wait for any compatible replacement node.
             replace(previous)
         }
+        return yielded
     }
 
     private fun projectLog(job: Long) {

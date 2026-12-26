@@ -84,6 +84,10 @@ data class Health(
     val resultJournal: ResultJournalReport? = null,
     /** The API's own release; the runner restarts every service onto the same one when it updates. */
     val release: RunningRelease? = null,
+    /** Per-loop liveness snapshot from the Nomad coordinator, if running on this host. */
+    val coordinatorHeartbeats: CoordinatorHeartbeatsReport? = null,
+    /** Last report from the out-of-process watchdog, if enabled on this host. */
+    val watchdog: WatchdogReport? = null,
 )
 
 fun serveApi(config: Config, store: Store, host: HostReport) {
