@@ -520,7 +520,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         val remaining: () -> Long = transferRemainingMs ?: {
             minOf(leaseRemainingMs(), runRemainingMs() ?: Long.MAX_VALUE)
         }
-        val retries = InputRequestRetry()
+        val retries = InputRequestRetry(backoff = Backoff(attempts = 4, baseMs = 200, maxMs = 2_000))
         Files.createDirectories(root)
         val file = Files.createTempFile(root, ".build-", ".zip")
         val fetched = runCatching {

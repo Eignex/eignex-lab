@@ -1086,20 +1086,26 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     internal fun isBenchSession(id: String): Boolean = manifestSummary(id).experiment.isBench
 
-    /** Find the bundle with [sha] in session [id]'s manifest without joining its `cases` or `sharedInputs` parts. */
-    internal fun sessionBundle(id: String, sha: String): WorkerBundle? {
+    /** All bundles referenced by session [id]'s manifest (`inputCorpus`, `sourceInputs`, and `bundles`), without joining `cases` or `sharedInputs`. */
+    internal fun sessionBundles(id: String): List<WorkerBundle> {
         val text = readRawManifest(id)
         val stub = summaryJson.decodeFromString(RawManifestInputsStub.serializer(), text)
-        if (stub.inputCorpus?.sha256 == sha) return stub.inputCorpus
-        if (stub.sourceInputs?.sha256 == sha) return stub.sourceInputs
         val bundles = stub.bundles ?: stub.bundlesPartRef?.let { ref ->
             val part = store.executionRead { db ->
                 db.sqlRows("SELECT part FROM manifest_parts WHERE sha = ?", ref) { it.getString(1) }.singleOrNull()
             } ?: error("manifest part $ref is missing")
             Json.decodeFromString(ListSerializer(WorkerBundle.serializer()), part)
         }.orEmpty()
-        return bundles.firstOrNull { it.sha256 == sha }
+        return buildList {
+            stub.inputCorpus?.let(::add)
+            stub.sourceInputs?.let(::add)
+            addAll(bundles)
+        }
     }
+
+    /** Find the bundle with [sha] in session [id]'s manifest without joining its `cases` or `sharedInputs` parts. */
+    internal fun sessionBundle(id: String, sha: String): WorkerBundle? =
+        sessionBundles(id).firstOrNull { it.sha256 == sha }
 
     /** Whether session [id]'s frozen contract requests external adapter resource receipts. */
     fun adapterResources(id: String): Boolean = store.executionRead { db ->

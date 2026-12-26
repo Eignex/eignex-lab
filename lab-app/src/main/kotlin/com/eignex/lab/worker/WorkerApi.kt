@@ -92,12 +92,11 @@ fun Application.workerApi(
     }
     fun requireWritableStorage() { if (!workAllowed()) throw WorkerStorageHeld() }
     val cachePartitions = Lru<String, String>(256)
-    val sessionBundleSummaries = Lru<String, Map<String, BundleSummary>>(256)
-    fun bundleSummary(session: String, sha: String): BundleSummary? {
-        val bundles = sessionBundleSummaries[session] ?: store.execution
-            .manifestBundles(store.execution.manifestSummary(session))
-            .associateBy { it.sha256 }
-            .also { sessionBundleSummaries[session] = it }
+    val sessionBundles = Lru<String, Map<String, WorkerBundle>>(256)
+    fun cachedSessionBundle(session: String, sha: String): WorkerBundle? {
+        val bundles = sessionBundles[session] ?: buildMap {
+            for (bundle in store.execution.sessionBundles(session)) putIfAbsent(bundle.sha256, bundle)
+        }.also { sessionBundles[session] = it }
         return bundles[sha]
     }
     /**
@@ -425,11 +424,8 @@ fun Application.workerApi(
             get("/inputs/{sha}") {
                 withContext(CoordinatorIo.artifacts) {
                     requireWritableStorage(); val s = call.session; val sha = call.parameters["sha"]!!
-                    val summary = requireNotNull(bundleSummary(s.id, sha))
-                    val exported = if (summary.tree == null) null else {
-                        val bundle = requireNotNull(store.execution.sessionBundle(s.id, sha))
-                        requireNotNull(NativePreparedTrees.environment()).archive(bundle) { requireWritableStorage() }
-                    }
+                    val bundle = requireNotNull(cachedSessionBundle(s.id, sha))
+                    val exported = if (bundle.tree == null) null else requireNotNull(NativePreparedTrees.environment()).archive(bundle) { requireWritableStorage() }
                     val range = call.request.headers[HttpHeaders.Range] ?: "bytes=0-"
                     val match = requireNotNull(Regex("bytes=([0-9]+)-([0-9]*)").matchEntire(range))
                     val from = match.groupValues[1].toLong()

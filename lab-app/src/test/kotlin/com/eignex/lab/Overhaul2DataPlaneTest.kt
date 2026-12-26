@@ -131,4 +131,35 @@ class Overhaul2DataPlaneTest {
             assertEquals(0, Files.list(staging).use { it.count() }, "streaming proxy must leave no temp files behind")
         }
     }
+
+    @Test fun `shared inputs serializes concurrent linking of the same existing corpus file`() {
+        val cacheRoot = Files.createDirectories(root.resolve("shared-existing"))
+        val content = "same-blob-existing-content".toByteArray()
+        val sha = sha256Hex(content)
+        Files.write(cacheRoot.resolve("model.txt"), content)
+        val inputs = listOf(SharedInput(InputFile("model.txt", sha, content.size.toLong()), "input-blobs/$sha"))
+        val transport = object : InputTransport {
+            override fun matches(key: String, file: InputFile, md5: String) = false
+            override fun stored(key: String, sha: String): Long? = null
+            override fun put(key: String, source: Path, sha: String) = error("unexpected put")
+            override fun get(key: String, destination: Path, maxBytes: Long) = error("unexpected get")
+        }
+        val shared = SharedInputs(cacheRoot, transport)
+        val threads = 8
+        val barrier = CyclicBarrier(threads)
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val views = (1..threads).map {
+                pool.submit<Path> {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    shared.resolve(inputs)
+                }
+            }.map { it.get(10, TimeUnit.SECONDS) }
+            for (view in views) {
+                assertEquals("same-blob-existing-content", Files.readString(view.resolve("model.txt")))
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }

@@ -347,40 +347,42 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
             val file = input.file; val target = view.resolve(safeRelative(file.path))
             val blob = root.resolve(".lab-inputs/blobs/${file.sha256}")
             // Lock per blob rather than JVM-wide so concurrent refill() attempts downloading distinct corpus files
-            // never serialize behind one slow transfer.
-            withPathLock(blob) {
-                Files.createDirectories(target.parent)
-                require(target.parent.toRealPath().startsWith(canonical) && !Files.isSymbolicLink(target))
-                if (valid(target, file)) return@withPathLock
-                val existing = root.resolve(safeRelative(file.path))
-                fun link(source: Path) {
-                    if (!valid(target, file)) {
-                        Files.deleteIfExists(target)
-                        try { Files.createLink(target, source) }
-                        catch (_: java.nio.file.FileAlreadyExistsException) { check(valid(target, file)) }
-                    }
-                    val localPacked = existing.resolveSibling(existing.fileName.toString() + ".zst")
-                    if (input.encoding == "zstd" && !Files.exists(existing, NOFOLLOW_LINKS) &&
-                        localPacked.toRealPathOrNull()?.startsWith(canonical) == true &&
-                        valid(localPacked, file.copy(sha256 = input.storedSha256, bytes = input.storedBytes))) {
-                        try { Files.createLink(existing, source) } catch (_: java.nio.file.FileAlreadyExistsException) { }
-                    }
-                }
-                if (existing.toRealPathOrNull()?.startsWith(canonical) == true && valid(existing, file)) link(existing) else {
-                    Files.createDirectories(blob.parent)
-                    require(blob.parent.toRealPath().startsWith(canonical))
-                    blobPin(blob.resolveSibling("${file.sha256}.lock"), checkActive).use {
-                        if (!valid(blob, file)) {
-                            val staging = Files.createTempFile(blob.parent, ".${file.sha256}-input-", ".partial")
-                            try {
-                                fetch(input, staging, checkActive)
-                                check(valid(staging, file)) { "shared input checksum mismatch" }
-                                checkActive()
-                                Files.move(staging, blob, ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                            } finally { Files.deleteIfExists(staging) }
+            // never serialize behind one slow transfer, while still serializing same-blob link/validation operations.
+            withPathLock(blob) { lock ->
+                synchronized(lock) {
+                    Files.createDirectories(target.parent)
+                    require(target.parent.toRealPath().startsWith(canonical) && !Files.isSymbolicLink(target))
+                    if (valid(target, file)) return@synchronized
+                    val existing = root.resolve(safeRelative(file.path))
+                    fun link(source: Path) {
+                        if (!valid(target, file)) {
+                            Files.deleteIfExists(target)
+                            try { Files.createLink(target, source) }
+                            catch (_: java.nio.file.FileAlreadyExistsException) { check(valid(target, file)) }
                         }
-                        link(blob)
-                        Files.setLastModifiedTime(blob, java.nio.file.attribute.FileTime.fromMillis(now()))
+                        val localPacked = existing.resolveSibling(existing.fileName.toString() + ".zst")
+                        if (input.encoding == "zstd" && !Files.exists(existing, NOFOLLOW_LINKS) &&
+                            localPacked.toRealPathOrNull()?.startsWith(canonical) == true &&
+                            valid(localPacked, file.copy(sha256 = input.storedSha256, bytes = input.storedBytes))) {
+                            try { Files.createLink(existing, source) } catch (_: java.nio.file.FileAlreadyExistsException) { }
+                        }
+                    }
+                    if (existing.toRealPathOrNull()?.startsWith(canonical) == true && valid(existing, file)) link(existing) else {
+                        Files.createDirectories(blob.parent)
+                        require(blob.parent.toRealPath().startsWith(canonical))
+                        blobPin(blob.resolveSibling("${file.sha256}.lock"), checkActive).use {
+                            if (!valid(blob, file)) {
+                                val staging = Files.createTempFile(blob.parent, ".${file.sha256}-input-", ".partial")
+                                try {
+                                    fetch(input, staging, checkActive)
+                                    check(valid(staging, file)) { "shared input checksum mismatch" }
+                                    checkActive()
+                                    Files.move(staging, blob, ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                                } finally { Files.deleteIfExists(staging) }
+                            }
+                            link(blob)
+                            Files.setLastModifiedTime(blob, java.nio.file.attribute.FileTime.fromMillis(now()))
+                        }
                     }
                 }
             }
