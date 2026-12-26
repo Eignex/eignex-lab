@@ -562,7 +562,7 @@ owner. An automatic fresh planner can fetch by digest when its adapter declares 
 Consumer adapters own their corpus formats, collection downloads and cache configuration.
 The lab supplies `LAB_WORKTREE`, `LAB_CORPUS`, `LAB_REPOSITORY` and the output directory.
 Optional generic corpus transport settings are `LAB_CORPUS_MIRROR`, `LAB_CORPUS_MIRROR_WRITE`,
-`LAB_CORPUS_KEEP_PACKED` and the preparation-only `LAB_INPUT_SIGNER`;
+`LAB_CORPUS_KEEP_PACKED`, `LAB_CORPUS_MAX_GB` and the preparation-only `LAB_INPUT_SIGNER`;
 repository manifests can declare runtime tools, tags and consumer-specific environment settings.
 The optional loopback `LAB_SHARED_INPUT_SIGNER` supplies short-lived HTTP capabilities to native workers;
 no provider credentials enter manifests or consumer processes.
