@@ -45,6 +45,7 @@ internal class NomadCoordinator(
 
     // Volumes and the store: nothing starts on a volume that does not answer.
     private val volumeHealth = watchVolumes()
+    private val heartbeats = CoordinatorHeartbeats(volumeProblem = volumeHealth::problem)
     private val store = openStore()
     private val disk = DiskGuard(volumeHealth::problem)
     init {
@@ -108,6 +109,12 @@ internal class NomadCoordinator(
         val cleanup = NomadAllocationCleanup(nomad, store, queueSettings)
         loop("nomad-allocation-cleanup", 300_000) { cleanup.reconcile() }
         loop("nomad-reconcile", reconcileSignal::await, ::reconcile)
+        // Independent heartbeat writer: stays fresh even if admission, reconciliation or journal status wedges.
+        val heartbeatsFile = config.dataDir.resolve("nomad/coordinator-heartbeats.json")
+        runCatching { writeCoordinatorHeartbeats(heartbeatsFile, heartbeats) }
+            .onFailure { System.err.println("nomad heartbeats: ${describeFailure(it)}") }
+        val heartbeatThread = periodic("nomad-heartbeats", 5_000) { writeCoordinatorHeartbeats(heartbeatsFile, heartbeats) }
+        synchronized(threads) { threads += heartbeatThread }
     }
 
     /** Serve the worker protocol, and the capacity API when capacity is integrated; with [wait], until the server stops. */
@@ -214,7 +221,7 @@ internal class NomadCoordinator(
             nativeMaxParallel = config.maxParallel, maxVcpusPerJob = queueSettings.maxVcpusPerJob,
             perHostParallel = queueSettings.perHostParallel, maxSessionsPerJob = queueSettings.maxSessionsPerJob,
             nativeCaseMemoryMiB = queueSettings.caseMemoryMiB, nativeSessionMemoryMiB = queueSettings.sessionMemoryMiB,
-            queueSettings = queueSettings)
+            queueSettings = queueSettings, wakeReconcile = reconcileSignal::wake)
     }
 
     /** One admission pass: reconcile the queue, then forget background work of jobs that no longer need it. */
@@ -234,7 +241,8 @@ internal class NomadCoordinator(
     private fun loop(name: String, everyMs: Long, work: () -> Unit) = loop(name, { Thread.sleep(everyMs) }, work)
 
     private fun loop(name: String, wait: () -> Unit, work: () -> Unit) {
-        val thread = periodic(name, wait, work)
+        heartbeats.register(name)
+        val thread = periodic(name, wait) { heartbeats.track(name, work) }
         synchronized(threads) { threads += thread }
     }
 

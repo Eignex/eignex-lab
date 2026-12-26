@@ -357,8 +357,8 @@ parse() {
 # The run itself, while holding the maintenance lock.
 maintain() {
   parse "$@"
-  local directory="$data/maintenance" errors="" homes_report="" logs_report="" address_report="" rollout_report="" prune_report="" report
-  local active now home seen=$'\n' out temporary volume prune_script prune_stamp prune_mtime spotlight_cmd
+  local directory="$data/maintenance" errors="" homes_report="" logs_report="" address_report="" rollout_report="" watchdog_report="" prune_report="" report
+  local active now home seen=$'\n' out temporary volume prune_script prune_stamp prune_mtime spotlight_cmd watchdog_script
   reason="$(mktemp "${TMPDIR:-/tmp}/host-maintenance.XXXXXX")" || exit 1
   trap 'rm -f "$reason"' EXIT
   active="$(active_daemons)" || fail "cannot read the process inventory"  # fail closed
@@ -394,6 +394,15 @@ maintain() {
       rollout_report="$out"
     else
       errors+=",{\"workerRollout\":$(json_string "$(failure "$reason")")}"
+    fi
+  fi
+  # On a Nomad lab, also run the out-of-process controller watchdog (locked against the dedicated 60s launchd daemon).
+  watchdog_script="$(dirname "$self")/lab-watchdog.sh"
+  if [[ -f "$watchdog_script" && -r "$data/nomad/coordinator.json" ]] && command -v jq >/dev/null; then
+    if out="$("$BASH" "$watchdog_script" --data "$data" 2> "$reason")"; then
+      watchdog_report="$out"
+    else
+      errors+=",{\"watchdog\":$(json_string "$(failure "$reason")")}"
     fi
   fi
   # Periodically prune unreferenced release directories and deployment leftovers so old releases do not fill the SSD.
@@ -433,6 +442,7 @@ turn it off and drop its index: $spotlight_cmd")}"
   [[ -z "$logs_report" ]] || report+=",\"logs\":$logs_report"
   [[ -z "$address_report" ]] || report+=",\"publicAddress\":$address_report"
   [[ -z "$rollout_report" ]] || report+=",\"workerRollout\":$rollout_report"
+  [[ -z "$watchdog_report" ]] || report+=",\"watchdog\":$watchdog_report"
   [[ -z "$prune_report" ]] || report+=",\"runtimePrune\":$prune_report"
   report+="}"
   temporary="$(mktemp "$directory/tmpXXXXXXXX")" || fail "cannot write the report in $directory"

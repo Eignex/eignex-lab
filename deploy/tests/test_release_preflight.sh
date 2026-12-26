@@ -185,7 +185,7 @@ test_valid_install_checks_every_service_then_activates_and_registers() {
 
 setup_native_services() {
   setup
-  cp "$deploy/"{host-maintenance,public-address,worker-rollout}.sh "$project/deploy/"
+  cp "$deploy/"{host-maintenance,public-address,worker-rollout,lab-watchdog}.sh "$project/deploy/"
   mkdir -p "$project/deploy/nomad"
   cp "$deploy/nomad/"{native-services,hashicorp}.sh "$project/deploy/nomad/"
   cp "$deploy/nomad/server.example.json" "$data/server.json"

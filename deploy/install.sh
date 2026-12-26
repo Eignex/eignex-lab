@@ -167,7 +167,10 @@ fi
 plist() {
   local label="$1" keepalive="$2" workdir="$3" log="$4" interval=""
   shift 4
-  [[ "$label" != com.eignex.lab.gradle-maintenance ]] || interval=300
+  case "$label" in
+  com.eignex.lab.gradle-maintenance) interval=300 ;;
+  com.eignex.lab.watchdog) interval=60 ;;
+  esac
   { echo "PATH=$path"; echo "HOME=$HOME"; echo "JAVA_HOME=$JAVA_HOME"; service_settings; } |
     launchd_plist "$label" "$(id -un)" "$workdir" "$log" "$keepalive" "$interval" "$@"
 }
@@ -176,9 +179,10 @@ case "$os" in
 Darwin)
   stage="$(mktemp -d)"
   maintenance="$here/deploy/host-maintenance.sh"
+  watchdog="$here/deploy/lab-watchdog.sh"
   if [[ -z "$dry" ]]; then
     mkdir -p "$LAB_DATA/maintenance"
-    for script in host-maintenance.sh public-address.sh worker-rollout.sh; do
+    for script in host-maintenance.sh public-address.sh worker-rollout.sh lab-watchdog.sh; do
       cp "$here/deploy/$script" "$LAB_DATA/maintenance/$script.new"
       chmod 700 "$LAB_DATA/maintenance/$script.new"
       mv "$LAB_DATA/maintenance/$script.new" "$LAB_DATA/maintenance/$script"
@@ -189,11 +193,12 @@ Darwin)
       mv "$LAB_DATA/maintenance/prune-runtime.sh.new" "$LAB_DATA/maintenance/prune-runtime.sh"
     fi
     maintenance="$LAB_DATA/maintenance/host-maintenance.sh"
+    watchdog="$LAB_DATA/maintenance/lab-watchdog.sh"
   fi
   if [[ -f "$HOME/.config/eignex-lab/dynamic-dns.json" ]] && ! PATH="$path" command -v jq >/dev/null; then
     echo "warning: following the public address (dynamic-dns.json) needs jq on the services' PATH: $path" >&2
   fi
-  roles=(api runner gradle-maintenance)
+  roles=(api runner gradle-maintenance watchdog)
   for role in "${roles[@]}"; do
     label="com.eignex.lab.$role"
     case "$role" in
@@ -204,6 +209,8 @@ Darwin)
     gradle-maintenance) plist "$label" false "$LAB_DATA" "$LAB_DATA/logs/gradle-maintenance.log" \
       /bin/bash "$maintenance" --data "$LAB_DATA" --quiet \
       --cache-gib "${LAB_GRADLE_CACHE_GIB:-2}" --log-mib "${LAB_GRADLE_LOG_MIB:-20}" ;;
+    watchdog) plist "$label" false "$LAB_DATA" "$LAB_DATA/logs/watchdog.log" \
+      /bin/bash "$watchdog" --data "$LAB_DATA" --quiet ;;
     esac > "$stage/$label.plist"
     plutil -lint -s "$stage/$label.plist"
   done

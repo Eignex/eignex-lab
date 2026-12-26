@@ -30,7 +30,7 @@ preflight_installed_services "$staged/bin/eignex-lab"
 activate_release "$staged"
 # The periodic maintenance runs copies outside the checkout; keep them on this checkout's version.
 if [[ -f "$LAB_DATA/maintenance/host-maintenance.sh" ]]; then
-  for script in host-maintenance.sh public-address.sh worker-rollout.sh; do
+  for script in host-maintenance.sh public-address.sh worker-rollout.sh lab-watchdog.sh; do
     install -m 700 "$here/deploy/$script" "$LAB_DATA/maintenance/$script.new"
     mv "$LAB_DATA/maintenance/$script.new" "$LAB_DATA/maintenance/$script"
   done
