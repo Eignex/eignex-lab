@@ -166,18 +166,20 @@ test_restarts_on_outbox_stall_and_respects_volume_hold_and_staging() {
   equal false "$(jq '.restarted' <<< "$out")" "suppresses SUBMIT outbox stall during volume hold"
   equal 0 "$(jq '.stalls | length' <<< "$out")" "no stall recorded during volume hold"
 
-  # Clear volumeProblem, but create a .staging marker -> stall recorded, restart skipped.
+  # Clear volumeProblem, but create an active .staging marker (with our own live PID) -> stall recorded, restart skipped.
   write_heartbeats 1250000 100000 '{"nomad-reconcile":{"inProgress":false,"passes":10,"ok":true}}'
   mkdir -p "$data/releases/rel-new"
-  printf '999\n' > "$data/releases/rel-new/.staging"
+  printf '%s\n' "$$" > "$data/releases/rel-new/.staging"
   out="$(run_wd --now 1250 --outbox-stall-sec 120)"
-  equal false "$(jq '.restarted' <<< "$out")" "skips restart during release staging"
+  equal false "$(jq '.restarted' <<< "$out")" "skips restart during active release staging"
   equal "release staging in progress" "$(jq -r '.restartSkipped' <<< "$out")" "names staging skip"
 
-  # Remove staging marker -> restarts coordinator.
-  rm -rf "$data/releases/rel-new"
-  out="$(run_wd --now 1260 --outbox-stall-sec 120)"
-  equal true "$(jq '.restarted' <<< "$out")" "restarts on sustained outbox stall"
+  # Abandoned .staging (dead PID) and stale .staging-* dir (>30 min old) must NOT suppress recovery.
+  printf '999999\n' > "$data/releases/rel-new/.staging"
+  mkdir -p "$data/releases/.staging-abandoned"
+  TZ=UTC touch -t 197001010000 "$data/releases/.staging-abandoned"
+  out="$(run_wd --now 5000 --outbox-stall-sec 120)"
+  equal true "$(jq '.restarted' <<< "$out")" "ignores abandoned staging dirs and restarts on outbox stall"
   check "reports outbox stall" grep -q 'outbox-stalled' <<< "$(jq -r '.lastRestartReason' <<< "$out")"
 }
 
@@ -213,12 +215,55 @@ JSON
   check "reports queue starvation" grep -q 'queue-starved' <<< "$(jq -r '.lastRestartReason' <<< "$out")"
 }
 
+test_skips_starvation_when_idle_nodes_do_not_match_job_node_tags() {
+  setup
+  cat > "$data/nomad/queue.json" <<'JSON'
+{
+  "targets": [
+    {"tags": ["arch:arm64", "simd:neon"], "template": {"platform": "mac", "nodeClass": "mac-arm64"}},
+    {"tags": ["arch:x86_64", "simd:avx512"], "market": "spot", "template": {"platform": "linux", "nodeClass": "linux-amd64-spot"}}
+  ]
+}
+JSON
+  # Only the ARM Mac is idle; the queued auto job requires arch:x86_64.
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[{"ID":"n-mac","Name":"mac-1","NodeClass":"mac-arm64","Status":"ready","SchedulingEligibility":"eligible","Meta":{}}]
+JSON
+  sqlite3 "$data/lab.db" "INSERT INTO jobs (id, name, ref, status, created_at, backend, host, experiment)
+    VALUES (1, 'x86-job', 'main', 'QUEUED', 100, 'nomad', 'auto', '{\"name\":\"x86-job\",\"host\":\"auto\",\"nodeTags\":{\"require\":[\"arch:x86_64\"]}}');"
+  write_heartbeats 1000000 100000 '{"nomad-admission":{"inProgress":false,"passes":10,"ok":true}}'
+
+  local out
+  out="$(run_wd --now 1000 --starvation-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "pass 1 does not restart"
+  write_heartbeats 1500000 100000 '{"nomad-admission":{"inProgress":false,"passes":12,"ok":true}}'
+  out="$(run_wd --now 1500 --starvation-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "never restarts when only incompatible ARM Mac is idle"
+  equal 0 "$(jq '.stalls | length' <<< "$out")" "no false starvation stall for incompatible idle node"
+
+  # Now a compatible x86_64 cloud node becomes idle -> starvation starts and triggers after threshold.
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[
+  {"ID":"n-mac","Name":"mac-1","NodeClass":"mac-arm64","Status":"ready","SchedulingEligibility":"eligible","Meta":{}},
+  {"ID":"n-x86","Name":"gcp-1","NodeClass":"linux-amd64-spot","Status":"ready","SchedulingEligibility":"eligible","Meta":{"lab_capacity_id":"gcp:1"}}
+]
+JSON
+  write_heartbeats 1600000 100000 '{"nomad-admission":{"inProgress":false,"passes":12,"ok":true}}'
+  out="$(run_wd --now 1600 --starvation-sec 300)"
+  equal false "$(jq '.restarted' <<< "$out")" "starts starvation timer once compatible node is idle"
+  write_heartbeats 1950000 100000 '{"nomad-admission":{"inProgress":false,"passes":12,"ok":true}}'
+  out="$(run_wd --now 1950 --starvation-sec 300)"
+  equal true "$(jq '.restarted' <<< "$out")" "restarts once compatible node sits idle past threshold"
+}
+
 test_nudges_autoscaler_when_cloud_nodes_idle_without_jobs_or_leases() {
   setup
   cat > "$root/nomad/nodes.json" <<'JSON'
 [{"ID":"n-cloud","Name":"gcp-1","NodeClass":"linux-arm-spot","Status":"ready","SchedulingEligibility":"eligible","Meta":{"lab_capacity_id":"gcp:1"}}]
 JSON
-  printf '{"pools":[{"id":"arm","desired":1}]}\n' > "$data/nomad/capacity-report.json"
+  # Real serialized CapacitySnapshot shape: desired counts live in decision.desired.
+  printf '{"generatedAt":1000000,"ageMs":0,"decision":{"desired":{"arm":1},"scaleUp":[],"scaleDown":[],"errors":{}},"nodes":[],"pools":[{"id":"arm","nodeClass":"linux-arm-spot"}]}\n' \
+    > "$data/nomad/capacity-report.json"
 
   # Active lease prevents nudging.
   sqlite3 "$data/lab.db" "INSERT INTO capacity_leases (id, pool, nodes, expires_at) VALUES ('lease-1', 'arm', 1, 9000000000);"
@@ -235,6 +280,21 @@ JSON
   out="$(run_wd --now 1500 --idle-nudge-sec 300)"
   equal true "$(jq '.scalerNudged' <<< "$out")" "nudges autoscaler after idle threshold"
   check "touched scalerRestartFile" test -f "$data/nomad/autoscaler/restart"
+}
+
+test_resolves_custom_coordinator_config_from_native_settings() {
+  setup
+  mv "$data/nomad/coordinator.json" "$root/custom-coordinator.json"
+  printf '{"coordinatorConfig":"%s/custom-coordinator.json"}\n' "$root" > "$root/native.json"
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[
+  {"ID":"n-live","Name":"gcp-1","NodeClass":"linux-arm-spot","Status":"ready","SchedulingEligibility":"eligible","Meta":{"lab_capacity_id":"gcp:1"}},
+  {"ID":"n-shadow","Name":"gcp-1","NodeClass":"linux-arm-spot","Status":"down","SchedulingEligibility":"eligible","Meta":{"lab_capacity_id":"gcp:1"}}
+]
+JSON
+  local out
+  out="$(LAB_NOMAD_NATIVE_CONFIG="$root/native.json" run_wd --now 1000)"
+  equal '["n-shadow"]' "$(jq -c '.purgedNodes' <<< "$out")" "uses custom coordinatorConfig from LAB_NOMAD_NATIVE_CONFIG"
 }
 
 test_skips_cleanly_when_no_coordinator_configured() {

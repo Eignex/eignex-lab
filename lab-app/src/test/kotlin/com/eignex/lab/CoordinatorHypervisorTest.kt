@@ -175,6 +175,42 @@ class CoordinatorHypervisorTest {
         assertEquals(Status.DONE, store.jobStatus(lowJob))
     }
 
+    @Test fun `reconcile retains older full-scan jobs across budgeted passes until finished`() {
+        val clockNs = AtomicLong(1_000_000_000L)
+        val wakeCount = AtomicInteger(0)
+        val backend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") },
+            checkCase = { _, _ ->
+                clockNs.addAndGet(3_000_000_000L) // exceeds 2s budget on each check
+                "ok"
+            },
+            observeBudgetMs = 2_000L,
+            nanoTime = clockNs::get,
+            wakeReconcile = { wakeCount.incrementAndGet() })
+        val (oldJob, oldManifest, oldTemplate) = jobSetup(2, priority = 0, sessionId = "old-scan")
+        val sOld = backend.enqueue(oldJob, oldManifest, oldTemplate, "http://127.0.0.1:8091")
+        commitCases(backend, sOld, "alloc-old")
+        // Mark oldJob terminal with finished_at 2 hours ago (outside incremental 1h window), still needing checks!
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${root.resolve("lab.db")}").use { conn ->
+            conn.createStatement().executeUpdate(
+                "UPDATE jobs SET status = 'CANCELLED', finished_at = ${now() - 2 * 3_600_000L}, running_since = NULL, local = 0, paused = 0 WHERE id = $oldJob")
+        }
+        val (activeJob, activeManifest, activeTemplate) = jobSetup(1, priority = 100, sessionId = "active-scan")
+        val sActive = backend.enqueue(activeJob, activeManifest, activeTemplate, "http://127.0.0.1:8091")
+        commitCases(backend, sActive, "alloc-active")
+        wakeCount.set(0)
+
+        // Pass 1 triggers startup full scan, observes activeJob (higher priority) and hits budget before reaching oldJob.
+        backend.reconcile()
+        assertEquals(0, store.execution.checksComplete(oldJob).size)
+        assertTrue(wakeCount.get() >= 1, "full-scan backlog must wake reconciler")
+
+        // Pass 2 & Pass 3 must still retain oldJob from the full scan (despite finished_at > 1h ago) until all 2 checks complete!
+        backend.reconcile()
+        assertEquals(1, store.execution.checksComplete(oldJob).size, "pass 2 processes first check of older full-scan job")
+        backend.reconcile()
+        assertEquals(2, store.execution.checksComplete(oldJob).size, "pass 3 finishes remaining check of older full-scan job")
+    }
+
     @Test fun `heartbeats and watchdog reports are written and exposed on health endpoint`() = testApplication {
         val clock = AtomicLong(1_700_000_000_000L)
         var volumeIssue: String? = null

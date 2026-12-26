@@ -40,6 +40,8 @@ internal class NomadReconciler(
     /** Consecutive refusals of each unacknowledged intent, until [MAX_INTENT_ATTEMPTS] abandons it. */
     private val intentFailures = mutableMapOf<String, Int>()
     private var fullProjectionScanAt = 0L
+    /** Older jobs discovered by a full projection scan; retained across budgeted passes until completely observed. */
+    private val pendingFullScanJobs = mutableSetOf<Long>()
     /** Jobs that already received an observation slice in the current cycle when [observeBudgetMs] split the scan. */
     private val observedInCycle = mutableSetOf<Long>()
     /** Last observed placed-pending sessions per job, preserved across partial budgeted passes. */
@@ -76,13 +78,20 @@ internal class NomadReconciler(
         }
         if (!workAllowed()) return
         // Recently ended and active jobs each pass; every job at startup and hourly, which covers the rest.
+        // Older jobs from a full scan stay queued across budgeted passes until their observation finishes without yielding.
         val at = System.currentTimeMillis()
         val full = at - fullProjectionScanAt >= FULL_PROJECTION_SCAN_MS
-        logJobs += store.execution.pendingProjectionJobs(if (full) null else at - FULL_PROJECTION_SCAN_MS)
-        if (full) fullProjectionScanAt = at
+        if (full) {
+            pendingFullScanJobs += store.execution.pendingProjectionJobs(null)
+            fullProjectionScanAt = at
+        } else {
+            logJobs += store.execution.pendingProjectionJobs(at - FULL_PROJECTION_SCAN_MS)
+        }
+        logJobs += pendingFullScanJobs
         val jobs = store.jobsByIds(logJobs.toList()).filter { it.runsOnNomad }
             .sortedWith(compareByDescending<Job> { it.priority }.thenBy { it.id })
         val activeIds = jobs.mapTo(HashSet()) { it.id }
+        pendingFullScanJobs.retainAll(activeIds)
         placedPendingByJob.keys.retainAll(activeIds)
         observedInCycle.retainAll(activeIds)
         val remaining = jobs.filter { it.id !in observedInCycle }
@@ -101,7 +110,8 @@ internal class NomadReconciler(
             }
             val jobPlacedPending = HashSet<String>()
             try {
-                if (observe(job, jobPlacedPending, deadlineNs)) moreWork = true
+                val yielded = observe(job, jobPlacedPending, deadlineNs)
+                if (yielded) moreWork = true else pendingFullScanJobs.remove(job.id)
                 placedPendingByJob[job.id] = jobPlacedPending
             } catch (failure: Exception) {
                 println("nomad job ${job.id} observation failed: ${describeFailure(failure)}")
@@ -110,6 +120,7 @@ internal class NomadReconciler(
             observedCount += 1
         }
         if (!moreWork && observedCount == toObserve.size) observedInCycle.clear()
+        if (pendingFullScanJobs.isNotEmpty()) moreWork = true
         onPlacedPending(placedPendingByJob.values.flatten().toSet())
         pendingLogs += logJobs
         pendingLogs.removeAll { job -> writeLog(job) { projectLog(job) } }

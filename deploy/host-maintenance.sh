@@ -398,8 +398,13 @@ maintain() {
   fi
   # On a Nomad lab, also run the out-of-process controller watchdog (locked against the dedicated 60s launchd daemon).
   watchdog_script="$(dirname "$self")/lab-watchdog.sh"
-  if [[ -f "$watchdog_script" && -r "$data/nomad/coordinator.json" ]] && command -v jq >/dev/null; then
-    if out="$("$BASH" "$watchdog_script" --data "$data" 2> "$reason")"; then
+  local watchdog_coord_config="$data/nomad/coordinator.json"
+  if [[ -n "${LAB_NOMAD_NATIVE_CONFIG:-}" && -r "$LAB_NOMAD_NATIVE_CONFIG" ]] && command -v jq >/dev/null; then
+    watchdog_coord_config="$(jq -r '.coordinatorConfig // empty' "$LAB_NOMAD_NATIVE_CONFIG" 2>/dev/null || true)"
+    [[ -n "$watchdog_coord_config" ]] || watchdog_coord_config="$data/nomad/coordinator.json"
+  fi
+  if [[ -f "$watchdog_script" && -r "$watchdog_coord_config" ]] && command -v jq >/dev/null; then
+    if out="$("$BASH" "$watchdog_script" --data "$data" --coordinator-config "$watchdog_coord_config" 2> "$reason")"; then
       watchdog_report="$out"
     else
       errors+=",{\"watchdog\":$(json_string "$(failure "$reason")")}"

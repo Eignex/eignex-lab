@@ -198,6 +198,11 @@ Darwin)
   if [[ -f "$HOME/.config/eignex-lab/dynamic-dns.json" ]] && ! PATH="$path" command -v jq >/dev/null; then
     echo "warning: following the public address (dynamic-dns.json) needs jq on the services' PATH: $path" >&2
   fi
+  watchdog_args=(/bin/bash "$watchdog" --data "$LAB_DATA" --quiet)
+  if [[ -n "${LAB_NOMAD_NATIVE_CONFIG:-}" && -r "$LAB_NOMAD_NATIVE_CONFIG" ]]; then
+    watchdog_coordinator_config="$(jq -r '.coordinatorConfig // empty' "$LAB_NOMAD_NATIVE_CONFIG" 2>/dev/null || true)"
+    [[ -z "$watchdog_coordinator_config" ]] || watchdog_args+=(--coordinator-config "$watchdog_coordinator_config")
+  fi
   roles=(api runner gradle-maintenance watchdog)
   for role in "${roles[@]}"; do
     label="com.eignex.lab.$role"
@@ -209,8 +214,7 @@ Darwin)
     gradle-maintenance) plist "$label" false "$LAB_DATA" "$LAB_DATA/logs/gradle-maintenance.log" \
       /bin/bash "$maintenance" --data "$LAB_DATA" --quiet \
       --cache-gib "${LAB_GRADLE_CACHE_GIB:-2}" --log-mib "${LAB_GRADLE_LOG_MIB:-20}" ;;
-    watchdog) plist "$label" false "$LAB_DATA" "$LAB_DATA/logs/watchdog.log" \
-      /bin/bash "$watchdog" --data "$LAB_DATA" --quiet ;;
+    watchdog) plist "$label" false "$LAB_DATA" "$LAB_DATA/logs/watchdog.log" "${watchdog_args[@]}" ;;
     esac > "$stage/$label.plist"
     plutil -lint -s "$stage/$label.plist"
   done

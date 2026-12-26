@@ -28,7 +28,7 @@ locked_status=75
 fail() { printf 'lab-watchdog: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  echo "usage: lab-watchdog.sh --data DIR [--coordinator-config FILE] [--nomad-addr URL]" >&2
+  echo "usage: lab-watchdog.sh --data DIR [--coordinator-config FILE] [--queue-settings FILE] [--nomad-addr URL]" >&2
   echo "  [--nomad-token-file FILE] [--nomad-cacert FILE] [--nomad-cert FILE] [--nomad-key FILE]" >&2
   echo "  [--loop-stall-sec N] [--outbox-stall-sec N] [--starvation-sec N] [--stale-node-sec N]" >&2
   echo "  [--idle-nudge-sec N] [--startup-grace-sec N] [--cooldown-sec N] [--max-restarts-per-hour N]" >&2
@@ -73,9 +73,19 @@ atomic_write() {
   mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
 }
 
+# mtime_of <path>: modification time in epoch seconds (portable across macOS and Linux).
+mtime_of() {
+  if [[ "$(uname -s)" == Darwin ]]; then
+    stat -f %m "$1" 2>/dev/null
+  else
+    stat -c %Y "$1" 2>/dev/null
+  fi
+}
+
 parse() {
   data="${LAB_DATA:-}"
   coordinator_config=""
+  queue_settings=""
   nomad_addr=""
   nomad_token_file=""
   nomad_cacert=""
@@ -97,7 +107,7 @@ parse() {
     case "$option" in
     --quiet) quiet=1; shift; continue ;;
     --*=*) value="${option#*=}"; option="${option%%=*}"; shift ;;
-    --data | --coordinator-config | --nomad-addr | --nomad-token-file | --nomad-cacert | --nomad-cert | --nomad-key | \
+    --data | --coordinator-config | --queue-settings | --nomad-addr | --nomad-token-file | --nomad-cacert | --nomad-cert | --nomad-key | \
     --loop-stall-sec | --outbox-stall-sec | --starvation-sec | --stale-node-sec | --idle-nudge-sec | \
     --startup-grace-sec | --cooldown-sec | --max-restarts-per-hour | --now)
       (( $# >= 2 )) || usage "argument $option: expected one argument"
@@ -107,6 +117,7 @@ parse() {
     case "$option" in
     --data) data="$value" ;;
     --coordinator-config) coordinator_config="$value" ;;
+    --queue-settings) queue_settings="$value" ;;
     --nomad-addr) nomad_addr="$value" ;;
     --nomad-token-file) nomad_token_file="$value" ;;
     --nomad-cacert) nomad_cacert="$value" ;;
@@ -126,7 +137,21 @@ parse() {
   done
   [[ -n "$data" ]] || usage "the following argument is required: --data"
   while [[ "$data" == ?*/ ]]; do data="${data%/}"; done
+  if [[ -z "$coordinator_config" && -n "${LAB_NOMAD_NATIVE_CONFIG:-}" && -r "$LAB_NOMAD_NATIVE_CONFIG" ]]; then
+    coordinator_config="$(jq -r '.coordinatorConfig // empty' "$LAB_NOMAD_NATIVE_CONFIG" 2>/dev/null || true)"
+  fi
   [[ -n "$coordinator_config" ]] || coordinator_config="$data/nomad/coordinator.json"
+  if [[ -z "$queue_settings" ]]; then
+    if [[ -n "${LAB_NOMAD_QUEUE_SETTINGS:-}" ]]; then
+      queue_settings="$LAB_NOMAD_QUEUE_SETTINGS"
+    elif [[ -n "${LAB_NOMAD_NATIVE_CONFIG:-}" && -r "$LAB_NOMAD_NATIVE_CONFIG" ]]; then
+      queue_settings="$(jq -r '.labEnvironment.LAB_NOMAD_QUEUE_SETTINGS // empty' "$LAB_NOMAD_NATIVE_CONFIG" 2>/dev/null || true)"
+    fi
+    if [[ -n "$queue_settings" && "$queue_settings" != /* ]]; then
+      queue_settings="$data/$queue_settings"
+    fi
+    [[ -n "$queue_settings" ]] || queue_settings="$data/nomad/queue.json"
+  fi
 }
 
 # nomad_curl <method> <path>: call Nomad HTTP API using resolved TLS/token settings.
@@ -227,11 +252,27 @@ restart_coordinator() {
   return 0
 }
 
-# staging_in_progress <data_dir>: returns 0 when deploy/release.sh is staging a new release.
+# staging_in_progress <data_dir> <now>: returns 0 when deploy/release.sh has an active (non-abandoned) staging release.
 staging_in_progress() {
-  local d
-  for d in "$1/releases"/.staging-* "$1/releases"/*/.staging; do
-    [[ -e "$d" ]] && return 0
+  local releases="$1/releases" now="$2" d pid mtime age max_age=1800
+  # Published release dir awaiting activation holds the deployer's PID in .staging.
+  for d in "$releases"/*/.staging; do
+    [[ -f "$d" ]] || continue
+    pid="$(tr -d '[:space:]' < "$d" 2>/dev/null || true)"
+    mtime="$(mtime_of "$d" || echo 0)"
+    age=$((now - mtime))
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && (( age < max_age )); then
+      return 0
+    fi
+  done
+  # Temporary .staging-* copy dir has no PID file yet; treat as active only if freshly modified.
+  for d in "$releases"/.staging-*; do
+    [[ -e "$d" ]] || continue
+    mtime="$(mtime_of "$d" || echo 0)"
+    age=$((now - mtime))
+    if (( age < max_age )); then
+      return 0
+    fi
   done
   return 1
 }
@@ -296,8 +337,8 @@ run_watchdog() {
   add_error() { errors_json="$(jq -cn --argjson a "$errors_json" --arg s "$1" '$a + [$s]')"; }
 
   # 1. Nomad API reachability + stale node hygiene + ready/idle node inventory.
-  local nomad_ok=0 nodes_json='[]' ready_native_idle=0 ready_cloud_idle=0 ready_cloud_total=0 ready_cloud_busy=0
-  local new_down_nodes='{}'
+  local nomad_ok=0 nodes_json='[]' ready_cloud_total=0 ready_cloud_busy=0
+  local idle_classes_json='[]' new_down_nodes='{}'
   if [[ -n "$nomad_addr" ]] && command -v curl >/dev/null 2>&1; then
     local leader
     if leader="$(nomad_curl GET /v1/status/leader 2>/dev/null)" && [[ -n "$leader" && "$leader" != '""' ]]; then
@@ -316,15 +357,12 @@ run_watchdog() {
               if allocs_json="$(nomad_curl GET "/v1/node/$node_id/allocations" 2>/dev/null)" && jq -e 'type == "array"' <<< "$allocs_json" >/dev/null 2>&1; then
                 active_allocs="$(jq '[.[] | select(.ClientStatus == "pending" or .ClientStatus == "running" or .ClientStatus == "unknown")] | length' <<< "$allocs_json")"
               fi
-              if [[ "$node_class" == *mac* || "$node_class" == *native* || "$node_class" == *darwin* ]]; then
-                (( active_allocs == 0 )) && ready_native_idle=$((ready_native_idle + 1))
-              else
+              if (( active_allocs == 0 )); then
+                idle_classes_json="$(jq -cn --argjson a "$idle_classes_json" --arg cls "$node_class" '$a + [$cls] | unique')"
+              fi
+              if [[ "$node_class" != *mac* && "$node_class" != *native* && "$node_class" != *darwin* ]]; then
                 ready_cloud_total=$((ready_cloud_total + 1))
-                if (( active_allocs == 0 )); then
-                  ready_cloud_idle=$((ready_cloud_idle + 1))
-                else
-                  ready_cloud_busy=$((ready_cloud_busy + 1))
-                fi
+                (( active_allocs == 0 )) || ready_cloud_busy=$((ready_cloud_busy + 1))
               fi
             fi
           fi
@@ -415,7 +453,7 @@ run_watchdog() {
   idle_cloud_since="$(jq -r '.idleCloudSince // 0' <<< "$state")"
   last_scaler_nudge="$(jq -r '.lastScalerNudgeAt // 0' <<< "$state")"
 
-  local active_jobs=0 active_local_jobs=0 active_cloud_jobs=0 active_attempts=0 active_leases=0
+  local active_jobs=0 active_attempts=0 active_leases=0
   if [[ -r "$db" ]] && command -v sqlite3 >/dev/null 2>&1; then
     # 3. Outbox stall (only meaningful when Nomad server is reachable).
     if (( nomad_ok == 1 )); then
@@ -453,8 +491,6 @@ run_watchdog() {
     local stats_line
     if stats_line="$(sql_query "$db" "SELECT
         (SELECT COUNT(*) FROM jobs WHERE backend='nomad' AND status IN ('QUEUED','RUNNING') AND paused=0 AND cancel_requested=0),
-        (SELECT COUNT(*) FROM jobs WHERE backend='nomad' AND status IN ('QUEUED','RUNNING') AND paused=0 AND cancel_requested=0 AND host != 'aws'),
-        (SELECT COUNT(*) FROM jobs WHERE backend='nomad' AND status IN ('QUEUED','RUNNING') AND paused=0 AND cancel_requested=0 AND host != 'lab'),
         (SELECT COUNT(*) FROM iteration_attempts WHERE state IN ('claimed','preparing','executing','uploading')),
         (SELECT COALESCE(MAX(id), 0) FROM execution_events),
         (SELECT COALESCE(MAX(created_at), 0) FROM execution_sessions),
@@ -462,11 +498,66 @@ run_watchdog() {
         (SELECT COUNT(*) FROM execution_checks),
         (SELECT COUNT(*) FROM capacity_leases WHERE expires_at > $((now * 1000)));")"; then
       local max_event max_sess max_fin checks_cnt
-      IFS='|' read -r active_jobs active_local_jobs active_cloud_jobs active_attempts max_event max_sess max_fin checks_cnt active_leases <<< "$stats_line"
+      IFS='|' read -r active_jobs active_attempts max_event max_sess max_fin checks_cnt active_leases <<< "$stats_line"
       local cur_wm="${max_event:-0}:${max_sess:-0}:${max_fin:-0}:${checks_cnt:-0}"
-      local compatible_idle=0
-      (( active_local_jobs > 0 && ready_native_idle > 0 )) && compatible_idle=1
-      (( active_cloud_jobs > 0 && ready_cloud_idle > 0 )) && compatible_idle=1
+
+      # Match queued work against the idle ready nodes' actual target placement capabilities (host, nodeTags, market,
+      # and planned bench case requiredTags). Never treat an incompatible idle node (e.g. ARM Mac for x86_64 work) as
+      # starvation.
+      local compatible_idle=0 idle_target_count
+      idle_target_count="$(jq 'length' <<< "$idle_classes_json")"
+      if (( nomad_ok == 1 && journal_held == 0 && volume_held == 0 && active_jobs > 0 && active_attempts == 0 && idle_target_count > 0 )); then
+        local idle_targets_json='[]'
+        if [[ -r "$queue_settings" ]] && jq -e '.targets | type == "array"' "$queue_settings" >/dev/null 2>&1; then
+          idle_targets_json="$(jq -c --argjson idle "$idle_classes_json" '
+            [(.targets // [])[]
+             | select((.template.nodeClass // "") as $c | $idle | index($c) != null)
+             | ((.template.platform // "") == "mac") as $native
+             | ((.market // "spot") | ascii_downcase | gsub("_"; "-")) as $market
+             | {
+                 nodeClass: .template.nodeClass,
+                 native: $native,
+                 caps: ((.tags // []) + ["platform:" + (if $native then "mac" else "linux" end)] + (if $native then ["local"] else ["cloud", $market] end))
+               }]' "$queue_settings" 2>/dev/null || echo '[]')"
+        else
+          # Fallback when queue.json is absent: infer platform/local/cloud only; jobs with nodeTags fail closed.
+          idle_targets_json="$(jq -cn --argjson idle "$idle_classes_json" '
+            [$idle[] | (test("mac|native|darwin"; "i")) as $native |
+              {nodeClass: ., native: $native, caps: (if $native then ["platform:mac", "local"] else ["platform:linux", "cloud", "spot"] end)}]' 2>/dev/null || echo '[]')"
+        fi
+
+        local jobs_json
+        if jobs_json="$(sql_query "$db" "SELECT COALESCE(json_group_array(json_object(
+            'id', j.id,
+            'host', j.host,
+            'experiment', CASE WHEN json_valid(j.experiment) THEN json(j.experiment) ELSE json('{}') END,
+            'caseTags', COALESCE((SELECT json_group_array(DISTINCT t.value)
+              FROM problems p, json_each(
+                CASE WHEN json_valid(p.problem) AND json_type(p.problem, '$.benchCase.resources.requiredTags') = 'array'
+                  THEN json_extract(p.problem, '$.benchCase.resources.requiredTags')
+                  ELSE '[]' END
+              ) t
+              WHERE p.job_id = j.id), json('[]'))
+          )), '[]')
+          FROM jobs j
+          WHERE j.backend='nomad' AND j.status IN ('QUEUED','RUNNING') AND j.paused=0 AND j.cancel_requested=0;")"; then
+          if jq -e --argjson targets "$idle_targets_json" '
+            any(.[];
+              (.host // "auto") as $host
+              | (.experiment.nodeTags.require // []) as $req
+              | (.experiment.nodeTags.exclude // []) as $excl
+              | ((.experiment.profile != null) and (($req | index("spot")) == null) and (($excl | index("on-demand")) == null)) as $profileOnDemand
+              | (($req + (.caseTags // [])) | unique) as $allReq
+              | any($targets[];
+                  (($host == "lab" and .native) or ($host == "aws" and (.native | not)) or ($host == "auto"))
+                  and (if $profileOnDemand and (.native | not) then (.caps | index("on-demand") != null) else true end)
+                  and (.caps as $c | all($allReq[]; . as $r | $c | index($r) != null))
+                  and (.caps as $c | all($excl[]; . as $e | $c | index($e) == null)))
+            )' <<< "${jobs_json:-[]}" >/dev/null 2>&1; then
+            compatible_idle=1
+          fi
+        fi
+      fi
 
       if (( nomad_ok == 1 && journal_held == 0 && volume_held == 0 && active_jobs > 0 && active_attempts == 0 && compatible_idle == 1 )); then
         if [[ "$cur_wm" == "$starvation_wm" && "$starvation_since" -gt 0 ]]; then
@@ -488,7 +579,7 @@ run_watchdog() {
   local cap_report="$data/nomad/capacity-report.json"
   if [[ -n "$scaler_restart_file" && -r "$cap_report" ]] && (( nomad_ok == 1 )); then
     local desired_total
-    desired_total="$(jq '[(.pools // [])[] | (.desired // 0)] | add // 0' "$cap_report" 2>/dev/null || echo 0)"
+    desired_total="$(jq '[(.decision.desired // {}) | to_entries[] | (.value // 0)] | add // 0' "$cap_report" 2>/dev/null || echo 0)"
     if (( desired_total > 0 && active_jobs == 0 && active_leases == 0 && ready_cloud_total > 0 && ready_cloud_busy == 0 )); then
       if (( idle_cloud_since == 0 )); then
         idle_cloud_since="$now"
@@ -522,7 +613,7 @@ run_watchdog() {
   if (( stall_count > 0 )); then
     local reason_summary
     reason_summary="$(jq -r 'join(", ")' <<< "$stalls_json")"
-    if staging_in_progress "$data"; then
+    if staging_in_progress "$data" "$now"; then
       restart_skipped="release staging in progress"
     elif [[ -z "$coord_pid" ]]; then
       restart_skipped="coordinator not running"
