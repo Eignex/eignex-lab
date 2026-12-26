@@ -113,6 +113,42 @@ class Overhaul6VerificationTest {
         val afterReDone = OptimumClaims.qualify(store, store.plans.scoringCases(claimJob)).single()
         assertEquals(OptimumAssessment.CONTRADICTED, OptimumClaims.assessment(afterReDone.record)?.state)
         assertEquals(betterJob, OptimumClaims.assessment(afterReDone.record)?.evidenceJob)
+
+        // Large zstd-compacted lab_check payloads are inflated when syncing problem_evidence.
+        val compressedJob = store.create("compressed", "main", emptyList(), experiment = ExperimentSpec("compressed", emptyList()))
+        store.plan(
+            compressedJob, listOf(PlannedArm(Arm("a", emptyMap()), "sha")), listOf(problem),
+            Experiments.cases(1, 1, emptyList()), listOf("true" to 1L),
+        )
+        store.commandStarted(compressedJob, 0)
+        val rec70 = record("70", false)
+        store.caseRecord(compressedJob, 0, JsonObject(rec70 - "labCheck").toString())
+        store.commandFinished(compressedJob, 0, 0)
+        val paddedCheck = JsonObject((rec70["labCheck"] as JsonObject) + ("reason" to JsonPrimitive("ok ".repeat(1500)))).toString()
+        assertTrue(assertNotNull(StoredChecks.compact(paddedCheck)).startsWith(StoredChecks.PREFIX))
+        store.plans.caseCheck(compressedJob, 0, paddedCheck)
+        store.finish(compressedJob, Status.DONE)
+        val afterCompressed = OptimumClaims.qualify(store, store.plans.scoringCases(claimJob)).single()
+        assertEquals("70", OptimumClaims.assessment(afterCompressed.record)?.counterexampleObjective)
+        assertEquals(compressedJob, OptimumClaims.assessment(afterCompressed.record)?.evidenceJob)
+
+        // Pre-fix XCSP3 -v1 receipts are excluded from trusted optimum evidence under the bumped -v2 policy.
+        assertTrue(Policies.XCSP3.endsWith("-v2"))
+        val legacyJob = store.create("legacy-v1", "main", emptyList(), experiment = ExperimentSpec("legacy-v1", emptyList()))
+        store.plan(
+            legacyJob, listOf(PlannedArm(Arm("a", emptyMap()), "sha")), listOf(problem),
+            Experiments.cases(1, 1, emptyList()), listOf("true" to 1L),
+        )
+        store.commandStarted(legacyJob, 0)
+        val rec10 = record("10", false)
+        store.caseRecord(legacyJob, 0, JsonObject(rec10 - "labCheck").toString())
+        store.commandFinished(legacyJob, 0, 0)
+        val v1Check = JsonObject((rec10["labCheck"] as JsonObject) + ("policy" to JsonPrimitive(Policies.XCSP3.replace("-v2", "-v1")))).toString()
+        store.plans.caseCheck(legacyJob, 0, v1Check)
+        store.finish(legacyJob, Status.DONE)
+        val afterLegacy = OptimumClaims.qualify(store, store.plans.scoringCases(claimJob)).single()
+        assertEquals("70", OptimumClaims.assessment(afterLegacy.record)?.counterexampleObjective)
+        assertEquals(compressedJob, OptimumClaims.assessment(afterLegacy.record)?.evidenceJob)
     }
 
     @Test

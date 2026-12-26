@@ -47,7 +47,7 @@ class DockerReference(private val image: String, private val label: String, priv
             }
             val process = watched.process
             try {
-                val stdout = readBoundedStdout(process.inputStream, MAX_STDOUT_BYTES)
+                val stdout = process.inputStream.bufferedReader().use { it.readText() }
                 process.waitFor(EXIT_WAIT_MS, TimeUnit.MILLISECONDS)
                 val elapsedMs = (System.nanoTime() - started) / 1_000_000
                 val exit = runCatching { process.exitValue() }.getOrNull()
@@ -79,21 +79,6 @@ class DockerReference(private val image: String, private val label: String, priv
 
     data class Run(val stdout: String, val stderr: String, val exit: Int?, val elapsedMs: Long, val timedOut: Boolean)
 
-    private fun readBoundedStdout(stream: java.io.InputStream, maxBytes: Int): String {
-        val captured = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(64 * 1024)
-        stream.use { input ->
-            while (true) {
-                val n = input.read(buffer)
-                if (n < 0) break
-                val room = maxBytes - captured.size()
-                if (room > 0) captured.write(buffer, 0, minOf(n, room))
-                // Continue draining so the container never blocks on a full stdout pipe.
-            }
-        }
-        return captured.toString(Charsets.UTF_8)
-    }
-
     private fun readTail(file: File, maxChars: Int): String {
         if (!file.isFile || maxChars <= 0) return ""
         val maxBytes = maxOf(maxChars.toLong() * 4L, 8192L)
@@ -110,7 +95,6 @@ class DockerReference(private val image: String, private val label: String, priv
     private companion object {
         const val MEMORY_LIMIT = "6g"
         const val PIDS_LIMIT = 256
-        const val MAX_STDOUT_BYTES = 64 * 1024 * 1024
         const val EXIT_WAIT_MS = 5_000L
         const val ERROR_TAIL_CHARS = 200
 

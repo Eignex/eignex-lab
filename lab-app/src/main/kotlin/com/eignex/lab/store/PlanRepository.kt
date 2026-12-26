@@ -342,7 +342,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
             update("DELETE FROM problem_evidence_indexed WHERE collection = ? AND problem = ?", key.collection, key.problem)
             return
         }
-        val record = withLabCheck(row.second?.let(::recordOf), storedCheck)
+        val record = withLabCheck(row.second?.let(::recordOf), StoredChecks.inflate(storedCheck))
         val point = com.eignex.lab.analysis.OptimumClaims.extractPoint(problem, status, record, jobId, index)
         if (point != null) {
             val scopeJson = Json.encodeToString(com.eignex.lab.analysis.OptimumClaims.Scope.serializer(), point.scope)
@@ -376,7 +376,7 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
                 collection, problem,
             ) { r ->
                 val storedProblem = runCatching { Json.decodeFromString<Problem>(r.getString(1)) }.getOrNull() ?: return@rows null
-                val record = withLabCheck(r.getString(4)?.let(::recordOf), r.getString(5))
+                val record = withLabCheck(r.getString(4)?.let(::recordOf), r.getString(5)?.let(StoredChecks::inflate))
                 com.eignex.lab.analysis.OptimumClaims.extractPoint(storedProblem, Status.DONE, record, r.getLong(2), r.getInt(3))
             }.filterNotNull()
             rev to points
