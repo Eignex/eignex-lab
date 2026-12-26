@@ -145,9 +145,13 @@ internal class NomadCoordinator(
 
     private fun watchVolumes(): VolumeHealth {
         synchronized(threads) { threads += Volumes.watch(config.paths) }
+        val missing = Volumes.missing(config.paths)
+        val broken = Volumes.report(config.paths).firstNotNullOfOrNull { it.problem }
+        require(missing == null && broken == null) { "coordinator volumes unavailable: ${missing ?: broken}" }
+        // Start even when free space is below minFreeBytes so archivers and heartbeats stay alive to recover disk space;
+        // disk.allowsWork() still holds admission, journal writes and capacity collection until free space recovers.
         val health = VolumeHealth(reason = { Volumes.hold(config.paths, config.minFreeBytes) })
         health.refresh()
-        require(health.problem() == null) { "coordinator volumes unavailable" }
         return health
     }
 
@@ -179,14 +183,25 @@ internal class NomadCoordinator(
         config.artifactArchive?.let { archive ->
             val archiver = ArtifactArchiver(config.dataDir.resolve("nomad/artifacts"), archive, store::ended, artifacts::pending, config.artifactArchiveGraceMs,
                 urgent = { freeBytes(config.dataDir) < config.hotTargetFreeBytes }, storage = storage)
-            if (MacRenameSwap.supported) loop("nomad-artifact-archive", 300_000) { if (Files.isDirectory(archive)) archiver.pass() }
-            else System.err.println("artifact archive: atomic rename swap unsupported on this host; archiving off")
+            if (MacRenameSwap.supported) {
+                var nextWaitMs = 300_000L
+                loop("nomad-artifact-archive", { Thread.sleep(nextWaitMs) }) {
+                    val archived = Files.isDirectory(archive) && archiver.pass().isNotEmpty()
+                    val urgent = Files.isDirectory(config.dataDir) && freeBytes(config.dataDir) < config.hotTargetFreeBytes
+                    nextWaitMs = when { urgent && archived -> 5_000L; urgent -> 60_000L; else -> 300_000L }
+                }
+            } else System.err.println("artifact archive: atomic rename swap unsupported on this host; archiving off")
         }
         config.jobsArchive?.let { archive ->
             // The same grace as artifacts.
             val archiver = JobDirArchiver(config.jobsDir, archive, store::ended, config.artifactArchiveGraceMs,
                 urgent = { freeBytes(config.jobsDir) < config.hotTargetFreeBytes }, storage = storage)
-            loop("nomad-job-archive", 300_000) { if (Files.isDirectory(archive) && Files.isDirectory(config.jobsDir)) archiver.pass() }
+            var nextWaitMs = 300_000L
+            loop("nomad-job-archive", { Thread.sleep(nextWaitMs) }) {
+                val archived = Files.isDirectory(archive) && Files.isDirectory(config.jobsDir) && archiver.pass().isNotEmpty()
+                val urgent = Files.isDirectory(config.jobsDir) && freeBytes(config.jobsDir) < config.hotTargetFreeBytes
+                nextWaitMs = when { urgent && archived -> 5_000L; urgent -> 60_000L; else -> 300_000L }
+            }
         }
     }
 
