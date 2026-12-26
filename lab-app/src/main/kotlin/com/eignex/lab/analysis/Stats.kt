@@ -95,7 +95,8 @@ object Stats {
             if (gained > conceded) better++ else if (gained < conceded) worse++
             // Problems neither solved say nothing about speed; both sit at twice the budget.
             if (matched.none { mine.getValue(it).rank > 0 || theirs.getValue(it).rank > 0 }) continue
-            logRatios += ln(matched.map { par2(mine.getValue(it)) }.average() / matched.map { par2(theirs.getValue(it)) }.average())
+            val ratio = matched.map { par2(mine.getValue(it)) }.average() / matched.map { par2(theirs.getValue(it)) }.average()
+            if (ratio.isFinite() && ratio > 0.0) logRatios += ln(ratio)
         }
         val sample = resample(logRatios.size, random, resamples)
         val logMean = bootstrap(logRatios, sample, mean = true)
@@ -198,10 +199,10 @@ object Stats {
 
     private fun key(case: CaseResult) = case.seed to case.repeat
 
-    /** PAR-2 time, at least [MIN_TIME_MS]: a proof made in presolve reports 0 s, and a ratio of two of them, or of one
-     *  and any time, is no measure of speed, only of the clock's resolution. */
+    /** PAR-2 time, at least [MIN_TIME_MS]: a proof made in presolve reports 0 s (or an unsolved record may omit
+     *  `budgetMs`), and a ratio involving 0 would poison log ratios with NaN/Infinity. */
     private fun par2(outcome: Outcome): Double =
-        if (outcome.rank > 0) maxOf(outcome.timeMs.toDouble(), MIN_TIME_MS) else 2.0 * outcome.budgetMs
+        if (outcome.rank > 0) maxOf(outcome.timeMs.toDouble(), MIN_TIME_MS) else maxOf(2.0 * outcome.budgetMs, MIN_TIME_MS)
 
     private fun stdev(values: List<Double>): Double {
         val mean = values.average()

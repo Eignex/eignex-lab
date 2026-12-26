@@ -28,6 +28,9 @@ class Xcsp3Checker(
 
     override fun check(case: CheckCase, work: File): Verdict {
         val instantiation = case.witness.removePrefix("v ").trim()
+        if (UNSAFE_XML.containsMatchIn(instantiation)) {
+            return Verdict(LabCheck.INVALID, "the XCSP3 witness contains disallowed XML DTD/entity declarations", VERSION, jarSha)
+        }
         val cost = if (case.optimize) {
             val claimed = case.claimedObjective
                 ?: return Verdict(LabCheck.UNKNOWN, "the record holds no claimed objective to check", VERSION, jarSha)
@@ -41,14 +44,18 @@ class Xcsp3Checker(
         val witness = File(work, "witness.xml").apply { writeText(withCost(instantiation, cost)) }
         val run = CorpusFiles.withPlainFile(case.sources.model) { instance ->
             ToolProcess.run(
-                listOf(java, "-Xmx$heap", "-XX:+UseSerialGC", "-cp", classpath, Xcsp3CheckMain::class.java.name, instance.absolutePath, witness.absolutePath),
+                listOf(java, "-Xmx$heap", "-XX:MaxMetaspaceSize=256m", "-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC",
+                    "-cp", classpath, Xcsp3CheckMain::class.java.name, instance.absolutePath, witness.absolutePath),
                 work, timeoutMs,
             )
         }
         if (run.timedOut) return Verdict(LabCheck.NOT_RUN, "the XCSP3 checker did not finish within ${timeoutMs / 1000} s", VERSION, jarSha)
         val result = run.stdout.lineSequence().lastOrNull { it.startsWith(MARKER) }?.split('\t')
             ?: return Verdict(LabCheck.NOT_RUN, "the XCSP3 checker ended without a verdict (exit ${run.exit}): ${run.tail()}", VERSION, jarSha)
-        return Verdict(result.getOrElse(1) { LabCheck.UNKNOWN }, result.getOrElse(2) { "" }, VERSION, jarSha)
+        val rawState = result.getOrElse(1) { LabCheck.UNKNOWN }
+        val state = if (rawState in LabCheck.STATES) rawState else LabCheck.UNKNOWN
+        val reason = if (rawState in LabCheck.STATES) result.getOrElse(2) { "" } else "the XCSP3 checker reported an unrecognized state: ${rawState.take(40)}"
+        return Verdict(state, reason, VERSION, jarSha)
     }
 
     companion object {
@@ -67,10 +74,30 @@ class Xcsp3Checker(
 
         private val INTEGER = Regex("-?[0-9]+")
         private val COST = Regex("""\s+cost\s*=\s*("[^"]*"|'[^']*')""")
+        private val OPEN_INSTANTIATION = Regex("<instantiation\\b[^>]*>")
+        private val UNSAFE_XML = Regex("""<!\s*(DOCTYPE|ENTITY)\b""", RegexOption.IGNORE_CASE)
 
-        /** [instantiation] with its `cost` attribute set to [cost], or without one when null. */
+        /** [instantiation] with its `cost` attribute set to [cost], or without one when null.
+         *  Skips XML comments and processing instructions so commented tags cannot spoof cost injection. */
         fun withCost(instantiation: String, cost: String?): String {
-            val open = Regex("<instantiation\\b[^>]*>").find(instantiation) ?: return instantiation
+            var pos = 0
+            while (pos < instantiation.length) {
+                while (pos < instantiation.length && instantiation[pos].isWhitespace()) pos++
+                when {
+                    instantiation.startsWith("<!--", pos) -> {
+                        val end = instantiation.indexOf("-->", pos + 4)
+                        if (end < 0) return instantiation
+                        pos = end + 3
+                    }
+                    instantiation.startsWith("<?", pos) -> {
+                        val end = instantiation.indexOf("?>", pos + 2)
+                        if (end < 0) return instantiation
+                        pos = end + 2
+                    }
+                    else -> break
+                }
+            }
+            val open = OPEN_INSTANTIATION.matchAt(instantiation, pos) ?: return instantiation
             val tag = open.value.replace(COST, "")
             val costed = if (cost == null) tag else tag.replaceFirst("<instantiation", "<instantiation cost=\"$cost\"")
             return instantiation.replaceRange(open.range, costed)
@@ -90,6 +117,7 @@ object Xcsp3CheckMain {
         System.setOut(PrintStream(captured, true))
         System.setErr(PrintStream(captured, true))
         val (state, reason) = try {
+            require(args.size >= 2) { "expected <instance> <witness>" }
             val checker = FileInputStream(args[1]).use { SolutionChecker(args[0], it, null, null, false) }
             val violated = checker.violatedCtrs.orEmpty()
             val objectives = checker.invalidObjs.orEmpty()

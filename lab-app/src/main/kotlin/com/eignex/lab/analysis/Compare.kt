@@ -239,7 +239,7 @@ object Compare {
         if (ar != br) return if (ar > br) 1.0 else 0.0
         if (ar == 0) return 0.0
         val (oa, ob) = a.objective to b.objective
-        if (a.optimize && oa != null && ob != null && oa != ob) return if ((oa > ob) == a.maximize) 1.0 else 0.0
+        if (a.optimize && oa != null && ob != null && !References.same(oa, ob)) return if ((oa > ob) == a.maximize) 1.0 else 0.0
         if (abs(a.timeMs - b.timeMs) <= maxOf(TIE_MS, (TIE_SHARE * maxOf(a.timeMs, b.timeMs)).toLong())) return 0.5
         return b.timeMs.toDouble() / (a.timeMs + b.timeMs)
     }
@@ -334,14 +334,16 @@ object Compare {
             }
             val optima = entries.filter { it.third.optimize && it.third.proven && it.third.objective != null &&
                 it.third.optimumAssessment == null }
-            if (optima.map { it.third.objective }.distinct().size > 1) {
+            val firstOptimum = optima.firstOrNull()?.third?.objective
+            if (firstOptimum != null && optima.any { !References.same(it.third.objective!!, firstOptimum) }) {
                 return@mapNotNull Disagreement(problem, "different proven optima: " + optima.distinctBy { it.second to it.third.objective }
                     .joinToString { "${it.second} ${it.third.objective}" })
             }
             val optimum = optima.firstOrNull() ?: return@mapNotNull null
+            val optimumObjective = optimum.third.objective!!
             val beyond = entries.filter { (_, _, o) ->
-                o.objective != null && o.objective != optimum.third.objective &&
-                    (o.objective > optimum.third.objective!!) == optimum.third.maximize
+                o.objective != null && !References.same(o.objective, optimumObjective) &&
+                    (o.objective > optimumObjective) == optimum.third.maximize
             }
             if (beyond.isEmpty()) return@mapNotNull null
             Disagreement(problem, "${beyond.joinToString { "${it.second} ${it.third.objective}" }} beyond ${optimum.second}'s proven ${optimum.third.objective}")

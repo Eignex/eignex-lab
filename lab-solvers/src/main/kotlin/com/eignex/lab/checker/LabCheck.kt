@@ -67,7 +67,7 @@ data class LabCheck(
 
 /** The lab's checking policies, one per format and checker version: a new checker or a new rule is a new policy. */
 object Policies {
-    val XCSP3 = "lab-xcsp3-solution-checker-${Xcsp3Checker.VERSION}-v1"
+    val XCSP3 = "lab-xcsp3-solution-checker-${Xcsp3Checker.VERSION}-v2"
     const val SMTLIB = "lab-smtlib-dolmen-0.10-v2"
     const val OPB = "lab-opb-veripb-3.0.2-point-v1"
     const val WCNF = "lab-wcnf-veripb-3.0.2-point-v2"

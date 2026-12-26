@@ -366,9 +366,13 @@ object References {
                 if (runs.any { it.feasible == true } && reference.feasible == false && reference.proven) {
                     disagreements += Disagreement(problem, "$label solved it, ${reference.solver} proved it infeasible")
                 }
-                val armOptimum = runs.firstOrNull { it.proven && it.feasible == true && it.objective != null }?.objective
-                if (armOptimum != null && reference.proven && refObjective != null && !same(armOptimum, refObjective)) {
-                    disagreements += Disagreement(problem, "$label proves optimum $armOptimum, ${reference.solver} proves $refObjective")
+                if (reference.proven && refObjective != null) {
+                    val armOptima = runs.mapNotNull { r -> r.objective.takeIf { r.proven && r.feasible == true } }.distinct()
+                    for (armOptimum in armOptima) {
+                        if (!same(armOptimum, refObjective)) {
+                            disagreements += Disagreement(problem, "$label proves optimum $armOptimum, ${reference.solver} proves $refObjective")
+                        }
+                    }
                 }
             }
             ReferenceSummary(label, covered, bothSolved, armOnly, referenceOnly, optimaMatched, provenOptima, better,

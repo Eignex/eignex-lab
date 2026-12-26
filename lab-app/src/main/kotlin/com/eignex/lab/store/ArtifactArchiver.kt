@@ -88,7 +88,7 @@ class ArtifactArchiver(
         Files.list(source).use { entries ->
             for (entry in entries.sorted().toList()) {
                 val name = entry.fileName.toString()
-                if (name.endsWith(".lock") || !Files.isRegularFile(entry, NOFOLLOW_LINKS)) continue
+                if (name.endsWith(".lock") || name.endsWith(".partial") || name.startsWith(".") || !Files.isRegularFile(entry, NOFOLLOW_LINKS)) continue
                 val destination = target.resolve(name)
                 if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.size(destination) == Files.size(entry)) continue
                 val temporary = target.resolve(".archiving-$name")
