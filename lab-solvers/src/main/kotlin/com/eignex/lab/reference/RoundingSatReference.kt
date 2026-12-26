@@ -43,6 +43,8 @@ object RoundingSatReference {
 
     internal fun parseVersion(stdout: String, stderr: String): String {
         val text = stdout.ifBlank { stderr }
-        return if ("usage: roundingsat" in text.lowercase()) "RoundingSat 2" else ""
+        return if (USAGE_LINE.containsMatchIn(text)) "RoundingSat 2" else ""
     }
+
+    private val USAGE_LINE = Regex("""(?i)usage:\s*\S*roundingsat\b""")
 }

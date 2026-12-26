@@ -129,7 +129,7 @@ class NewReferenceAdaptersTest {
         val dir = testDir("roundingsat-ref").toFile()
         val fake = script(dir, "roundingsat", """
             #!/bin/sh
-            if [ "${'$'}1" = "--help" ]; then echo "Usage: roundingsat [OPTIONS] instance.(opb|cnf|wcnf)"; exit 0; fi
+            if [ "${'$'}1" = "--help" ]; then echo "Usage: ${'$'}0 [OPTIONS] instance.(opb|cnf|wcnf)"; exit 0; fi
             echo "c RoundingSat 2"
             echo "c commit d4edbf7908a9bb951fd181940919e0f3ac7ab1ee"
             echo "o 2"
