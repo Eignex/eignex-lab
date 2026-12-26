@@ -1588,6 +1588,8 @@ class PortableWorkerTest {
     }
 
     @Test fun `missing declared inputs materialize with network access while plan stays offline`(): Unit = service { socket ->
+        val storedBytes = "var 1..2: y; solve satisfy;\n".toByteArray()
+        val storedSha = sha256Hex(storedBytes)
         val modelBytes = "var 1..3: x; solve satisfy;\n".toByteArray()
         val modelSha = sha256Hex(modelBytes)
         val hits = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1604,6 +1606,7 @@ class PortableWorkerTest {
                 import java.io.*;
                 import java.net.*;
                 import java.nio.file.*;
+                import java.util.*;
                 public class Bench {
                     public static void main(String[] args) throws Exception {
                         if ("describe".equals(args[0])) {
@@ -1611,12 +1614,18 @@ class PortableWorkerTest {
                         } else if ("plan".equals(args[0])) {
                             if ("true".equals(System.getenv("LAB_DECLARED_INPUTS"))) {
                                 if (!"127.0.0.1".equals(System.getProperty("http.proxyHost")) ||
-                                    "true".equals(System.getenv("LAB_MATERIALIZE_INPUTS"))) {
+                                    "true".equals(System.getenv("LAB_MATERIALIZE_INPUTS")) ||
+                                    System.getenv("LAB_MATERIALIZE_INPUTS_FILE") != null) {
                                     throw new Exception("plan must remain offline");
                                 }
                             } else {
                                 if (!"true".equals(System.getenv("LAB_MATERIALIZE_INPUTS"))) {
                                     throw new Exception("materialize must set LAB_MATERIALIZE_INPUTS=true");
+                                }
+                                String missingFile = System.getenv("LAB_MATERIALIZE_INPUTS_FILE");
+                                List<String> missing = Files.readAllLines(Path.of(missingFile));
+                                if (!List.of("mzn/model.mzn").equals(missing)) {
+                                    throw new Exception("unexpected missing paths: " + missing);
                                 }
                                 Path dest = Path.of(System.getenv("LAB_CORPUS")).resolve("mzn/model.mzn");
                                 Files.createDirectories(dest.getParent());
@@ -1627,7 +1636,7 @@ class PortableWorkerTest {
                                     Files.write(dest, in.readAllBytes());
                                 }
                             }
-                            System.out.print("{\"cases\":[{\"id\":\"p\",\"inputs\":[{\"path\":\"mzn/model.mzn\",\"root\":\"CORPUS\",\"role\":\"model\",\"sha256\":\"$modelSha\"}]}]}");
+                            System.out.print("{\"cases\":[{\"id\":\"p\",\"inputs\":[{\"path\":\"mzn/stored.mzn\",\"root\":\"CORPUS\",\"role\":\"data\",\"sha256\":\"$storedSha\"},{\"path\":\"mzn/model.mzn\",\"root\":\"CORPUS\",\"role\":\"model\",\"sha256\":\"$modelSha\"}]}]}");
                         }
                     }
                 }
@@ -1639,7 +1648,9 @@ class PortableWorkerTest {
             val spec = ExperimentSpec("materialize-fallback", bench = BenchSpec("bench.json"))
             val manifest = WorkManifest("materialize-fallback", "release", spec, Experiments.arms(spec).map { PlannedArm(it, source.commit) },
                 emptyList(), listOf(source), ResourceBudget(1000, 2048), preparationTimeoutSec = 60)
-            val uploaded = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+            val uploaded = java.util.concurrent.ConcurrentHashMap<String, ByteArray>(
+                mapOf("input-blobs/$storedSha" to storedBytes),
+            )
             val transport = object : InputTransport {
                 override fun stored(key: String, sha: String): Long? = uploaded[key]?.size?.toLong()
                 override fun matches(key: String, file: InputFile, md5: String) = false
@@ -1658,7 +1669,10 @@ class PortableWorkerTest {
 
             assertEquals(1, hits.get(), "materialize should fetch unstored declared input once")
             assertEquals(
-                listOf(SharedInput(InputFile("mzn/model.mzn", modelSha, modelBytes.size.toLong()), "input-blobs/$modelSha")),
+                listOf(
+                    SharedInput(InputFile("mzn/model.mzn", modelSha, modelBytes.size.toLong()), "input-blobs/$modelSha"),
+                    SharedInput(InputFile("mzn/stored.mzn", storedSha, storedBytes.size.toLong()), "input-blobs/$storedSha"),
+                ),
                 result.sharedInputs,
             )
             assertTrue(uploaded.containsKey("input-blobs/$modelSha"))

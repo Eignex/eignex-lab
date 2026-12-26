@@ -42,6 +42,12 @@ internal const val DECLARED_INPUTS = "LAB_DECLARED_INPUTS"
  */
 internal const val MATERIALIZE_INPUTS = "LAB_MATERIALIZE_INPUTS"
 
+/**
+ * Path to a newline-delimited file of relative corpus paths missing from both the regional store and local disk during
+ * [MATERIALIZE_INPUTS], allowing a bench to materialize only those unstored inputs instead of every selected collection.
+ */
+internal const val MATERIALIZE_INPUTS_FILE = "LAB_MATERIALIZE_INPUTS_FILE"
+
 /** Where a cloud preparation reads accepted build archives ([ReusableBuild]): the regional store, by content hash. */
 internal interface AcceptedBuildStore {
     /** Whether the store holds [bundle]'s archive, so that the coordinator can accept it for this job and its solves read it. */
@@ -247,7 +253,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         val armPlans = linkedMapOf<String, com.eignex.lab.bench.BenchPlan>()
         if (bench != null) for (tree in prepared.values) inputDigests.receipt(tree, tree.resolveSibling("${tree.fileName}.verified.json"))
         var descriptor: com.eignex.lab.bench.BenchDescriptor? = replay?.descriptor
-        var materialize: () -> Unit = {}
+        var materialize: (List<String>) -> Unit = {}
         val reusedSelections = linkedMapOf<String, BenchSelectionEntry>()
         val plannedSelections = linkedMapOf<String, BenchSelectionEntry>()
         var planned = false
@@ -294,8 +300,15 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                 val planFile = directory.resolve("bench-plan-$index.jsonl")
                 run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString(), offline = true), planFile, planEnv)
                 // Arms share one corpus, so whichever arm planned can materialize unstored declared inputs on first use.
-                materialize = {
-                    run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString()), directory.resolve("bench-materialized-plan.jsonl"), env + (MATERIALIZE_INPUTS to "true"))
+                materialize = { missingPaths ->
+                    val missingFile = directory.resolve("bench-missing-inputs.txt")
+                    Files.writeString(missingFile, missingPaths.joinToString("\n", postfix = "\n"))
+                    run(
+                        tree,
+                        prefix + BenchRuns.invocation(tree, bench, "plan", request.toString()),
+                        directory.resolve("bench-materialized-plan.jsonl"),
+                        env + (MATERIALIZE_INPUTS to "true") + (MATERIALIZE_INPUTS_FILE to missingFile.toString()),
+                    )
                 }
                 val plan = com.eignex.lab.bench.BenchProtocol.json.decodeFromString<com.eignex.lab.bench.BenchPlan>(Files.readString(planFile))
                 BenchCases.resources(plan)
@@ -386,7 +399,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                 catch (missing: SharedInputs.MissingInputs) {
                     // First use of these bytes: plan once more without declared inputs so the bench materializes them here.
                     println("worker shared inputs: ${missing.paths.size} declared input(s) unstored, materializing")
-                    materialize(); sharing.publish(inputPaths, ::checkActive, declared)
+                    materialize(missing.paths); sharing.publish(inputPaths, ::checkActive, declared)
                 }
         } }
         val sourceTreePaths = trees.filter { it.root == com.eignex.lab.bench.BenchInputRoot.SOURCE && (it.root to it.path) !in undeclared }.map { it.path }.toSet()
