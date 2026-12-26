@@ -164,7 +164,7 @@ RUN set -eu; \
         bitwuzla_zip="Bitwuzla-Linux-arm64-static.zip"; bitwuzla_sha="e44163ff95be98cbaf787990db9a38a7076e2b84dbdafda9007c366e6e031ddd"; \
         highs_tgz="highs-1.16.1-aarch64-linux-gnu-static-mit.tar.gz"; highs_sha="7a23faa7f65e3b0cbb48e07718a72f73cf369c13cdb5e3fbab3dadd1c2417e72"; \
         scip_tgz="scipoptsuite-10.1.0-glibc2_28-aarch64.tgz"; scip_sha="bd99d8cfb146c8e33e2b40eccbaac914d9f048e84169cbaa9a1ce063bc46c3e7"; \
-        shot_tgz="SHOT-2.0.0-linux-aarch64.tar.gz"; shot_sha="95d63f95f4f1e028e1ae3ccf09e76c20204cb17f27b94aec30e5751acefe205"; \
+        shot_tgz="SHOT-2.0.0-linux-aarch64.tar.gz"; shot_sha="95d63f95f4f1e028e1ae3ccf09e76c20204cb17f27b94aec30e5751acefe0205"; \
         ;; \
       *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
