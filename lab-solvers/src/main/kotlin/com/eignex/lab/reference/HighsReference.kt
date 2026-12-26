@@ -35,19 +35,36 @@ object HighsReference {
 
     fun run(instance: Instance, budget: Budget): ReferenceResult =
         CorpusFiles.withPlainFile(instance.model) { file ->
-            attempt(file, MpsReference.maximize(file.readText()), budget.timeoutMillis)
+            val text = file.readText()
+            val maximize = if (instance.format == Format.LP) lpMaximize(text) else MpsReference.maximize(text)
+            attempt(file, instance.format, maximize, budget.timeoutMillis)
         }
 
-    private fun attempt(file: File, maximize: Boolean, timeoutMs: Long): ReferenceResult {
+    internal fun lpMaximize(source: String): Boolean {
+        for (raw in source.lineSequence()) {
+            val line = raw.substringBefore('\\').trim()
+            if (line.isEmpty()) continue
+            val word = line.substringBefore(' ').substringBefore('\t').substringBefore(':').lowercase()
+            return word in setOf("max", "maximize", "maximise", "maximum")
+        }
+        return false
+    }
+
+    private fun attempt(file: File, format: Format, maximize: Boolean, timeoutMs: Long): ReferenceResult {
         val dir = Files.createTempDirectory("eignex-lab-highs").toFile()
         try {
+            val modelFile = if (format == Format.LP && !file.name.endsWith(".lp", ignoreCase = true)) {
+                File(dir, "model.lp").also { file.copyTo(it) }
+            } else {
+                file
+            }
             val solution = File(dir, "solution.sol")
             val options = File(dir, "options.txt")
             val settings = OPTIONS + ("log_file" to File(dir, "highs.log").absolutePath)
             options.writeText(settings.entries.joinToString("\n", postfix = "\n") { "${it.key} = ${it.value}" })
             val cmd = listOf(
                 BINARY,
-                "--model_file", file.absolutePath,
+                "--model_file", modelFile.absolutePath,
                 "--options_file", options.absolutePath,
                 "--solution_file", solution.absolutePath,
                 "--time_limit", "${timeoutMs / MS_PER_SEC}",

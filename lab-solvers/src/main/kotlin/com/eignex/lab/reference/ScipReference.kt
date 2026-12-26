@@ -79,6 +79,56 @@ object ScipReference {
             version, OPTIONS, extraStats + reported)
     }
 
+    /** Solve an OPB instance with native `scip` (or the [IMAGE] container fallback). */
+    fun runOpb(instance: Instance, budget: Budget, binary: String? = null): ReferenceResult {
+        require(instance.format == Format.OPB) { "SCIP OPB solves OPB, not ${instance.format}" }
+        val started = System.nanoTime()
+        val native = resolveNative(binary)
+        val (stdout, elapsedMs, cmd, version, extraStats) = if (native != null) {
+            val identity = ReferenceIdentity.native(native.path, budget.timeoutMillis)
+            val stageDir = java.nio.file.Files.createTempDirectory("scip-opb").toFile()
+            val staged = java.io.File(stageDir, "model.opb")
+            try {
+                CorpusFiles.open(instance.model).use { input -> staged.outputStream().use { input.copyTo(it) } }
+                val remaining = budget.timeoutMillis - (System.nanoTime() - started) / 1_000_000
+                check(remaining > 0) { "SCIP OPB staging exhausted the reference case budget" }
+                val timeoutSec = ((remaining + 999) / 1000).coerceAtLeast(1)
+                val cmd = listOf(
+                    identity.executable,
+                    "-c", "set limits time $timeoutSec",
+                    "-c", "set limits memory $MEMORY_LIMIT_MB",
+                    "-c", "read ${staged.absolutePath}",
+                    "-c", "optimize",
+                    "-c", "display solution",
+                    "-c", "quit",
+                )
+                val (out, elapsed) = NativeReference.exec(cmd, remaining)
+                NativeRun(out, elapsed, cmd, "${identity.stats.getValue("referenceVersion")}|$OPTIONS|scip-opb-native-report-1", identity.stats)
+            } finally {
+                stageDir.deleteRecursively()
+            }
+        } else {
+            val text = CorpusFiles.readText(instance.model)
+            val timeoutSec = ((budget.timeoutMillis + 999) / 1000).coerceAtLeast(1)
+            val name = containerName()
+            val cmd = docker.command(name, arguments = listOf(
+                "-c", "set limits time $timeoutSec",
+                "-c", "set limits memory $MEMORY_LIMIT_MB",
+                "-c", "read /dev/stdin opb",
+                "-c", "optimize",
+                "-c", "display solution",
+                "-c", "quit",
+            ), interactive = true)
+            val run = docker.exec(cmd, name, budget.timeoutMillis) { it.write(text) }
+            NativeRun(run.stdout, run.elapsedMs, cmd, "$IMAGE@$image|$OPTIONS|scip-opb-native-report-1", emptyMap())
+        }
+        val claim = parseClaim(stdout)
+        val reported = lines(stdout).lastOrNull { it.startsWith("SCIP Status") }
+            ?.let { mapOf("solverStatus" to it.substringAfter(':').trim()) }.orEmpty()
+        return MpsReference.result(claim, maximize = false, elapsedMs, stdout, cmd.joinToString(" "),
+            version, OPTIONS, extraStats + reported)
+    }
+
     internal fun resolveNative(override: String? = null): java.io.File? {
         val explicit = override ?: System.getenv("LAB_SCIP")?.takeIf { it.isNotBlank() }
         return if (explicit != null) ReferenceIdentity.executable(explicit) else ReferenceIdentity.findExecutable("scip")

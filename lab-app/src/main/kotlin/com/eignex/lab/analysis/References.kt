@@ -190,7 +190,7 @@ object References {
 
     /** The solvers whose rows from before [Reference.version] was kept are stale: MPS references, whose solutions
      *  were not checked against the model. */
-    val UNCHECKED_SOLVERS = listOf("scip", "highs")
+    val UNCHECKED_SOLVERS = listOf("scip", "highs", "shot")
 
     internal const val XCSP_POLICY = "xcsp3-source-preserving-v2"
     private val xcspIdentity = com.eignex.lab.checker.sourcePreservingXcspIdentity(XCSP_POLICY)

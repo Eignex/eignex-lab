@@ -20,13 +20,13 @@ object ReferenceSolve {
      *  `minizinc --solver`. */
     val SOLVERS: Map<Format, List<String>> = mapOf(
         Format.DIMACS to listOf("clasp", "kissat"),
-        Format.OPB to listOf("clasp"),
-        Format.WCNF to listOf("clasp"),
-        Format.SMTLIB to listOf("z3", "cvc5"),
+        Format.OPB to listOf("clasp", "roundingsat", "uwrmaxsat", "scip"),
+        Format.WCNF to listOf("clasp", "uwrmaxsat"),
+        Format.SMTLIB to listOf("z3", "cvc5", "bitwuzla", "opensmt", "yices2"),
         Format.MPS to listOf("scip", "highs"),
-        Format.LP to listOf("scip"),
-        Format.AMPL_NL to listOf("scip"),
-        Format.XCSP3 to listOf("cp-sat"),
+        Format.LP to listOf("scip", "highs"),
+        Format.AMPL_NL to listOf("scip", "shot"),
+        Format.XCSP3 to listOf("cp-sat", "choco"),
     )
 
     /** The solver [format] is referenced by: [solver] when given and allowed, else the format's default. */
@@ -61,14 +61,25 @@ object ReferenceSolve {
                 Run(id, r, optimize = r.exactObjective != null || r.objective != null, maximize = false)
             }
 
-            // clasp minimises OPB (its only PB sense); the result carries the sense.
-            Format.OPB, Format.WCNF -> {
-                val r = ClaspReference.run(instance, budget)
+            // clasp, RoundingSat, UWrMaxSat and SCIP minimise OPB; WCNF minimises soft-clause weight.
+            Format.OPB -> {
+                val r = when (id) {
+                    "roundingsat" -> RoundingSatReference.run(instance, budget)
+                    "uwrmaxsat" -> UwrMaxSatReference.run(instance, budget)
+                    "scip" -> ScipReference.runOpb(instance, budget)
+                    else -> ClaspReference.run(instance, budget)
+                }
+                Run(id, r, optimize = true, maximize = r.stats["maximize"].toBoolean())
+            }
+
+            Format.WCNF -> {
+                val r = if (id == "uwrmaxsat") UwrMaxSatReference.run(instance, budget) else ClaspReference.run(instance, budget)
                 Run(id, r, optimize = true, maximize = r.stats["maximize"].toBoolean())
             }
 
             Format.XCSP3 -> {
-                val r = Xcsp3CpSatReference.run(instance, budget, processors, seed)
+                val r = if (id == "choco") Xcsp3ChocoReference.run(instance, budget, processors, seed)
+                else Xcsp3CpSatReference.run(instance, budget, processors, seed)
                 Run(id, r, optimize = r.exactObjective != null || r.objective != null,
                     maximize = r.stats["maximize"].toBoolean())
             }
@@ -76,7 +87,13 @@ object ReferenceSolve {
             // SMT-LIB benchmarks are decision instances: no objective to orient.
             Format.SMTLIB -> Run(
                 id,
-                if (id == "cvc5") Cvc5Reference.run(instance, budget) else Z3Reference.run(instance, budget),
+                when (id) {
+                    "cvc5" -> Cvc5Reference.run(instance, budget)
+                    "bitwuzla" -> BitwuzlaReference.run(instance, budget)
+                    "opensmt" -> OpenSmtReference.run(instance, budget)
+                    "yices2" -> Yices2Reference.run(instance, budget)
+                    else -> Z3Reference.run(instance, budget)
+                },
                 optimize = false,
                 maximize = false,
             )
@@ -87,7 +104,18 @@ object ReferenceSolve {
                 Run(id, r, optimize = true, maximize = r.stats["maximize"].toBoolean())
             }
 
-            Format.LP, Format.AMPL_NL -> ScipSourceReference.run(instance, budget, processors, seed, modelSha256)
+            Format.LP -> if (id == "highs") {
+                val r = HighsReference.run(instance, budget)
+                Run(id, r, optimize = true, maximize = r.stats["maximize"].toBoolean())
+            } else {
+                ScipSourceReference.run(instance, budget, processors, seed, modelSha256)
+            }
+
+            Format.AMPL_NL -> if (id == "shot") {
+                ShotReference.run(instance, budget, processors, seed, modelSha256)
+            } else {
+                ScipSourceReference.run(instance, budget, processors, seed, modelSha256)
+            }
 
             Format.MINIZINC -> {
                 val (optimize, maximize) = MiniZincReference.solveKind(instance)
