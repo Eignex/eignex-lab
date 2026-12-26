@@ -28,6 +28,8 @@ internal object ResultBlobs {
     interface Uploader {
         val minBytes: Long
         fun put(source: Path, sha: String, bytes: Long, sign: (InputSignature) -> SignedInput)
+        fun put(source: Path, sha: String, bytes: Long, remainingMs: () -> Long, sign: (InputSignature) -> SignedInput) =
+            put(source, sha, bytes, sign)
     }
 
     /**
@@ -56,6 +58,11 @@ internal object ResultBlobs {
             require(bytes in 0..MAX_BYTES)
             // The store accepts only bytes whose checksum is [sha]; an existing object (HTTP 412) holds the same bytes.
             HttpInputTransport(base, publishSignature = { sign(it.copy(bytes = bytes)) }).put(key(sha), source, sha)
+        }
+
+        override fun put(source: Path, sha: String, bytes: Long, remainingMs: () -> Long, sign: (InputSignature) -> SignedInput) {
+            require(bytes in 0..MAX_BYTES)
+            HttpInputTransport(base, publishSignature = { sign(it.copy(bytes = bytes)) }).put(key(sha), source, sha, remainingMs)
         }
     }
 }

@@ -87,8 +87,8 @@ internal class CoordinatorClient(
         if (response.statusCode() in setOf(401, 403, 409)) throw ExecutionFenced("worker allocation fenced")
         if (response.statusCode() == 422) throw RegionalResultRefused("coordinator refused regional results on $path")
         if (path in setOf("commit-inline", "commit-packed", "commit-packed-large", "commit-preparation", "uploads-packed") && response.statusCode() in setOf(404, 405)) return response
-        // A provenance the coordinator does not keep yet ([RecordTransfer]).
-        if (method == "GET" && path.startsWith("provenances/") && response.statusCode() == 404) return response
+        // A provenance or Gradle build cache entry the coordinator does not keep yet.
+        if (method == "GET" && (path.startsWith("provenances/") || path.startsWith("gradle-cache/")) && response.statusCode() == 404) return response
         if (response.statusCode() == 503 && response.headers().firstValue(STORAGE_HELD_HEADER).orElse("") == "true") throw WorkerStorageHeld()
         if (response.statusCode() in setOf(408, 429, 500, 502, 503, 504)) throw WorkerUnavailable(response.statusCode())
         check(response.statusCode() in 200..299) {
@@ -98,6 +98,31 @@ internal class CoordinatorClient(
             else "worker API HTTP ${response.statusCode()}: $detail"
         }
         return response
+    }
+
+    /** Streaming variant for large Gradle cache entries so worker JVM heap does not buffer 128 MiB arrays. */
+    fun requestToFile(path: String, method: String = "GET", bodyFile: Path? = null, destination: Path? = null): Int {
+        checkRun()
+        val remaining = leaseRemainingMs()
+        if (remaining <= 0) throw ExecutionFenced("worker lease expired")
+        val timeout = minOf(60_000L, runRemainingMs() ?: 60_000L, remaining).coerceAtLeast(1)
+        val builder = HttpRequest.newBuilder(URI.create(api.toString().trimEnd('/') + "/worker/v1/sessions/${NomadClient.encode(id)}/$path"))
+            .timeout(Duration.ofMillis(timeout))
+            .header("Authorization", "Bearer $token")
+            .header("X-Lab-Allocation", allocation)
+            .header("X-Lab-Identity", Files.readString(identityFile).trim())
+            .header("Content-Type", "application/octet-stream")
+        val publisher = bodyFile?.let(HttpRequest.BodyPublishers::ofFile) ?: HttpRequest.BodyPublishers.noBody()
+        val status = if (destination != null) {
+            val response = client.send(builder.method(method, publisher).build(), HttpResponse.BodyHandlers.ofFile(destination))
+            if (response.statusCode() != 200) Files.deleteIfExists(destination)
+            response.statusCode()
+        } else {
+            client.send(builder.method(method, publisher).build(), HttpResponse.BodyHandlers.discarding()).statusCode()
+        }
+        if (status in setOf(401, 403, 409)) throw ExecutionFenced("worker allocation fenced")
+        if (status == 503) throw WorkerUnavailable(503)
+        return status
     }
     /** POST [body]; with [encode], zstd-encoded when that is smaller ([RequestEncoding]). */
     fun json(path: String, body: String, owner: AttemptOwner? = null, transferRemainingMs: (() -> Long)? = null,

@@ -140,10 +140,11 @@ class WorkerSession(private val api: URI, private val id: String, private val to
         val observation = ResourceObservation.read(manifest.budget)
         lifecycle.registered(observation)
         val cacheRoot = System.getenv("LAB_WORKER_CACHE_ROOT")?.let(Path::of) ?: root
-        val gradleCache = GradleCacheProxy({ method, key, body ->
-            val response = coordinator.request("gradle-cache/$key", method, body?.let(HttpRequest.BodyPublishers::ofByteArray) ?: HttpRequest.BodyPublishers.noBody())
-            response.statusCode() to response.body()
-        })
+        val gradleCache = GradleCacheProxy.streaming(
+            stagingDir = root.resolve("gradle-cache-proxy"),
+            fetch = { key, destination -> coordinator.requestToFile("gradle-cache/$key", "GET", destination = destination) },
+            store = { key, source -> coordinator.requestToFile("gradle-cache/$key", "PUT", bodyFile = source) },
+        )
         // A host whose cache shares a small disk with other data (the lab Mac's SSD) sets smaller caps than a cloud node's.
         fun cacheBytes(name: String, default: Long) = System.getenv(name)?.toLongOrNull()?.takeIf { it > 0 }?.let { it shl 30 } ?: default
         val builds = WorkerBuildCache(cacheRoot.resolve("builds"), ProcessSupervisor(supervisorSocket),
@@ -264,7 +265,7 @@ class WorkerSession(private val api: URI, private val id: String, private val to
                                 acceptedBuilds = preparationBuilds?.let { regional -> object : AcceptedBuildStore {
                                     // One request: an unreachable store makes the hint a miss, not a wait.
                                     override fun holds(bundle: WorkerBundle) = regional.size(bundle.sha256) != null
-                                    override fun open(bundle: WorkerBundle) = regionalDownload(bundle, trace, signature)
+                                    override fun open(bundle: WorkerBundle) = regionalDownload(bundle, trace, preparationRemaining, signature)
                                 } })
                                 .run(manifest, directory, ::runRemainingMs, ::remaining, selectProblems = { selected ->
                                     retry(transferRemainingMs = preparationRemaining) {
@@ -506,26 +507,39 @@ class WorkerSession(private val api: URI, private val id: String, private val to
     internal fun download(bundle: WorkerBundle): java.io.InputStream = download(bundle, null)
     private fun download(bundle: WorkerBundle, trace: PreparationTrace?, transferRemainingMs: (() -> Long)? = null,
                          inputSignature: ((InputSignature) -> SignedInput)? = null): java.io.InputStream =
-        regionalDownload(bundle, trace, inputSignature) ?: coordinatorDownload(bundle, trace, transferRemainingMs)
+        regionalDownload(bundle, trace, transferRemainingMs, inputSignature) ?: coordinatorDownload(bundle, trace, transferRemainingMs)
 
     private val regionalBuilds: BuildArchives? by lazy { BuildArchives.worker() }
 
     /** A build archive from the regional store when this cloud worker can reach it; null leaves it to the coordinator. */
-    private fun regionalDownload(bundle: WorkerBundle, trace: PreparationTrace?,
+    private fun regionalDownload(bundle: WorkerBundle, trace: PreparationTrace?, transferRemainingMs: (() -> Long)? = null,
                                  inputSignature: ((InputSignature) -> SignedInput)? = null): java.io.InputStream? {
         // Coordinator-published sources carry their build recipe; only built archives go to the regional store.
         val builds = if (inputSignature != null) BuildArchives.worker(publishSignature = inputSignature) else regionalBuilds
         val regional = builds?.takeIf { bundle.build == null && bundle.tree == null } ?: return null
+        val remaining: () -> Long = transferRemainingMs ?: {
+            minOf(leaseRemainingMs(), runRemainingMs() ?: Long.MAX_VALUE)
+        }
+        val retries = InputRequestRetry(backoff = Backoff(attempts = 4, baseMs = 200, maxMs = 2_000))
         Files.createDirectories(root)
         val file = Files.createTempFile(root, ".build-", ".zip")
         val fetched = runCatching {
             checkRun()
-            if (regional.size(bundle.sha256) == null) false
+            val present = retries.run("build-size", ::checkRun) { regional.size(bundle.sha256, remaining) }
+            if (present == null) false
             else {
-                if (trace != null) trace.step("download") { regional.get(bundle.sha256, file) } else regional.get(bundle.sha256, file)
+                fun fetchArchive() = retries.run("build-download", ::checkRun) { regional.get(bundle.sha256, file, remaining) }
+                if (trace != null) trace.step("download", ::fetchArchive) else fetchArchive()
                 true
             }
-        }.getOrElse { failure -> println("regional build archive unavailable, using the coordinator: ${failure.message}"); false }
+        }.getOrElse { failure ->
+            if (failure is ExecutionFenced || failure is RunDeadlineExceeded || failure is InterruptedException) {
+                Files.deleteIfExists(file)
+                throw failure
+            }
+            println("regional build archive unavailable, using the coordinator: ${failure.message}")
+            false
+        }
         if (!fetched) { Files.deleteIfExists(file); return null }
         // Extraction verifies the whole archive against [bundle] as it reads it.
         return object : java.io.FilterInputStream(Files.newInputStream(file)) {
@@ -628,10 +642,12 @@ class WorkerSession(private val api: URI, private val id: String, private val to
             val sha = hashes.getOrPut(file) { hashFile(file) }
             if (sha in published) continue
             try {
-                retry { uploader.put(file, sha, size) { signature -> resultSignature(owner, signature) } }
+                val remaining = { minOf(leaseRemainingMs(), runRemainingMs() ?: Long.MAX_VALUE) }
+                retry { uploader.put(file, sha, size, remaining) { signature -> resultSignature(owner, signature) } }
                 published[sha] = size
             } catch (failure: Exception) {
                 if (failure is ExecutionFenced || failure is RunDeadlineExceeded || failure is InterruptedException) throw failure
+                if (failure is RegionalResultRefused) regionalResultsRefused = true
                 println("regional output upload refused, sending it to the coordinator: ${failure.javaClass.simpleName}: ${failure.message}")
                 break
             }

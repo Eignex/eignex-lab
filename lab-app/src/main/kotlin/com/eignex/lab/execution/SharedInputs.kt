@@ -345,40 +345,44 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         } }) {
             checkActive()
             val file = input.file; val target = view.resolve(safeRelative(file.path))
-            synchronized(sharedInputMutex) {
-                Files.createDirectories(target.parent)
-                require(target.parent.toRealPath().startsWith(canonical) && !Files.isSymbolicLink(target))
-                if (valid(target, file)) continue
-                val existing = root.resolve(safeRelative(file.path))
-                fun link(source: Path) {
-                    if (!valid(target, file)) {
-                        Files.deleteIfExists(target)
-                        try { Files.createLink(target, source) }
-                        catch (_: java.nio.file.FileAlreadyExistsException) { check(valid(target, file)) }
-                    }
-                    val localPacked = existing.resolveSibling(existing.fileName.toString() + ".zst")
-                    if (input.encoding == "zstd" && !Files.exists(existing, NOFOLLOW_LINKS) &&
-                        localPacked.toRealPathOrNull()?.startsWith(canonical) == true &&
-                        valid(localPacked, file.copy(sha256 = input.storedSha256, bytes = input.storedBytes))) {
-                        try { Files.createLink(existing, source) } catch (_: java.nio.file.FileAlreadyExistsException) { }
-                    }
-                }
-                if (existing.toRealPathOrNull()?.startsWith(canonical) == true && valid(existing, file)) link(existing) else {
-                    val blob = root.resolve(".lab-inputs/blobs/${file.sha256}")
-                    Files.createDirectories(blob.parent)
-                    require(blob.parent.toRealPath().startsWith(canonical))
-                    blobPin(blob.resolveSibling("${file.sha256}.lock"), checkActive).use {
-                        if (!valid(blob, file)) {
-                            val staging = Files.createTempFile(blob.parent, ".${file.sha256}-input-", ".partial")
-                            try {
-                                fetch(input, staging, checkActive)
-                                check(valid(staging, file)) { "shared input checksum mismatch" }
-                                checkActive()
-                                Files.move(staging, blob, ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                            } finally { Files.deleteIfExists(staging) }
+            val blob = root.resolve(".lab-inputs/blobs/${file.sha256}")
+            // Lock per blob rather than JVM-wide so concurrent refill() attempts downloading distinct corpus files
+            // never serialize behind one slow transfer, while still serializing same-blob link/validation operations.
+            withPathLock(blob) { lock ->
+                synchronized(lock) {
+                    Files.createDirectories(target.parent)
+                    require(target.parent.toRealPath().startsWith(canonical) && !Files.isSymbolicLink(target))
+                    if (valid(target, file)) return@synchronized
+                    val existing = root.resolve(safeRelative(file.path))
+                    fun link(source: Path) {
+                        if (!valid(target, file)) {
+                            Files.deleteIfExists(target)
+                            try { Files.createLink(target, source) }
+                            catch (_: java.nio.file.FileAlreadyExistsException) { check(valid(target, file)) }
                         }
-                        link(blob)
-                        Files.setLastModifiedTime(blob, java.nio.file.attribute.FileTime.fromMillis(now()))
+                        val localPacked = existing.resolveSibling(existing.fileName.toString() + ".zst")
+                        if (input.encoding == "zstd" && !Files.exists(existing, NOFOLLOW_LINKS) &&
+                            localPacked.toRealPathOrNull()?.startsWith(canonical) == true &&
+                            valid(localPacked, file.copy(sha256 = input.storedSha256, bytes = input.storedBytes))) {
+                            try { Files.createLink(existing, source) } catch (_: java.nio.file.FileAlreadyExistsException) { }
+                        }
+                    }
+                    if (existing.toRealPathOrNull()?.startsWith(canonical) == true && valid(existing, file)) link(existing) else {
+                        Files.createDirectories(blob.parent)
+                        require(blob.parent.toRealPath().startsWith(canonical))
+                        blobPin(blob.resolveSibling("${file.sha256}.lock"), checkActive).use {
+                            if (!valid(blob, file)) {
+                                val staging = Files.createTempFile(blob.parent, ".${file.sha256}-input-", ".partial")
+                                try {
+                                    fetch(input, staging, checkActive)
+                                    check(valid(staging, file)) { "shared input checksum mismatch" }
+                                    checkActive()
+                                    Files.move(staging, blob, ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                                } finally { Files.deleteIfExists(staging) }
+                            }
+                            link(blob)
+                            Files.setLastModifiedTime(blob, java.nio.file.attribute.FileTime.fromMillis(now()))
+                        }
                     }
                 }
             }
@@ -459,7 +463,32 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
         }
     }
 
-    private fun valid(path: Path, file: InputFile) = Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == file.bytes && hashFile(path) == file.sha256
+    private data class FileReceipt(val size: Long, val mtime: java.nio.file.attribute.FileTime, val ctime: Any, val fileKey: Any, val sha256: String)
+    private val verifiedReceipts = Lru<Path, FileReceipt>(16_384)
+
+    private fun valid(path: Path, file: InputFile): Boolean {
+        val attrs = try { Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
+            catch (_: IOException) { return false }
+        if (!attrs.isRegularFile || attrs.size() != file.bytes) return false
+        val ctime = runCatching { Files.getAttribute(path, "unix:ctime", NOFOLLOW_LINKS) }.getOrNull()
+        val fileKey = attrs.fileKey()
+        val mtime = attrs.lastModifiedTime()
+        val key = path.toAbsolutePath().normalize()
+        if (ctime != null && fileKey != null) {
+            verifiedReceipts[key]?.let { cached ->
+                if (cached.size == attrs.size() && cached.mtime == mtime && cached.ctime == ctime &&
+                    cached.fileKey == fileKey && cached.sha256 == file.sha256) {
+                    return true
+                }
+            }
+        }
+        val actual = try { hashFile(path) } catch (_: IOException) { return false }
+        if (actual != file.sha256) return false
+        if (ctime != null && fileKey != null) {
+            verifiedReceipts[key] = FileReceipt(attrs.size(), mtime, ctime, fileKey, actual)
+        }
+        return true
+    }
 
     companion object {
         fun environment(environment: Map<String, String> = System.getenv(),
@@ -485,7 +514,6 @@ internal data class RestoredCorpusFile(val path: String, val sha256: String, val
 private val inputSigningClient: HttpClient by lazy {
     HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
 }
-private val sharedInputMutex = Any()
 
 internal fun signInput(signer: URI, signature: InputSignature, remainingMs: (() -> Long)? = null): SignedInput {
     require(signer.scheme == "http" && signer.host in setOf("127.0.0.1", "localhost", "::1") && signer.userInfo == null)
@@ -645,8 +673,11 @@ internal fun storedInputBody(destination: Path, maxBytes: Long): HttpResponse.Bo
 internal interface BuildArchives {
     /** The size of archive [sha] when the store holds it, else null. */
     fun size(sha: String): Long?
+    fun size(sha: String, remainingMs: () -> Long): Long? = size(sha)
     fun put(source: Path, sha: String)
+    fun put(source: Path, sha: String, remainingMs: () -> Long) = put(source, sha)
     fun get(sha: String, destination: Path)
+    fun get(sha: String, destination: Path, remainingMs: () -> Long) = get(sha, destination)
 
     companion object {
         const val PREFIX = "build-blobs"
@@ -672,8 +703,11 @@ internal interface BuildArchives {
 internal class RegionalBuildArchives(private val transport: HttpInputTransport, private val prefix: String = BuildArchives.PREFIX) : BuildArchives {
     private fun key(sha: String): String { require(sha.matches(SHA256)); return "$prefix/$sha" }
     override fun size(sha: String): Long? = transport.stored(key(sha), sha)
+    override fun size(sha: String, remainingMs: () -> Long): Long? = transport.stored(key(sha), sha, remainingMs)
     override fun put(source: Path, sha: String) = transport.put(key(sha), source, sha)
+    override fun put(source: Path, sha: String, remainingMs: () -> Long) = transport.put(key(sha), source, sha, remainingMs)
     override fun get(sha: String, destination: Path) = transport.get(key(sha), destination)
+    override fun get(sha: String, destination: Path, remainingMs: () -> Long) = transport.get(key(sha), destination, Long.MAX_VALUE, remainingMs)
 }
 
 internal class SharedInputLease(val directory: Path, private val pin: AutoCloseable) : AutoCloseable {

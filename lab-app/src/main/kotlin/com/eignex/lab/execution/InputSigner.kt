@@ -46,8 +46,10 @@ internal fun interface ObjectPresigner {
 internal object InputSigner {
     const val DEFAULT_PORT = 8093
     const val EXPIRES_SECONDS = 300
-    /** A worker checks eight inputs concurrently and several may share this listener. */
-    private const val BACKLOG = 64
+    private const val READ_CACHE_TTL_MS = 240_000L
+    private const val READ_CACHE_MAX_ENTRIES = 8_192
+    /** A worker checks many inputs concurrently and fresh cloud nodes fan in through the coordinator. */
+    private const val SIGNER_BACKLOG = 256
     private const val MAX_REQUEST_BYTES = 8192
     private val BLOB = Regex("(?:input-blobs|build-blobs|result-blobs)/([a-f0-9]{64})")
     private val PACK = Regex("corpus-packs/[A-Za-z0-9][A-Za-z0-9._-]*\\.tar")
@@ -88,13 +90,58 @@ internal object InputSigner {
         putJsonObject("headers") { operation.headers.forEach { (name, value) -> put(name, value) } }
     }.toString()
 
+    private data class CacheKey(val method: String, val key: String, val headers: Map<String, String>, val expires: Int)
+    private data class CacheEntry(val url: String, val expiresAt: Long)
+
+    /**
+     * Single-flight TTL cache for immutable read (`GET`/`HEAD`) signed URLs. Avoids a thundering herd of live
+     * IAM `signBlob` RPCs when fresh cloud nodes fetch identical corpus or build blobs concurrently. `PUT` URLs are
+     * never cached.
+     */
+    internal fun caching(
+        presigner: ObjectPresigner,
+        ttlMs: Long = READ_CACHE_TTL_MS,
+        maxEntries: Int = READ_CACHE_MAX_ENTRIES,
+        clock: () -> Long = System::currentTimeMillis,
+    ): ObjectPresigner = object : ObjectPresigner {
+        private val entries = java.util.concurrent.ConcurrentHashMap<CacheKey, CacheEntry>()
+
+        override fun presign(method: String, key: String, headers: Map<String, String>, expires: Int): String {
+            if (method !in setOf("GET", "HEAD") || ttlMs <= 0L) {
+                return presigner.presign(method, key, headers, expires)
+            }
+            val effectiveTtl = minOf(ttlMs, (expires * 1000L - 60_000L).coerceAtLeast(0L))
+            if (effectiveTtl <= 0L) return presigner.presign(method, key, headers, expires)
+            val cacheKey = CacheKey(method, key, headers, expires)
+            val at = clock()
+            entries[cacheKey]?.takeIf { it.expiresAt > at }?.let { return it.url }
+            val computed = entries.compute(cacheKey) { _, existing ->
+                val nowMs = clock()
+                if (existing != null && existing.expiresAt > nowMs) existing
+                else CacheEntry(presigner.presign(method, key, headers, expires), nowMs + effectiveTtl)
+            }!!
+            if (entries.size > maxEntries) {
+                val cutoff = clock()
+                entries.entries.removeIf { it.value.expiresAt <= cutoff }
+                if (entries.size > maxEntries) {
+                    val iter = entries.keys.iterator()
+                    var drop = entries.size - maxEntries
+                    while (drop > 0 && iter.hasNext()) {
+                        iter.next(); iter.remove(); drop--
+                    }
+                }
+            }
+            return computed.url
+        }
+    }
+
     /**
      * The loopback listener on [port] (0 for any), until [HttpServer.stop]: it answers each request [operation] accepts
      * with [sign]'s response for it.
      */
     fun serve(port: Int, provider: String = "gcs", sign: (Operation) -> String): HttpServer {
-        val executor = Executors.newFixedThreadPool(16) { task -> Thread(task, "input-signer").apply { isDaemon = true } }
-        return HttpServer.create(InetSocketAddress("127.0.0.1", port), BACKLOG).apply {
+        val executor = Executors.newFixedThreadPool(32) { task -> Thread(task, "input-signer").apply { isDaemon = true } }
+        return HttpServer.create(InetSocketAddress("127.0.0.1", port), SIGNER_BACKLOG).apply {
             this.executor = executor
             createContext("/") { exchange -> exchange.use { handle(it, provider, sign) } }
             start()
@@ -145,7 +192,7 @@ internal object InputSigner {
                     val account = text("serviceAccount")
                     val impersonated = GoogleTokens.Impersonated(GoogleTokens.application(), account)
                     impersonated.invoke()  // verify ADC and impersonation at startup rather than on the first request
-                    GcsPresigner(text("bucket"), account, impersonated::signBlob)
+                    GcsPresigner(text("bucket"), account, impersonated::signBlob).let(::caching)
                 }
                 else -> throw IllegalArgumentException("unsupported provider: $provider")
             }

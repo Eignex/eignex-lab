@@ -72,7 +72,7 @@ internal class NomadCoordinator(
             if (removed > 0) println("regional fetch staging: reclaimed $removed abandoned transfers")
         }
     }
-    private val projections = closing(CoordinatorWork<Pair<Long, String>, Unit>("nomad-result-files", completed = reconcileSignal::wake))
+    private val projections = closing(CoordinatorWork<Pair<Long, String>, Unit>("nomad-result-files", parallelism = 6, completed = reconcileSignal::wake))
     private val logWrites = closing(CoordinatorWork<Long, Unit>("nomad-job-logs"))
 
     // Nomad, case checks, the cluster's pools and the backend that reconciles sessions.

@@ -15,8 +15,8 @@ import java.util.concurrent.Executors
 
 /** An attempt-scoped loopback capability broker; consumer processes never receive worker credentials. */
 internal class InputSigningRelay(private val sign: (InputSignature) -> SignedInput) : AutoCloseable {
-    private val executor = Executors.newSingleThreadExecutor { task -> Thread(task, "input-signing").apply { isDaemon = true } }
-    private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 4).apply {
+    private val executor = Executors.newFixedThreadPool(8) { task -> Thread(task, "input-signing").apply { isDaemon = true } }
+    private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 64).apply {
         this.executor = this@InputSigningRelay.executor
         createContext("/") { exchange ->
             exchange.use {

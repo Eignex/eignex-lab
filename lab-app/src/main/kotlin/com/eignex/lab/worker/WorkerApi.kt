@@ -92,6 +92,13 @@ fun Application.workerApi(
     }
     fun requireWritableStorage() { if (!workAllowed()) throw WorkerStorageHeld() }
     val cachePartitions = Lru<String, String>(256)
+    val sessionBundles = Lru<String, Map<String, WorkerBundle>>(256)
+    fun cachedSessionBundle(session: String, sha: String): WorkerBundle? {
+        val bundles = sessionBundles[session] ?: buildMap {
+            for (bundle in store.execution.sessionBundles(session)) putIfAbsent(bundle.sha256, bundle)
+        }.also { sessionBundles[session] = it }
+        return bundles[sha]
+    }
     /**
      * One partition per repository and platform of the session's built bundle, so entries never cross either.
      * Resolved from the session's placed platform and lightweight bundle summaries (never full manifest JSON)
@@ -132,18 +139,20 @@ fun Application.workerApi(
             }
             install(WorkerAuth) { this.backend = backend }
             post("/register") {
-                // Its credentials are checked as the session is bound to them; a registration is a release name, no more.
-                val c = call.credentials(); val body = Json.decodeFromString<WorkerRegistration>(call.bodyText(REGISTRATION_BYTES))
-                val manifest = backend.register(c.session, c.token, c.allocation, c.identity, body.release)
-                // Cloud workers then encode their result requests, which leave the provider as metered egress. The native
-                // worker's never leave the machine and stay raw, sparing the CPU its benchmarks measure on.
-                // Every worker sends its cases' peak memory to this coordinator, which keeps it in their records.
-                if (!store.execution.placement(c.session).native) {
-                    call.response.header(RequestEncoding.ACCEPT_HEADER, RequestEncoding.ZSTD)
-                    call.response.header(RecordTransfer.HEADER, "${RecordTransfer.COMPACT}, ${RecordTransfer.PEAK_MEMORY}")
-                } else call.response.header(RecordTransfer.HEADER, RecordTransfer.PEAK_MEMORY)
-                // Row ordering and session width belong to the coordinator (workers read manifest.budget); pinned workers decode strictly.
-                call.respond(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM, sessionVcpus = null)))
+                withContext(CoordinatorIo.register) {
+                    // Its credentials are checked as the session is bound to them; a registration is a release name, no more.
+                    val c = call.credentials(); val body = Json.decodeFromString<WorkerRegistration>(call.bodyText(REGISTRATION_BYTES))
+                    val manifest = backend.register(c.session, c.token, c.allocation, c.identity, body.release)
+                    // Cloud workers then encode their result requests, which leave the provider as metered egress. The native
+                    // worker's never leave the machine and stay raw, sparing the CPU its benchmarks measure on.
+                    // Every worker sends its cases' peak memory to this coordinator, which keeps it in their records.
+                    if (!store.execution.placement(c.session).native) {
+                        call.response.header(RequestEncoding.ACCEPT_HEADER, RequestEncoding.ZSTD)
+                        call.response.header(RecordTransfer.HEADER, "${RecordTransfer.COMPACT}, ${RecordTransfer.PEAK_MEMORY}")
+                    } else call.response.header(RecordTransfer.HEADER, RecordTransfer.PEAK_MEMORY)
+                    // Row ordering and session width belong to the coordinator (workers read manifest.budget); pinned workers decode strictly.
+                    call.respond(manifest.copy(experiment = manifest.experiment.copy(repeatOrder = RepeatOrder.PROBLEM, sessionVcpus = null)))
+                }
             }
             // Gradle's HTTP build cache protocol, proxied by the worker: 404 is a miss, and a refused write is not an error.
             get("/gradle-cache/{key}") {
@@ -274,7 +283,7 @@ fun Application.workerApi(
                 call.respond(store.execution.benchSelections(body.owner, body.keys.distinct()))
             }
             post("/input-signature") {
-                withContext(CoordinatorIo.artifacts) {
+                withContext(CoordinatorIo.signing) {
                     requireWritableStorage(); val session = call.session
                     require(session.executionClass == ExecutionClass.PREPARE || session.executionClass == ExecutionClass.SOLVE)
                     val owner = Json.decodeFromString<AttemptOwner>(call.request.headers["X-Lab-Attempt"] ?: throw ExecutionFenced("attempt required"))
@@ -415,7 +424,7 @@ fun Application.workerApi(
             get("/inputs/{sha}") {
                 withContext(CoordinatorIo.artifacts) {
                     requireWritableStorage(); val s = call.session; val sha = call.parameters["sha"]!!
-                    val bundle = requireNotNull(store.execution.sessionBundle(s.id, sha))
+                    val bundle = requireNotNull(cachedSessionBundle(s.id, sha))
                     val exported = if (bundle.tree == null) null else requireNotNull(NativePreparedTrees.environment()).archive(bundle) { requireWritableStorage() }
                     val range = call.request.headers[HttpHeaders.Range] ?: "bytes=0-"
                     val match = requireNotNull(Regex("bytes=([0-9]+)-([0-9]*)").matchEntire(range))
