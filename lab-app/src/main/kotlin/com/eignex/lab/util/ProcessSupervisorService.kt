@@ -190,12 +190,15 @@ ${'$'}| = 1; print "ok\n";
             return read(max)
         }
 
-        fun send(text: String) {
+        fun send(text: String, timeoutMs: Long = 10_000L) {
             val buffer = ByteBuffer.wrap(text.toByteArray())
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
             while (buffer.hasRemaining()) {
                 if (channel.write(buffer) == 0) {
+                    val leftMs = (deadline - System.nanoTime()) / 1_000_000L
+                    if (leftMs <= 0) throw java.net.SocketTimeoutException("supervisor reply write timed out")
                     key.interestOps(SelectionKey.OP_WRITE)
-                    selector.select(100)
+                    selector.select(minOf(100L, leftMs))
                     selector.selectedKeys().clear()
                 }
             }
@@ -215,7 +218,13 @@ ${'$'}| = 1; print "ok\n";
         private val ownerLock = Any()
         @Volatile private var stopping = false
         private val owners = HashMap<String, Int>()
+        @Volatile private var cleaningReservations = 0
+        private val cleaningLock = java.util.concurrent.locks.ReentrantLock()
+        private val cleaningFinished = cleaningLock.newCondition()
         private val experimentMarkers = HashMap<String, String?>()
+        private val experimentPgids = HashMap<String, Long>()
+        /** Markers whose cleanup failed; fences new launches and holds nativeLock until background/inline recovery succeeds. */
+        private val pendingRecovery = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private var nativeChannel: FileChannel? = null
         private var nativeLock: FileLock? = null
         private val ownerFile = localLock?.let { it.resolveSibling(it.name + ".owner") }
@@ -260,19 +269,27 @@ ${'$'}| = 1; print "ok\n";
             val selector = Selector.open()
             server.register(selector, SelectionKey.OP_ACCEPT)
             while (!stopping) {
+                if (pendingRecovery.isNotEmpty()) recoverPending()
                 selector.select(500)
                 selector.selectedKeys().clear()
                 val connection = server.accept() ?: continue
                 Thread({ serveRequest(connection) }, "supervisor-request").start()
             }
             // A signal only sets the flag: the cleanup happens here, under the launch lock, before exiting at once.
+            var allCleaned = true
             synchronized(launchLock) {
                 for (record in registry.listDirectoryEntries()) {
-                    cleanup(record.name)
-                    record.deleteIfExists()
+                    val pgid = experimentPgids[record.name] ?: pendingRecovery[record.name]?.takeIf { it > 0L }
+                    try {
+                        cleanup(record.name, pgid = pgid)
+                        record.deleteIfExists()
+                        pendingRecovery.remove(record.name)
+                    } catch (_: Exception) {
+                        allCleaned = false
+                    }
                 }
             }
-            ownerFile?.deleteIfExists()
+            if (allCleaned && pendingRecovery.isEmpty()) ownerFile?.deleteIfExists()
             socket.deleteIfExists()
             // Release the socket lock before exiting, as a process's own flock is: a successor started right after
             // this exit must not find the helper still holding it.
@@ -287,6 +304,55 @@ ${'$'}| = 1; print "ok\n";
             Files.writeString(file, owners.keys.sorted().joinToString(","))
         }
 
+        /** Called while holding [ownerLock]: release the collective host lock only once all reservations and pending cleanups finish. */
+        private fun maybeReleaseNativeLockLocked() {
+            if (owners.isEmpty() && cleaningReservations == 0 && pendingRecovery.isEmpty()) {
+                try { ownerFile?.deleteIfExists() } catch (_: Exception) {}
+                try { nativeLock?.release() } catch (_: Exception) {}
+                nativeLock = null
+            } else if (ownerFile != null && owners.isNotEmpty()) {
+                try { writeOwnerFile() } catch (_: Exception) {}
+            }
+        }
+
+        /** Wait without holding [launchLock] or [ownerLock] until any in-progress reservation cleanups finish or [deadlineNanos] passes. */
+        private fun awaitReservationCleanups(deadlineNanos: Long): Boolean {
+            cleaningLock.lock()
+            try {
+                while (cleaningReservations > 0) {
+                    check(!stopping) { "service stopping" }
+                    val remainingNs = deadlineNanos - System.nanoTime()
+                    if (remainingNs <= 0L) return false
+                    cleaningFinished.awaitNanos(minOf(remainingNs, 100_000_000L))
+                }
+                return true
+            } finally {
+                cleaningLock.unlock()
+            }
+        }
+
+        /** Retry any failed process-tree cleanups; returns true only when every pending marker is cleanly recovered. */
+        private fun recoverPending(): Boolean {
+            if (pendingRecovery.isEmpty()) return true
+            var allRecovered = true
+            for ((marker, rawPgid) in pendingRecovery.entries.toList()) {
+                val pgid = rawPgid.takeIf { it > 0L }
+                try {
+                    cleanup(marker, pgid = pgid)
+                    registry.resolve(marker).deleteIfExists()
+                    pendingRecovery.remove(marker, rawPgid)
+                } catch (e: Throwable) {
+                    allRecovered = false
+                    System.err.println("supervisor pending cleanup retry failed: ${e.javaClass.simpleName}")
+                    System.err.flush()
+                }
+            }
+            if (pendingRecovery.isEmpty()) {
+                synchronized(ownerLock) { maybeReleaseNativeLockLocked() }
+            }
+            return allRecovered && pendingRecovery.isEmpty()
+        }
+
         private fun reserve(connection: Connection, experiment: Any?) {
             require(experiment is String && experiment.isNotEmpty() && experiment.length <= 80) { "invalid experiment owner" }
             var acquired = false
@@ -295,7 +361,7 @@ ${'$'}| = 1; print "ok\n";
                     synchronized(ownerLock) {
                         if (stopping) return
                         try {
-                            if (owners.isEmpty() && nativeChannel != null) nativeLock = nativeChannel!!.tryLock() ?: throw Blocked()
+                            if (nativeLock == null && nativeChannel != null) nativeLock = nativeChannel!!.tryLock() ?: throw Blocked()
                             owners[experiment] = (owners[experiment] ?: 0) + 1
                             writeOwnerFile()
                             acquired = true
@@ -313,20 +379,51 @@ ${'$'}| = 1; print "ok\n";
                     }
                 }
             } finally {
-                if (acquired) synchronized(launchLock) {
-                    synchronized(ownerLock) {
-                        owners[experiment] = owners.getValue(experiment) - 1
-                        if (owners[experiment] == 0) {
-                            try {
-                                for ((marker, owner) in experimentMarkers.toList()) if (owner == experiment) cleanup(marker)
+                if (acquired) {
+                    var toClean: List<Pair<String, Long?>> = emptyList()
+                    var releasingLast = false
+                    synchronized(launchLock) {
+                        synchronized(ownerLock) {
+                            val remainingCount = (owners[experiment] ?: 1) - 1
+                            if (remainingCount > 0) {
+                                owners[experiment] = remainingCount
+                            } else {
                                 owners.remove(experiment)
-                                if (ownerFile != null) {
-                                    if (owners.isNotEmpty()) writeOwnerFile() else ownerFile.deleteIfExists()
+                                toClean = experimentMarkers.entries
+                                    .filter { it.value == experiment }
+                                    .map { (m, _) -> m to experimentPgids[m] }
+                                cleaningLock.lock()
+                                try { cleaningReservations++ } finally { cleaningLock.unlock() }
+                                releasingLast = true
+                                if (ownerFile != null && owners.isNotEmpty()) {
+                                    try { writeOwnerFile() } catch (e: Exception) {
+                                        System.err.println("supervisor owner file update failed: ${e.javaClass.simpleName}")
+                                    }
                                 }
-                                if (owners.isEmpty()) { nativeLock?.release(); nativeLock = null }
-                            } catch (e: Exception) {
-                                stopping = true
-                                throw e
+                            }
+                        }
+                    }
+                    if (releasingLast) {
+                        try {
+                            for ((marker, pgid) in toClean) {
+                                try {
+                                    cleanup(marker, pgid = pgid)
+                                } catch (e: Throwable) {
+                                    pendingRecovery[marker] = pgid ?: 0L
+                                    System.err.println("supervisor reservation cleanup failed: ${e.javaClass.simpleName}")
+                                    System.err.flush()
+                                }
+                            }
+                        } finally {
+                            synchronized(ownerLock) {
+                                cleaningLock.lock()
+                                try {
+                                    cleaningReservations--
+                                    if (cleaningReservations == 0) cleaningFinished.signalAll()
+                                } finally {
+                                    cleaningLock.unlock()
+                                }
+                                maybeReleaseNativeLockLocked()
                             }
                         }
                     }
@@ -361,51 +458,101 @@ ${'$'}| = 1; print "ok\n";
                 }
                 val argv = (request["argv"] as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
                 require(argv != null && argv.isNotEmpty() && argv.all { it != null && '\u0000' !in it }) { "invalid argv" }
-                var timeout = request.number("timeoutSec")
-                require(timeout > 0 && timeout <= 604800) { "invalid timeout" }
-                var graceMs = if ("graceMs" in request) request.number("graceMs") else 10000.0
+                val requestedTimeout = request.number("timeoutSec")
+                require(requestedTimeout > 0 && requestedTimeout <= 604800) { "invalid timeout" }
+                val requestedGraceMs = if ("graceMs" in request) request.number("graceMs") else 10000.0
                 val runMs = request["runRemainingMs"]?.takeIf { it !is JsonNull }?.let { request.number("runRemainingMs") }
-                var runLimited = false
-                if (runMs != null) {
-                    require(runMs > 0 && runMs <= 604800000) { "invalid profile deadline" }
-                    // Reserve shutdown and cleanup/transfer time inside the total active-time allowance.
-                    graceMs = minOf(graceMs, Math.floor(runMs / 10))
-                    val workMs = maxOf(0.0, runMs - graceMs - minOf(30000.0, Math.floor(runMs / 10)))
-                    runLimited = workMs < timeout * 1000
-                    timeout = minOf(timeout, workMs / 1000)
-                }
+                if (runMs != null) require(runMs > 0 && runMs <= 604800000) { "invalid profile deadline" }
                 val environment = (request["environment"] as? JsonObject ?: throw IllegalArgumentException("invalid environment"))
                     .mapValues { (_, value) -> (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw IllegalArgumentException("invalid environment") }
                     .plus(MARKER to marker)
                 val leaseMs = request.number("leaseMs")
                 require(leaseMs > 0 && leaseMs <= 80000) { "invalid lease" }
+                val requestReceivedNs = System.nanoTime()
+                val leaseExpiryNs = requestReceivedNs + (leaseMs * 1e6).toLong()
+                val runExpiryNs = runMs?.let { requestReceivedNs + (it * 1e6).toLong() }
                 val stdout = privateOutput(request.text("stdout"))
                 val stderr = privateOutput(request.text("stderr"))
                 val directory = File(request.text("directory"))
-                synchronized(launchLock) {
-                    if (nativeChannel != null) synchronized(ownerLock) {
-                        require(experiment in owners) { "native reservation ended before launch" }
+                var timeout = requestedTimeout
+                var graceMs = requestedGraceMs
+                var runLimited = false
+                var launchAtNs = requestReceivedNs
+                // Gate new launches until any in-progress reservation cleanup finishes and any prior cleanup failures recover,
+                // charging any wait time against both the lease and run allowances.
+                val launchWaitDeadline = minOf(leaseExpiryNs, runExpiryNs ?: Long.MAX_VALUE, requestReceivedNs + 10_000_000_000L)
+                while (true) {
+                    val cleanupsDone = awaitReservationCleanups(launchWaitDeadline)
+                    if (runExpiryNs != null && System.nanoTime() >= runExpiryNs) {
+                        cleaned = true
+                        connection.send("{\"exitCode\": 124, \"runTimedOut\": true, \"signal\": 0, \"maxRssKiB\": null}\n")
+                        channel.shutdownOutput()
+                        try {
+                            while (true) { if ((connection.receive(64, 5000) ?: break).isEmpty()) break }
+                        } catch (_: java.io.IOException) {
+                        }
+                        return
                     }
-                    check(!stopping) { "service stopping" }
-                    Files.writeString(Files.createFile(registry.resolve(marker), privateFile), marker)
-                    experimentMarkers[marker] = experiment
-                    val builder = ProcessBuilder(listOf(PERL, "-e", LAUNCHER, status.toString()) + argv.map { it!! })
-                        .directory(directory).redirectInput(ProcessBuilder.Redirect.INHERIT)
-                        .redirectOutput(ProcessBuilder.Redirect.to(stdout)).redirectError(ProcessBuilder.Redirect.to(stderr))
-                    builder.environment().clear()
-                    builder.environment().putAll(environment)
-                    process = builder.start()
+                    if (System.nanoTime() >= leaseExpiryNs) throw java.util.concurrent.TimeoutException("lease expired")
+                    if (!cleanupsDone) throw java.util.concurrent.TimeoutException("reservation cleanup still in progress")
+                    if (pendingRecovery.isNotEmpty()) check(recoverPending()) { "supervisor fencing launches until prior cleanup recovers" }
+                    var launched = false
+                    var expiredBeforeLaunch = false
+                    synchronized(launchLock) {
+                        if (cleaningReservations > 0) return@synchronized
+                        check(pendingRecovery.isEmpty()) { "supervisor fencing launches until prior cleanup recovers" }
+                        if (nativeChannel != null) synchronized(ownerLock) {
+                            require(experiment in owners) { "native reservation ended before launch" }
+                        }
+                        check(!stopping) { "service stopping" }
+                        launchAtNs = System.nanoTime()
+                        if (runExpiryNs != null && launchAtNs >= runExpiryNs) {
+                            expiredBeforeLaunch = true
+                            return@synchronized
+                        }
+                        if (launchAtNs >= leaseExpiryNs) throw java.util.concurrent.TimeoutException("lease expired")
+                        if (runExpiryNs != null) {
+                            val remainingRunMs = (runExpiryNs - launchAtNs) / 1_000_000.0
+                            // Reserve shutdown and cleanup/transfer time inside the remaining active-time allowance.
+                            graceMs = minOf(requestedGraceMs, Math.floor(remainingRunMs / 10))
+                            val workMs = maxOf(0.0, remainingRunMs - graceMs - minOf(30000.0, Math.floor(remainingRunMs / 10)))
+                            runLimited = workMs < requestedTimeout * 1000
+                            timeout = minOf(requestedTimeout, workMs / 1000)
+                        }
+                        Files.writeString(Files.createFile(registry.resolve(marker), privateFile), marker)
+                        experimentMarkers[marker] = experiment
+                        val builder = ProcessBuilder(listOf(PERL, "-e", LAUNCHER, status.toString()) + argv.map { it!! })
+                            .directory(directory).redirectInput(ProcessBuilder.Redirect.INHERIT)
+                            .redirectOutput(ProcessBuilder.Redirect.to(stdout)).redirectError(ProcessBuilder.Redirect.to(stderr))
+                        builder.environment().clear()
+                        builder.environment().putAll(environment)
+                        process = builder.start()
+                        experimentPgids[marker] = process!!.pid()
+                        launched = true
+                    }
+                    if (expiredBeforeLaunch) {
+                        cleaned = true
+                        connection.send("{\"exitCode\": 124, \"runTimedOut\": true, \"signal\": 0, \"maxRssKiB\": null}\n")
+                        channel.shutdownOutput()
+                        try {
+                            while (true) { if ((connection.receive(64, 5000) ?: break).isEmpty()) break }
+                        } catch (_: java.io.IOException) {
+                        }
+                        return
+                    }
+                    if (launched) break
                 }
                 val started = process!!
-                val deadline = System.nanoTime() + (timeout * 1e9).toLong()
-                var lease = System.nanoTime() + (leaseMs * 1e6).toLong()
+                val pgid = started.pid()
+                val deadline = launchAtNs + (timeout * 1e9).toLong()
+                var lease = leaseExpiryNs
                 var code: Int? = null
                 var runTimedOut = false
                 while (started.isAlive) {
                     val current = System.nanoTime()
                     if (current >= lease) throw java.util.concurrent.TimeoutException("lease expired")
                     if (current >= deadline) {
-                        cleanup(marker, minOf(graceMs.toLong(), maxOf(0L, (lease - current) / 1_000_000)))
+                        cleanup(marker, minOf(graceMs.toLong(), maxOf(0L, (lease - current) / 1_000_000)), pgid = pgid)
                         code = 124
                         runTimedOut = runLimited
                         break
@@ -425,7 +572,7 @@ ${'$'}| = 1; print "ok\n";
                     require(pending.size <= 64) { "heartbeat too large" }
                 }
                 if (code == null) started.waitFor()
-                cleanup(marker)
+                cleanup(marker, pgid = pgid)
                 cleaned = true
                 if (!started.waitFor(10, TimeUnit.SECONDS)) throw java.util.concurrent.TimeoutException("process did not end")
                 val ended = ended(started, status)
@@ -441,11 +588,26 @@ ${'$'}| = 1; print "ok\n";
                 System.err.println("supervisor request ended: ${error.javaClass.simpleName}")
                 System.err.flush()
                 // Do not log requests: they can contain paths and runtime credentials.
-                try {
-                    cleanup(marker)
+                if (process != null || registry.resolve(marker).exists()) {
+                    val pgid = process?.pid()
+                    try {
+                        cleanup(marker, pgid = pgid)
+                        cleaned = true
+                    } catch (_: Throwable) {
+                        // Retry once after a short pause; if cleanup still fails, fence new launches and retain the registry
+                        // entry for active recovery rather than allowing new processes alongside surviving orphans.
+                        try {
+                            Thread.sleep(200)
+                            cleanup(marker, pgid = pgid)
+                            cleaned = true
+                        } catch (retryError: Throwable) {
+                            pendingRecovery[marker] = pgid ?: 0L
+                            System.err.println("supervisor cleanup failed: ${retryError.javaClass.simpleName}")
+                            System.err.flush()
+                        }
+                    }
+                } else {
                     cleaned = true
-                } catch (_: Throwable) {
-                    stopping = true // Retain the registry and refuse new launches until recovery succeeds.
                 }
                 runCatching { process?.waitFor(10, TimeUnit.SECONDS) }
                 runCatching { connection.send("{\"error\":\"process supervision ended\"}\n") }
@@ -455,7 +617,10 @@ ${'$'}| = 1; print "ok\n";
                 statuses.resolve("$marker.part").deleteIfExists()
                 statuses.resolve("$marker$RSS_SUFFIX").deleteIfExists()
                 statuses.resolve("$marker$RSS_SUFFIX.part").deleteIfExists()
-                synchronized(launchLock) { experimentMarkers.remove(marker) }
+                synchronized(launchLock) {
+                    experimentMarkers.remove(marker)
+                    experimentPgids.remove(marker)
+                }
                 connection.close()
             }
         }
@@ -493,15 +658,34 @@ ${'$'}| = 1; print "ok\n";
         return file.toFile()
     }
 
+    /** Run a short-lived inspection tool (such as `/bin/ps`) with stderr discarded and a hard stdout/wait deadline. */
+    private fun runBoundedTool(vararg argv: String, timeoutSec: Long = 5): String {
+        val proc = ProcessBuilder(*argv).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        val output = ByteArrayOutputStream()
+        val reader = Thread({
+            try { proc.inputStream.copyTo(output) } catch (_: Exception) {}
+        }, "supervisor-tool-read").apply { isDaemon = true; start() }
+        try {
+            if (!proc.waitFor(timeoutSec, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                proc.waitFor(1, TimeUnit.SECONDS)
+                throw IllegalStateException("${argv[0]} timed out")
+            }
+            reader.join(1_000)
+            check(proc.exitValue() == 0) { "${argv[0]} failed (${proc.exitValue()})" }
+            return output.toString(Charsets.UTF_8)
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
+        }
+    }
+
     /** The processes carrying [marker], by PID with their start identity. */
     fun owned(marker: String): Map<Long, String> {
         val result = HashMap<Long, String>()
         val needle = "$MARKER=$marker"
         if (mac) {
             // -E prints launch environment on Darwin; never print or persist this output.
-            val ps = ProcessBuilder("/bin/ps", "-E", "-ww", "-A", "-o", "pid=,command=").redirectErrorStream(false).start()
-            val text = ps.inputStream.bufferedReader().readText()
-            check(ps.waitFor(5, TimeUnit.SECONDS) && ps.exitValue() == 0) { "ps failed" }
+            val text = runBoundedTool("/bin/ps", "-E", "-ww", "-A", "-o", "pid=,command=")
             for (line in text.lines()) {
                 val parts = line.trim().split(Regex("\\s+"), limit = 2)
                 if (parts.size == 2 && needle in parts[1].split(Regex("\\s+"))) {
@@ -517,6 +701,45 @@ ${'$'}| = 1; print "ok\n";
                     if (entries(environ).any { it.contentEquals(bytes) }) {
                         val pid = entry.name.toLong()
                         identity(pid)?.let { result[pid] = it }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /** Processes belonging to launcher session/process group [pgid], catching children that scrub [MARKER] (e.g. `env -i`). */
+    fun groupMembers(pgid: Long): Map<Long, String> {
+        if (pgid <= 1) return emptyMap()
+        val self = ProcessHandle.current().pid()
+        val result = HashMap<Long, String>()
+        if (mac) {
+            val text = runBoundedTool("/bin/ps", "-A", "-o", "pid=,pgid=")
+            for (line in text.lines()) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size == 2) {
+                    val pid = parts[0].toLongOrNull() ?: continue
+                    val memberPgid = parts[1].toLongOrNull() ?: continue
+                    if (memberPgid == pgid && pid != self) {
+                        identity(pid)?.let { result[pid] = it }
+                    }
+                }
+            }
+        } else {
+            Files.newDirectoryStream(Path.of("/proc")) { it.name.all(Char::isDigit) }.use { entries ->
+                for (entry in entries) {
+                    val pid = entry.name.toLongOrNull() ?: continue
+                    if (pid == self) continue
+                    val stat = try { entry.resolve("stat").readText() } catch (_: Exception) { continue }
+                    val afterComm = stat.substringAfterLast(")", "")
+                    if (afterComm.isEmpty()) continue
+                    val fields = afterComm.trim().split(" ")
+                    if (fields.size > 19) {
+                        val memberPgid = fields[2].toLongOrNull()
+                        val memberSid = fields[3].toLongOrNull()
+                        if (memberPgid == pgid || memberSid == pgid) {
+                            result[pid] = fields[19]
+                        }
                     }
                 }
             }
@@ -552,17 +775,24 @@ ${'$'}| = 1; print "ok\n";
         }
     }
 
-    /** End every process carrying [marker]: TERM and up to [graceMs] to leave, then freeze them all and kill them. */
-    fun cleanup(marker: String, graceMs: Long = 0) {
+    /** End every process carrying [marker] or still in launcher session/group [pgid]: TERM and up to [graceMs] to leave, then freeze and kill them. */
+    fun cleanup(marker: String, graceMs: Long = 0, pgid: Long? = null) {
+        val self = ProcessHandle.current().pid()
+        fun targets(): Map<Long, String> {
+            val matched = HashMap<Long, String>(owned(marker))
+            if (pgid != null) matched.putAll(groupMembers(pgid))
+            matched.remove(self)
+            return matched
+        }
         if (graceMs > 0) {
-            signal(owned(marker), "TERM")
+            signal(targets(), "TERM")
             val until = System.nanoTime() + graceMs * 1_000_000
-            while (System.nanoTime() < until && owned(marker).isNotEmpty()) Thread.sleep(50)
+            while (System.nanoTime() < until && targets().isNotEmpty()) Thread.sleep(50)
         }
         // Freeze before killing so a surviving parent cannot fork between scans.
         val found = HashMap<Long, String>()
         for (attempt in 1..20) {
-            val current = owned(marker)
+            val current = targets()
             signal(current, "STOP")
             val fresh = current.keys - found.keys
             found.putAll(current)

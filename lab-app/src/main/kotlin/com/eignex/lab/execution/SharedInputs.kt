@@ -377,6 +377,12 @@ internal class SharedInputs(val root: Path, private val transport: InputTranspor
                                     fetch(input, staging, checkActive)
                                     check(valid(staging, file)) { "shared input checksum mismatch" }
                                     checkActive()
+                                    // Mark content-addressed blobs read-only so hard-linked views cannot be mutated across arms.
+                                    try {
+                                        Files.setPosixFilePermissions(staging, java.nio.file.attribute.PosixFilePermissions.fromString("r--r--r--"))
+                                    } catch (_: UnsupportedOperationException) {
+                                    } catch (_: IOException) {
+                                    }
                                     Files.move(staging, blob, ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                                 } finally { Files.deleteIfExists(staging) }
                             }

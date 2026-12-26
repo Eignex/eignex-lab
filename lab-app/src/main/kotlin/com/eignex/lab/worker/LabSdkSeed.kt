@@ -2,20 +2,17 @@ package com.eignex.lab.worker
 
 import com.eignex.lab.util.LeaseLost
 import com.eignex.lab.util.NotRetryable
+import com.eignex.lab.util.ProcessFilePin
 import com.eignex.lab.util.hashFile
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.nio.channels.FileChannel
-import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
-import java.nio.file.StandardOpenOption.CREATE
-import java.nio.file.StandardOpenOption.WRITE
 import java.time.Duration
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -65,65 +62,51 @@ internal class LabSdkSeed(
         Files.createDirectories(directory)
         var totalBytes = 0L
         var downloaded = 0
-        FileChannel.open(repository.resolve("lab-bench-v${spec.version}.lock"), CREATE, WRITE).use { channel ->
-            lock(channel, ::active).use {
-                for (asset in spec.assets) {
-                    active()
-                    val name = "lab-bench-${spec.version}.${asset.extension}"
-                    val target = directory.resolve(name)
-                    if (Files.isRegularFile(target, NOFOLLOW_LINKS)) {
-                        val existingBytes = Files.size(target)
-                        if (existingBytes in 1..MAX_BYTES && hashFile(target, ::active) == asset.sha256) {
-                            totalBytes += existingBytes
-                            continue
-                        }
-                    }
-                    val pending = Files.createTempFile(directory, ".$name-", ".part")
-                    try {
-                        var stagedBytes: Long? = null
-                        var fromStore = false
-                        if (store != null && fetchFromStore(store, asset.sha256, pending, remainingMs)) {
-                            active()
-                            val size = if (Files.isRegularFile(pending, NOFOLLOW_LINKS)) Files.size(pending) else 0L
-                            if (size in 1..MAX_BYTES && hashFile(pending, ::active) == asset.sha256) {
-                                stagedBytes = size
-                                fromStore = true
-                            } else {
-                                Files.write(pending, ByteArray(0))
-                            }
-                        }
-                        if (stagedBytes == null) {
-                            val uri = URI("https://github.com/Eignex/eignex-lab/releases/download/lab-bench-v${spec.version}/$name")
-                            if (!download(uri, pending, MAX_BYTES, remainingMs)) return null
-                            active()
-                            val size = if (Files.isRegularFile(pending, NOFOLLOW_LINKS)) Files.size(pending) else 0L
-                            require(size in 1..MAX_BYTES && hashFile(pending, ::active) == asset.sha256) {
-                                "Lab SDK $name bytes failed checksum verification"
-                            }
-                            stagedBytes = size
-                        }
-                        Files.move(pending, target, ATOMIC_MOVE, REPLACE_EXISTING)
-                        if (store != null && !fromStore) { active(); publishToStore(store, asset.sha256, target, remainingMs) }
-                        totalBytes += stagedBytes
-                        downloaded++
-                    } finally {
-                        Files.deleteIfExists(pending)
+        return ProcessFilePin.withLock(repository.resolve("lab-bench-v${spec.version}.lock"), ::active, pollMs = 25) {
+            for (asset in spec.assets) {
+                active()
+                val name = "lab-bench-${spec.version}.${asset.extension}"
+                val target = directory.resolve(name)
+                if (Files.isRegularFile(target, NOFOLLOW_LINKS)) {
+                    val existingBytes = Files.size(target)
+                    if (existingBytes in 1..MAX_BYTES && hashFile(target, ::active) == asset.sha256) {
+                        totalBytes += existingBytes
+                        continue
                     }
                 }
+                val pending = Files.createTempFile(directory, ".$name-", ".part")
+                try {
+                    var stagedBytes: Long? = null
+                    var fromStore = false
+                    if (store != null && fetchFromStore(store, asset.sha256, pending, remainingMs)) {
+                        active()
+                        val size = if (Files.isRegularFile(pending, NOFOLLOW_LINKS)) Files.size(pending) else 0L
+                        if (size in 1..MAX_BYTES && hashFile(pending, ::active) == asset.sha256) {
+                            stagedBytes = size
+                            fromStore = true
+                        } else {
+                            Files.write(pending, ByteArray(0))
+                        }
+                    }
+                    if (stagedBytes == null) {
+                        val uri = URI("https://github.com/Eignex/eignex-lab/releases/download/lab-bench-v${spec.version}/$name")
+                        if (!download(uri, pending, MAX_BYTES, remainingMs)) return@withLock null
+                        active()
+                        val size = if (Files.isRegularFile(pending, NOFOLLOW_LINKS)) Files.size(pending) else 0L
+                        require(size in 1..MAX_BYTES && hashFile(pending, ::active) == asset.sha256) {
+                            "Lab SDK $name bytes failed checksum verification"
+                        }
+                        stagedBytes = size
+                    }
+                    Files.move(pending, target, ATOMIC_MOVE, REPLACE_EXISTING)
+                    if (store != null && !fromStore) { active(); publishToStore(store, asset.sha256, target, remainingMs) }
+                    totalBytes += stagedBytes
+                    downloaded++
+                } finally {
+                    Files.deleteIfExists(pending)
+                }
             }
-        }
-        return Receipt(spec.version, spec.assets.size, totalBytes, downloaded)
-    }
-
-    private fun lock(channel: FileChannel, active: () -> Unit): java.nio.channels.FileLock {
-        while (true) {
-            active()
-            try {
-                channel.tryLock()?.let { return it }
-            } catch (_: OverlappingFileLockException) {
-                // Another build in this JVM owns the same repository.
-            }
-            Thread.sleep(25)
+            Receipt(spec.version, spec.assets.size, totalBytes, downloaded)
         }
     }
 

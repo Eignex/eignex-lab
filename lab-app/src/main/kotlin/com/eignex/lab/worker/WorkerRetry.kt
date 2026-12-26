@@ -31,7 +31,8 @@ internal class WorkerRetry(private val clock: () -> Long = { System.nanoTime() /
         while (true) {
             try { return operation() }
             catch (failure: Exception) {
-                if (failure is ExecutionFenced || failure is RunDeadlineExceeded || failure is InterruptedException ||
+                if (failure is ExecutionFenced || failure is RunDeadlineExceeded || failure is LeaseLost ||
+                    failure is WorkerBuildFailure || failure is InterruptedException ||
                     failure is RegionalResultRefused || failure is java.util.concurrent.CancellationException) throw failure
                 attempts++
                 val transient = failure is IOException
@@ -39,7 +40,9 @@ internal class WorkerRetry(private val clock: () -> Long = { System.nanoTime() /
                 val held = failure is WorkerStorageHeld && waitForStorage()
                 val left = minOf(if (held) Long.MAX_VALUE else deadline?.let { it - clock() } ?: Long.MAX_VALUE, remaining())
                 if ((!transient && attempts >= 3) || left <= 0) throw failure
-                sleep(minOf(250L * attempts, 2000, left))
+                val base = minOf(250L * attempts, 2000L)
+                val jitter = java.util.concurrent.ThreadLocalRandom.current().nextLong(0, (base / 4).coerceAtLeast(1))
+                sleep(minOf(base + jitter, left))
             }
         }
     }
