@@ -33,7 +33,7 @@ class Overhaul5WorkerTest {
                 Files.writeString(target, text)
                 if (name.endsWith(".sh")) target.toFile().setExecutable(true)
             }
-            val init = ProcessBuilder("bash", "-c", "git init -q && git config user.email t@example.com && git config user.name t && git add -A && git commit -qm fixture")
+            val init = ProcessBuilder("bash", "-c", "git init -q && git config user.email t@example.com && git config user.name t && git config gc.auto 0 && git add -A && git commit -qm fixture")
                 .directory(staging.toFile()).redirectErrorStream(true).start()
             val out = init.inputStream.bufferedReader().readText()
             check(init.waitFor(10, TimeUnit.SECONDS) && init.exitValue() == 0) { "git init failed: $out" }

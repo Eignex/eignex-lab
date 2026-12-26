@@ -307,10 +307,14 @@ private fun dockerSection(report: DiskReport): Html = buildHtml {
     ul {
         li {
             text("tags removed: ")
-            emit(
-                if (cleanup.removedTags.isEmpty()) "none"
-                else cleanup.removedTags.joinToString { buildHtml { code { emit(it) } } },
-            )
+            if (cleanup.removedTags.isEmpty()) {
+                text("none")
+            } else {
+                for ((idx, tag) in cleanup.removedTags.withIndex()) {
+                    if (idx > 0) text(", ")
+                    code { emit(tag) }
+                }
+            }
         }
         li {
             text("dangling images pruned: ")

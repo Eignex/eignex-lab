@@ -13,9 +13,11 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.put
 import io.ktor.utils.io.jvm.javaio.toInputStream
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
@@ -372,17 +374,23 @@ internal fun Route.corpusRoutes(indexes: CorpusIndexes) {
         }
         call.respondText(text, ContentType.Application.Json)
     }
+    @OptIn(ExperimentalSerializationApi::class)
     put("/corpus/indexes/{collection}") {
         call.response.header(HttpHeaders.CacheControl, "no-store")
         val collection = checkNotNull(call.parameters["collection"])
         val text = io {
-            val bytes = call.receiveChannel().toInputStream().use { readBounded(it, MAX_INDEX_BYTES) }
             val request = try {
-                publishIndexJson.decodeFromString<CorpusIndex>(bytes.decodeToString(throwOnInvalidSequence = true))
+                call.receiveChannel().toInputStream().use { raw ->
+                    publishIndexJson.decodeFromStream<CorpusIndex>(BoundedUtf8InputStream(raw, MAX_INDEX_BYTES))
+                }
+            } catch (failure: ApiError) {
+                throw failure
             } catch (_: SerializationException) {
                 throw ApiError.Invalid("invalid corpus index JSON")
             } catch (_: CharacterCodingException) {
                 throw ApiError.Invalid("invalid UTF-8 in corpus index")
+            } catch (failure: IllegalArgumentException) {
+                throw ApiError.Invalid(failure.message ?: "invalid corpus index JSON")
             }
             val receipt = indexes.publishIndex(collection, request)
             indexJson.encodeToString(CorpusPublishReceipt.serializer(), receipt)
@@ -425,18 +433,66 @@ private fun ensureLocalDirectory(root: Path, relative: Path): Path {
     return current
 }
 
-private fun readBounded(input: InputStream, limit: Int): ByteArray {
-    val output = ByteArrayOutputStream()
-    val buffer = ByteArray(16 * 1024)
-    var total = 0L
-    while (true) {
-        val count = input.read(buffer)
-        if (count < 0) break
+/**
+ * Streaming input wrapper that caps total bytes at [limit] and validates strict UTF-8 on the fly without
+ * buffering the entire payload on heap.
+ */
+private class BoundedUtf8InputStream(private val delegate: InputStream, private val limit: Int) : InputStream() {
+    private val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+    private val carry = ByteArray(4)
+    private var carryLen = 0
+    private val scratchChars = java.nio.CharBuffer.allocate(8 * 1024)
+    private var total = 0L
+    private var eofValidated = false
+
+    override fun read(): Int {
+        val single = ByteArray(1)
+        val n = read(single, 0, 1)
+        return if (n < 0) -1 else single[0].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val count = delegate.read(b, off, len)
+        if (count < 0) {
+            if (!eofValidated) {
+                eofValidated = true
+                validateChunk(ByteArray(0), 0, 0, endOfInput = true)
+            }
+            return -1
+        }
         total += count
         if (total > limit) throw ApiError.Invalid("request body exceeds size limit")
-        output.write(buffer, 0, count)
+        if (count > 0) validateChunk(b, off, count, endOfInput = false)
+        return count
     }
-    return output.toByteArray()
+
+    private fun validateChunk(bytes: ByteArray, off: Int, len: Int, endOfInput: Boolean) {
+        val input = if (carryLen == 0) {
+            ByteBuffer.wrap(bytes, off, len)
+        } else {
+            val combined = ByteArray(carryLen + len)
+            System.arraycopy(carry, 0, combined, 0, carryLen)
+            if (len > 0) System.arraycopy(bytes, off, combined, carryLen, len)
+            carryLen = 0
+            ByteBuffer.wrap(combined)
+        }
+        while (true) {
+            scratchChars.clear()
+            val result = decoder.decode(input, scratchChars, endOfInput)
+            if (result.isError) result.throwException()
+            if (result.isUnderflow) break
+        }
+        if (endOfInput) {
+            scratchChars.clear()
+            val flush = decoder.flush(scratchChars)
+            if (flush.isError) flush.throwException()
+        } else if (input.hasRemaining()) {
+            carryLen = input.remaining()
+            input.get(carry, 0, carryLen)
+        }
+    }
 }
 
 private fun streamToFile(input: InputStream, destination: Path, limit: Long): ByteDigest {

@@ -72,13 +72,21 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
     }
 
     /** A fetch can outlive a schedule edit, deletion, or another launch. Queue only the run still due,
-     * recording its revision in the same transaction so a restart cannot queue the run twice. */
-    internal fun createScheduled(schedule: Schedule, sha: String, spec: ExperimentSpec, sessionVcpus: Int): Long? = transaction {
+     * recording its revision (and optional [checkedAt] timestamp) in the same transaction so a restart cannot
+     * queue the run twice or drop a due check before creation commits. */
+    internal fun createScheduled(
+        schedule: Schedule,
+        sha: String,
+        spec: ExperimentSpec,
+        sessionVcpus: Int,
+        checkedAt: Long? = null,
+    ): Long? = transaction {
         val current = schedules.all().singleOrNull { it.id == schedule.id } ?: return@transaction null
         if (current != schedule) return@transaction null
-        if (current.lastJob?.let(::job)?.status?.isActive == true) return@transaction null
+        if (current.lastJob?.let(::jobStatus)?.isActive == true) return@transaction null
         val id = create(spec.name, sha, emptyList(), sessionVcpus, spec.priority, spec, JobOrigin.Scheduled(current.name))
         schedules.ran(current.id, sha, id)
+        if (checkedAt != null) schedules.checked(current.id, checkedAt)
         id
     }
 

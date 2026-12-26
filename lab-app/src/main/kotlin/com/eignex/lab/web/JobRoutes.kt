@@ -33,7 +33,8 @@ internal fun Route.jobRoutes(services: ApiServices) {
         // Each job's command counts, not its commands, unless ?commands=true: a job has hundreds. ?active=true lists
         // every queued and running job, oldest first, however old, instead of the newest.
         val commands = call.parameters["commands"] == "true"
-        val limit = call.parameters["limit"]?.let { it.toIntOrNull()?.takeIf { n -> n > 0 } ?: throw ApiError.Invalid("limit must be a positive number") } ?: PAGE_SIZE
+        val limit = (call.parameters["limit"]?.let { it.toIntOrNull()?.takeIf { n -> n > 0 } ?: throw ApiError.Invalid("limit must be a positive number") } ?: PAGE_SIZE)
+            .coerceAtMost(MAX_JOBS_LIMIT)
         val before = call.parameters["before"]?.let { it.toLongOrNull() ?: throw ApiError.Invalid("before must be a number") }
         call.respond(io {
             if (call.parameters["active"] == "true") store.active(withCommands = commands)
@@ -101,10 +102,10 @@ internal fun Route.jobRoutes(services: ApiServices) {
             delay(WAIT_POLL_MS)
         }
     }
-    post("/jobs/{id}/cancel") { call.respondAction(jobs.cancel(call.longParam())) }
-    post("/jobs/{id}/retry") { call.respondAction(jobs.retry(call.longParam())) }
+    post("/jobs/{id}/cancel") { call.respondAction(io { jobs.cancel(call.longParam()) }) }
+    post("/jobs/{id}/retry") { call.respondAction(io { jobs.retry(call.longParam()) }) }
     // Its directory goes too, and any worktree a failed setup left; the mirror forgets those at its next prune.
-    post("/jobs/{id}/delete") { call.respondAction(jobs.delete(call.longParam())) }
+    post("/jobs/{id}/delete") { call.respondAction(io { jobs.delete(call.longParam()) }) }
     post("/jobs/{id}/session-vcpus") {
         val id = call.longParam()
         call.respondAction(io { jobs.setSessionVcpus(id, call.receive<SessionVcpusSpec>().sessionVcpus) })
@@ -113,7 +114,7 @@ internal fun Route.jobRoutes(services: ApiServices) {
         val id = call.longParam()
         val body = call.receive<JsonObject>()
         require(body.keys == setOf("tags")) { "provide only tags: an array of strings; [] restores auto placement" }
-        call.respondAction(jobs.retag(id, body["tags"]))
+        call.respondAction(io { jobs.retag(id, body["tags"]) })
     }
     post("/jobs/{id}/description") {
         val id = call.longParam()
@@ -158,6 +159,7 @@ private fun holdMs(ttlSec: String?): Long {
 private const val DEFAULT_WAIT_SEC = 600L
 private const val MAX_WAIT_SEC = 3600L
 private const val WAIT_POLL_MS = 2000L
+private const val MAX_JOBS_LIMIT = 500
 
 /** Timings of the actual reads and render, with total including time waiting for the IO dispatcher. */
 private class JobPageTimings {

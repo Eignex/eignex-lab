@@ -34,7 +34,10 @@ class Runner(
         config.sourceDir, config.updateCheckSec * 1000,
         config.dataDir.resolve("logs/update.log").toFile(), requestFile = config.updateRequest.toFile()) }
     private val dockerCleanup by lazy {
-        dockerCleanup(config.paths, config.docker, config.jobsTargetFreeBytes, store) { pattern, revision -> withMirrorLock(config.mirror) { mirrorGrep(config.mirror.toFile())(pattern, revision) } }
+        dockerCleanupByRepo(config.paths, config.docker, config.jobsTargetFreeBytes, store) { repository, pattern, revision ->
+            val mirror = checkerMirror(config.paths, repository)
+            withMirrorLock(mirror) { mirrorGrep(mirror.toFile())(pattern, revision) }
+        }
     }
     internal val disk = DiskGuard { Volumes.hold(config.paths, config.minFreeBytes) }
     @Volatile internal var recovered = false

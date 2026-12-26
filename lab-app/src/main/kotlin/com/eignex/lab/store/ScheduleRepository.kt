@@ -48,52 +48,68 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
 
     /** Rename a series without losing its runs, confirmations, cadence or last accepted revision. */
     fun rename(id: Long, name: String): Boolean = synchronized(lock) {
+        validateScheduleName(name)
+        transaction { renameLocked(id, name) }
+    }
+
+    private fun validateScheduleName(name: String) {
         require(name.isNotBlank()) { "name is required" }
         Experiments.requirePlainName(name)
-        transaction {
-            val schedules = all()
-            val old = schedules.singleOrNull { it.id == id } ?: return@transaction false
-            require(schedules.none { it.id != id && it.name == name }) { "schedule name already exists" }
-            if (old.name == name) return@transaction true
-            update("UPDATE schedules SET name = ?, experiment = ? WHERE id = ?", name,
-                Json.encodeToString(old.experiment.copy(name = name)), id)
-            for (suffix in listOf("", "~confirm")) {
-                val series = old.name + suffix
-                val replacement = name + suffix
-                val jobs = connection.sqlRows("SELECT id, name, experiment FROM jobs WHERE series = ? AND origin = ?",
-                    series, if (suffix.isEmpty()) JobOrigin.SCHEDULED else JobOrigin.CONFIRMATION) {
-                    Triple(it.getLong(1), it.getString(2), it.getString(3))
-                }
-                for ((job, before, text) in jobs) {
-                    val after = if (before.startsWith("$series@")) replacement + before.removePrefix(series) else before
-                    val experiment = text?.let { Json.parseToJsonElement(it).jsonObject }
-                    update("UPDATE jobs SET name = ?, series = ?, experiment = ? WHERE id = ?", after, replacement,
-                        experiment?.let { JsonObject(it + ("name" to JsonPrimitive(after))).toString() }, job)
-                }
+    }
+
+    private fun renameLocked(id: Long, name: String): Boolean {
+        val schedules = all()
+        val old = schedules.singleOrNull { it.id == id } ?: return false
+        require(schedules.none { it.id != id && it.name == name }) { "schedule name already exists" }
+        if (old.name == name) return true
+        update("UPDATE schedules SET name = ?, experiment = ? WHERE id = ?", name,
+            Json.encodeToString(old.experiment.copy(name = name)), id)
+        for (suffix in listOf("", "~confirm")) {
+            val series = old.name + suffix
+            val replacement = name + suffix
+            val jobs = connection.sqlRows("SELECT id, name, experiment FROM jobs WHERE series = ? AND origin = ?",
+                series, if (suffix.isEmpty()) JobOrigin.SCHEDULED else JobOrigin.CONFIRMATION) {
+                Triple(it.getLong(1), it.getString(2), it.getString(3))
             }
-            true
+            for ((job, before, text) in jobs) {
+                val after = if (before.startsWith("$series@")) replacement + before.removePrefix(series) else before
+                val experiment = text?.let { Json.parseToJsonElement(it).jsonObject }
+                update("UPDATE jobs SET name = ?, series = ?, experiment = ? WHERE id = ?", after, replacement,
+                    experiment?.let { JsonObject(it + ("name" to JsonPrimitive(after))).toString() }, job)
+            }
         }
+        return true
     }
 
     /**
-     * Change schedule [id]: a new [experiment]; a new [intervalSec]; and [nextCheckAt], when its next check is due
-     * (epoch ms). Unset fields stay. An experiment that measures something else ([Experiments.fingerprint]) forgets the
-     * last commit, so the next check queues it at the ref's commit. Changing a bench worker's width also queues a
-     * new run at that revision. Placement or description changes take effect on the next scheduled run.
-     * A schedule keeps its phase otherwise, so staggered schedules stay apart. False when there is no such schedule.
+     * Change schedule [id]: an optional [name] rename, a new [experiment]; a new [intervalSec]; and [nextCheckAt], when
+     * its next check is due (epoch ms). Unset fields stay, and all changes apply atomically in one transaction.
+     * An experiment that measures something else ([Experiments.fingerprint]) forgets the last commit, so the next check
+     * queues it at the ref's commit. Changing a bench worker's width also queues a new run at that revision. Placement
+     * or description changes take effect on the next scheduled run. A schedule keeps its phase otherwise, so staggered
+     * schedules stay apart. False when there is no such schedule.
      */
-    fun update(id: Long, experiment: ExperimentSpec?, intervalSec: Long?, nextCheckAt: Long? = null): Boolean = synchronized(lock) {
+    fun update(
+        id: Long,
+        experiment: ExperimentSpec?,
+        intervalSec: Long?,
+        nextCheckAt: Long? = null,
+        name: String? = null,
+    ): Boolean = synchronized(lock) {
+        if (name != null) validateScheduleName(name)
         transaction {
+            if (name != null && !renameLocked(id, name)) return@transaction false
             val old = all().firstOrNull { it.id == id }?.experiment
             val found = update("UPDATE schedules SET interval_sec = COALESCE(?, interval_sec) WHERE id = ?", intervalSec, id) == 1
             if (found && experiment != null) {
+                val effective = if (name == null) experiment else experiment.copy(name = name)
                 // Compared as the schedule runs them ([ValidationRequest.scheduled]), so saving the validation request a
                 // schedule already gets queues no extra run.
-                val changed = old == null || experiment.isBench && experiment.sessionVcpus != old.sessionVcpus ||
-                    Experiments.fingerprint(ValidationRequest.scheduled(old)) != Experiments.fingerprint(ValidationRequest.scheduled(experiment))
+                val changed = old == null || effective.isBench && effective.sessionVcpus != old.sessionVcpus ||
+                    Experiments.fingerprint(ValidationRequest.scheduled(old)) != Experiments.fingerprint(ValidationRequest.scheduled(effective))
                 update(
                     "UPDATE schedules SET experiment = ?, session_vcpus = ?, priority = ?" + (if (changed) ", last_sha = NULL" else "") + " WHERE id = ?",
-                    Json.encodeToString(experiment), experiment.sessionVcpus ?: 0, experiment.priority, id,
+                    Json.encodeToString(effective), effective.sessionVcpus ?: 0, effective.priority, id,
                 )
             }
             // A schedule is due one interval after its last check, so its next check sets the last one back by an interval.

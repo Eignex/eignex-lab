@@ -260,18 +260,32 @@ class DockerCleanup(
 }
 
 /** The reference image tags the commits of the queued and running [jobs] name in their repository, found with [grep]
- *  (`git grep` in the mirror, given a revision); null when a revision could not be read. */
-internal fun referencedImages(jobs: List<Job>, arms: (Long) -> List<PlannedArm>, repositories: Set<String>, grep: (String, String) -> Pair<Int, String>): Set<String>? {
+ *  (`git grep` in each job's repository mirror, given a repository, pattern and revision); null when a revision could not be read. */
+internal fun referencedImages(
+    jobs: List<Job>,
+    arms: (Long) -> List<PlannedArm>,
+    repositories: Set<String>,
+    grep: (String, String) -> Pair<Int, String>,
+): Set<String>? = referencedImagesByRepo(jobs, arms, repositories) { _, pattern, revision -> grep(pattern, revision) }
+
+internal fun referencedImagesByRepo(
+    jobs: List<Job>,
+    arms: (Long) -> List<PlannedArm>,
+    repositories: Set<String>,
+    grep: (String?, String, String) -> Pair<Int, String>,
+): Set<String>? {
     val pattern = DockerCleanup.pattern(repositories) ?: return emptySet()
-    val revisions = jobs.flatMap { job ->
-        listOfNotNull(job.sha ?: job.ref) + arms(job.id).map { it.sha } +
+    val repoRevisions = jobs.flatMap { job ->
+        val repo = checkerRepository(job.experiment)
+        val revs = listOfNotNull(job.sha ?: job.ref) + arms(job.id).map { it.sha } +
             job.experiment.let { spec -> runCatching { Experiments.arms(spec).map { it.ref } }.getOrDefault(emptyList()) }.orEmpty()
-    }.filter { it.isNotBlank() }.distinct()
+        revs.filter { it.isNotBlank() }.map { repo to it }
+    }.distinct()
     val found = mutableSetOf<String>()
-    for (revision in revisions) {
+    for ((repo, revision) in repoRevisions) {
         // Read as an option otherwise; the lab refuses such refs at submit.
         if (revision.startsWith("-")) return null
-        val (exit, out) = grep(pattern, revision)
+        val (exit, out) = grep(repo, pattern, revision)
         // git grep exits 1 when nothing matches; anything else means the revision was not there to read.
         if (exit != 0 && exit != 1) return null
         found += DockerCleanup.references(out, repositories)
@@ -281,8 +295,8 @@ internal fun referencedImages(jobs: List<Job>, arms: (Long) -> List<PlannedArm>,
 
 /**
  * The lab's cleanup: on when Docker is ([DockerPolicy.required], which `install.sh` sets unless `LAB_DOCKER=none`) and
- * due every [DockerPolicy.cleanupDays] (never on its own at 0), with the tags the active jobs need found by [grep] in the
- * mirror; it cleans sooner while the data volume has under [lowFreeBytes] free.
+ * due every [DockerPolicy.cleanupDays] (never on its own at 0), with the tags the active jobs need found by [grep] in each
+ * job's mirror; it cleans sooner while the data volume has under [lowFreeBytes] free.
  */
 internal fun dockerCleanup(
     paths: DataPaths,
@@ -291,6 +305,15 @@ internal fun dockerCleanup(
     store: Store,
     enabled: Boolean = docker.required,
     grep: (String, String) -> Pair<Int, String>,
+) = dockerCleanupByRepo(paths, docker, lowFreeBytes, store, enabled) { _, pattern, revision -> grep(pattern, revision) }
+
+internal fun dockerCleanupByRepo(
+    paths: DataPaths,
+    docker: DockerPolicy,
+    lowFreeBytes: Long,
+    store: Store,
+    enabled: Boolean = docker.required,
+    grep: (String?, String, String) -> Pair<Int, String>,
 ) = DockerCleanup(
     enabled,
     docker.keep,
@@ -298,7 +321,7 @@ internal fun dockerCleanup(
     paths.dockerCleanupState,
     paths.dockerCleanupRequest,
     needed = {
-        referencedImages(store.activeJobs(), store.plans::arms, docker.keep.map(DockerCleanup::repository).toSet(), grep)
+        referencedImagesByRepo(store.activeJobs(), store.plans::arms, docker.keep.map(DockerCleanup::repository).toSet(), grep)
     },
     freeBytes = { freeBytes(paths.dataDir) },
     lowFreeBytes = lowFreeBytes,

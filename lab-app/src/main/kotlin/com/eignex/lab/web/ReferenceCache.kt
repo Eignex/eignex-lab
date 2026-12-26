@@ -28,6 +28,8 @@ internal class ReferenceCache(private val store: Store) : AutoCloseable {
 
     private val boards = Lru<String, Kept<ScoreboardView>>(BOARDS)
     private val inputs = Lru<String, Kept<ScoreInputs>>(INPUTS)
+    private val inFlightBoards = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<ScoreboardView>>()
+    private val inFlightInputs = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<ScoreInputs>>()
 
     private val refreshing: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val background = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
@@ -96,7 +98,10 @@ internal class ReferenceCache(private val store: Store) : AutoCloseable {
             if (kept.version != version) later("board $key") { board(key, params, boardVersion()) }
             return kept.value
         }
-        return board(key, params, version)
+        return singleFlight(inFlightBoards, "$key@$version") {
+            boards[key]?.takeIf { it.version == version && it.value.job?.status?.isActive != true }?.value
+                ?: board(key, params, version)
+        }
     }
 
     /** A finished run's [ScoreInputs], kept until references or checks move: changing grouping or filters only regroups. */
@@ -105,7 +110,36 @@ internal class ReferenceCache(private val store: Store) : AutoCloseable {
         val key = "${job.id}/$label/${job.finishedAt}"
         val stamp = boardVersion()
         inputs[key]?.takeIf { it.version == stamp }?.let { return it.value }
-        return scoreInputs(store, job.id, label).also { inputs[key] = Kept(stamp, it) }
+        return singleFlight(inFlightInputs, "$key@$stamp") {
+            inputs[key]?.takeIf { it.version == stamp }?.value
+                ?: scoreInputs(store, job.id, label).also { inputs[key] = Kept(stamp, it) }
+        }
+    }
+
+    private fun <T> singleFlight(
+        inFlight: java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<T>>,
+        flightKey: String,
+        compute: () -> T,
+    ): T {
+        val created = java.util.concurrent.CompletableFuture<T>()
+        val existing = inFlight.putIfAbsent(flightKey, created)
+        if (existing != null) {
+            return try {
+                existing.get()
+            } catch (failure: java.util.concurrent.ExecutionException) {
+                throw failure.cause ?: failure
+            }
+        }
+        return try {
+            val value = compute()
+            created.complete(value)
+            value
+        } catch (failure: Throwable) {
+            created.completeExceptionally(failure)
+            throw failure
+        } finally {
+            inFlight.remove(flightKey, created)
+        }
     }
 
     private fun board(key: String, params: Parameters, version: String): ScoreboardView =

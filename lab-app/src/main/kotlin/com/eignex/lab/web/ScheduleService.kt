@@ -11,6 +11,8 @@ import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 import com.eignex.lab.worker.*
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
@@ -31,19 +33,22 @@ class ScheduleService internal constructor(
         require(spec.intervalSec >= MIN_SCHEDULE_SEC) { "intervalSec must be at least $MIN_SCHEDULE_SEC" }
         validate(spec.experiment)
         experiments.requireRef(spec.ref, Repositories.source(spec.experiment.repository), trust(spec.experiment.repository))
-        return store.schedules.create(spec.name, spec.ref, spec.experiment, spec.intervalSec)
+        return withContext(Dispatchers.IO) { store.schedules.create(spec.name, spec.ref, spec.experiment, spec.intervalSec) }
     }
 
-    /** Change schedule [id] as [input] says ([ScheduleUpdate]). */
+    /** Change schedule [id] as [input] says ([ScheduleUpdate]) atomically in one transaction. */
     fun update(id: Long, input: JsonObject): Action {
         val spec = Json.decodeFromJsonElement(ScheduleUpdate.serializer(), scheduleInput(input))
+        spec.name?.let {
+            require(it.isNotBlank()) { "name is required" }
+            Experiments.requirePlainName(it)
+        }
         require(spec.intervalSec == null || spec.intervalSec >= MIN_SCHEDULE_SEC) { "intervalSec must be at least $MIN_SCHEDULE_SEC" }
         require(spec.nextCheckInSec == null || spec.nextCheckInSec >= 0) { "nextCheckInSec must not be negative" }
         spec.experiment?.let(::validate)
-        if (spec.name != null && !store.schedules.rename(id, spec.name)) return Action.Missing("no such schedule")
         val nextCheckAt = spec.nextCheckInSec?.let { System.currentTimeMillis() + it * 1000 }
-        val experiment = spec.experiment?.let { if (spec.name == null) it else it.copy(name = spec.name) }
-        return if (store.schedules.update(id, experiment, spec.intervalSec, nextCheckAt)) Action.Done("updated") else Action.Missing("no such schedule")
+        return if (store.schedules.update(id, spec.experiment, spec.intervalSec, nextCheckAt, spec.name)) Action.Done("updated")
+        else Action.Missing("no such schedule")
     }
 
     /** The runner's schedule thread finds it due within seconds; a push hook or relay can call this instead of waiting. */

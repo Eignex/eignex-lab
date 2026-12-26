@@ -16,10 +16,13 @@ object Results {
      * `solveTimeMs` is the whole solve, which is how long a proof took when there is no solution to time; `timeMs` is
      * the time the comparisons score: to the best solution, else the solve for a proof, else the budget.
      */
-    fun casesCsv(cases: List<CaseResult>): String = buildString {
-        appendLine(
+    fun casesCsv(cases: List<CaseResult>): String = buildString { writeCasesCsv(cases, this) }
+
+    /** Stream [casesCsv] directly into [out] without allocating an intermediate whole-response string. */
+    fun writeCasesCsv(cases: List<CaseResult>, out: Appendable) {
+        out.append(
             "index,status,arm,seed,repeat,suite,problem,collection,family,format,kind,maximize,feasible,objective,proven," +
-                "timeToBestMs,timeToFirstFeasibleMs,solveTimeMs,timeMs,budgetMs,error,unsupported,loadError,sourceValidation,floatApproximation,buildFingerprint,validationPolicy,host,nativeProofClaim,optimumAssessment",
+                "timeToBestMs,timeToFirstFeasibleMs,solveTimeMs,timeMs,budgetMs,error,unsupported,loadError,sourceValidation,floatApproximation,buildFingerprint,validationPolicy,host,nativeProofClaim,optimumAssessment\n",
         )
         for (case in OptimumClaims.local(cases)) {
             val record = case.record as? JsonObject
@@ -38,7 +41,7 @@ object Results {
                 field("buildFingerprint"), field("validationPolicy"), case.host?.text.orEmpty(),
                 outcome?.nativeProven?.toString().orEmpty(), outcome?.optimumAssessment?.state.orEmpty(),
             )
-            appendLine(row.joinToString(",") { cell(it) })
+            out.append(row.joinToString(",") { cell(it) }).append('\n')
         }
     }
 
@@ -46,8 +49,11 @@ object Results {
      * One arm's results as a plain CSV, for analysis outside the lab: keyed by (collection, problem), one row per
      * problem, from the cases of [seed] (null: the cases run without one). The problem feature columns stay blank.
      */
-    fun benchCsv(cases: List<CaseResult>, arm: String, seed: Long?): String = buildString {
-        appendLine("suite,problem,maximize,objective,feasible,proven,elapsedMs,budgetMs,format,structure,numGlobal,numLinear,boolHeavy,logic")
+    fun benchCsv(cases: List<CaseResult>, arm: String, seed: Long?): String = buildString { writeBenchCsv(cases, arm, seed, this) }
+
+    /** Stream [benchCsv] directly into [out]. */
+    fun writeBenchCsv(cases: List<CaseResult>, arm: String, seed: Long?, out: Appendable) {
+        out.append("suite,problem,maximize,objective,feasible,proven,elapsedMs,budgetMs,format,structure,numGlobal,numLinear,boolHeavy,logic\n")
         val rows = OptimumClaims.local(cases).filter { it.arm == arm && it.seed == seed && it.repeat == 0 }
             .mapNotNull { case -> Outcome.of(case.record)?.let { case.problem to it } }
             .sortedWith(compareBy({ it.first.collection }, { it.first.problem }))
@@ -57,7 +63,7 @@ object Results {
                 outcome.objective?.toString().orEmpty(), outcome.feasible?.toString().orEmpty(), outcome.proven.toString(),
                 outcome.timeMs.toString(), outcome.budgetMs.toString(), "", "", "", "", "", "",
             )
-            appendLine(row.joinToString(","))
+            out.append(row.joinToString(",")).append('\n')
         }
     }
 
