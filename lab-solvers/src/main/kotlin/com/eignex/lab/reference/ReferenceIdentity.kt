@@ -8,16 +8,25 @@ import java.nio.file.Files
 /** The executable or immutable image used by a reference solve, with its captured build identity. */
 data class ReferenceIdentity(val executable: String, val stats: Map<String, String>) {
     companion object {
-        fun native(requested: String, timeoutMs: Long): ReferenceIdentity {
+        fun native(
+            requested: String,
+            timeoutMs: Long,
+            versionArgs: List<String> = listOf("--version"),
+            hashTarget: (File) -> File = { it },
+            parseVersion: (stdout: String, stderr: String) -> String = { stdout, _ ->
+                stdout.lineSequence().map(String::trim).firstOrNull { it.isNotEmpty() }.orEmpty()
+            },
+        ): ReferenceIdentity {
             val started = System.nanoTime()
             val binary = executable(requested)
-            val hash = sha256(binary)
-            val version = query(listOf(binary.path, "--version"), remaining(started, timeoutMs))
-                .lineSequence().map(String::trim).firstOrNull { it.isNotEmpty() }.orEmpty()
+            val hashed = hashTarget(binary)
+            val hash = sha256(hashed)
+            val (stdout, stderr) = queryStreams(listOf(binary.path) + versionArgs, remaining(started, timeoutMs))
+            val version = parseVersion(stdout, stderr).trim()
             check(version.isNotBlank() && version.lowercase() !in setOf("unknown", "null", "unavailable")) {
                 "$requested did not report its version"
             }
-            check(hash == sha256(binary)) { "$requested changed during identity capture" }
+            check(hash == sha256(hashed)) { "$requested changed during identity capture" }
             remaining(started, timeoutMs)
             return ReferenceIdentity(binary.path, mapOf(
                 "referenceVersion" to "$version|sha256=$hash",
@@ -52,13 +61,15 @@ data class ReferenceIdentity(val executable: String, val stats: Map<String, Stri
             return binary.canonicalFile.also { check(it.isFile && it.canExecute()) { "not executable: $it" } }
         }
 
-        private fun query(command: List<String>, timeoutMs: Long): String {
+        private fun query(command: List<String>, timeoutMs: Long): String = queryStreams(command, timeoutMs).first
+
+        private fun queryStreams(command: List<String>, timeoutMs: Long): Pair<String, String> {
             check(timeoutMs > 0) { "reference identity exhausted the case budget" }
             val work = Files.createTempDirectory("reference-identity").toFile()
             return try {
                 val run = ToolProcess.run(command, work, minOf(timeoutMs, 5_000))
                 check(run.exit == 0 && !run.timedOut) { "reference identity query failed: ${run.tail()}" }
-                run.stdout
+                run.stdout to run.stderr
             } finally {
                 work.deleteRecursively()
             }

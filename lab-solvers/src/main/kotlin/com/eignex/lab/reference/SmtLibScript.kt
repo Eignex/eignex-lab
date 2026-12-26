@@ -11,6 +11,7 @@ import java.io.Reader
 object SmtLibScript {
     private const val CHECK_SAT = "check-sat"
     private const val CHECK_SAT_ASSUMING = "check-sat-assuming"
+    private val STACK_COMMANDS = setOf("push", "pop", "reset-assertions", CHECK_SAT_ASSUMING)
 
     /** Count top-level `(check-sat)` and `(check-sat-assuming ...)` commands in an SMT-LIB2 file. */
     fun countCheckSats(file: File): Int = file.bufferedReader().use(::countCheckSats)
@@ -18,20 +19,40 @@ object SmtLibScript {
     /** Count top-level `(check-sat)` and `(check-sat-assuming ...)` commands from [text]. */
     fun countCheckSats(text: String): Int = countCheckSats(text.reader())
 
+    /** Whether [file] contains any top-level stack/assumption command (`push`, `pop`, `reset-assertions`, `check-sat-assuming`). */
+    fun hasStackCommands(file: File): Boolean = file.bufferedReader().use(::hasStackCommands)
+
+    /** Whether [text] contains any top-level stack/assumption command. */
+    fun hasStackCommands(text: String): Boolean = hasStackCommands(text.reader())
+
     /** Whether [file] contains more than one top-level check-sat query. */
     fun isIncremental(file: File): Boolean = countCheckSats(file) > 1
 
     fun countCheckSats(reader: Reader): Int {
+        var count = 0
+        forEachTopLevelCommand(reader) { word ->
+            if (word == CHECK_SAT || word == CHECK_SAT_ASSUMING) count++
+        }
+        return count
+    }
+
+    fun hasStackCommands(reader: Reader): Boolean {
+        var found = false
+        forEachTopLevelCommand(reader) { word ->
+            if (word in STACK_COMMANDS) found = true
+        }
+        return found
+    }
+
+    private fun forEachTopLevelCommand(reader: Reader, onCommand: (String) -> Unit) {
         var depth = 0
         var expectCommand = false
-        var count = 0
         val token = StringBuilder()
 
         fun flushToken() {
             if (token.isEmpty()) return
             if (expectCommand) {
-                val word = token.toString()
-                if (word == CHECK_SAT || word == CHECK_SAT_ASSUMING) count++
+                onCommand(token.toString())
                 expectCommand = false
             }
             token.setLength(0)
@@ -72,8 +93,7 @@ object SmtLibScript {
                         ch = reader.read()
                     }
                     if (expectCommand) {
-                        val word = quoted.toString()
-                        if (word == CHECK_SAT || word == CHECK_SAT_ASSUMING) count++
+                        onCommand(quoted.toString())
                         expectCommand = false
                     }
                 }
@@ -93,7 +113,6 @@ object SmtLibScript {
             ch = reader.read()
         }
         flushToken()
-        return count
     }
 
     /** Parsed top-level response stream from an SMT-LIB solver's stdout. */

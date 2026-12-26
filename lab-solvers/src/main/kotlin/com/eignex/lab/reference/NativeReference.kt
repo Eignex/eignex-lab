@@ -28,9 +28,16 @@ internal object NativeReference {
         }
     }
 
-    fun execProcess(cmd: List<String>, timeoutMillis: Long, input: ((Writer) -> Unit)? = null): ProcessOutput {
+    fun execProcess(
+        cmd: List<String>,
+        timeoutMillis: Long,
+        input: ((Writer) -> Unit)? = null,
+        directory: java.io.File? = null,
+        strictTimeout: Boolean = false,
+    ): ProcessOutput {
         val startNanos = System.nanoTime()
-        WatchedProcess.start(ProcessBuilder(cmd), timeoutMillis, input).use { watched ->
+        val pb = ProcessBuilder(cmd).apply { if (directory != null) directory(directory) }
+        WatchedProcess.start(pb, timeoutMillis, input, strictTimeout = strictTimeout).use { watched ->
             val errBuf = StringBuilder()
             val errReader = Thread {
                 try {

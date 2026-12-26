@@ -60,7 +60,7 @@ object Z3Reference {
 
     internal fun stderrTimedOut(stderr: String): Boolean {
         val lower = stderr.lowercase()
-        return "interrupted by timeout" in lower || "time limit" in lower
+        return "interrupted by timeout" in lower || "time limit" in lower || "timed out" in lower
     }
 
     fun parse(
