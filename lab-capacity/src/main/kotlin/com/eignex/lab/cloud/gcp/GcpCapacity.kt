@@ -203,18 +203,19 @@ object GcpCapacity {
      * then advance the scaler's IAM deadline to it. Startup retirements are not supported on GCP and are refused
      * before any change.
      */
-    fun renew(grant: JsonElement?, cloud: GcpCloud, key: String, clock: () -> Long = System::currentTimeMillis): JsonObject {
+    fun renew(grant: JsonElement?, cloud: GcpCloud, key: String, seenNonces: MutableMap<String, Long>? = null,
+              clock: () -> Long = System::currentTimeMillis): JsonObject {
         val pool = cloud.config.getValue("POOL")
         val maxNodes = cloud.config.getValue("MAX_NODES").toInt()
-        fun fresh() {
-            val value = CapacityGrants.verify(grant, key, pool, maxNodes, clock())
+        fun fresh(recordNonce: Boolean = false) {
+            val value = CapacityGrants.verify(grant, key, pool, maxNodes, clock(), if (recordNonce) seenNonces else null)
             if (CapacityGrants.startupRetirements(value).isNotEmpty()) throw CapacityRejected("startup retirement is not supported by this provider")
         }
-        fresh(); cloud.owned(); fresh()
+        fresh(recordNonce = false); cloud.owned(); fresh(recordNonce = true)
         val until = clock() / 1000 + CapacityGrants.LEASE_SECONDS
         cloud.renewIam(until) {
             cloud.writeLease(until)
-            fresh()
+            fresh(recordNonce = false)
         }
         return buildJsonObject { put("leaseUntil", until) }
     }

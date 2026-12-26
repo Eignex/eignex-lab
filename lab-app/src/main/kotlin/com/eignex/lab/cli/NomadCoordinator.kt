@@ -81,7 +81,9 @@ internal class NomadCoordinator(
     private val caseChecks = closing(CoordinatorCaseChecks(store, CaseChecks(store, { Checkers.of(config.paths) }, ::appendSetupLog),
         ::appendSetupLog, reconcileSignal::wake))
     private val capacity = capacityCollector()
-    private val hostBootstrapTokens = settings.capacity?.hostBootstrapSecretFile?.let { HostBootstrapTokens(Path.of(it)) }
+    private val hostBootstrapTokens = settings.capacity?.hostBootstrapSecretFile?.let {
+        HostBootstrapTokens(Path.of(it), stateFile = config.dataDir.resolve("nomad/host-bootstrap-tokens.json"))
+    }
     private val backend = backend()
 
     // Admission.

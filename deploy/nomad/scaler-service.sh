@@ -22,17 +22,30 @@ for name in "$@"; do
   done
 done
 
+terminate_child() {
+  kill "$child" 2> /dev/null || return 0
+  term_waited=0
+  while kill -0 "$child" 2> /dev/null && [ "$term_waited" -lt 15 ]; do
+    sleep 1
+    term_waited=$((term_waited + 1))
+  done
+  if kill -0 "$child" 2> /dev/null; then
+    echo "autoscaler service: child $child ignored SIGTERM; sending SIGKILL" >&2
+    kill -9 "$child" 2> /dev/null || true
+  fi
+  wait "$child" 2> /dev/null || true
+}
+
 # A request from before this start asks for nothing more.
 rm -f "$restart"
 "$binary" agent "-config=$config" &
 child=$!
-trap 'kill "$child" 2> /dev/null; wait "$child"; exit 0' TERM INT
+trap 'terminate_child; exit 0' TERM INT
 while kill -0 "$child" 2> /dev/null; do
   if [ -e "$restart" ]; then
     rm -f "$restart"
     echo "autoscaler service: restarting the autoscaler at the coordinator's request" >&2
-    kill "$child" 2> /dev/null
-    wait "$child"
+    terminate_child
     exit 1
   fi
   sleep "$poll"

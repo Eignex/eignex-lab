@@ -196,6 +196,8 @@ object HetznerCapacityAdapter {
     /** Renew a server's `eignex-lease-until` label whenever fewer than 20 minutes remain on its 30-minute lease. */
     const val LEASE_RENEW_THRESHOLD_SECONDS = 1200L
     const val DRAIN_DEADLINE_SECONDS = 60L
+    /** Proactively stop placing new rows on a Hetzner server 10 minutes before its 6h lifetime cap. */
+    const val LIFETIME_DRAIN_MARGIN_MS = 10 * 60_000L
     /** Hetzner Cloud bills servers in full started 1-hour increments. */
     const val BILLING_INCREMENT_MS = 3_600_000L
 
@@ -270,10 +272,12 @@ object HetznerCapacityAdapter {
             }
             val nomadServers = entry.stringList("nomadServers")
             if (nomadServers.isEmpty()) throw CapacityRejected("explicit nomadServers required")
-            CapacityAdapter.checkContract(contract, pool, mapOf("maxNodes" to maxNodes, "vcpus" to vcpus, "memoryMiB" to memoryMiB))
+            val nodeClass = entry.optional("nodeClass") ?: pool
+            CapacityAdapter.checkContract(contract, pool, mapOf("maxNodes" to maxNodes, "vcpus" to vcpus, "memoryMiB" to memoryMiB),
+                expectedStrings = mapOf("nodeClass" to nodeClass))
             PoolDefinition(
                 pool = pool,
-                nodeClass = entry.optional("nodeClass") ?: pool,
+                nodeClass = nodeClass,
                 deploymentId = deployment,
                 ownership = ownership,
                 location = entry.text("location"),
@@ -398,9 +402,12 @@ object HetznerCapacityAdapter {
         drainingNodes: MutableMap<Long, String> = ConcurrentHashMap(),
         nowMs: () -> Long = System::currentTimeMillis,
         serverNameSuffix: () -> String = ::randomHexSuffix,
+        seenNonces: MutableMap<String, Long>? = null,
+        drainWaitMs: Long = 10_000L,
+        sleepMs: (Long) -> Unit = Thread::sleep,
     ): ReconcileOutcome {
         val at = nowMs()
-        val verified = CapacityGrants.verify(grant, key, pool.pool, pool.maxNodes, at)
+        val verified = CapacityGrants.verify(grant, key, pool.pool, pool.maxNodes, at, seenNonces = seenNonces)
         val desired = CapacityGrants.integer(verified["desired"])!!.toInt()
         val retirements = CapacityGrants.startupRetirements(verified)
         val nowSec = at / 1000L
@@ -415,11 +422,22 @@ object HetznerCapacityAdapter {
         val deleted = mutableListOf<Long>()
         val launched = mutableListOf<Long>()
 
+        fun awaitEmptyDrain(nodeId: String) {
+            if (drainWaitMs <= 0L) return
+            var waited = 0L
+            while (waited < drainWaitMs && nomad.hasActiveAllocations(nodeId)) {
+                val step = minOf(500L, drainWaitMs - waited)
+                sleepMs(step)
+                waited += step
+            }
+        }
+
         // 0. Finish any previously committed retirements (scale-in or startup) regardless of recalculated desired count.
         for (server in allServers.filter { it.id in drainingIds }) {
             val nodeId = drainingNodes[server.id]
             if (nodeId != null) {
                 nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
+                awaitEmptyDrain(nodeId)
             }
             cloud.deleteServer(server.id)
             if (nodeId != null) {
@@ -429,9 +447,25 @@ object HetznerCapacityAdapter {
             deleted += server.id
         }
 
+        // 0b. Reap powered-off Hetzner servers: Hetzner still bills `off` servers and they otherwise starve maxNodes.
+        val offServers = allServers.filter { it.status == "off" && it.id !in drainingIds }
+        if (offServers.isNotEmpty()) {
+            val nomadByCap = runCatching { latestNomadNodes(nomad, pool.nodeClass) }.getOrDefault(emptyMap())
+            for (server in offServers) {
+                drainingIds += server.id
+                cloud.deleteServer(server.id)
+                nomadByCap[HetznerLabels.capacityId(server.id)]?.let { node ->
+                    try { nomad.purge(node.id) } catch (_: Exception) {}
+                }
+                deleted += server.id
+            }
+        }
+
         val liveServers = allServers.filter { it.status !in setOf("deleting", "off") && it.id !in drainingIds }.toMutableList()
 
-        // 1. Renew leases on servers that are staying active.
+        // 1. Renew leases on servers that are staying active, and proactively cordon servers nearing the 6h lifetime cap.
+        val lifetimeDrainAtMs = HetznerExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L - LIFETIME_DRAIN_MARGIN_MS
+        val agingIds = liveServers.filter { s -> s.createdAt != null && at - s.createdAt!! >= lifetimeDrainAtMs }.mapTo(hashSetOf()) { it.id }
         if (desired > 0) {
             for (server in liveServers) {
                 val currentLease = HetznerLabels.leaseUntil(server.labels)
@@ -439,6 +473,20 @@ object HetznerCapacityAdapter {
                     val updated = server.labels + HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, leaseUntil)
                     cloud.updateLabels(server.id, updated)
                     renewed += server.id
+                }
+            }
+        }
+        val nomadByCapForHealth = if (agingIds.isNotEmpty() || desired >= liveServers.size && liveServers.isNotEmpty()) {
+            runCatching { latestNomadNodes(nomad, pool.nodeClass) }.getOrNull()
+        } else null
+        if (nomadByCapForHealth != null) {
+            for (server in liveServers) {
+                val node = nomadByCapForHealth[HetznerLabels.capacityId(server.id)] ?: continue
+                if (server.id in agingIds) {
+                    if (node.eligible && !node.draining) try { nomad.setEligibility(node.id, false) } catch (_: Exception) {}
+                } else if (desired >= liveServers.size && node.status == "ready" && !node.eligible && !node.draining) {
+                    // Recover a zombie ineligible node left behind if the adapter crashed between cordoning and rollback.
+                    try { nomad.setEligibility(node.id, true) } catch (_: Exception) {}
                 }
             }
         }
@@ -499,17 +547,7 @@ object HetznerCapacityAdapter {
         // 4. Scale in: only drain and delete registered Nomad nodes that are completely empty.
         val excess = (liveServers.size - desired).coerceAtLeast(0)
         if (excess > 0) {
-            val nomadByCapacityId = nomad.nodes(pool.nodeClass).groupBy { it.capacityId }.mapValues { (_, matches) ->
-                matches.maxWith(compareBy<NomadNodeSummary>({ it.createIndex }, {
-                    when {
-                        it.status == "ready" && it.eligible && !it.draining -> 4
-                        it.status == "ready" -> 3
-                        it.status == "initializing" -> 2
-                        it.status == "disconnected" -> 1
-                        else -> 0
-                    }
-                }))
-            }
+            val nomadByCapacityId = latestNomadNodes(nomad, pool.nodeClass)
             // The grant may have dropped unused launches. Unregistered servers cannot substitute for
             // the registered workers the policy kept, including those still inside a paid billing block.
             val registered = liveServers.count { HetznerLabels.capacityId(it.id) in nomadByCapacityId }
@@ -538,6 +576,7 @@ object HetznerCapacityAdapter {
                     if (node.eligible && server.id !in drainingIds) nomad.setEligibility(node.id, true)
                 }
                 nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
+                awaitEmptyDrain(node.id)
                 cloud.deleteServer(server.id)
                 try { nomad.purge(node.id) } catch (_: Exception) {}
                 drainingNodes.remove(server.id)
@@ -577,6 +616,7 @@ object HetznerCapacityAdapter {
         val failuresByPool = ConcurrentHashMap<String, String>()
         val shortagesByPool = ConcurrentHashMap<String, Long>()
         val latestServers = ConcurrentHashMap<String, List<HetznerServer>>()
+        val seenNonces = ConcurrentHashMap<String, Long>()
         val observedAt = AtomicReference<Long?>(null)
 
         // Retain prior shortage timestamps across restarts so repeated observations do not extend them.
@@ -627,6 +667,7 @@ object HetznerCapacityAdapter {
                             },
                             drainingIds = draining,
                             drainingNodes = drainingNodes,
+                            seenNonces = seenNonces,
                         )
                         if (outcome.capacityExhausted) {
                             shortagesByPool.putIfAbsent(pool.pool, System.currentTimeMillis())
@@ -647,6 +688,19 @@ object HetznerCapacityAdapter {
             describe = ::describe,
         )
     }
+
+    private fun latestNomadNodes(nomad: HetznerNodeDrain, nodeClass: String): Map<String, NomadNodeSummary> =
+        nomad.nodes(nodeClass).groupBy { it.capacityId }.mapValues { (_, matches) ->
+            matches.maxWith(compareBy<NomadNodeSummary>({ it.createIndex }, {
+                when {
+                    it.status == "ready" && it.eligible && !it.draining -> 4
+                    it.status == "ready" -> 3
+                    it.status == "initializing" -> 2
+                    it.status == "disconnected" -> 1
+                    else -> 0
+                }
+            }))
+        }
 
     private fun ownedServers(pool: PoolDefinition, servers: List<HetznerServer>): List<HetznerServer> =
         servers.filter {

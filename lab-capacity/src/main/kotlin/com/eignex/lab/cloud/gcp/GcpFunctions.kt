@@ -31,11 +31,15 @@ class GcpRenewFunction : HttpFunction {
         }
         val result = try {
             val cloud = runtimeCloud()
-            GcpCapacity.renew(grant, cloud, cloud.signingKey())
+            GcpCapacity.renew(grant, cloud, cloud.signingKey(), seenNonces = seenNonces)
         } catch (_: CapacityRejected) {
             return response.json(403, JsonObject(mapOf("error" to kotlinx.serialization.json.JsonPrimitive("capacity grant or ownership rejected"))))
         }
         response.json(200, result)
+    }
+
+    private companion object {
+        val seenNonces = java.util.concurrent.ConcurrentHashMap<String, Long>()
     }
 }
 

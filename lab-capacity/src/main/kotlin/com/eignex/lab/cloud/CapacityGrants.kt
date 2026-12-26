@@ -25,10 +25,12 @@ class CapacityRejected(message: String) : RuntimeException(message)
 object CapacityGrants {
     /** How long one renewal keeps a pool open. */
     const val LEASE_SECONDS = 1800L
+    /** Clock-skew tolerance for independent external expiry runners (e.g. Hetzner). */
+    const val EXTERNAL_LEASE_SKEW_SECONDS = 120L
 
     /** A renewal can come from a clock slightly ahead of ours. Never extend an elapsed lease. */
-    internal fun leaseCurrent(until: Long, at: Long): Boolean =
-        at < until && until <= at + LEASE_SECONDS + CapacityWire.CLOCK_SKEW_MS / 1000
+    internal fun leaseCurrent(until: Long, at: Long, skewSeconds: Long = CapacityWire.CLOCK_SKEW_MS / 1000): Boolean =
+        at < until && until <= at + LEASE_SECONDS + skewSeconds
 
     private const val MAX_PAYLOAD = 8192
     private val HEX = Regex("[0-9a-f]{64}")
@@ -52,7 +54,8 @@ object CapacityGrants {
      * [nowMs] by the verifier's own clock; else [CapacityRejected] saying why. A grant may carry one startup retirement,
      * then under the startup schema, of an instance whose registration grace has expired.
      */
-    fun verify(grant: JsonElement?, key: String, pool: String, maxNodes: Int, nowMs: Long): JsonObject {
+    fun verify(grant: JsonElement?, key: String, pool: String, maxNodes: Int, nowMs: Long,
+               seenNonces: MutableMap<String, Long>? = null): JsonObject {
         val payload = ((grant as? JsonObject)?.get("payload") as? JsonPrimitive)?.takeIf { it.isString }?.content
         val signature = (grant as? JsonObject)?.get("signature")?.let { it as? JsonPrimitive }?.takeIf { it.isString }?.content
         if (payload == null || signature == null || payload.length > MAX_PAYLOAD) throw CapacityRejected("invalid capacity grant")
@@ -99,6 +102,16 @@ object CapacityGrants {
         if (desired == null || desired !in 0..maxNodes.toLong()) throw CapacityRejected("capacity grant exceeds finite limit")
         if (launches.any { nowMs - it < CapacityWire.STARTUP_GRACE_MS }) {
             throw CapacityRejected("startup registration grace has not expired")
+        }
+        val nonce = (value["nonce"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        if (seenNonces != null && nonce != null) {
+            val retainMs = CapacityWire.FRESH_MS + CapacityWire.CLOCK_SKEW_MS
+            synchronized(seenNonces) {
+                seenNonces.entries.removeIf { nowMs - it.value > retainMs || it.value > nowMs + retainMs }
+                if (seenNonces.putIfAbsent(nonce, issuedAt) != null) {
+                    throw CapacityRejected("capacity grant replayed")
+                }
+            }
         }
         return value
     }

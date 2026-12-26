@@ -244,7 +244,7 @@ object HetznerExpiry {
             if (server.labels[HetznerLabels.MANAGED] != "true" || server.labels[HetznerLabels.DEPLOYMENT] != deployment) continue
             if (pool != null && server.labels[HetznerLabels.POOL] != pool) continue
             val leaseUntil = HetznerLabels.leaseUntil(server.labels)
-            val leaseValid = CapacityGrants.leaseCurrent(leaseUntil, now)
+            val leaseValid = CapacityGrants.leaseCurrent(leaseUntil, now, CapacityGrants.EXTERNAL_LEASE_SKEW_SECONDS)
             val createdSec = server.createdAt?.let { it / 1000 }
             val tooOld = createdSec != null && now - createdSec >= maxAgeSeconds
             if (!leaseValid || tooOld) {
