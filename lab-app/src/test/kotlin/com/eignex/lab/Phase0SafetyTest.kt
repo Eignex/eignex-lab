@@ -200,11 +200,14 @@ class Phase0SafetyTest {
 
     @Test fun `domain completion poison pill backs off without wedging queue admission`() {
         val store = Store(root.resolve("queue.db"))
-        val config = Config.fromEnv(mapOf(
-            "LAB_DATA" to root.resolve("data").toString(),
-            "LAB_CORPUS" to root.resolve("corpus").toString(),
-            "LAB_MIRROR" to root.resolve("mirror").toString(),
-        ))
+        val config = Config(
+            dataDir = root.resolve("data"),
+            jobsDir = root.resolve("jobs"),
+            corpusDir = root.resolve("corpus"),
+            minFreeBytes = 0,
+            cores = 8,
+            cpuCapabilities = CpuCapabilities("arm64", setOf("neon"), "fixture", true),
+        )
         Files.createDirectories(config.dataDir)
         val artifacts = LocalArtifactStore(root.resolve("artifacts"))
         val nomad = RecordingNomad()
