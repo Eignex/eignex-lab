@@ -46,8 +46,8 @@ class ApiServices(val config: Config, val store: Store, val host: HostReport,
 
     /** Who may push to [repository]'s branches the lab runs. */
     fun trust(repository: String): Trust = trusts.computeIfAbsent(repository) {
-        Trust(config.trustedUsers, Repositories.source(repository), git = { 1 to "" },
-            github = { path -> Trust.githubApi(githubToken.get())(path) })
+        Trust.withPages(config.trustedUsers, Repositories.source(repository), git = { 1 to "" },
+            githubPage = { path -> Trust.githubApiPage(githubToken.get())(path) })
     }
 
     val placement = PlacementPolicy(config.workers) { store.schedules.all() }

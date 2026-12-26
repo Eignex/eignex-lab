@@ -64,12 +64,27 @@ class NomadQueue(
     /** Job preparations whose accepted builds are recorded, and when each job waiting for an identical build began to wait. */
     private val recordedBuilds = mutableSetOf<Pair<Long, String>>()
     private val waitingForBuild = mutableMapOf<Long, Long>()
+    /** Per-job backoff for failing domain-completion hooks so a poison pill cannot wedge queue admission. */
+    private val domainCompletionRetryAt = mutableMapOf<Long, Pair<Int, Long>>()
     fun reconcile() {
         if (!allowed()) return
-        for (id in store.execution.pendingDomainCompletion()) {
+        val pendingCompletion = store.execution.pendingDomainCompletion()
+        domainCompletionRetryAt.keys.retainAll(pendingCompletion.toSet())
+        val completionNow = now()
+        for (id in pendingCompletion) {
+            val retry = domainCompletionRetryAt[id]
+            if (retry != null && completionNow < retry.second) continue
             val job = store.job(id) ?: continue
-            completed(job)
-            store.execution.domainCompleted(id)
+            try {
+                completed(job)
+                store.execution.domainCompleted(id)
+                domainCompletionRetryAt.remove(id)
+            } catch (failure: Exception) {
+                val failures = (retry?.first ?: 0) + 1
+                val delayMs = minOf(15 * 60_000L, 5_000L shl minOf(failures - 1, 8))
+                domainCompletionRetryAt[id] = failures to (completionNow + delayMs)
+                System.err.println("nomad domain completion failed for job $id (attempt $failures, retrying in ${delayMs / 1000}s): ${describeFailure(failure)}")
+            }
         }
         val schedules = store.schedules.all()
         val active = store.activeJobs()
@@ -249,7 +264,8 @@ class NomadQueue(
                             preparationTimeoutSec = settings.preparationTimeoutSec,
                             benchReplay = replay, reusableBuilds = reusable, selectionSources = committed)
                     backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target, ExecutionClass.PREPARE),
-                        nativeBuildsApart = target.native && config.buildCores > 0, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
+                        nativeBuildsApart = target.native && config.buildCores > 0, targetOs = target.os, targetArch = target.arch,
+                        environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
                         settings.workerApi, expectedPreparationRetry = retry?.event)
                     publishedSources.forget(job.id)
                     waitingForBuild.remove(job.id)
@@ -800,7 +816,7 @@ class NomadQueue(
             inputCorpus = primary.corpus, sharedInputs = primary.sharedInputs,
             reusableBuilds = reusable, selectionSources = recipe.selectionSources)
         backend.enqueue(job.id, manifest, target.template.copy(budget = manifest.budget, nativeCapacity = nativeCapacity(target, ExecutionClass.PREPARE),
-            nativeBuildsApart = target.native && config.buildCores > 0,
+            nativeBuildsApart = target.native && config.buildCores > 0, targetOs = target.os, targetArch = target.arch,
             environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
             settings.workerApi, preparationIteration = prepIter)
         waitingForBuild.remove(job.id)
@@ -1264,8 +1280,8 @@ internal class TrustedQueueSources(private val config: Config, private val artif
         }
         fun checked(at: Path, vararg args: String): String = git(at, *args).let { (code, output) -> check(code == 0) { "source operation failed" }; output }
         val url = Repositories.source(spec.repository)
-        val trust = Trust(config.trustedUsers, url, { args -> git(mirror, *args.toTypedArray()) },
-            Trust.githubApi(config.githubTokenFile.takeIf(Files::isRegularFile)?.let(Files::readString)?.trim()))
+        val trust = Trust.withPages(config.trustedUsers, url, { args -> git(mirror, *args.toTypedArray()) },
+            Trust.githubApiPage(config.githubTokenFile.takeIf(Files::isRegularFile)?.let(Files::readString)?.trim()))
         trust.requireRepository(refresh = true)
         if (spec.work.bench?.replayJobs?.isNotEmpty() == true) {
             val arms = Experiments.arms(spec).map { arm ->

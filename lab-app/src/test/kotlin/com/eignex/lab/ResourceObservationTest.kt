@@ -32,4 +32,24 @@ class ResourceObservationTest {
     fun `incomplete CPU identity remains unavailable`() {
         assertNull(ResourceObservation.cpuIdentity("model name: processor\nflags: avx"))
     }
+
+    @Test
+    fun `ARM64 CPU identity parses Linux aarch64 cpuinfo and ignores feature order`() {
+        val first = """
+            processor	: 0
+            BogoMIPS	: 100.00
+            Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics
+            CPU implementer	: 0x41
+            CPU architecture: 8
+            CPU variant	: 0x1
+            CPU part	: 0xd49
+            CPU revision	: 0
+        """.trimIndent()
+        val reordered = first.replace("fp asimd evtstrm", "evtstrm asimd fp").replace("100.00", "200.00")
+
+        val identity = ResourceObservation.cpuIdentity(first)
+        assertNotNull(identity)
+        assertEquals(identity, ResourceObservation.cpuIdentity(reordered))
+        assertNotEquals(identity, ResourceObservation.cpuIdentity(first.replace("0xd49", "0xd40")))
+    }
 }

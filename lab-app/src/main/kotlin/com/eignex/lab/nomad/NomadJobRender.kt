@@ -41,6 +41,8 @@ internal fun NomadBatchJob.render(priority: Int = 0): JsonObject = buildJsonObje
         put("lab_cpu_enforcement", if (platform == NomadPlatform.LINUX) "hard-quota" else "advisory-native")
         nativeCapacity?.let { put("lab_native_cpu_limit", it.cpuMillis.toString()); put("lab_native_memory_limit", it.memoryMiB.toString()) }
         if (nativeBuildsApart) put("lab_native_builds_apart", "true")
+        targetOs?.let { put("lab_target_os", it) }
+        targetArch?.let { put("lab_target_arch", it) }
     }
     put("Constraints", buildJsonArray {
         add(constraint("${'$'}{node.class}", nodeClass))

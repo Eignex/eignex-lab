@@ -37,8 +37,7 @@ class TrustTest {
             if (path == "/repos/Eignex/klause") return@Trust "{\"full_name\":\"Eignex/klause\"}"
             calls += path
             val branch = java.net.URLDecoder.decode(Regex("ref=([^&]+)").find(path)!!.groupValues[1], Charsets.UTF_8).removePrefix("refs/heads/")
-            val page = Regex("page=(\\d+)$").find(path)!!.groupValues[1].toInt()
-            val who = if (page == 1) pushers[branch].orEmpty() else emptyList()
+            val who = pushers[branch].orEmpty()
             who.joinToString(",", "[", "]") { """{"actor":{"login":"$it"},"activity_type":"push"}""" }
         },
     )
@@ -106,5 +105,56 @@ class TrustTest {
             }
         }
         assertEquals(1, tries)
+    }
+
+    @Test
+    fun `cursor pagination follows Link next headers and refuses untrusted older pushes`() {
+        val pages = mapOf(
+            "/repos/Eignex/klause/activity?ref=refs%2Fheads%2Ffeature&per_page=100" to Trust.GithubPage(
+                """[{"actor":{"login":"rasros"},"activity_type":"push"}]""",
+                "/repos/Eignex/klause/activity?ref=refs%2Fheads%2Ffeature&per_page=100&after=cursor2",
+            ),
+            "/repos/Eignex/klause/activity?ref=refs%2Fheads%2Ffeature&per_page=100&after=cursor2" to Trust.GithubPage(
+                """[{"actor":{"login":"intruder"},"activity_type":"push"}]""",
+                null,
+            ),
+        )
+        val trust = Trust.withPages(setOf("rasros"), "https://github.com/Eignex/klause.git", { 1 to "" }) { path ->
+            if (path == "/repos/Eignex/klause") Trust.GithubPage("""{"full_name":"Eignex/klause"}""")
+            else pages.getValue(path)
+        }
+        val refused = assertFailsWith<UntrustedCommit> { trust.requireBranch("feature") }
+        assertTrue("intruder" in refused.message!!)
+    }
+
+    @Test
+    fun `activity history truncated past max pages or looping cursors fails closed`() {
+        val truncated = Trust.withPages(setOf("rasros"), "https://github.com/Eignex/klause.git", { 1 to "" }) { path ->
+            if (path == "/repos/Eignex/klause") Trust.GithubPage("""{"full_name":"Eignex/klause"}""")
+            else {
+                val n = Regex("after=(\\d+)").find(path)?.groupValues?.get(1)?.toInt() ?: 0
+                Trust.GithubPage(
+                    """[{"actor":{"login":"rasros"},"activity_type":"push"}]""",
+                    "/repos/Eignex/klause/activity?ref=refs%2Fheads%2Fdeep&per_page=100&after=${n + 1}",
+                )
+            }
+        }
+        val truncatedFailure = assertFailsWith<UntrustedCommit> { truncated.requireBranch("deep") }
+        assertTrue("truncated" in truncatedFailure.message!!)
+
+        val looping = Trust.withPages(setOf("rasros"), "https://github.com/Eignex/klause.git", { 1 to "" }) { path ->
+            if (path == "/repos/Eignex/klause") Trust.GithubPage("""{"full_name":"Eignex/klause"}""")
+            else Trust.GithubPage("""[{"actor":{"login":"rasros"},"activity_type":"push"}]""", path)
+        }
+        val loopFailure = assertFailsWith<UntrustedCommit> { looping.requireBranch("loop") }
+        assertTrue("repeated cursor" in loopFailure.message!!)
+
+        assertEquals(
+            "/repos/Eignex/klause/activity?per_page=100&after=abc",
+            Trust.nextPagePath("""<https://api.github.com/repos/Eignex/klause/activity?per_page=100&after=abc>; rel="next", <https://api.github.com/repos/Eignex/klause/activity?per_page=100>; rel="prev""""),
+        )
+        assertFailsWith<IllegalStateException> {
+            Trust.nextPagePath("""<https://evil.example.com/repos/Eignex/klause/activity?after=abc>; rel="next"""")
+        }
     }
 }

@@ -6,7 +6,26 @@ mkdir -p /local
 EIGNEX_LAB_OPTS="${LAB_SUPERVISOR_JVM_OPTS:--Xms4m -Xmx48m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1}" \
   /opt/lab/bin/eignex-lab process-supervisor --socket "$LAB_SUPERVISOR_SOCKET" &
 supervisor=$!
-trap 'kill -TERM "$supervisor" 2>/dev/null || true' EXIT
+worker=
+# shellcheck disable=SC2329
+cleanup() {
+  if [[ -n "$worker" ]] && kill -0 "$worker" 2>/dev/null; then
+    kill -TERM "$worker" 2>/dev/null || true
+    wait "$worker" 2>/dev/null || true
+  fi
+  kill -TERM "$supervisor" 2>/dev/null || true
+  wait "$supervisor" 2>/dev/null || true
+}
+# shellcheck disable=SC2329
+forward_signal() {
+  if [[ -n "$worker" ]] && kill -0 "$worker" 2>/dev/null; then
+    kill -TERM "$worker" 2>/dev/null || true
+  else
+    exit 143
+  fi
+}
+trap cleanup EXIT
+trap forward_signal TERM INT
 # The JVM listens within about a second; allow 30 s for a cold, small cloud node.
 for _ in {1..600}; do
   [[ -S "$LAB_SUPERVISOR_SOCKET" ]] && break
@@ -26,4 +45,19 @@ if [[ "${1:-}" == --smoke-test ]]; then
   echo 'worker entrypoint smoke test passed'
   exit 0
 fi
-/opt/lab/bin/eignex-lab "$@"
+/opt/lab/bin/eignex-lab "$@" &
+worker=$!
+status=0
+while true; do
+  if wait "$worker"; then
+    status=0
+    break
+  else
+    status=$?
+    if ! kill -0 "$worker" 2>/dev/null; then
+      break
+    fi
+  fi
+done
+worker=
+exit "$status"

@@ -30,14 +30,25 @@ class UntrustedCommit(message: String) : IllegalArgumentException(message), NotR
  * moved since the job was queued is checked as it is then; a submitted branch is also checked at once
  * ([requireBranch]). Anything unknown fails closed: a branch with no recorded activity, or GitHub not answering.
  */
-class Trust(
+class Trust private constructor(
     private val trusted: Set<String>,
     private val repoUrl: String,
     /** Runs git in the lab's mirror and returns its exit and output. */
     private val git: (List<String>) -> Pair<Int, String>,
-    /** GETs a GitHub API path (`/repos/...`) and returns its body; throws when GitHub does not answer. */
-    private val github: (String) -> String,
+    /** GETs a GitHub API path (`/repos/...`) and returns its body plus optional cursor-based next path. */
+    private val githubPage: GithubPageClient,
 ) {
+    /** Backward-compatible constructor for tests or callers returning only response bodies. */
+    constructor(
+        trusted: Set<String>,
+        repoUrl: String,
+        git: (List<String>) -> Pair<Int, String>,
+        github: (String) -> String,
+    ) : this(trusted, repoUrl, git, GithubPageClient { path -> GithubPage(github(path)) })
+
+    data class GithubPage(val body: String, val nextPath: String? = null)
+    fun interface GithubPageClient { operator fun invoke(path: String): GithubPage }
+
     private val verified: MutableSet<String> = ConcurrentHashMap.newKeySet()
     @Volatile private var repositoryCheckedAt: Long = 0
 
@@ -49,7 +60,7 @@ class Trust(
         val repository = slug ?: return
         Repositories.requireAllowed(repository)
         if (!refresh && System.currentTimeMillis() - repositoryCheckedAt < BRANCH_TTL_MS) return
-        val actual = Json.parseToJsonElement(github("/repos/$repository")) as JsonObject
+        val actual = Json.parseToJsonElement(githubPage("/repos/$repository").body) as JsonObject
         if (actual["full_name"]?.jsonPrimitive?.content?.equals(repository, ignoreCase = true) != true)
             throw UntrustedCommit("repository $repository is no longer owned at that Eignex slug")
         repositoryCheckedAt = System.currentTimeMillis()
@@ -97,23 +108,29 @@ class Trust(
     }
 
     private fun readPushers(branch: String): List<String> {
+        val slug = slug ?: throw UntrustedCommit("cannot tell who pushed $branch: $repoUrl is not on GitHub, so only $MAIN runs")
+        val ref = java.net.URLEncoder.encode("refs/heads/$branch", Charsets.UTF_8)
         val actors = ArrayList<String>()
-        for (page in 1..MAX_PAGES) {
-            val got = activity(branch, page)
+        val visited = HashSet<String>()
+        var next: String? = "/repos/$slug/activity?ref=$ref&per_page=$PAGE"
+        var pages = 0
+        while (next != null) {
+            if (pages >= MAX_PAGES) {
+                return listOf("GitHub activity history truncated after $MAX_PAGES pages")
+            }
+            if (!visited.add(next)) {
+                return listOf("GitHub activity pagination repeated cursor")
+            }
+            val page = githubPage(next)
+            pages++
+            val got = (Json.parseToJsonElement(page.body) as JsonArray).map { entry ->
+                ((entry as JsonObject)["actor"] as? JsonObject)?.get("login")?.jsonPrimitive?.content ?: "a deleted account"
+            }
             actors += got
-            if (got.size < PAGE) break
+            next = page.nextPath
         }
         if (actors.isEmpty()) return listOf("nobody GitHub recorded")
         return actors.filter { it !in trusted }.distinct()
-    }
-
-    private fun activity(branch: String, page: Int): List<String> {
-        val slug = slug ?: throw UntrustedCommit("cannot tell who pushed $branch: $repoUrl is not on GitHub, so only $MAIN runs")
-        val ref = java.net.URLEncoder.encode("refs/heads/$branch", Charsets.UTF_8)
-        val body = github("/repos/$slug/activity?ref=$ref&per_page=$PAGE&page=$page")
-        return (Json.parseToJsonElement(body) as JsonArray).map { entry ->
-            ((entry as JsonObject)["actor"] as? JsonObject)?.get("login")?.jsonPrimitive?.content ?: "a deleted account"
-        }
     }
 
     companion object {
@@ -122,10 +139,29 @@ class Trust(
         private const val PAGE = 100
         private const val MAX_PAGES = 10
         private const val BRANCH_TTL_MS = 5 * 60_000L
+        private val LINK_NEXT = Regex("""<([^>]+)>\s*;\s*rel="next"""")
         private val client: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
 
-        /** GitHub's REST API, authenticated by [token] when one is given; an unauthenticated client has 60 calls an hour. */
-        fun githubApi(token: String?): (String) -> String = { path ->
+        fun withPages(
+            trusted: Set<String>,
+            repoUrl: String,
+            git: (List<String>) -> Pair<Int, String>,
+            githubPage: (String) -> GithubPage,
+        ): Trust = Trust(trusted, repoUrl, git, GithubPageClient(githubPage))
+
+        internal fun nextPagePath(linkHeader: String?): String? {
+            if (linkHeader.isNullOrBlank()) return null
+            val target = LINK_NEXT.find(linkHeader)?.groupValues?.get(1) ?: return null
+            val uri = runCatching { URI(target) }.getOrNull() ?: return null
+            if (!uri.scheme.equals("https", ignoreCase = true) || !uri.host.equals("api.github.com", ignoreCase = true)) {
+                error("unexpected GitHub pagination link host: ${uri.host}")
+            }
+            val path = uri.rawPath?.takeIf { it.startsWith("/") } ?: return null
+            return if (uri.rawQuery != null) "$path?${uri.rawQuery}" else path
+        }
+
+        /** GitHub's REST API with cursor pagination (`Link: rel="next"`), authenticated by [token] when given. */
+        fun githubApiPage(token: String?): (String) -> GithubPage = { path ->
             val request = HttpRequest.newBuilder(URI("https://api.github.com$path"))
                 .timeout(Duration.ofSeconds(20))
                 .header("Accept", "application/vnd.github+json")
@@ -133,7 +169,10 @@ class Trust(
                 .GET().build()
             val response = client.send(request, HttpResponse.BodyHandlers.ofString())
             check(response.statusCode() == 200) { "GitHub answered ${response.statusCode()} for $path: ${response.body().take(200)}" }
-            response.body()
+            GithubPage(response.body(), nextPagePath(response.headers().firstValue("Link").orElse(null)))
         }
+
+        /** GitHub's REST API, authenticated by [token] when one is given; an unauthenticated client has 60 calls an hour. */
+        fun githubApi(token: String?): (String) -> String = { path -> githubApiPage(token)(path).body }
     }
 }

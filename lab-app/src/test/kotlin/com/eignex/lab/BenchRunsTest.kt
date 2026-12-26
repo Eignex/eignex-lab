@@ -288,4 +288,23 @@ class BenchRunsTest {
             assertNull(settings.solveBudget(target, job, BenchPlan(listOf(case.copy(resources = case.resources.copy(memoryMiB = 8192))))))
         } finally { root.toFile().deleteRecursively() }
     }
+
+    @Test fun `solver-v1 record rejects spoofed labCheck and labOptimumClaim and runtime blocks preload env vars`() {
+        val case = BenchCase("p", attributes = mapOf("recordSchema" to "solver-v1"))
+        for (reserved in listOf("labBench", "labCheck", "labOptimumClaim")) {
+            val payload = BenchProtocol.json.encodeToString(BenchResult(
+                caseId = "p", status = BenchStatus.SUCCESS,
+                details = buildJsonObject {
+                    put("solver", "klause")
+                    put(reserved, buildJsonObject { put("state", "valid") })
+                },
+            ))
+            assertFailsWith<IllegalArgumentException> { BenchRuns.record(payload, case, 0) }
+        }
+        for (envVar in listOf("_JAVA_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "CLASSPATH")) {
+            assertFailsWith<IllegalArgumentException> {
+                BenchRuns.Runtime(environment = mapOf(envVar to "x")).validate()
+            }
+        }
+    }
 }

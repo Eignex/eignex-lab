@@ -2,7 +2,7 @@ package com.eignex.lab.execution
 
 import com.eignex.lab.domain.*
 import com.eignex.lab.store.*
-import com.eignex.lab.util.withFileLock
+import com.eignex.lab.util.withMirrorLock
 import com.eignex.lab.util.deleteTree
 import java.io.InputStream
 import java.nio.file.Files
@@ -62,7 +62,7 @@ internal object SourceSnapshots {
                     precomposeunicode = true
                     logallrefupdates = false
             """.trimIndent() + "\n")
-            withFileLock(mirror.resolve("lab-source.lock")) {
+            withMirrorLock(mirror) {
                 val ref = "refs/lab-source/$commit"
                 git(mirror, "update-ref", ref, commit)
                 try {

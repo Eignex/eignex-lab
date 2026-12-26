@@ -81,6 +81,10 @@ data class SessionPlacement(
     private val nativeBuildsApart: Boolean = false,
     /** Supplemental preparation iteration id (`preparation:<os>:<arch>`), or null for primary preparation/solve. */
     val preparationIteration: String? = null,
+    /** Target operating system (`mac`/`linux`) of the worker pool this session was placed on, when recorded. */
+    val targetOs: String? = null,
+    /** Target CPU architecture (`arm64`/`amd64`) of the worker pool this session was placed on, when recorded. */
+    val targetArch: String? = null,
 ) {
     init {
         require(preparationSlots == null || preparationSlots in 1..64)
@@ -136,6 +140,8 @@ data class SessionPlacement(
                 nativeMemoryLimit = if (native) meta?.get("lab_native_memory_limit")?.jsonPrimitive?.longOrNull else null,
                 nativeBuildsApart = native && meta?.get("lab_native_builds_apart")?.jsonPrimitive?.content == "true",
                 preparationIteration = meta?.get("lab_preparation_iteration")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+                targetOs = meta?.get("lab_target_os")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+                targetArch = meta?.get("lab_target_arch")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
             )
         }
 

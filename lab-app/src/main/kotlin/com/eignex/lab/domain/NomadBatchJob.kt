@@ -34,6 +34,8 @@ data class NomadBatchJob(
     val nativeBuildsApart: Boolean = false,
     val cacheHostVolume: String? = null,
     val perHostParallel: Int? = null,
+    val targetOs: String? = null,
+    val targetArch: String? = null,
 ) {
     init {
         require(perHostParallel == null || perHostParallel > 0)
