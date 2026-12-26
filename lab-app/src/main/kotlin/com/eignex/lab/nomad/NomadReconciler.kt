@@ -128,7 +128,12 @@ internal class NomadReconciler(
 
     /** Deliver [intent] to Nomad and acknowledge it; returns without acknowledging while work is held. */
     private fun deliver(intent: ExecutionIntent) {
-        val session = store.execution.session(intent.session) ?: return
+        val session = store.execution.session(intent.session)
+        if (session == null) {
+            if (intent.operation == IntentOp.STOP && intent.payload.isNotBlank()) nomad.stop(intent.payload)
+            store.execution.acknowledge(intent.id)
+            return
+        }
         when (intent.operation) {
             IntentOp.SUBMIT -> {
                 if (session.desired == Desired.STOP) { store.execution.acknowledge(intent.id); return }
@@ -196,10 +201,8 @@ internal class NomadReconciler(
         val current = store.jobSummary(job.id) ?: return yielded
         if (current.status.isTerminal) return yielded
         if (current.planned && current.done == current.total && checked.size >= current.total) {
-            // finishIfComplete rechecks cancellation, command statuses, checks and projections under the store's write lock.
-            if (store.execution.finishIfComplete(job.id)) {
-                for (s in store.execution.sessions(job.id).filter { it.desired != Desired.STOP }) store.execution.loseSession(s.id, "completed")
-            }
+            // finishIfComplete atomically marks the job DONE and stops all remaining live sessions under one write lock.
+            store.execution.finishIfComplete(job.id)
             return yielded
         }
         for (s in store.execution.sessions(job.id).filter { it.desired != Desired.STOP }) {
@@ -279,14 +282,19 @@ internal class NomadReconciler(
                     val exit = exited.workerExit ?: evidence?.workerExit
                     if (exit?.code == WORKER_SOFTWARE_EXIT && store.execution.preparationExited(s.id, exit.code)?.count?.let { it >= 3 } == true) continue
                 }
-                store.execution.loseSession(s.id, when {
+                val reason = when {
                     current.paused -> "drained"
                     s.desired == Desired.DRAIN -> if (store.execution.yieldedForPriority(job.id, s.id)) "priority" else "drained"
                     evidence?.client == "complete" && !store.execution.hasActiveAttempt(s.id) -> "idle"
                     evidence?.desired == "stop" && evidence.client in setOf("pending", "running", "lost") -> "retired:allocation-stopped"
                     else -> "infrastructure:${evidence?.client ?: "failed"}"
-                }, termination = AllocationTerminationReceipt(s.allocation ?: evidence?.id, s.node ?: evidence?.node,
-                    System.currentTimeMillis(), evidence?.termination))
+                }
+                val receipt = AllocationTerminationReceipt(s.allocation ?: evidence?.id, s.node ?: evidence?.node,
+                    System.currentTimeMillis(), evidence?.termination)
+                // If our snapshot saw an unbound session, retire conditionally under the store lock so a worker that
+                // concurrently registered and bound a fresh allocation is never killed by stale observation state.
+                if (s.allocation == null) store.execution.loseUnallocatedSession(s.id, reason, termination = receipt)
+                else store.execution.loseSession(s.id, reason, termination = receipt)
             } else if (s.allocation == null && allocations.any { it.retained && it.node.isNotBlank() }) {
                 placedPending += s.id
             }
@@ -318,7 +326,7 @@ internal class NomadReconciler(
             if (previous.executionClass == ExecutionClass.SOLVE &&
                 observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return yielded
             if (previous.executionClass == ExecutionClass.PREPARE &&
-                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE)) return yielded
+                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return yielded
             // pauseClock above has retained all accrued allowance once every real session stopped.
             if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return yielded
             // Worker/node loss revokes ownership, never the experiment. Keep its frozen inputs and

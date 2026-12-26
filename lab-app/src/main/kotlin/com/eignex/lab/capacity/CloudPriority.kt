@@ -28,13 +28,13 @@ internal class CloudPriority(
         targets.takeIf { it.isNotEmpty() }?.let { NomadQueueSettings("default", "http://127.0.0.1", it) }
     }
 
-    private data class ManifestInfo(
+    internal data class ManifestInfo(
         val manifest: ManifestSummary?,
         val bundles: List<BundleSummary>,
         val casesSummary: CasesSummary?,
     )
 
-    private class Snapshot(
+    internal class Snapshot(
         val pending: List<ExecutionStore.PendingCloudSession>,
         val active: List<Job>,
         loadSchedules: () -> List<Schedule>,
@@ -45,6 +45,19 @@ internal class CloudPriority(
         val recipes = HashMap<Long, NomadQueueSettings?>()
         val manifests = HashMap<Pair<String, Boolean>, ManifestInfo>()
         val jobsById = HashMap<Long, Job?>()
+    }
+
+    /** Open one pass-scoped snapshot reused across multiple [allows] evaluations in a queue admission pass. */
+    internal fun openSnapshot(active: List<Job>, schedules: List<Schedule>): Snapshot? {
+        val pending = store.execution.pendingCloudSessions()
+        if (pending.isEmpty()) return null
+        return Snapshot(pending, active) { schedules }
+    }
+
+    /** Whether job [id] may open or retain an unallocated cloud session on [nodeClass] now, reusing [snapshot]. */
+    internal fun allows(id: Long, nodeClass: String?, snapshot: Snapshot?): Boolean {
+        if (nodeClass == null || snapshot == null) return true
+        return evaluate(id, nodeClass, snapshot)
     }
 
     private val cacheLock = Any()

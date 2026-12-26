@@ -66,6 +66,27 @@ class NomadQueue(
     private val waitingForBuild = mutableMapOf<Long, Long>()
     /** Per-job backoff for failing domain-completion hooks so a poison pill cannot wedge queue admission. */
     private val domainCompletionRetryAt = mutableMapOf<Long, Pair<Int, Long>>()
+    /** Pass-scoped CloudPriority snapshot shared across jobs/targets within one [reconcile] pass and cleared on mutations. */
+    private var passPriorityLoaded = false
+    private var passPrioritySnapshot: CloudPriority.Snapshot? = null
+    private var passActiveJobs: List<Job> = emptyList()
+    private var passSchedules: List<Schedule> = emptyList()
+
+    private fun invalidatePrioritySnapshot() {
+        passPriorityLoaded = false
+        passPrioritySnapshot = null
+    }
+
+    private fun cloudPriorityAllows(settings: NomadQueueSettings, jobId: Long, nodeClass: String?): Boolean {
+        if (nodeClass == null) return true
+        val priority = cloudPriority(settings)
+        if (passActiveJobs.isEmpty()) return priority.allows(jobId, nodeClass)
+        if (!passPriorityLoaded) {
+            passPrioritySnapshot = priority.openSnapshot(passActiveJobs, passSchedules)
+            passPriorityLoaded = true
+        }
+        return priority.allows(jobId, nodeClass, passPrioritySnapshot)
+    }
     fun reconcile() {
         if (!allowed()) return
         val pendingCompletion = store.execution.pendingDomainCompletion()
@@ -89,6 +110,10 @@ class NomadQueue(
         val schedules = store.schedules.all()
         val active = store.activeJobs()
         val activeJobs = active
+        passActiveJobs = active
+        passSchedules = schedules
+        invalidatePrioritySnapshot()
+        try {
         val backlog = active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested && it.preparedAdmissionHold == null }
         val boundJobs = store.execution.boundJobs()
         publishedSources.retain(active)
@@ -257,7 +282,11 @@ class NomadQueue(
                     if (!target.native && !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) {
                         val victim = preemptibleCloudPreparation(job, active, target.template.nodeClass) ?: continue
                         if (!store.execution.loseUnallocatedSession(victim.id, "priority") ||
-                            !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) continue
+                            !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) {
+                            invalidatePrioritySnapshot()
+                            continue
+                        }
+                        invalidatePrioritySnapshot()
                     }
                     val manifest = frozen?.copy(session = session, release = settings.release, budget = budget, reusableBuilds = reusable)
                         ?: WorkManifest(session, settings.release, spec, arms, emptyList(), bundles, budget,
@@ -267,6 +296,7 @@ class NomadQueue(
                         nativeBuildsApart = target.native && config.buildCores > 0, targetOs = target.os, targetArch = target.arch,
                         environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
                         settings.workerApi, expectedPreparationRetry = retry?.event)
+                    invalidatePrioritySnapshot()
                     publishedSources.forget(job.id)
                     waitingForBuild.remove(job.id)
                     continue
@@ -410,6 +440,7 @@ class NomadQueue(
                         val budget = fittingNative(nativeTarget, ceiling, cpuLimit - jobCpu + waiting.budget.cpuMillis, reservedCpu, reservedMemory,
                             jobNativeCpu, jobNativeParallel) ?: continue
                         if (store.execution.loseUnallocatedSession(waiting.id, "placement-native-capacity")) {
+                            invalidatePrioritySnapshot()
                             reservedCpu += budget.cpuMillis
                             reservedMemory += budget.memoryMiB
                             jobCpu += budget.cpuMillis - waiting.budget.cpuMillis
@@ -499,6 +530,7 @@ class NomadQueue(
                         backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target, ExecutionClass.SOLVE),
                             nativeBuildsApart = target.native && config.buildCores > 0, excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
                             settings.workerApi, expectedSessionVcpus = current.sessionVcpus)
+                        invalidatePrioritySnapshot()
                         sessions = store.execution.sessions(job.id)
                         admittedSolve = true
                     }
@@ -536,6 +568,11 @@ class NomadQueue(
                         expectedSessionVcpus = evaluatedSessionVcpus)
                 } else System.err.println("nomad queue job ${job.id}: ${describeFailure(failure)}; will retry")
             }
+        }
+        } finally {
+            passActiveJobs = emptyList()
+            passSchedules = emptyList()
+            invalidatePrioritySnapshot()
         }
     }
 
@@ -665,18 +702,17 @@ class NomadQueue(
         val source = sized.firstOrNull { !it.native && it.template.nodeClass == sourceClass }
         val sourceWarm = source?.let { warmBilling(it, pending.budget, snapshot, pools, now, sourceExcluded) } ?: WarmBilling.NONE
         if (sourceWarm == WarmBilling.PAID_BLOCK || sourceWarm == WarmBilling.STANDARD) return
-        val priority = cloudPriority(prepQueue)
         val congested = congestedClasses()
         fun warmAlternative(states: Set<WarmBilling>, allowCongested: Boolean = false): Boolean = sized.any { target ->
             !target.native && target.template.nodeClass != sourceClass &&
                 (allowCongested || target.template.nodeClass !in congested) &&
-                priority.allows(job.id, target.template.nodeClass) &&
+                cloudPriorityAllows(prepQueue, job.id, target.template.nodeClass) &&
                 warmBilling(target, targetPrepBudget(target), snapshot, pools, now) in states &&
                 (backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode) ||
                     preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
         }
         if (warmAlternative(setOf(WarmBilling.PAID_BLOCK, WarmBilling.STANDARD))) {
-            store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)
+            if (store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)) invalidatePrioritySnapshot()
             return
         }
         val nativeTarget = sized.firstOrNull { it.native }
@@ -687,13 +723,13 @@ class NomadQueue(
             val budget = targetPrepBudget(nativeTarget)
             if (backend.canPrepare(nativeTarget.template, this.settings.maxConcurrentBuildsPerNode) &&
                 nativePreparationFits(job.id, nativeTarget, budget)) {
-                store.execution.moveUnallocatedPreparation(job.id, pending.id, "placement-native-capacity", 0L, now)
+                if (store.execution.moveUnallocatedPreparation(job.id, pending.id, "placement-native-capacity", 0L, now)) invalidatePrioritySnapshot()
                 return
             }
         }
         if (sourceWarm == WarmBilling.NEAR_ROLLOVER) return
         if (warmAlternative(setOf(WarmBilling.NEAR_ROLLOVER))) {
-            store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)
+            if (store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)) invalidatePrioritySnapshot()
             return
         }
         fun hasColdCloudAlternative(): Boolean = sized.any { target ->
@@ -705,7 +741,7 @@ class NomadQueue(
                     preemptibleCloudPreparation(job, active, target.template.nodeClass) != null)
         }
         if (sourceClass in short && hasColdCloudAlternative()) {
-            store.execution.moveUnallocatedPreparation(job.id, pending.id, SPOT_ALTERNATIVE, SpotFallback.RETRY_SPOT_MS, now)
+            if (store.execution.moveUnallocatedPreparation(job.id, pending.id, SPOT_ALTERNATIVE, SpotFallback.RETRY_SPOT_MS, now)) invalidatePrioritySnapshot()
             return
         }
         val sourceQuotaBlocked = sourceClass in limited && run {
@@ -714,12 +750,12 @@ class NomadQueue(
             staticallyUnlaunchable || pending.id in quotaWaitingSessions()
         }
         if (sourceQuotaBlocked && hasColdCloudAlternative()) {
-            store.execution.moveUnallocatedPreparation(job.id, pending.id, QUOTA_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)
+            if (store.execution.moveUnallocatedPreparation(job.id, pending.id, QUOTA_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)) invalidatePrioritySnapshot()
             return
         }
         if ((sourceClass in short || sourceQuotaBlocked) &&
             warmAlternative(setOf(WarmBilling.PAID_BLOCK, WarmBilling.STANDARD), allowCongested = true)) {
-            store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)
+            if (store.execution.moveUnallocatedPreparation(job.id, pending.id, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, now)) invalidatePrioritySnapshot()
             return
         }
         if (nativeTarget != null && (sourceClass in short || sourceQuotaBlocked) &&
@@ -728,7 +764,7 @@ class NomadQueue(
             val budget = targetPrepBudget(nativeTarget)
             if (backend.canPrepare(nativeTarget.template, this.settings.maxConcurrentBuildsPerNode) &&
                 nativePreparationFits(job.id, nativeTarget, budget)) {
-                store.execution.moveUnallocatedPreparation(job.id, pending.id, "placement-native-capacity", 0L, now)
+                if (store.execution.moveUnallocatedPreparation(job.id, pending.id, "placement-native-capacity", 0L, now)) invalidatePrioritySnapshot()
             }
         }
     }
@@ -806,7 +842,11 @@ class NomadQueue(
         if (!target.native && !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) {
             val victim = preemptibleCloudPreparation(job, active, target.template.nodeClass) ?: return
             if (!store.execution.loseUnallocatedSession(victim.id, "priority") ||
-                !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) return
+                !backend.canPrepare(target.template, this.settings.maxConcurrentBuildsPerNode)) {
+                invalidatePrioritySnapshot()
+                return
+            }
+            invalidatePrioritySnapshot()
         }
         val primary = fullPrimary()
         val session = UUID.randomUUID().toString()
@@ -819,6 +859,7 @@ class NomadQueue(
             nativeBuildsApart = target.native && config.buildCores > 0, targetOs = target.os, targetArch = target.arch,
             environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
             settings.workerApi, preparationIteration = prepIter)
+        invalidatePrioritySnapshot()
         waitingForBuild.remove(job.id)
     }
 
@@ -834,7 +875,7 @@ class NomadQueue(
                             active: List<Job> = emptyList(), boundJobs: Set<Long> = emptySet(),
                             localCandidate: Boolean = false): Boolean {
         if (target.native) return true
-        if (!cloudPriority(settings).allows(job.id, target.template.nodeClass)) return false
+        if (!cloudPriorityAllows(settings, job.id, target.template.nodeClass)) return false
         if (backend.hasCapacity(target.template, budget)) return true
         val pool = capacitySettings?.pools?.singleOrNull { it.nodeClass == target.template.nodeClass }
         if (pool == null && capacitySettings != null) return false
@@ -960,6 +1001,7 @@ class NomadQueue(
             }
         }
         if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, QUOTA_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())) return null
+        invalidatePrioritySnapshot()
         return store.execution.sessions(job.id)
     }
 
@@ -982,6 +1024,7 @@ class NomadQueue(
             waiting.id.takeUnless { backend.hasCapacity(source.template, waiting.budget) }
         }
         if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, SPOT_ALTERNATIVE, SpotFallback.RETRY_SPOT_MS, clock.now())) return null
+        invalidatePrioritySnapshot()
         return store.execution.sessions(job.id)
     }
 
@@ -991,13 +1034,12 @@ class NomadQueue(
      */
     private fun moveToWarmCloud(job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
                                 settings: NomadQueueSettings, budget: (NomadQueueTarget) -> ResourceBudget): List<ExecutionSession>? {
-        val priority = cloudPriority(settings)
         val cloudSolves = sessions.filter {
             it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP &&
                 store.execution.placement(it.id).enforcement == CpuEnforcement.HARD_QUOTA
         }
         val warm = targets.filter { target ->
-            if (target.native || !priority.allows(job.id, target.template.nodeClass)) return@filter false
+            if (target.native || !cloudPriorityAllows(settings, job.id, target.template.nodeClass)) return@filter false
             val targetBudget = budget(target)
             val excluded = if (this.settings.perHostParallel == null) emptySet() else cloudSolves.filter { it.node != null }
                 .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
@@ -1018,6 +1060,7 @@ class NomadQueue(
             }
         }
         if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())) return null
+        invalidatePrioritySnapshot()
         return store.execution.sessions(job.id)
     }
 
@@ -1464,15 +1507,17 @@ internal val IllegalArgumentException.rejectsAdmission: Boolean
  */
 internal fun committedSelectionSources(mirror: Path, spec: ExperimentSpec, arms: List<PlannedArm>): Map<String, String> {
     val bench = spec.work.bench?.takeIf { it.replayJobs.isEmpty() } ?: return emptyMap()
-    fun git(vararg args: String): String = runGit(mirror.toFile(), args.toList(), Duration.ofSeconds(30))
-        .let { (code, output) -> check(code == 0) { "source read failed" }; output }
-    return arms.map { it.sha }.distinct().mapNotNull { sha ->
-        try {
-            BenchSelections.committedSource(bench.manifest, git("show", "$sha:${bench.manifest}")) { paths ->
-                git("ls-tree", "--full-tree", sha, "--", *paths.toTypedArray())
-            }?.let { sha to it }
-        } catch (failure: Exception) {
-            println("nomad selection source: commit=${sha.take(9)} not read: ${failure.message?.take(200)}"); null
-        }
-    }.toMap()
+    return withMirrorLock(mirror) {
+        fun git(vararg args: String): String = runGit(mirror.toFile(), args.toList(), Duration.ofSeconds(30))
+            .let { (code, output) -> check(code == 0) { "source read failed" }; output }
+        arms.map { it.sha }.distinct().mapNotNull { sha ->
+            try {
+                BenchSelections.committedSource(bench.manifest, git("show", "$sha:${bench.manifest}")) { paths ->
+                    git("ls-tree", "--full-tree", sha, "--", *paths.toTypedArray())
+                }?.let { sha to it }
+            } catch (failure: Exception) {
+                println("nomad selection source: commit=${sha.take(9)} not read: ${failure.message?.take(200)}"); null
+            }
+        }.toMap()
+    }
 }
