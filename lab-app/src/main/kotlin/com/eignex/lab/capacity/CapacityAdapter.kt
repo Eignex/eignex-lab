@@ -216,14 +216,20 @@ object CapacityAdapter {
         else -> error.javaClass.simpleName
     }
 
-    private val parallelPool = Executors.newFixedThreadPool(4) { task ->
-        Thread(task, "capacity-adapter-io").apply { isDaemon = true }
+    internal val inventoryPool = Executors.newFixedThreadPool(4) { task ->
+        Thread(task, "capacity-inventory-io").apply { isDaemon = true }
+    }
+    internal val renewalPool = Executors.newFixedThreadPool(4) { task ->
+        Thread(task, "capacity-renewal-io").apply { isDaemon = true }
     }
 
-    /** [task] for each of [items], at most four at a time on a shared daemon pool; the first failure fails the whole. */
-    fun <T, R> parallel(items: List<T>, task: (T) -> R): List<R> {
+    /** [task] for each of [items], at most four at a time on [inventoryPool]; the first failure fails the whole. */
+    fun <T, R> parallel(items: List<T>, task: (T) -> R): List<R> = parallel(items, inventoryPool, task)
+
+    /** [task] for each of [items], at most four at a time on [executor]; the first failure fails the whole. */
+    fun <T, R> parallel(items: List<T>, executor: java.util.concurrent.ExecutorService, task: (T) -> R): List<R> {
         if (items.size <= 1) return items.map(task)
-        return parallelPool.invokeAll(items.map { item -> Callable { task(item) } }).map { future ->
+        return executor.invokeAll(items.map { item -> Callable { task(item) } }).map { future ->
             try { future.get() } catch (error: ExecutionException) { throw error.cause ?: error }
         }
     }

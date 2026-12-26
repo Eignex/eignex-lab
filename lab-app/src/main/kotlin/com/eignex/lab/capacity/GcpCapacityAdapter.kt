@@ -169,7 +169,7 @@ object GcpCapacityAdapter {
         val pools = definitions(config)
         val key = Files.readString(Path.of(config.text("capacityTokenFile"))).trim()
         val byProject = pools.groupBy { it.text("PROJECT") }.values.toList()
-        val failed = CapacityAdapter.parallel(byProject) { projectPools ->
+        val failed = CapacityAdapter.parallel(byProject, CapacityAdapter.renewalPool) { projectPools ->
             projectPools.mapNotNull { pool ->
                 val name = pool.text("POOL")
                 try {
