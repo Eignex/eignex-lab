@@ -221,6 +221,8 @@ ${'$'}| = 1; print "ok\n";
         private var cleaningReservations = 0
         private val experimentMarkers = HashMap<String, String?>()
         private val experimentPgids = HashMap<String, Long>()
+        /** Markers whose cleanup failed; fences new launches and holds nativeLock until background/inline recovery succeeds. */
+        private val pendingRecovery = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private var nativeChannel: FileChannel? = null
         private var nativeLock: FileLock? = null
         private val ownerFile = localLock?.let { it.resolveSibling(it.name + ".owner") }
@@ -265,19 +267,27 @@ ${'$'}| = 1; print "ok\n";
             val selector = Selector.open()
             server.register(selector, SelectionKey.OP_ACCEPT)
             while (!stopping) {
+                if (pendingRecovery.isNotEmpty()) recoverPending()
                 selector.select(500)
                 selector.selectedKeys().clear()
                 val connection = server.accept() ?: continue
                 Thread({ serveRequest(connection) }, "supervisor-request").start()
             }
             // A signal only sets the flag: the cleanup happens here, under the launch lock, before exiting at once.
+            var allCleaned = true
             synchronized(launchLock) {
                 for (record in registry.listDirectoryEntries()) {
-                    try { cleanup(record.name, pgid = experimentPgids[record.name]) } catch (_: Exception) {}
-                    record.deleteIfExists()
+                    val pgid = experimentPgids[record.name] ?: pendingRecovery[record.name]?.takeIf { it > 0L }
+                    try {
+                        cleanup(record.name, pgid = pgid)
+                        record.deleteIfExists()
+                        pendingRecovery.remove(record.name)
+                    } catch (_: Exception) {
+                        allCleaned = false
+                    }
                 }
             }
-            ownerFile?.deleteIfExists()
+            if (allCleaned && pendingRecovery.isEmpty()) ownerFile?.deleteIfExists()
             socket.deleteIfExists()
             // Release the socket lock before exiting, as a process's own flock is: a successor started right after
             // this exit must not find the helper still holding it.
@@ -290,6 +300,39 @@ ${'$'}| = 1; print "ok\n";
             val file = ownerFile ?: return
             if (!file.exists()) Files.createFile(file, privateFile)
             Files.writeString(file, owners.keys.sorted().joinToString(","))
+        }
+
+        /** Called while holding [ownerLock]: release the collective host lock only once all reservations and pending cleanups finish. */
+        private fun maybeReleaseNativeLockLocked() {
+            if (owners.isEmpty() && cleaningReservations == 0 && pendingRecovery.isEmpty()) {
+                try { ownerFile?.deleteIfExists() } catch (_: Exception) {}
+                try { nativeLock?.release() } catch (_: Exception) {}
+                nativeLock = null
+            } else if (ownerFile != null && owners.isNotEmpty()) {
+                try { writeOwnerFile() } catch (_: Exception) {}
+            }
+        }
+
+        /** Retry any failed process-tree cleanups; returns true only when every pending marker is cleanly recovered. */
+        private fun recoverPending(): Boolean {
+            if (pendingRecovery.isEmpty()) return true
+            var allRecovered = true
+            for ((marker, rawPgid) in pendingRecovery.entries.toList()) {
+                val pgid = rawPgid.takeIf { it > 0L }
+                try {
+                    cleanup(marker, pgid = pgid)
+                    registry.resolve(marker).deleteIfExists()
+                    pendingRecovery.remove(marker, rawPgid)
+                } catch (e: Throwable) {
+                    allRecovered = false
+                    System.err.println("supervisor pending cleanup retry failed: ${e.javaClass.simpleName}")
+                    System.err.flush()
+                }
+            }
+            if (pendingRecovery.isEmpty()) {
+                synchronized(ownerLock) { maybeReleaseNativeLockLocked() }
+            }
+            return allRecovered && pendingRecovery.isEmpty()
         }
 
         private fun reserve(connection: Connection, experiment: Any?) {
@@ -346,7 +389,8 @@ ${'$'}| = 1; print "ok\n";
                             for ((marker, pgid) in toClean) {
                                 try {
                                     cleanup(marker, pgid = pgid)
-                                } catch (e: Exception) {
+                                } catch (e: Throwable) {
+                                    pendingRecovery[marker] = pgid ?: 0L
                                     System.err.println("supervisor reservation cleanup failed: ${e.javaClass.simpleName}")
                                     System.err.flush()
                                 }
@@ -354,13 +398,7 @@ ${'$'}| = 1; print "ok\n";
                         } finally {
                             synchronized(ownerLock) {
                                 cleaningReservations--
-                                if (owners.isEmpty() && cleaningReservations == 0) {
-                                    try { ownerFile?.deleteIfExists() } catch (_: Exception) {}
-                                    try { nativeLock?.release() } catch (_: Exception) {}
-                                    nativeLock = null
-                                } else if (ownerFile != null && owners.isNotEmpty()) {
-                                    try { writeOwnerFile() } catch (_: Exception) {}
-                                }
+                                maybeReleaseNativeLockLocked()
                             }
                         }
                     }
@@ -416,7 +454,10 @@ ${'$'}| = 1; print "ok\n";
                 val stdout = privateOutput(request.text("stdout"))
                 val stderr = privateOutput(request.text("stderr"))
                 val directory = File(request.text("directory"))
+                // Fail closed on new launches while any prior cleanup failed; attempt immediate recovery first.
+                if (pendingRecovery.isNotEmpty()) check(recoverPending()) { "supervisor fencing launches until prior cleanup recovers" }
                 synchronized(launchLock) {
+                    check(pendingRecovery.isEmpty()) { "supervisor fencing launches until prior cleanup recovers" }
                     if (nativeChannel != null) synchronized(ownerLock) {
                         require(experiment in owners) { "native reservation ended before launch" }
                     }
@@ -477,20 +518,26 @@ ${'$'}| = 1; print "ok\n";
                 System.err.println("supervisor request ended: ${error.javaClass.simpleName}")
                 System.err.flush()
                 // Do not log requests: they can contain paths and runtime credentials.
-                val pgid = process?.pid()
-                try {
-                    cleanup(marker, pgid = pgid)
-                    cleaned = true
-                } catch (_: Throwable) {
-                    // Retry once after a short pause; retain the registry file on failure without killing the shared supervisor.
+                if (process != null || registry.resolve(marker).exists()) {
+                    val pgid = process?.pid()
                     try {
-                        Thread.sleep(200)
                         cleanup(marker, pgid = pgid)
                         cleaned = true
-                    } catch (retryError: Throwable) {
-                        System.err.println("supervisor cleanup failed: ${retryError.javaClass.simpleName}")
-                        System.err.flush()
+                    } catch (_: Throwable) {
+                        // Retry once after a short pause; if cleanup still fails, fence new launches and retain the registry
+                        // entry for active recovery rather than allowing new processes alongside surviving orphans.
+                        try {
+                            Thread.sleep(200)
+                            cleanup(marker, pgid = pgid)
+                            cleaned = true
+                        } catch (retryError: Throwable) {
+                            pendingRecovery[marker] = pgid ?: 0L
+                            System.err.println("supervisor cleanup failed: ${retryError.javaClass.simpleName}")
+                            System.err.flush()
+                        }
                     }
+                } else {
+                    cleaned = true
                 }
                 runCatching { process?.waitFor(10, TimeUnit.SECONDS) }
                 runCatching { connection.send("{\"error\":\"process supervision ended\"}\n") }

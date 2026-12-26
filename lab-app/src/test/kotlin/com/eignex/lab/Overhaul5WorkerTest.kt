@@ -288,19 +288,49 @@ class Overhaul5WorkerTest {
     }
 
     @Test
-    fun `NativeExecutionLock recovers from a stale owner file left by a crashed supervisor`() {
+    fun `simultaneousArms synchronizes paired arms before starting their case allowance`() = withSupervisor { socket ->
+        val root = testDir("overhaul5-simultaneous")
+        try {
+            val script = """
+                #!/usr/bin/env bash
+                set -eu
+                sleep 0.1
+                echo "done"
+            """.trimIndent() + "\n"
+            val (bundle, bytes) = zipBundle(mapOf("run.sh" to script))
+            val spec = ExperimentSpec("sim-arms", simultaneousArms = true, profile = ProfileMain(script = "run.sh"))
+            val arms = listOf("a", "b").map { PlannedArm(Arm(it, mapOf("arm" to it)), bundle.commit) }
+            val problem = Experiments.profileProblem(spec)
+            val cases = listOf(0, 1).map { WorkCase(it, it, problem, null, 0, 1) }
+            val manifest = WorkManifest("sess", "rel", spec, arms, cases, listOf(bundle), ResourceBudget(2000, 1024, 2))
+            val dir = root.resolve("attempt")
+            val executor = IterationExecutor(
+                ProcessSupervisor(socket), VerifiedCache(root.resolve("cache")),
+                { _, _ -> ByteArrayInputStream(bytes) }, "unused", bundle.os, bundle.arch,
+            )
+            // Delay the second arm's pre-launch callback longer than the 1s case timeout: because the case
+            // allowance starts after the RowStartGate barrier, arm 0 must still get its full 1s allowance.
+            val result = executor.run(
+                manifest, listOf(0, 1), dir, "host", 1,
+                starting = { case -> if (case.index == 1) Thread.sleep(1_200) },
+            ) { 60_000 }
+            assertEquals(listOf(0, 0), result.cases.map { it.exitCode })
+        } finally {
+            deleteTree(root)
+        }
+    }
+
+    @Test
+    fun `NativeExecutionLock stays fenced while an unrecovered owner marker exists`() {
         val root = testDir("overhaul5-nativelock")
         try {
             val lockFile = root.resolve("native.lock")
             val ownerFile = root.resolve("native.lock.owner")
-            Files.writeString(ownerFile, "stale-job-999")
-            val lock = assertNotNull(NativeExecutionLock.tryAcquire(lockFile), "stale .owner without kernel lock must not deadlock")
-            try {
-                assertFalse(Files.exists(ownerFile), "acquiring the lock should clear the stale .owner file")
-                assertNull(NativeExecutionLock.tryAcquire(lockFile), "second acquire in same JVM must still be refused")
-            } finally {
-                lock.close()
-            }
+            Files.writeString(ownerFile, "unrecovered-job")
+            assertNull(NativeExecutionLock.tryAcquire(lockFile), "owner marker must fence native execution until supervisor recovery clears it")
+            Files.delete(ownerFile)
+            val lock = assertNotNull(NativeExecutionLock.tryAcquire(lockFile))
+            lock.close()
         } finally {
             deleteTree(root)
         }

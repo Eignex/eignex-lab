@@ -227,6 +227,11 @@ internal class IterationExecutor(
                     )
                     val adapterResources = manifest.experiment.work.bench?.adapterResources == true && !reference
                     val timerSha = if (adapterResources) runCatching { hashFile(Path.of(checkNotNull(timer))) }.getOrNull() else null
+                    // Synchronize simultaneous arms before starting the case clock, deadline, or native-startup capture.
+                    if (rowGate != null) {
+                        gated = true
+                        rowGate.arriveAndAwait(::checkRun)
+                    }
                     val start = now()
                     val processRunMs = runRemaining()
                     val graceMs = minOf(Experiments.STOP_GRACE_SEC * 1000, processRunMs?.let { (it / 10).coerceAtLeast(0) } ?: Long.MAX_VALUE)
@@ -238,11 +243,6 @@ internal class IterationExecutor(
                             supervisor, { minOf((caseDeadline - System.nanoTime()) / 1_000_000,
                                 runRemaining() ?: Long.MAX_VALUE, remainingLeaseMs()).coerceAtLeast(0) }, os == "mac")
                     } else null
-                    // Synchronize simultaneous arms right before launching the supervised case process.
-                    if (rowGate != null) {
-                        gated = true
-                        rowGate.arriveAndAwait(::checkRun)
-                    }
                     // Its peak resident memory, which the supervisor reads only after it has ended: nothing runs beside it to measure.
                     var peak: Long? = null
                     var exit = try { capture.use {
