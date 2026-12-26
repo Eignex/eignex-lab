@@ -32,6 +32,7 @@ internal class IterationExecutor(
             trace: PreparationTrace = PreparationTrace(),
             attemptInput: (WorkerBundle, PreparationTrace) -> java.io.InputStream = bundleInput,
             inputSignature: ((InputSignature) -> SignedInput)? = null,
+            sessionCpu: Semaphore? = null,
             remainingLeaseMs: () -> Long): IterationResult {
         val runLimit = remainingRunMs() ?: Experiments.runTimeoutSec(manifest.experiment)?.times(1000)
         val runDeadline = runLimit?.let { System.nanoTime() + it.coerceAtLeast(0) * 1_000_000 }
@@ -154,7 +155,19 @@ internal class IterationExecutor(
         prepared()
         println("worker staging timing: inputsMs=${(inputsReady-stagingStart)/1_000_000} workspaceMs=${(workspacesReady-inputsReady)/1_000_000} setupMs=0 sealMs=0 notifyMs=${(System.nanoTime()-workspacesReady)/1_000_000} fresh=${staged.fresh}")
         val timedOut = java.util.concurrent.atomic.AtomicBoolean()
-        val cpu = Semaphore(manifest.budget.cpuMillis)
+        val cpu = sessionCpu ?: Semaphore(manifest.budget.cpuMillis, true)
+        val rowGates = if (manifest.experiment.simultaneousArms) {
+            selected.groupBy { Triple(it.problem, it.seed, it.repeat) }.mapNotNull { (rowKey, rowCases) ->
+                if (rowCases.size <= 1 || concurrent < rowCases.size) return@mapNotNull null
+                val rowPermits = rowCases.sumOf { case ->
+                    val arm = manifest.arms[case.arm].arm
+                    val benchCase = case.executionCase ?: case.problem.benchCase
+                    Math.multiplyExact(benchCase?.resources?.cpus ?: arm.cores, 1000)
+                }
+                if (rowPermits > manifest.budget.cpuMillis) return@mapNotNull null
+                rowKey to RowStartGate(rowCases.size)
+            }.toMap()
+        } else emptyMap()
         val threads = Executors.newFixedThreadPool(concurrent)
         try {
             val results = threads.invokeAll(selected.map { case -> Callable {
@@ -163,18 +176,27 @@ internal class IterationExecutor(
                 val reference = arm.values["backend"] == REFERENCE_BACKEND
                 val permits = Math.multiplyExact(benchCase?.resources?.cpus ?: arm.cores, 1000)
                 require(permits <= manifest.budget.cpuMillis) { "bench case exceeds the session CPU budget" }
-                cpu.acquire(permits)
+                val rowGate = rowGates[Triple(case.problem, case.seed, case.repeat)]
+                var gated = false
+                var acquiredCpu = false
                 val trees = worktrees.getValue(manifest.arms[case.arm].sha)
-                val worktree = trees.take()
+                var worktree: Path? = null
                 try {
+                    while (!cpu.tryAcquire(permits, 100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        checkRun()
+                        if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("execution interrupted")
+                    }
+                    acquiredCpu = true
+                    val takenTree = trees.take()
+                    worktree = takenTree
                     checkRun()
                     check(remainingLeaseMs() > 0) { "lease expired before starting case" }
                     starting(case)
-                    val problem = case.problem.copy(model = case.problem.model?.let { portablePath(it, worktree, corpus).toString() },
-                        data = case.problem.data?.let { portablePath(it, worktree, corpus).toString() },
-                        includeDirs = case.problem.includeDirs.map { portablePath(it, worktree, corpus).toString() })
+                    val problem = case.problem.copy(model = case.problem.model?.let { portablePath(it, takenTree, corpus).toString() },
+                        data = case.problem.data?.let { portablePath(it, takenTree, corpus).toString() },
+                        includeDirs = case.problem.includeDirs.map { portablePath(it, takenTree, corpus).toString() })
                     val unusable = benchCase?.let { bench ->
-                        try { BenchRuns.validateInputs(bench, worktree, corpus, sharedCorpus = inputs != null); null }
+                        try { BenchRuns.validateInputs(bench, takenTree, corpus, sharedCorpus = inputs != null); null }
                         catch (failure: IllegalArgumentException) { BenchRuns.inputFailure(bench, failure) }
                     }
                     if (unusable != null) {
@@ -186,14 +208,23 @@ internal class IterationExecutor(
                         else when (val work = manifest.experiment.work) {
                             is Work.Bench -> {
                                 BenchRuns.writeCase(directory, case.index, requireNotNull(benchCase))
-                                BenchRuns.command(worktree, work.spec, case.index, corpus, manifest.experiment.repository,
+                                BenchRuns.command(takenTree, work.spec, case.index, corpus, manifest.experiment.repository,
                                     timer ?: AdapterResources.TIMER)
                             }
-                            is Work.Profile -> ProfileRuns.command(worktree.toString(), manifest.experiment.repository, work.main, case.index, corpus.toString(), arm.debug)
+                            is Work.Profile -> ProfileRuns.command(takenTree.toString(), manifest.experiment.repository, work.main, case.index, corpus.toString(), arm.debug)
                             is Work.Analysis, is Work.Script, Work.Recipe -> error("execution requires a repository bench manifest or explicit profile")
                         }
-                    val env = environment() + mapOf("JOB_DIR" to directory.toString(),
-                        "LAB_WORKSPACE_CACHE" to worktree.parent.resolve(".bench-cache").toString())
+                    // Keep solver and adapter scratch caches isolated per case and outside cases/<n> so they are never uploaded as artifacts.
+                    val caseCache = directory.resolve("case-caches/${case.index}")
+                    val benchCache = caseCache.resolve("bench")
+                    val xdgCache = caseCache.resolve("xdg")
+                    Files.createDirectories(benchCache)
+                    Files.createDirectories(xdgCache)
+                    val env = environment() + mapOf(
+                        "JOB_DIR" to directory.toString(),
+                        "LAB_WORKSPACE_CACHE" to benchCache.toString(),
+                        "XDG_CACHE_HOME" to xdgCache.toString(),
+                    )
                     val adapterResources = manifest.experiment.work.bench?.adapterResources == true && !reference
                     val timerSha = if (adapterResources) runCatching { hashFile(Path.of(checkNotNull(timer))) }.getOrNull() else null
                     val start = now()
@@ -201,12 +232,17 @@ internal class IterationExecutor(
                     val graceMs = minOf(Experiments.STOP_GRACE_SEC * 1000, processRunMs?.let { (it / 10).coerceAtLeast(0) } ?: Long.MAX_VALUE)
                     val caseDeadline = System.nanoTime() + case.timeoutSec * 1_000_000_000
                     val capture = if (manifest.experiment.measurement == Measurement.NATIVE_STARTUP) {
-                        NativeStartupCapture(listOf("bash", "-c", command), worktree,
+                        NativeStartupCapture(listOf("bash", "-c", command), takenTree,
                             directory.resolve("cases/${case.index}/native-startup"), directory,
                             NativeStartupCapture.Binding(manifest.session, case.index, generation, host, manifest.arms[case.arm].sha),
                             supervisor, { minOf((caseDeadline - System.nanoTime()) / 1_000_000,
                                 runRemaining() ?: Long.MAX_VALUE, remainingLeaseMs()).coerceAtLeast(0) }, os == "mac")
                     } else null
+                    // Synchronize simultaneous arms right before launching the supervised case process.
+                    if (rowGate != null) {
+                        gated = true
+                        rowGate.arriveAndAwait(::checkRun)
+                    }
                     // Its peak resident memory, which the supervisor reads only after it has ended: nothing runs beside it to measure.
                     var peak: Long? = null
                     var exit = try { capture.use {
@@ -214,7 +250,7 @@ internal class IterationExecutor(
                         if (timeout == 0L) {
                             Termination.record(directory.resolve("${case.index}.termination"), "timeout: native diagnostic setup exhausted the case allowance")
                             124
-                        } else supervisor.run(it?.argv ?: listOf("bash", "-c", command), worktree, env,
+                        } else supervisor.run(it?.argv ?: listOf("bash", "-c", command), takenTree, env,
                             directory.resolve("${case.index}.out"), directory.resolve("${case.index}.err"), timeout,
                             graceMs = graceMs, runRemainingMs = runRemaining(), observeTermination = { ended -> peak = ended.maxRssKiB },
                             remainingLeaseMs = remainingLeaseMs)
@@ -223,6 +259,12 @@ internal class IterationExecutor(
                         timedOut.set(true)
                         Termination.record(directory.resolve("${case.index}.termination"), Termination.deadline(graceMs))
                         124
+                    }
+                    if (exit == 124 && !Files.exists(directory.resolve("${case.index}.termination"))) {
+                        Termination.record(
+                            directory.resolve("${case.index}.termination"),
+                            "timeout: case exceeded ${case.timeoutSec} s limit, so the supervisor sent SIGTERM and SIGKILL after ${msText(graceMs)}",
+                        )
                     }
                     val finish = now()
                     if (adapterResources) AdapterResources.capture(directory, case.index, command, exit, timerSha)
@@ -235,7 +277,11 @@ internal class IterationExecutor(
                     } else directory.resolve("cases/${case.index}").toFile().listFiles { f -> f.extension == "json" }?.singleOrNull()?.readText()
                     Files.writeString(directory.resolve("${case.index}.exit"), "$exit\n")
                     ExecutionCaseResult(case.index, exit, start, finish, record, recordedCommand(directory, case.index, command), maxRssKiB = peak)
-                } finally { trees.put(worktree); cpu.release(permits) }
+                } finally {
+                    if (!gated) rowGate?.arriveAndSkip()
+                    worktree?.let(trees::put)
+                    if (acquiredCpu) cpu.release(permits)
+                }
             } }).map { future ->
                 try { future.get() } catch (error: java.util.concurrent.ExecutionException) {
                     // The session handles these by type; other failures stay wrapped as before.
@@ -249,6 +295,46 @@ internal class IterationExecutor(
         } finally { try { inputs?.close() } finally { try { sourceLease?.close() } finally { try { slotStaging?.close() } finally {
             heldSlots.forEach { (sha, slots) -> slotNumbers.release(sha, slots.map { it.number }) }
         } } } }
+    }
+
+    /** Synchronizes simultaneous arms of a paired row before process launch while staying cancellable on lease/run expiry or sibling failure. */
+    internal class RowStartGate(parties: Int) {
+        private val lock = java.util.concurrent.locks.ReentrantLock()
+        private val ready = lock.newCondition()
+        private var pending = parties
+        private var released = parties <= 1
+
+        fun arriveAndSkip() {
+            lock.lock()
+            try {
+                if (pending > 0) pending--
+                if (pending == 0) {
+                    released = true
+                    ready.signalAll()
+                }
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun arriveAndAwait(checkActive: () -> Unit) {
+            lock.lock()
+            try {
+                if (pending > 0) pending--
+                if (pending == 0) {
+                    released = true
+                    ready.signalAll()
+                    return
+                }
+                while (!released) {
+                    checkActive()
+                    if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("simultaneous start interrupted")
+                    ready.await(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            } finally {
+                lock.unlock()
+            }
+        }
     }
 
     private val slotNumbers = SlotNumbers()

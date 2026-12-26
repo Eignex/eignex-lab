@@ -15,15 +15,17 @@ class NativeExecutionLock private constructor(private val channel: FileChannel, 
         private val held = java.util.concurrent.ConcurrentHashMap.newKeySet<Path>()
         fun tryAcquire(path: Path): NativeExecutionLock? {
             val normalized = path.toAbsolutePath().normalize()
-            if (Files.exists(path.resolveSibling("${path.fileName}.owner"))) return null
             if (!held.add(normalized)) return null
             try {
-            Files.createDirectories(path.parent)
-            val channel = FileChannel.open(path, CREATE, WRITE)
-            val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null } catch (e: Throwable) { channel.close(); throw e }
-            if (lock == null) { channel.close(); held.remove(normalized); return null }
-            if (Files.exists(path.resolveSibling("${path.fileName}.owner"))) { lock.release(); channel.close(); held.remove(normalized); return null }
-            return NativeExecutionLock(channel, lock, normalized)
+                Files.createDirectories(path.parent)
+                val channel = FileChannel.open(path, CREATE, WRITE)
+                val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null } catch (e: Throwable) { channel.close(); throw e }
+                if (lock == null) { channel.close(); held.remove(normalized); return null }
+                // The kernel enforces exclusive ownership of the POSIX lock: ProcessSupervisorService holds this lock
+                // for the entire lifetime of any active reservation (creating .owner after tryLock and deleting it before
+                // releasing). If we acquired the lock, any leftover .owner file is stale from a crashed supervisor.
+                try { Files.deleteIfExists(path.resolveSibling("${path.fileName}.owner")) } catch (_: Exception) {}
+                return NativeExecutionLock(channel, lock, normalized)
             } catch (e: Throwable) { held.remove(normalized); throw e }
         }
     }

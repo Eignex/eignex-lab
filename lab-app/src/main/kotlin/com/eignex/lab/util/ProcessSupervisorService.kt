@@ -190,12 +190,15 @@ ${'$'}| = 1; print "ok\n";
             return read(max)
         }
 
-        fun send(text: String) {
+        fun send(text: String, timeoutMs: Long = 10_000L) {
             val buffer = ByteBuffer.wrap(text.toByteArray())
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
             while (buffer.hasRemaining()) {
                 if (channel.write(buffer) == 0) {
+                    val leftMs = (deadline - System.nanoTime()) / 1_000_000L
+                    if (leftMs <= 0) throw java.net.SocketTimeoutException("supervisor reply write timed out")
                     key.interestOps(SelectionKey.OP_WRITE)
-                    selector.select(100)
+                    selector.select(minOf(100L, leftMs))
                     selector.selectedKeys().clear()
                 }
             }
@@ -215,7 +218,9 @@ ${'$'}| = 1; print "ok\n";
         private val ownerLock = Any()
         @Volatile private var stopping = false
         private val owners = HashMap<String, Int>()
+        private var cleaningReservations = 0
         private val experimentMarkers = HashMap<String, String?>()
+        private val experimentPgids = HashMap<String, Long>()
         private var nativeChannel: FileChannel? = null
         private var nativeLock: FileLock? = null
         private val ownerFile = localLock?.let { it.resolveSibling(it.name + ".owner") }
@@ -268,7 +273,7 @@ ${'$'}| = 1; print "ok\n";
             // A signal only sets the flag: the cleanup happens here, under the launch lock, before exiting at once.
             synchronized(launchLock) {
                 for (record in registry.listDirectoryEntries()) {
-                    cleanup(record.name)
+                    try { cleanup(record.name, pgid = experimentPgids[record.name]) } catch (_: Exception) {}
                     record.deleteIfExists()
                 }
             }
@@ -295,7 +300,7 @@ ${'$'}| = 1; print "ok\n";
                     synchronized(ownerLock) {
                         if (stopping) return
                         try {
-                            if (owners.isEmpty() && nativeChannel != null) nativeLock = nativeChannel!!.tryLock() ?: throw Blocked()
+                            if (nativeLock == null && nativeChannel != null) nativeLock = nativeChannel!!.tryLock() ?: throw Blocked()
                             owners[experiment] = (owners[experiment] ?: 0) + 1
                             writeOwnerFile()
                             acquired = true
@@ -313,20 +318,49 @@ ${'$'}| = 1; print "ok\n";
                     }
                 }
             } finally {
-                if (acquired) synchronized(launchLock) {
-                    synchronized(ownerLock) {
-                        owners[experiment] = owners.getValue(experiment) - 1
-                        if (owners[experiment] == 0) {
-                            try {
-                                for ((marker, owner) in experimentMarkers.toList()) if (owner == experiment) cleanup(marker)
+                if (acquired) {
+                    var toClean: List<Pair<String, Long?>> = emptyList()
+                    var releasingLast = false
+                    synchronized(launchLock) {
+                        synchronized(ownerLock) {
+                            val remainingCount = (owners[experiment] ?: 1) - 1
+                            if (remainingCount > 0) {
+                                owners[experiment] = remainingCount
+                            } else {
                                 owners.remove(experiment)
-                                if (ownerFile != null) {
-                                    if (owners.isNotEmpty()) writeOwnerFile() else ownerFile.deleteIfExists()
+                                toClean = experimentMarkers.entries
+                                    .filter { it.value == experiment }
+                                    .map { (m, _) -> m to experimentPgids[m] }
+                                cleaningReservations++
+                                releasingLast = true
+                                if (ownerFile != null && owners.isNotEmpty()) {
+                                    try { writeOwnerFile() } catch (e: Exception) {
+                                        System.err.println("supervisor owner file update failed: ${e.javaClass.simpleName}")
+                                    }
                                 }
-                                if (owners.isEmpty()) { nativeLock?.release(); nativeLock = null }
-                            } catch (e: Exception) {
-                                stopping = true
-                                throw e
+                            }
+                        }
+                    }
+                    if (releasingLast) {
+                        try {
+                            for ((marker, pgid) in toClean) {
+                                try {
+                                    cleanup(marker, pgid = pgid)
+                                } catch (e: Exception) {
+                                    System.err.println("supervisor reservation cleanup failed: ${e.javaClass.simpleName}")
+                                    System.err.flush()
+                                }
+                            }
+                        } finally {
+                            synchronized(ownerLock) {
+                                cleaningReservations--
+                                if (owners.isEmpty() && cleaningReservations == 0) {
+                                    try { ownerFile?.deleteIfExists() } catch (_: Exception) {}
+                                    try { nativeLock?.release() } catch (_: Exception) {}
+                                    nativeLock = null
+                                } else if (ownerFile != null && owners.isNotEmpty()) {
+                                    try { writeOwnerFile() } catch (_: Exception) {}
+                                }
                             }
                         }
                     }
@@ -395,8 +429,10 @@ ${'$'}| = 1; print "ok\n";
                     builder.environment().clear()
                     builder.environment().putAll(environment)
                     process = builder.start()
+                    experimentPgids[marker] = process!!.pid()
                 }
                 val started = process!!
+                val pgid = started.pid()
                 val deadline = System.nanoTime() + (timeout * 1e9).toLong()
                 var lease = System.nanoTime() + (leaseMs * 1e6).toLong()
                 var code: Int? = null
@@ -405,7 +441,7 @@ ${'$'}| = 1; print "ok\n";
                     val current = System.nanoTime()
                     if (current >= lease) throw java.util.concurrent.TimeoutException("lease expired")
                     if (current >= deadline) {
-                        cleanup(marker, minOf(graceMs.toLong(), maxOf(0L, (lease - current) / 1_000_000)))
+                        cleanup(marker, minOf(graceMs.toLong(), maxOf(0L, (lease - current) / 1_000_000)), pgid = pgid)
                         code = 124
                         runTimedOut = runLimited
                         break
@@ -425,7 +461,7 @@ ${'$'}| = 1; print "ok\n";
                     require(pending.size <= 64) { "heartbeat too large" }
                 }
                 if (code == null) started.waitFor()
-                cleanup(marker)
+                cleanup(marker, pgid = pgid)
                 cleaned = true
                 if (!started.waitFor(10, TimeUnit.SECONDS)) throw java.util.concurrent.TimeoutException("process did not end")
                 val ended = ended(started, status)
@@ -441,11 +477,20 @@ ${'$'}| = 1; print "ok\n";
                 System.err.println("supervisor request ended: ${error.javaClass.simpleName}")
                 System.err.flush()
                 // Do not log requests: they can contain paths and runtime credentials.
+                val pgid = process?.pid()
                 try {
-                    cleanup(marker)
+                    cleanup(marker, pgid = pgid)
                     cleaned = true
                 } catch (_: Throwable) {
-                    stopping = true // Retain the registry and refuse new launches until recovery succeeds.
+                    // Retry once after a short pause; retain the registry file on failure without killing the shared supervisor.
+                    try {
+                        Thread.sleep(200)
+                        cleanup(marker, pgid = pgid)
+                        cleaned = true
+                    } catch (retryError: Throwable) {
+                        System.err.println("supervisor cleanup failed: ${retryError.javaClass.simpleName}")
+                        System.err.flush()
+                    }
                 }
                 runCatching { process?.waitFor(10, TimeUnit.SECONDS) }
                 runCatching { connection.send("{\"error\":\"process supervision ended\"}\n") }
@@ -455,7 +500,10 @@ ${'$'}| = 1; print "ok\n";
                 statuses.resolve("$marker.part").deleteIfExists()
                 statuses.resolve("$marker$RSS_SUFFIX").deleteIfExists()
                 statuses.resolve("$marker$RSS_SUFFIX.part").deleteIfExists()
-                synchronized(launchLock) { experimentMarkers.remove(marker) }
+                synchronized(launchLock) {
+                    experimentMarkers.remove(marker)
+                    experimentPgids.remove(marker)
+                }
                 connection.close()
             }
         }
@@ -493,15 +541,34 @@ ${'$'}| = 1; print "ok\n";
         return file.toFile()
     }
 
+    /** Run a short-lived inspection tool (such as `/bin/ps`) with stderr discarded and a hard stdout/wait deadline. */
+    private fun runBoundedTool(vararg argv: String, timeoutSec: Long = 5): String {
+        val proc = ProcessBuilder(*argv).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        val output = ByteArrayOutputStream()
+        val reader = Thread({
+            try { proc.inputStream.copyTo(output) } catch (_: Exception) {}
+        }, "supervisor-tool-read").apply { isDaemon = true; start() }
+        try {
+            if (!proc.waitFor(timeoutSec, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                proc.waitFor(1, TimeUnit.SECONDS)
+                throw IllegalStateException("${argv[0]} timed out")
+            }
+            reader.join(1_000)
+            check(proc.exitValue() == 0) { "${argv[0]} failed (${proc.exitValue()})" }
+            return output.toString(Charsets.UTF_8)
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
+        }
+    }
+
     /** The processes carrying [marker], by PID with their start identity. */
     fun owned(marker: String): Map<Long, String> {
         val result = HashMap<Long, String>()
         val needle = "$MARKER=$marker"
         if (mac) {
             // -E prints launch environment on Darwin; never print or persist this output.
-            val ps = ProcessBuilder("/bin/ps", "-E", "-ww", "-A", "-o", "pid=,command=").redirectErrorStream(false).start()
-            val text = ps.inputStream.bufferedReader().readText()
-            check(ps.waitFor(5, TimeUnit.SECONDS) && ps.exitValue() == 0) { "ps failed" }
+            val text = runBoundedTool("/bin/ps", "-E", "-ww", "-A", "-o", "pid=,command=")
             for (line in text.lines()) {
                 val parts = line.trim().split(Regex("\\s+"), limit = 2)
                 if (parts.size == 2 && needle in parts[1].split(Regex("\\s+"))) {
@@ -517,6 +584,45 @@ ${'$'}| = 1; print "ok\n";
                     if (entries(environ).any { it.contentEquals(bytes) }) {
                         val pid = entry.name.toLong()
                         identity(pid)?.let { result[pid] = it }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /** Processes belonging to launcher session/process group [pgid], catching children that scrub [MARKER] (e.g. `env -i`). */
+    fun groupMembers(pgid: Long): Map<Long, String> {
+        if (pgid <= 1) return emptyMap()
+        val self = ProcessHandle.current().pid()
+        val result = HashMap<Long, String>()
+        if (mac) {
+            val text = try { runBoundedTool("/bin/ps", "-A", "-o", "pid=,pgid=") } catch (_: Exception) { return emptyMap() }
+            for (line in text.lines()) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size == 2) {
+                    val pid = parts[0].toLongOrNull() ?: continue
+                    val memberPgid = parts[1].toLongOrNull() ?: continue
+                    if (memberPgid == pgid && pid != self) {
+                        identity(pid)?.let { result[pid] = it }
+                    }
+                }
+            }
+        } else {
+            Files.newDirectoryStream(Path.of("/proc")) { it.name.all(Char::isDigit) }.use { entries ->
+                for (entry in entries) {
+                    val pid = entry.name.toLongOrNull() ?: continue
+                    if (pid == self) continue
+                    val stat = try { entry.resolve("stat").readText() } catch (_: Exception) { continue }
+                    val afterComm = stat.substringAfterLast(")", "")
+                    if (afterComm.isEmpty()) continue
+                    val fields = afterComm.trim().split(" ")
+                    if (fields.size > 19) {
+                        val memberPgid = fields[2].toLongOrNull()
+                        val memberSid = fields[3].toLongOrNull()
+                        if (memberPgid == pgid || memberSid == pgid) {
+                            result[pid] = fields[19]
+                        }
                     }
                 }
             }
@@ -552,17 +658,24 @@ ${'$'}| = 1; print "ok\n";
         }
     }
 
-    /** End every process carrying [marker]: TERM and up to [graceMs] to leave, then freeze them all and kill them. */
-    fun cleanup(marker: String, graceMs: Long = 0) {
+    /** End every process carrying [marker] or still in launcher session/group [pgid]: TERM and up to [graceMs] to leave, then freeze and kill them. */
+    fun cleanup(marker: String, graceMs: Long = 0, pgid: Long? = null) {
+        val self = ProcessHandle.current().pid()
+        fun targets(): Map<Long, String> {
+            val matched = HashMap<Long, String>(owned(marker))
+            if (pgid != null) matched.putAll(groupMembers(pgid))
+            matched.remove(self)
+            return matched
+        }
         if (graceMs > 0) {
-            signal(owned(marker), "TERM")
+            signal(targets(), "TERM")
             val until = System.nanoTime() + graceMs * 1_000_000
-            while (System.nanoTime() < until && owned(marker).isNotEmpty()) Thread.sleep(50)
+            while (System.nanoTime() < until && targets().isNotEmpty()) Thread.sleep(50)
         }
         // Freeze before killing so a surviving parent cannot fork between scans.
         val found = HashMap<Long, String>()
         for (attempt in 1..20) {
-            val current = owned(marker)
+            val current = targets()
             signal(current, "STOP")
             val fresh = current.keys - found.keys
             found.putAll(current)

@@ -79,9 +79,16 @@ class WorkerInputCache(private val root: Path, private val maxBytes: Long = 8L *
             } }
             data class Entry(val key: String, val bytes: Long, val used: Long)
             val inventory = if (!Files.isDirectory(sizes)) emptyList() else Files.list(sizes).use { paths ->
-                paths.filter { SHA256.matches(it.fileName.toString()) }.map {
-                    Entry(it.fileName.toString(), Files.readString(it).toLong(), Files.getLastModifiedTime(it).toMillis())
-                }.toList().sortedBy { it.used }
+                paths.filter { SHA256.matches(it.fileName.toString()) }.toList().mapNotNull { file ->
+                    try {
+                        val parsed = Files.readString(file).trim().toLongOrNull()?.takeIf { it >= 0L }
+                        // Treat corrupt size metadata as expired so maintain() reclaims it safely instead of throwing.
+                        val used = if (parsed != null) Files.getLastModifiedTime(file).toMillis() else 0L
+                        Entry(file.fileName.toString(), parsed ?: 0L, used)
+                    } catch (_: java.io.IOException) {
+                        null
+                    }
+                }.sortedBy { it.used }
             }
             var bytes = inventory.sumOf { it.bytes }
             val removed = Files.list(root).use { paths -> paths.filter { it.fileName.toString().startsWith(".evict-") }.toList().toMutableList() }
