@@ -136,7 +136,19 @@ object OptimumClaims {
 
     /** The retained evidence of [claim]'s problem as [store] keeps it, served from the materialized `problem_evidence` index once populated. */
     fun retained(store: Store, claim: CaseResult): Evidence = claim.problem.referenceKey.let { key ->
-        Evidence(store.plans.problemEvidence(key.collection, key.problem).filter(::isAcceptedPolicy))
+        val rows = store.plans.problemEvidence(key.collection, key.problem) { problem, status, record, jobId, index ->
+            extractPoint(problem, status, record, jobId, index)?.let { p ->
+                StoredProblemEvidence(
+                    jobId, index, json.encodeToString(Scope.serializer(), p.scope),
+                    p.objective.toString(), p.witness, p.policy,
+                )
+            }
+        }
+        Evidence(rows.mapNotNull { row ->
+            val scope = runCatching { json.decodeFromString(Scope.serializer(), row.scopeJson) }.getOrNull()
+            val objective = Q.parse(row.objective)
+            if (scope != null && objective != null) Point(scope, objective, row.witnessSha256, row.checkerPolicy, row.jobId, row.caseIdx) else null
+        }.filter(::isAcceptedPolicy))
     }
 
     private val XCSP3_INTEGER_SEMANTICS = sha256Hex("xcsp3-integer-source-v1")

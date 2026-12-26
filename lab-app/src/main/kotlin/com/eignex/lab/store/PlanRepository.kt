@@ -307,65 +307,59 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
 
     /**
      * Keep the lab's verdict on case [index]'s solution claim ([com.eignex.lab.checker.LabCheck]), as JSON, replacing
-     * any earlier one. Every reader of the case sees it as its record's `labCheck` ([withLabCheck]). Also keeps the
-     * materialized `problem_evidence` index in sync for this case.
+     * any earlier one. Every reader of the case sees it as its record's `labCheck` ([withLabCheck]). Database triggers
+     * mark already-indexed problems dirty in `problem_evidence_dirty` for incremental O(1) refresh on the next read.
      */
     fun caseCheck(jobId: Long, index: Int, check: String) {
         val stored = StoredChecks.compact(check) ?: check
-        val updated = synchronized(lock) {
-            transaction {
-                val count = update("UPDATE cases SET lab_check = ? WHERE job_id = ? AND idx = ?", stored, jobId, index)
-                if (count != 0) syncProblemEvidenceLocked(jobId, index, stored)
-                count
-            }
-        }
+        val updated = synchronized(lock) { update("UPDATE cases SET lab_check = ? WHERE job_id = ? AND idx = ?", stored, jobId, index) }
         if (updated != 0) {
             synchronized(scoring) { scoring.remove(jobId) }
         }
     }
 
-    private fun syncProblemEvidenceLocked(jobId: Long, index: Int, storedCheck: String) {
-        val row = rows(
-            """SELECT p.problem, c.record, m.status
-               FROM cases c
-               JOIN problems p ON p.job_id = c.job_id AND p.idx = c.problem_idx
-               JOIN commands m ON m.job_id = c.job_id AND m.idx = c.idx
-               WHERE c.job_id = ? AND c.idx = ?""",
-            jobId, index,
-        ) { Triple(it.getString(1), it.getString(2), it.getString(3)) }.firstOrNull() ?: return
-        val problem = runCatching { Json.decodeFromString<Problem>(row.first) }.getOrNull() ?: return
-        val status = runCatching { Status.valueOf(row.third) }.getOrNull() ?: return
-        val key = problem.referenceKey
-        if (status != Status.DONE) {
-            update("DELETE FROM problem_evidence WHERE job_id = ? AND case_idx = ?", jobId, index)
-            // If checked before commandFinished marks DONE, clear the lazy watermark so the next read refreshes.
-            update("DELETE FROM problem_evidence_indexed WHERE collection = ? AND problem = ?", key.collection, key.problem)
-            return
-        }
-        val record = withLabCheck(row.second?.let(::recordOf), StoredChecks.inflate(storedCheck))
-        val point = com.eignex.lab.analysis.OptimumClaims.extractPoint(problem, status, record, jobId, index)
-        if (point != null) {
-            val scopeJson = Json.encodeToString(com.eignex.lab.analysis.OptimumClaims.Scope.serializer(), point.scope)
-            update(
-                """INSERT OR REPLACE INTO problem_evidence (collection, problem, job_id, case_idx, scope_json, objective, witness_sha256, checker_policy)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                key.collection, key.problem, jobId, index, scopeJson, point.objective.toString(), point.witness, point.policy,
-            )
-        } else {
-            update("DELETE FROM problem_evidence WHERE job_id = ? AND case_idx = ?", jobId, index)
-        }
-    }
-
     /**
-     * Materialized checked points for ([collection], [problem]), served directly from `problem_evidence` once indexed.
-     * On first access for a legacy unindexed problem, scans only checked `DONE` cases using each case's own stored
-     * [Problem] metadata and caches the extracted points if `check_revisions` did not advance concurrently.
+     * Materialized checked evidence rows for ([collection], [problem]), served directly from `problem_evidence` once
+     * indexed and clean. Dirty rows (from new checks, record compaction, or status transitions) are refreshed
+     * incrementally by primary key; unindexed legacy problems are lazily scanned once across checked `DONE` cases.
      */
-    internal fun problemEvidence(collection: String, problem: String): List<com.eignex.lab.analysis.OptimumClaims.Point> {
-        readProblemEvidence(collection, problem)?.let { return it }
-        val (revBefore, computed) = reading {
+    internal fun problemEvidence(
+        collection: String,
+        problem: String,
+        extract: (Problem, Status, JsonElement?, Long, Int) -> StoredProblemEvidence?,
+    ): List<StoredProblemEvidence> {
+        val snapshot = reading {
             val rev = rows("SELECT revision FROM check_revisions WHERE job_id = 0") { it.getLong(1) }.firstOrNull() ?: 0L
-            val points = rows(
+            val indexed = rows("SELECT 1 FROM problem_evidence_indexed WHERE collection = ? AND problem = ?", collection, problem) { 1 }.isNotEmpty()
+            if (indexed) {
+                val dirty = rows(
+                    "SELECT job_id, case_idx FROM problem_evidence_dirty WHERE collection = ? AND problem = ?",
+                    collection, problem,
+                ) { it.getLong(1) to it.getInt(2) }
+                val stored = readStoredEvidenceLocked(collection, problem)
+                if (dirty.isEmpty()) return@reading EvidenceSnapshot(rev, indexed = true, dirty = emptyList(), rows = stored, refreshed = emptyMap())
+                val dirtySet = dirty.toSet()
+                val refreshed = LinkedHashMap<Pair<Long, Int>, StoredProblemEvidence?>(dirty.size)
+                for ((jobId, caseIdx) in dirty) {
+                    val row = rows(
+                        """SELECT p.problem, $OPTIMUM_EVIDENCE_RECORD, c.lab_check, m.status
+                           FROM cases c
+                           JOIN problems p ON p.job_id = c.job_id AND p.idx = c.problem_idx
+                           JOIN commands m ON m.job_id = c.job_id AND m.idx = c.idx
+                           WHERE c.job_id = ? AND c.idx = ?""",
+                        jobId, caseIdx,
+                    ) { r ->
+                        val storedProblem = runCatching { Json.decodeFromString<Problem>(r.getString(1)) }.getOrNull() ?: return@rows null
+                        val status = runCatching { Status.valueOf(r.getString(4)) }.getOrNull() ?: return@rows null
+                        val record = withLabCheck(r.getString(2)?.let(::recordOf), r.getString(3)?.let(StoredChecks::inflate))
+                        extract(storedProblem, status, record, jobId, caseIdx)
+                    }.firstOrNull()
+                    refreshed[jobId to caseIdx] = row
+                }
+                val merged = stored.filterNot { (it.jobId to it.caseIdx) in dirtySet } + refreshed.values.filterNotNull()
+                return@reading EvidenceSnapshot(rev, indexed = true, dirty = dirty, rows = merged, refreshed = refreshed)
+            }
+            val computed = rows(
                 """SELECT p.problem, c.job_id, c.idx, $OPTIMUM_EVIDENCE_RECORD, c.lab_check
                    FROM problems p
                    JOIN cases c ON c.job_id = p.job_id AND c.problem_idx = p.idx
@@ -377,36 +371,79 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
             ) { r ->
                 val storedProblem = runCatching { Json.decodeFromString<Problem>(r.getString(1)) }.getOrNull() ?: return@rows null
                 val record = withLabCheck(r.getString(4)?.let(::recordOf), r.getString(5)?.let(StoredChecks::inflate))
-                com.eignex.lab.analysis.OptimumClaims.extractPoint(storedProblem, Status.DONE, record, r.getLong(2), r.getInt(3))
+                extract(storedProblem, Status.DONE, record, r.getLong(2), r.getInt(3))
             }.filterNotNull()
-            rev to points
+            EvidenceSnapshot(rev, indexed = false, dirty = emptyList(), rows = computed, refreshed = emptyMap())
         }
-        cacheProblemEvidence(collection, problem, revBefore, computed)
-        return computed
+        if (snapshot.indexed && snapshot.dirty.isNotEmpty()) {
+            flushDirtyProblemEvidence(collection, problem, snapshot.revision, snapshot.refreshed)
+        } else if (!snapshot.indexed) {
+            cacheProblemEvidence(collection, problem, snapshot.revision, snapshot.rows)
+        }
+        return snapshot.rows
     }
 
-    /** Materialized checked points for ([collection], [problem]), or null if the problem has not been indexed yet. */
-    internal fun readProblemEvidence(collection: String, problem: String): List<com.eignex.lab.analysis.OptimumClaims.Point>? = reading {
+    /** Materialized clean evidence rows for ([collection], [problem]), or null if unindexed or dirty. */
+    internal fun readProblemEvidence(collection: String, problem: String): List<StoredProblemEvidence>? = reading {
         val indexed = rows("SELECT 1 FROM problem_evidence_indexed WHERE collection = ? AND problem = ?", collection, problem) { 1 }.isNotEmpty()
         if (!indexed) return@reading null
-        rows(
-            "SELECT job_id, case_idx, scope_json, objective, witness_sha256, checker_policy FROM problem_evidence WHERE collection = ? AND problem = ?",
-            collection, problem,
-        ) { r ->
-            val scope = runCatching { Json.decodeFromString(com.eignex.lab.analysis.OptimumClaims.Scope.serializer(), r.getString(3)) }.getOrNull()
-            val obj = com.eignex.lab.analysis.OptimumClaims.Q.parse(r.getString(4))
-            if (scope != null && obj != null) {
-                com.eignex.lab.analysis.OptimumClaims.Point(scope, obj, r.getString(5), r.getString(6), r.getLong(1), r.getInt(2))
-            } else null
-        }.filterNotNull()
+        val dirty = rows("SELECT 1 FROM problem_evidence_dirty WHERE collection = ? AND problem = ? LIMIT 1", collection, problem) { 1 }.isNotEmpty()
+        if (dirty) return@reading null
+        readStoredEvidenceLocked(collection, problem)
     }
 
-    /** Persist lazily-scanned evidence for ([collection], [problem]) iff [checkRevision] did not advance concurrently. */
+    private fun readStoredEvidenceLocked(collection: String, problem: String): List<StoredProblemEvidence> = rows(
+        "SELECT job_id, case_idx, scope_json, objective, witness_sha256, checker_policy FROM problem_evidence WHERE collection = ? AND problem = ?",
+        collection, problem,
+    ) { r ->
+        StoredProblemEvidence(r.getLong(1), r.getInt(2), r.getString(3), r.getString(4), r.getString(5), r.getString(6))
+    }
+
+    private class EvidenceSnapshot(
+        val revision: Long,
+        val indexed: Boolean,
+        val dirty: List<Pair<Long, Int>>,
+        val rows: List<StoredProblemEvidence>,
+        val refreshed: Map<Pair<Long, Int>, StoredProblemEvidence?>,
+    )
+
+    private fun flushDirtyProblemEvidence(
+        collection: String,
+        problem: String,
+        expectedRevision: Long,
+        refreshed: Map<Pair<Long, Int>, StoredProblemEvidence?>,
+    ) {
+        try {
+            synchronized(lock) {
+                transaction {
+                    val currentRevision = rows("SELECT revision FROM check_revisions WHERE job_id = 0") { it.getLong(1) }.firstOrNull() ?: 0L
+                    if (currentRevision != expectedRevision) return@transaction
+                    connection.sqlPrepared(
+                        """INSERT OR REPLACE INTO problem_evidence (collection, problem, job_id, case_idx, scope_json, objective, witness_sha256, checker_policy)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ) { upsert ->
+                        for ((key, row) in refreshed) {
+                            if (row != null) {
+                                upsert.update(collection, problem, row.jobId, row.caseIdx, row.scopeJson, row.objective, row.witnessSha256, row.checkerPolicy)
+                            } else {
+                                update("DELETE FROM problem_evidence WHERE job_id = ? AND case_idx = ?", key.first, key.second)
+                            }
+                            update("DELETE FROM problem_evidence_dirty WHERE job_id = ? AND case_idx = ?", key.first, key.second)
+                        }
+                    }
+                }
+            }
+        } catch (_: java.sql.SQLException) {
+            // Read-only database or transient lock contention: caller still holds the freshly computed evidence.
+        }
+    }
+
+    /** Persist lazily-scanned evidence for ([collection], [problem]) iff `check_revisions` did not advance concurrently. */
     private fun cacheProblemEvidence(
         collection: String,
         problem: String,
         expectedRevision: Long,
-        points: List<com.eignex.lab.analysis.OptimumClaims.Point>,
+        points: List<StoredProblemEvidence>,
     ) {
         try {
             synchronized(lock) {
@@ -415,16 +452,16 @@ class PlanRepository internal constructor(db: Database, lock: Any) : Repository(
                     if (currentRevision != expectedRevision) return@transaction
                     val alreadyIndexed = rows("SELECT 1 FROM problem_evidence_indexed WHERE collection = ? AND problem = ?", collection, problem) { 1 }.isNotEmpty()
                     if (alreadyIndexed) return@transaction
+                    update("DELETE FROM problem_evidence WHERE collection = ? AND problem = ?", collection, problem)
                     connection.sqlPrepared(
                         """INSERT OR REPLACE INTO problem_evidence (collection, problem, job_id, case_idx, scope_json, objective, witness_sha256, checker_policy)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     ) { upsert ->
                         for (point in points) {
-                            val jobId = point.job ?: continue
-                            val scopeJson = Json.encodeToString(com.eignex.lab.analysis.OptimumClaims.Scope.serializer(), point.scope)
-                            upsert.update(collection, problem, jobId, point.index, scopeJson, point.objective.toString(), point.witness, point.policy)
+                            upsert.update(collection, problem, point.jobId, point.caseIdx, point.scopeJson, point.objective, point.witnessSha256, point.checkerPolicy)
                         }
                     }
+                    update("DELETE FROM problem_evidence_dirty WHERE collection = ? AND problem = ?", collection, problem)
                     update("INSERT OR IGNORE INTO problem_evidence_indexed (collection, problem) VALUES (?, ?)", collection, problem)
                 }
             }
@@ -625,3 +662,13 @@ private const val PROVENANCE_TOUCH_INTERVAL_MS = 3_600_000L
 
 private const val PAGE_JOBS = 8
 private const val PAGE_CHARACTERS = 16L * 1024 * 1024
+
+/** One materialized checked optimum-claim evidence point stored in `problem_evidence`. */
+internal data class StoredProblemEvidence(
+    val jobId: Long,
+    val caseIdx: Int,
+    val scopeJson: String,
+    val objective: String,
+    val witnessSha256: String,
+    val checkerPolicy: String,
+)

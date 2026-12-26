@@ -158,8 +158,10 @@ internal object Schema {
         } },
         // 32: materialize verified optimum-claim evidence points per (collection, problem) so OptimumClaims.qualify
         // avoids N+1 full-history finalWitness loads and SHA-256 hashing. Populated lazily per problem and updated
-        // incrementally on caseCheck, keeping migration instantaneous on large databases.
+        // incrementally via problem_evidence_dirty on indexed problems, keeping migration instantaneous on large DBs.
         { db -> db.createStatement().use { s ->
+            val colExpr = "json_extract(p.problem, '${'$'}.collection')"
+            val probExpr = "COALESCE(json_extract(p.problem, '${'$'}.benchCase.attributes.problem'), json_extract(p.problem, '${'$'}.problem'))"
             s.execute("""CREATE TABLE IF NOT EXISTS problem_evidence (
                 collection TEXT NOT NULL,
                 problem TEXT NOT NULL,
@@ -177,40 +179,66 @@ internal object Schema {
                 problem TEXT NOT NULL,
                 PRIMARY KEY (collection, problem)
             )""")
+            s.execute("""CREATE TABLE IF NOT EXISTS problem_evidence_dirty (
+                collection TEXT NOT NULL,
+                problem TEXT NOT NULL,
+                job_id INTEGER NOT NULL,
+                case_idx INTEGER NOT NULL,
+                PRIMARY KEY (job_id, case_idx)
+            )""")
+            s.execute("CREATE INDEX IF NOT EXISTS problem_evidence_dirty_lookup ON problem_evidence_dirty (collection, problem)")
+            s.execute("""CREATE TRIGGER IF NOT EXISTS problem_evidence_check_inserted AFTER INSERT ON cases
+                WHEN NEW.lab_check IS NOT NULL BEGIN
+                INSERT OR REPLACE INTO problem_evidence_dirty (collection, problem, job_id, case_idx)
+                SELECT $colExpr, $probExpr, NEW.job_id, NEW.idx
+                FROM problems p
+                JOIN problem_evidence_indexed i ON i.collection = $colExpr AND i.problem = $probExpr
+                WHERE p.job_id = NEW.job_id AND p.idx = NEW.problem_idx;
+                END""")
+            s.execute("""CREATE TRIGGER IF NOT EXISTS problem_evidence_check_updated AFTER UPDATE OF lab_check ON cases
+                WHEN OLD.lab_check IS NOT NEW.lab_check AND NEW.lab_check IS NOT NULL BEGIN
+                INSERT OR REPLACE INTO problem_evidence_dirty (collection, problem, job_id, case_idx)
+                SELECT $colExpr, $probExpr, NEW.job_id, NEW.idx
+                FROM problems p
+                JOIN problem_evidence_indexed i ON i.collection = $colExpr AND i.problem = $probExpr
+                WHERE p.job_id = NEW.job_id AND p.idx = NEW.problem_idx;
+                END""")
             s.execute("""CREATE TRIGGER IF NOT EXISTS problem_evidence_check_cleared AFTER UPDATE OF lab_check ON cases
                 WHEN OLD.lab_check IS NOT NULL AND NEW.lab_check IS NULL BEGIN
                 DELETE FROM problem_evidence WHERE job_id = NEW.job_id AND case_idx = NEW.idx;
+                DELETE FROM problem_evidence_dirty WHERE job_id = NEW.job_id AND case_idx = NEW.idx;
                 END""")
             s.execute("""CREATE TRIGGER IF NOT EXISTS problem_evidence_case_record AFTER UPDATE OF record ON cases
                 WHEN OLD.record IS NOT NEW.record AND NEW.lab_check IS NOT NULL BEGIN
-                DELETE FROM problem_evidence WHERE job_id = NEW.job_id AND case_idx = NEW.idx;
-                DELETE FROM problem_evidence_indexed WHERE (collection, problem) IN (
-                    SELECT json_extract(p.problem, '${'$'}.collection'),
-                           COALESCE(json_extract(p.problem, '${'$'}.benchCase.attributes.problem'), json_extract(p.problem, '${'$'}.problem'))
-                    FROM problems p WHERE p.job_id = NEW.job_id AND p.idx = NEW.problem_idx
-                );
+                INSERT OR REPLACE INTO problem_evidence_dirty (collection, problem, job_id, case_idx)
+                SELECT $colExpr, $probExpr, NEW.job_id, NEW.idx
+                FROM problems p
+                JOIN problem_evidence_indexed i ON i.collection = $colExpr AND i.problem = $probExpr
+                WHERE p.job_id = NEW.job_id AND p.idx = NEW.problem_idx;
                 UPDATE check_revisions SET revision = revision + 1 WHERE job_id = 0;
                 END""")
             s.execute("""CREATE TRIGGER IF NOT EXISTS problem_evidence_case_delete AFTER DELETE ON cases BEGIN
                 DELETE FROM problem_evidence WHERE job_id = OLD.job_id AND case_idx = OLD.idx;
+                DELETE FROM problem_evidence_dirty WHERE job_id = OLD.job_id AND case_idx = OLD.idx;
                 END""")
             s.execute("""CREATE TRIGGER IF NOT EXISTS problem_evidence_cmd_status AFTER UPDATE OF status ON commands
                 WHEN OLD.status = 'DONE' AND NEW.status != 'DONE'
                   AND EXISTS (SELECT 1 FROM cases c WHERE c.job_id = NEW.job_id AND c.idx = NEW.idx AND c.lab_check IS NOT NULL)
                 BEGIN
                 DELETE FROM problem_evidence WHERE job_id = NEW.job_id AND case_idx = NEW.idx;
+                DELETE FROM problem_evidence_dirty WHERE job_id = NEW.job_id AND case_idx = NEW.idx;
                 UPDATE check_revisions SET revision = revision + 1 WHERE job_id = 0;
                 END""")
             s.execute("""CREATE TRIGGER IF NOT EXISTS problem_evidence_cmd_done AFTER UPDATE OF status ON commands
                 WHEN OLD.status != 'DONE' AND NEW.status = 'DONE'
                   AND EXISTS (SELECT 1 FROM cases c WHERE c.job_id = NEW.job_id AND c.idx = NEW.idx AND c.lab_check IS NOT NULL)
                 BEGIN
-                DELETE FROM problem_evidence_indexed WHERE (collection, problem) IN (
-                    SELECT json_extract(p.problem, '${'$'}.collection'),
-                           COALESCE(json_extract(p.problem, '${'$'}.benchCase.attributes.problem'), json_extract(p.problem, '${'$'}.problem'))
-                    FROM cases c JOIN problems p ON p.job_id = c.job_id AND p.idx = c.problem_idx
-                    WHERE c.job_id = NEW.job_id AND c.idx = NEW.idx
-                );
+                INSERT OR REPLACE INTO problem_evidence_dirty (collection, problem, job_id, case_idx)
+                SELECT $colExpr, $probExpr, c.job_id, c.idx
+                FROM cases c
+                JOIN problems p ON p.job_id = c.job_id AND p.idx = c.problem_idx
+                JOIN problem_evidence_indexed i ON i.collection = $colExpr AND i.problem = $probExpr
+                WHERE c.job_id = NEW.job_id AND c.idx = NEW.idx;
                 UPDATE check_revisions SET revision = revision + 1 WHERE job_id = 0;
                 END""")
             s.execute("DROP TRIGGER IF EXISTS jobs_cascade")
@@ -232,6 +260,7 @@ internal object Schema {
                 DELETE FROM trend_point_problems WHERE job_id = OLD.id;
                 DELETE FROM check_revisions WHERE job_id = OLD.id;
                 DELETE FROM problem_evidence WHERE job_id = OLD.id;
+                DELETE FROM problem_evidence_dirty WHERE job_id = OLD.id;
                 END""")
         } },
     )
@@ -285,5 +314,5 @@ internal object Schema {
     /** Every table that keeps rows of one job, by `job_id`: what deleting the job deletes. */
     val JOB_TABLES = listOf("commands", "arms", "problems", "cases", "holds", "execution_ingestion", "execution_checks",
         "execution_queue_recipes", "execution_selections", "execution_events", "iteration_attempts", "execution_outbox",
-        "execution_sessions", "trend_points", "trend_point_problems", "check_revisions", "problem_evidence")
+        "execution_sessions", "trend_points", "trend_point_problems", "check_revisions", "problem_evidence", "problem_evidence_dirty")
 }
