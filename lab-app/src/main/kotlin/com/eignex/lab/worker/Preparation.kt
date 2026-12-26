@@ -36,6 +36,12 @@ internal fun workerExecutionEnvironment(mac: Boolean, environment: Map<String, S
  */
 internal const val DECLARED_INPUTS = "LAB_DECLARED_INPUTS"
 
+/**
+ * Set during the first-use materialization fallback after [SharedInputs.MissingInputs], so a bench that keeps planning
+ * from committed indexes even when [DECLARED_INPUTS] is unset knows it must materialize the missing input bytes.
+ */
+internal const val MATERIALIZE_INPUTS = "LAB_MATERIALIZE_INPUTS"
+
 /** Where a cloud preparation reads accepted build archives ([ReusableBuild]): the regional store, by content hash. */
 internal interface AcceptedBuildStore {
     /** Whether the store holds [bundle]'s archive, so that the coordinator can accept it for this job and its solves read it. */
@@ -110,7 +116,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
         }
         val env = workerEnvironment(os == "mac") + (inputSigner?.let { mapOf("LAB_INPUT_SIGNER" to it) } ?: emptyMap())
         // A bench's `describe` and `plan` must select from committed metadata and indexes without network fetches.
-        val offlineEnv = (env - setOf("LAB_CORPUS_MIRROR", "LAB_CORPUS_MIRROR_WRITE")) + mapOf(
+        val offlineEnv = (env - setOf("LAB_CORPUS_MIRROR", "LAB_CORPUS_MIRROR_WRITE", MATERIALIZE_INPUTS)) + mapOf(
             "http_proxy" to "http://127.0.0.1:1",
             "https_proxy" to "http://127.0.0.1:1",
             "HTTP_PROXY" to "http://127.0.0.1:1",
@@ -289,7 +295,7 @@ internal class PreparationExecutor(private val supervisor: ProcessSupervisor, pr
                 run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString(), offline = true), planFile, planEnv)
                 // Arms share one corpus, so whichever arm planned can materialize unstored declared inputs on first use.
                 materialize = {
-                    run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString()), directory.resolve("bench-materialized-plan.jsonl"), env)
+                    run(tree, prefix + BenchRuns.invocation(tree, bench, "plan", request.toString()), directory.resolve("bench-materialized-plan.jsonl"), env + (MATERIALIZE_INPUTS to "true"))
                 }
                 val plan = com.eignex.lab.bench.BenchProtocol.json.decodeFromString<com.eignex.lab.bench.BenchPlan>(Files.readString(planFile))
                 BenchCases.resources(plan)

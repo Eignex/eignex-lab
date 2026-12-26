@@ -1610,10 +1610,14 @@ class PortableWorkerTest {
                             System.out.print("{\"id\":\"fixture\",\"description\":\"materialize fallback\"}");
                         } else if ("plan".equals(args[0])) {
                             if ("true".equals(System.getenv("LAB_DECLARED_INPUTS"))) {
-                                if (!"127.0.0.1".equals(System.getProperty("http.proxyHost"))) {
+                                if (!"127.0.0.1".equals(System.getProperty("http.proxyHost")) ||
+                                    "true".equals(System.getenv("LAB_MATERIALIZE_INPUTS"))) {
                                     throw new Exception("plan must remain offline");
                                 }
                             } else {
+                                if (!"true".equals(System.getenv("LAB_MATERIALIZE_INPUTS"))) {
+                                    throw new Exception("materialize must set LAB_MATERIALIZE_INPUTS=true");
+                                }
                                 Path dest = Path.of(System.getenv("LAB_CORPUS")).resolve("mzn/model.mzn");
                                 Files.createDirectories(dest.getParent());
                                 HttpURLConnection conn = (HttpURLConnection) URI.create("$url").toURL().openConnection();
