@@ -1,6 +1,7 @@
 package com.eignex.lab.capacity
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -30,9 +31,16 @@ class HostBootstrapTokens(
     private val secretFile: Path,
     private val clock: () -> Long = System::currentTimeMillis,
     private val random: SecureRandom = SecureRandom(),
+    private val stateFile: Path? = null,
 ) {
+    @Serializable
     private data class Entry(val pool: String, val expiresAt: Long)
     private val active = ConcurrentHashMap<String, Entry>()
+    private val persistLock = Any()
+
+    init {
+        loadPersisted()
+    }
 
     /** Issue a single-use token scoped to [pool], valid for [ttlSeconds] (60..900 s). */
     fun issue(pool: String, ttlSeconds: Long = DEFAULT_TTL_SECONDS): HostBootstrapTokenResponse {
@@ -40,37 +48,83 @@ class HostBootstrapTokens(
         require(ttlSeconds in MIN_TTL_SECONDS..MAX_TTL_SECONDS) {
             "bootstrap token TTL must be between $MIN_TTL_SECONDS and $MAX_TTL_SECONDS seconds"
         }
-        val now = clock()
-        prune(now)
-        check(active.size < MAX_ACTIVE_TOKENS) { "too many pending host bootstrap tokens" }
-        val bytes = ByteArray(TOKEN_BYTES)
-        random.nextBytes(bytes)
-        val token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-        val expiresAt = now + ttlSeconds * 1000L
-        active[digest(token)] = Entry(pool, expiresAt)
-        return HostBootstrapTokenResponse(token, expiresAt)
+        return synchronized(persistLock) {
+            val now = clock()
+            prune(now)
+            check(active.size < MAX_ACTIVE_TOKENS) { "too many pending host bootstrap tokens" }
+            val bytes = ByteArray(TOKEN_BYTES)
+            random.nextBytes(bytes)
+            val token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+            val expiresAt = now + ttlSeconds * 1000L
+            active[digest(token)] = Entry(pool, expiresAt)
+            persistLocked(now)
+            HostBootstrapTokenResponse(token, expiresAt)
+        }
     }
 
     /**
      * Atomically consume [token] and return the host mTLS secret JSON from [secretFile], or null when [token] is
-     * missing, unknown, already redeemed, or expired.
+     * missing, unknown, already redeemed, expired, or scoped to a different [expectedPool].
      */
-    fun consume(token: String): String? {
+    fun consume(token: String, expectedPool: String? = null): String? {
         if (token.isBlank() || token.length > MAX_TOKEN_LENGTH) return null
-        val entry = active.remove(digest(token)) ?: return null
-        if (clock() > entry.expiresAt) return null
+        val hash = digest(token)
+        val entry = synchronized(persistLock) {
+            val existing = active[hash] ?: return null
+            val now = clock()
+            if (now > existing.expiresAt) {
+                active.remove(hash)
+                persistLocked(now)
+                return null
+            }
+            if (expectedPool != null && existing.pool != expectedPool) return null
+            active.remove(hash)
+            persistLocked(now)
+            existing
+        }
         val content = Files.readString(secretFile).trim()
         validateSecret(content)
         return content
     }
 
-    internal fun activeCount(): Int {
+    internal fun activeCount(): Int = synchronized(persistLock) {
         prune(clock())
-        return active.size
+        active.size
     }
 
     private fun prune(now: Long) {
         active.entries.removeIf { it.value.expiresAt < now }
+    }
+
+    private fun loadPersisted() {
+        val file = stateFile ?: return
+        if (!Files.isRegularFile(file)) return
+        val loaded = runCatching {
+            Json.decodeFromString<Map<String, Entry>>(Files.readString(file))
+        }.getOrNull() ?: return
+        val now = clock()
+        for ((hash, entry) in loaded) {
+            if (entry.expiresAt >= now && active.size < MAX_ACTIVE_TOKENS) {
+                active[hash] = entry
+            }
+        }
+    }
+
+    private fun persistLocked(now: Long) {
+        val file = stateFile ?: return
+        prune(now)
+        val parent = file.toAbsolutePath().parent
+        Files.createDirectories(parent)
+        val tmp = Files.createTempFile(parent, ".host-bootstrap-", ".tmp")
+        try {
+            try {
+                Files.setPosixFilePermissions(tmp, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+            } catch (_: UnsupportedOperationException) {}
+            Files.writeString(tmp, Json.encodeToString(active.toMap()))
+            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
     }
 
     private fun digest(token: String): String =

@@ -46,6 +46,10 @@ private data class CapacityState(
     val idleSince: Map<String, Long> = emptyMap(),
     /** Each pool's last desired size: what a pool whose inventory goes stale holds. */
     val desired: Map<String, Int> = emptyMap(),
+    /** When each short Spot pool's unmet work began waiting on its shortage (persisted across coordinator restarts). */
+    val spotWaitingSince: Map<String, Long> = emptyMap(),
+    /** Recent Spot reclaims and last-seen counted instances per Spot pool (persisted across coordinator restarts). */
+    val reclaims: SpotReclaims.State = SpotReclaims.State(),
 )
 
 /**
@@ -246,10 +250,10 @@ class CapacityCollector(
     private val startupFile = stateFile.resolveSibling("capacity-startup-state.json")
     private var startupState = if (Files.isRegularFile(startupFile)) Json.decodeFromString<CapacityStartupState>(Files.readString(startupFile)) else CapacityStartupState()
     private var startupDurable = true
-    /** When each short Spot pool's work began waiting on its shortage; a restart starts the wait again. */
-    private var spotWaitingSince = emptyMap<String, Long>()
-    /** Each Spot pool's instances as last seen, to tell a reclaim from a scale-in; a restart forgets recent reclaims. */
-    private var reclaims = SpotReclaims.State()
+    /** When each short Spot pool's work began waiting on its shortage; persisted in [stateFile]. */
+    private var spotWaitingSince = state.spotWaitingSince
+    /** Each Spot pool's instances as last seen, to tell a reclaim from a scale-in; persisted in [stateFile]. */
+    private var reclaims = state.reclaims
     /** How long each pool's provider target has been away from its desired size; a restart starts the wait again. */
     private var scaler = ScalerWatch.State()
     private val pools = settings.pools.associateBy { it.id }
@@ -305,14 +309,22 @@ class CapacityCollector(
                 else -> node
             }
         }
-        // A job already seen active on a capacity node needs no per-job lookup; others (native, unplaced) still ask Nomad.
+        // A job already seen active on a capacity node needs no per-job lookup; native sessions never need cloud capacity.
         val active = CapacityObservation.activeJobs(allocations.values.flatten())
-        val pending = store.execution.liveSessions().filter { s -> s.desired == Desired.RUN && (s.executionClass != ExecutionClass.SOLVE || store.unclaimed(s.jobId) > 0) && store.jobHeader(s.jobId)?.let { it.status.isActive && !it.paused && !it.cancelRequested } == true &&
-            s.nomadJobId !in active && !nomad.hasActiveAllocation(s.nomadJobId) }
-        val demands = pending.mapNotNull { s ->
-            val job = store.jobHeader(s.jobId) ?: return@mapNotNull null
+        val activeJobsList = store.activeJobs()
+        val activeJobsById = activeJobsList.associateBy { it.id }
+        val unclaimedByJob = HashMap<Long, Int>()
+        fun unclaimed(jobId: Long): Int = unclaimedByJob.getOrPut(jobId) { store.unclaimed(jobId) }
+        val demands = store.execution.liveSessions().mapNotNull { s ->
+            if (s.desired != Desired.RUN) return@mapNotNull null
+            val job = activeJobsById[s.jobId] ?: return@mapNotNull null
+            if (!job.status.isActive || job.paused || job.cancelRequested) return@mapNotNull null
+            if (s.executionClass == ExecutionClass.SOLVE && unclaimed(s.jobId) == 0) return@mapNotNull null
+            val placement = store.execution.placement(s.id)
+            if (placement.native || placement.nodeClass == null) return@mapNotNull null
+            if (s.nomadJobId in active || nomad.hasActiveAllocation(s.nomadJobId)) return@mapNotNull null
             val (budget, placementTags) = store.execution.manifestDemand(s.id)
-            CapacityObservation.deriveDemand(s, budget, store.execution.placement(s.id), job, settings, localTags, placementTags)
+            CapacityObservation.deriveDemand(s, budget, placement, job, settings, localTags, placementTags)
         }.filter { it.pool !in stalePools }
         val inventoryAge = fresh.maxOf { (at - it.observedAt).coerceAtLeast(0) }
         check(inventoryAge + (monotonic() - started) / 1_000_000 <= FRESH_MS) { "capacity collection exceeded freshness bound" }
@@ -334,8 +346,8 @@ class CapacityCollector(
             waitingJobs.filterValues { it > 0 }.keys + leases.map { it.pool }, at)
         val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince, reclaimed).filterValues { it !in stalePools }
         val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
-            else CapacityObservation.unqueued(settings, store.activeJobs(), store.schedules.all(),
-                unclaimed = store::unclaimed, poolCompatible = ::preparedMatchesPool)
+            else CapacityObservation.unqueued(settings, activeJobsList, store.schedules.all(),
+                unclaimed = ::unclaimed, poolCompatible = ::preparedMatchesPool)
         fun ready(pool: String) = observations.count { it.pool == pool && it.state == CapacityNodeState.READY }
         val effective = settings.copy(pools = settings.pools.map { pool -> when {
             pool.id in fallbacks -> pool.copy(warmNodes = minOf(pool.warmNodes, ready(pool.id)))
@@ -365,7 +377,8 @@ class CapacityCollector(
             growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued,
             reservedVcpus = reservedVcpus, reservedGroupVcpus = reservedGroupVcpus)
         val decision = evaluated.copy(desired = evaluated.desired + held)
-        state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired)
+        state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired,
+            spotWaitingSince = spotWaitingSince, reclaims = reclaims)
         saveState()
         val startupFailures = instances.filter { CapacityStartup.key(it) !in registered && CapacityStartup.expired(it, at) }
             .groupBy { it.pool }.mapValues { (_, failed) -> "${failed.size} instances exceeded Nomad registration grace; replacement pending" } +

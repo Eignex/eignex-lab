@@ -50,6 +50,7 @@ internal object SpotReclaims {
     const val SHRINK_GRACE_MS = 180_000L
 
     /** Each pool's counted instances as last observed, when it last wanted fewer, and when it last lost one to a reclaim. */
+    @kotlinx.serialization.Serializable
     data class State(val members: Map<String, Set<String>> = emptyMap(), val shrunkAt: Map<String, Long> = emptyMap(),
                      val reclaimedAt: Map<String, Long> = emptyMap())
 

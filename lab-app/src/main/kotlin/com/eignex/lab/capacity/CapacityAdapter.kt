@@ -150,7 +150,8 @@ object CapacityAdapter {
      * agree with every [expected] field, such as `maxNodes` 4; else [CapacityRejected] naming what differs. Without a
      * contract, nothing is checked.
      */
-    fun checkContract(contract: String?, pool: String, expected: Map<String, Int> = emptyMap()): JsonObject? {
+    fun checkContract(contract: String?, pool: String, expected: Map<String, Int> = emptyMap(),
+                      expectedStrings: Map<String, String> = emptyMap()): JsonObject? {
         if (contract == null) return null
         val value = Json.parseToJsonElement(Files.readString(Path.of(contract))) as JsonObject
         if ((value["schemaVersion"] as? JsonPrimitive)?.intOrNull != com.eignex.lab.domain.CapacityContract.SCHEMA_VERSION) {
@@ -158,10 +159,15 @@ object CapacityAdapter {
         }
         val pools = (value.getValue("pools") as JsonArray).map { it as JsonObject }.associateBy { it.getValue("id").jsonPrimitive.content }
         val found = pools[pool] ?: throw CapacityRejected("capacity pool $pool is not in the contract")
-        val different = expected.filter { (key, mine) -> (found[key] as? JsonPrimitive)?.intOrNull != mine }
+        val differentInts = expected.filter { (key, mine) -> (found[key] as? JsonPrimitive)?.intOrNull != mine }
+            .map { (key, mine) -> "$key $mine here, ${found[key]?.let { (it as? JsonPrimitive)?.content ?: it } ?: "None"} there" }
+        val differentStrings = expectedStrings.filter { (key, mine) ->
+            val remote = (found[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            remote != null && remote != mine
+        }.map { (key, mine) -> "$key $mine here, ${(found[key] as JsonPrimitive).content} there" }
+        val different = differentInts + differentStrings
         if (different.isNotEmpty()) {
-            throw CapacityRejected("capacity pool $pool differs from the contract: " +
-                different.entries.joinToString(", ") { (key, mine) -> "$key $mine here, ${found[key]?.let { (it as? JsonPrimitive)?.content ?: it } ?: "None"} there" })
+            throw CapacityRejected("capacity pool $pool differs from the contract: " + different.joinToString(", "))
         }
         return found
     }
@@ -210,15 +216,21 @@ object CapacityAdapter {
         else -> error.javaClass.simpleName
     }
 
-    /** [task] for each of [items], at most four at a time; the first failure fails the whole. */
-    fun <T, R> parallel(items: List<T>, task: (T) -> R): List<R> {
-        val executor = Executors.newFixedThreadPool(minOf(4, items.size).coerceAtLeast(1)) { Thread(it).apply { isDaemon = true } }
-        try {
-            return executor.invokeAll(items.map { item -> Callable { task(item) } }).map { future ->
-                try { future.get() } catch (error: ExecutionException) { throw error.cause ?: error }
-            }
-        } finally {
-            executor.shutdownNow()
+    internal val inventoryPool = Executors.newFixedThreadPool(4) { task ->
+        Thread(task, "capacity-inventory-io").apply { isDaemon = true }
+    }
+    internal val renewalPool = Executors.newFixedThreadPool(4) { task ->
+        Thread(task, "capacity-renewal-io").apply { isDaemon = true }
+    }
+
+    /** [task] for each of [items], at most four at a time on [inventoryPool]; the first failure fails the whole. */
+    fun <T, R> parallel(items: List<T>, task: (T) -> R): List<R> = parallel(items, inventoryPool, task)
+
+    /** [task] for each of [items], at most four at a time on [executor]; the first failure fails the whole. */
+    fun <T, R> parallel(items: List<T>, executor: java.util.concurrent.ExecutorService, task: (T) -> R): List<R> {
+        if (items.size <= 1) return items.map(task)
+        return executor.invokeAll(items.map { item -> Callable { task(item) } }).map { future ->
+            try { future.get() } catch (error: ExecutionException) { throw error.cause ?: error }
         }
     }
 

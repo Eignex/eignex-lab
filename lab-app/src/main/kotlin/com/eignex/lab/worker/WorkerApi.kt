@@ -475,7 +475,8 @@ fun Application.workerApi(
                 return@post
             }
             val token = call.request.headers[HttpHeaders.Authorization]?.removePrefix("Bearer ")?.trim().orEmpty()
-            val secret = withContext(CoordinatorIo.capacity) { issuer.consume(token) }
+            val expectedPool = call.request.headers["X-Lab-Pool"]?.trim()?.takeIf { it.isNotEmpty() }
+            val secret = withContext(CoordinatorIo.capacity) { issuer.consume(token, expectedPool) }
             if (secret == null) {
                 call.respond(HttpStatusCode.Unauthorized, "invalid or expired bootstrap token")
                 return@post

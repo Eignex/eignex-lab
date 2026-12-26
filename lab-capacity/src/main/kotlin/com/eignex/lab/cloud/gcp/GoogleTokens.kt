@@ -102,9 +102,31 @@ abstract class GoogleTokens(protected val http: ProviderHttp = ProviderHttp.shar
             return GoogleToken(value.text("accessToken")!!, Instant.parse(value.text("expireTime")!!))
         }
 
-        /** A fresh OpenID Connect token for [audience] that names the account's email, as Cloud Run invokers need. */
-        fun idToken(audience: String): String =
-            json(post("$base:generateIdToken", buildJsonObject { put("audience", audience); put("includeEmail", true) })).text("token")!!
+        private val idTokenCache = java.util.concurrent.ConcurrentHashMap<String, GoogleToken>()
+
+        /** A cached OpenID Connect token for [audience] naming the account's email, refreshed 5 minutes before expiry. */
+        fun idToken(audience: String): String {
+            val cutoff = Instant.now().plusSeconds(300)
+            idTokenCache[audience]?.takeIf { it.expires.isAfter(cutoff) }?.let { return it.value }
+            val fetched = idTokenCache.compute(audience) { _, existing ->
+                val check = Instant.now().plusSeconds(300)
+                if (existing != null && existing.expires.isAfter(check)) existing
+                else {
+                    val token = json(post("$base:generateIdToken", buildJsonObject { put("audience", audience); put("includeEmail", true) })).text("token")!!
+                    GoogleToken(token, jwtExpiry(token) ?: Instant.now().plusSeconds(2700))
+                }
+            }!!
+            return fetched.value
+        }
+
+        private fun jwtExpiry(jwt: String): Instant? = try {
+            val payload = jwt.split('.').getOrNull(1) ?: return null
+            val decoded = Base64.getUrlDecoder().decode(payload).toString(Charsets.UTF_8)
+            val exp = (Json.parseToJsonElement(decoded) as? JsonObject)?.get("exp")?.let { (it as? JsonPrimitive)?.content?.toLongOrNull() }
+            exp?.let(Instant::ofEpochSecond)
+        } catch (_: Exception) {
+            null
+        }
 
         /** RSA-SHA256 signature of [payload] by [account] via IAM Credentials `signBlob` (no private key files). */
         fun signBlob(payload: ByteArray): ByteArray {

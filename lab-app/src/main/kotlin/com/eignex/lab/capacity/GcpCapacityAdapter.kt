@@ -43,12 +43,16 @@ object GcpCapacityAdapter {
 
     /** How long a renewal invocation may take: a cold Java Cloud Run function starts within a few seconds. */
     val INVOKE_TIMEOUT: Duration = Duration.ofSeconds(30)
+    /** Debounce steady-state GCP IAM lease renewals (10m of the 30m lease, leaving a 20m safety margin). */
+    const val RENEW_DEBOUNCE_MS = 10 * 60_000L
 
     private val SPOT_SHORTAGE_CODES = setOf(
         "ZONE_RESOURCE_POOL_EXHAUSTED",
         "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS",
         "RESOURCE_POOL_EXHAUSTED",
     )
+    private val DRAINING_ACTIONS = setOf("DELETING", "ABANDONING", "RECREATING")
+    private val DRAINING_INSTANCE_STATUSES = setOf("STOPPING", "STOPPED", "SUSPENDING", "SUSPENDED", "TERMINATED")
 
     /** The pool definitions of [config]: each `pools` entry over the shared settings, or the one pool it names. */
     fun definitions(config: JsonObject): List<JsonObject> {
@@ -80,10 +84,13 @@ object GcpCapacityAdapter {
         val group = cloud.owned()
         val items = cloud.managedInstances()
         val targetSize = group.getValue("targetSize").jsonPrimitive.content.toInt()
+        // Note: GCP Cloud Run renew functions intentionally refuse schema-2 startupRetirements (MIG autohealing owns
+        // VM replacement on GCP), so GCP inventory omits launchedAt and never triggers unsupported startup retirement grants.
         val instances = items.mapIndexed { index, item ->
             fun text(name: String) = (item[name] as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
             val id = (text("instance") ?: ("booting-" + (text("name") ?: index.toString()))).removePrefix("https://www.googleapis.com/compute/v1/")
-            id to (text("currentAction") in setOf("DELETING", "ABANDONING"))
+            val draining = text("currentAction") in DRAINING_ACTIONS || text("instanceStatus") in DRAINING_INSTANCE_STATUSES
+            id to draining
         }
         val attemptErrors = items.flatMap { item ->
             val attempt = item["lastAttempt"] as? JsonObject
@@ -145,17 +152,30 @@ object GcpCapacityAdapter {
      */
     fun renew(config: JsonObject, invoke: (JsonObject, JsonElement) -> Unit,
               grant: (String, String) -> JsonElement = { pool, key -> CapacityAdapter.grant(config.text("coordinator"), pool, key) },
-              groups: Map<String, GroupState> = emptyMap()) {
+              groups: Map<String, GroupState> = emptyMap(),
+              lastRenewed: MutableMap<String, Pair<Long, Long>>? = null,
+              nowMs: () -> Long = System::currentTimeMillis) {
         val pools = definitions(config)
         val key = Files.readString(Path.of(config.text("capacityTokenFile"))).trim()
         val byProject = pools.groupBy { it.text("PROJECT") }.values.toList()
-        val failed = CapacityAdapter.parallel(byProject) { projectPools ->
+        val failed = CapacityAdapter.parallel(byProject, CapacityAdapter.renewalPool) { projectPools ->
             projectPools.mapNotNull { pool ->
                 val name = pool.text("POOL")
                 try {
+                    val now = nowMs()
                     val authorization = grant(name, key)
-                    if (!needsRenewal(groups[name], authorization, key, name)) return@mapNotNull null
+                    val desired = verifiedDesired(authorization, key, name, now)
+                    if (!needsRenewal(groups[name], authorization, key, name, now)) return@mapNotNull null
+                    if (lastRenewed != null && desired != null && desired.second.isEmpty()) {
+                        val prior = lastRenewed[name]
+                        if (prior != null && now - prior.first in 0 until RENEW_DEBOUNCE_MS && desired.first <= prior.second) {
+                            return@mapNotNull null
+                        }
+                    }
                     invoke(pool, authorization)
+                    if (lastRenewed != null && desired != null) {
+                        lastRenewed[name] = now to desired.first
+                    }
                     null
                 } catch (error: Exception) {
                     name to CapacityAdapter.code(error)
@@ -165,6 +185,18 @@ object GcpCapacityAdapter {
         if (failed.isNotEmpty()) {
             throw RenewalError("capacity renewal held for " + failed.joinToString(", ") { (pool, reason) -> "$pool=$reason" })
         }
+    }
+
+    private fun verifiedDesired(grant: JsonElement, key: String, pool: String, at: Long): Pair<Long, List<Pair<String, Long>>>? = try {
+        val envelope = grant as JsonObject
+        val raw = Base64.getUrlDecoder().decode((envelope.getValue("payload") as JsonPrimitive).content)
+        val fields = Json.parseToJsonElement(raw.toString(Charsets.UTF_8)) as JsonObject
+        val maximum = CapacityGrants.integer(fields["maxNodes"])?.takeIf { it in 1..1000 }?.toInt() ?: return null
+        val verified = CapacityGrants.verify(grant, key, pool, maximum, at)
+        val desired = CapacityGrants.integer(verified["desired"]) ?: return null
+        desired to CapacityGrants.startupRetirements(verified)
+    } catch (_: Exception) {
+        null
     }
 
     /** Idle zero-sized pools need no IAM lease renewal. Unknown observations or grants still go to the cloud verifier. */
@@ -211,6 +243,7 @@ object GcpCapacityAdapter {
         }
         val observed = AtomicReference<Pair<Long, Map<String, GroupState>>?>()
         val shortages = ConcurrentHashMap<String, Long>()
+        val lastRenewed = ConcurrentHashMap<String, Pair<Long, Long>>()
         // Keep the original shortage timestamp across restarts; repeatedly observing a pool must not extend it.
         runCatching { Json.decodeFromString<CapacityInventory>(Files.readString(Path.of(config.text("inventoryFile")))) }.getOrNull()
             ?.capacityErrors?.forEach { (pool, error) ->
@@ -235,7 +268,7 @@ object GcpCapacityAdapter {
                 renew(config, { pool, grant ->
                     val url = pool.text("renewUrl")
                     postGrant(url, grant, { impersonated.getValue(pool.text("serviceAccount")).idToken(url) })
-                }, groups = sample.second)
+                }, groups = sample.second, lastRenewed = if (once) null else lastRenewed)
             }, ::describe)
     }
 }
