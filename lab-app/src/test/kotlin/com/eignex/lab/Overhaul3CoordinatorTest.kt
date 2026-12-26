@@ -194,4 +194,25 @@ class Overhaul3CoordinatorTest {
         assertEquals(Desired.RUN, after.desired, "concurrently bound worker must not be killed by stale unbound observation")
         assertEquals("alloc-new", after.allocation)
     }
+
+    @Test fun `tryWithMirrorLock returns null immediately without blocking when mirror lock is held`() {
+        val mirror = Files.createDirectories(root.resolve("repo.git"))
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val holder = Thread {
+            withMirrorLock(mirror) {
+                entered.countDown()
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        holder.start()
+        try {
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertNull(tryWithMirrorLock(mirror) { "should-not-run" }, "must not block when another thread holds mirror lock")
+        } finally {
+            release.countDown()
+            holder.join(5_000)
+        }
+        assertEquals("acquired", tryWithMirrorLock(mirror) { "acquired" })
+    }
 }

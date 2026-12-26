@@ -48,7 +48,7 @@ class NomadQueue(
     private val source: (Job, List<NomadQueueTarget>, NomadQueueSettings) -> Pair<List<PlannedArm>, List<WorkerBundle>>? =
         TrustedQueueSources(config, artifacts, store)::publish,
     private val selectionSources: (ExperimentSpec, List<PlannedArm>) -> Map<String, String> = { spec, arms ->
-        committedSelectionSources(Repositories.mirror(config.paths, spec.repository), spec, arms) },
+        committedSelectionSources(Repositories.mirror(config.paths, spec.repository), spec, arms, nonBlocking = true) },
     private val preparationPlan: (Long, () -> Unit) -> Boolean = { _, work -> work(); true },
     private val capacitySettings: CapacitySettings? = config.cluster?.capacity,
     private val clock: Clock = Clock.SYSTEM,
@@ -275,7 +275,13 @@ class NomadQueue(
                     val reusable = if (reuseEnabled && !target.native)
                         reusableBuilds(job, active, arms, bundles, target) ?: continue else null
                     val committed = frozen?.selectionSources ?:
-                        if (settings.committedSelectionKeys && replay == null) selectionSources(spec, arms) else emptyMap()
+                        if (settings.committedSelectionKeys && replay == null) {
+                            try { selectionSources(spec, arms) }
+                            catch (_: MirrorBusyException) {
+                                deferredPriority = maxOf(deferredPriority ?: Int.MIN_VALUE, job.priority)
+                                continue
+                            }
+                        } else emptyMap()
                     if (committed.isNotEmpty()) admissionSelection(job.id, spec, arms, settings.release, committed)
                     val session = UUID.randomUUID().toString()
                     val budget = preparationBudget(target, prepMemoryFloor, targetBundles(target))
@@ -1505,9 +1511,11 @@ internal val IllegalArgumentException.rejectsAdmission: Boolean
  * coordinator just fetched ([BenchSelections.committedSource]): local reads only, so admission stays fast and offline.
  * Commits whose manifest does not opt in, and any read failure, are left out; their workers key the built tree.
  */
-internal fun committedSelectionSources(mirror: Path, spec: ExperimentSpec, arms: List<PlannedArm>): Map<String, String> {
+internal class MirrorBusyException : RuntimeException("git mirror busy")
+
+internal fun committedSelectionSources(mirror: Path, spec: ExperimentSpec, arms: List<PlannedArm>, nonBlocking: Boolean = false): Map<String, String> {
     val bench = spec.work.bench?.takeIf { it.replayJobs.isEmpty() } ?: return emptyMap()
-    return withMirrorLock(mirror) {
+    val read: () -> Map<String, String> = {
         fun git(vararg args: String): String = runGit(mirror.toFile(), args.toList(), Duration.ofSeconds(30))
             .let { (code, output) -> check(code == 0) { "source read failed" }; output }
         arms.map { it.sha }.distinct().mapNotNull { sha ->
@@ -1520,4 +1528,6 @@ internal fun committedSelectionSources(mirror: Path, spec: ExperimentSpec, arms:
             }
         }.toMap()
     }
+    return if (nonBlocking) tryWithMirrorLock(mirror, read) ?: throw MirrorBusyException()
+    else withMirrorLock(mirror, read)
 }

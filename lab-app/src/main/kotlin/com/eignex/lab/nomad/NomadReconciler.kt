@@ -325,8 +325,11 @@ internal class NomadReconciler(
             val observation = store.execution.reports(job.id).firstOrNull { it.session.id == previous.id }?.observation
             if (previous.executionClass == ExecutionClass.SOLVE &&
                 observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return yielded
+            // Queue admission owns cloud priority-retired preparations (pendingPreparationRetry matches HARD_QUOTA
+            // only); native preparations retired for priority must still be replaced here once the local host is free.
             if (previous.executionClass == ExecutionClass.PREPARE &&
-                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return yielded
+                (observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE) ||
+                    observation == "priority" && !store.execution.placement(previous.id).native)) return yielded
             // pauseClock above has retained all accrued allowance once every real session stopped.
             if (previous.executionClass == ExecutionClass.SOLVE && !mayStartSolve()) return yielded
             // Worker/node loss revokes ownership, never the experiment. Keep its frozen inputs and
