@@ -119,11 +119,14 @@ internal object Schema {
 
     fun migrate(db: Connection) {
         while (true) {
-            db.autoCommit = false
+            db.createStatement().use { it.execute("BEGIN IMMEDIATE") }
             try {
                 val applied = db.createStatement().use { s -> s.executeQuery("PRAGMA user_version").use { r -> r.next(); r.getInt(1) } }
                 check(applied <= version) { "database schema $applied is newer than this release's $version" }
-                if (applied == version) { db.commit(); return }
+                if (applied == version) {
+                    db.createStatement().use { it.execute("COMMIT") }
+                    return
+                }
                 when {
                     applied == 0 -> {
                         check(empty(db)) { "database without a schema version holds tables: it predates schema $BASELINE; upgrade it with an earlier release" }
@@ -136,12 +139,10 @@ internal object Schema {
                         db.createStatement().use { it.execute("PRAGMA user_version = ${applied + 1}") }
                     }
                 }
-                db.commit()
+                db.createStatement().use { it.execute("COMMIT") }
             } catch (e: Throwable) {
-                db.rollback()
+                runCatching { db.createStatement().use { it.execute("ROLLBACK") } }.onFailure(e::addSuppressed)
                 throw e
-            } finally {
-                db.autoCommit = true
             }
         }
     }

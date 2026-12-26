@@ -43,18 +43,26 @@ data class ResourceObservation(val enforcement: String, val budget: ResourceBudg
         }
 
         internal fun cpuIdentity(text: String): String? {
+            val allFields = X86_CPU_FIELDS + ARM64_CPU_FIELDS
             val fields = text.lineSequence().mapNotNull { line ->
                 val pair = line.split(':', limit = 2)
-                if (pair.size != 2 || pair[0].trim() !in CPU_FIELDS) null else {
-                    val name = pair[0].trim()
-                    val value = pair[1].trim().split(Regex("\\s+")).let { if (name == "flags") it.sorted() else it }.joinToString(" ")
+                val name = pair[0].trim()
+                if (pair.size != 2 || name !in allFields) null else {
+                    val value = pair[1].trim().split(Regex("\\s+")).let {
+                        if (name == "flags" || name == "Features") it.sorted() else it
+                    }.joinToString(" ")
                     name to value
                 }
             }.toMap()
-            if (CPU_FIELDS.any { fields[it].isNullOrBlank() }) return null
-            return ExecutionStore.digest(fields.toSortedMap().entries.joinToString("\n") { "${it.key}:${it.value}" })
+            val selected = when {
+                X86_CPU_FIELDS.all { !fields[it].isNullOrBlank() } -> X86_CPU_FIELDS
+                ARM64_CPU_FIELDS.all { !fields[it].isNullOrBlank() } -> ARM64_CPU_FIELDS
+                else -> return null
+            }
+            return ExecutionStore.digest(selected.sorted().joinToString("\n") { "$it:${fields.getValue(it)}" })
         }
 
-        private val CPU_FIELDS = setOf("vendor_id", "cpu family", "model", "model name", "stepping", "flags")
+        private val X86_CPU_FIELDS = setOf("vendor_id", "cpu family", "model", "model name", "stepping", "flags")
+        private val ARM64_CPU_FIELDS = setOf("CPU implementer", "CPU architecture", "CPU variant", "CPU part", "CPU revision", "Features")
     }
 }

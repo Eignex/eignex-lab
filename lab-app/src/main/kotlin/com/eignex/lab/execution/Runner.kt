@@ -102,11 +102,14 @@ class Runner(
             }
             var idle = true
             try {
-                updater.maybeUpdate()
-                Files.deleteIfExists(config.nativeYield)
+                runCatching { updater.maybeUpdate() }.onFailure { println("self update: ${it.message}") }
+                runCatching { Files.deleteIfExists(config.nativeYield) }
                 runCatching { dockerCleanup.maybeRun() }.onFailure { println("docker cleanup: ${it.message}") }
                 if (disk.allowsWork() && recover()) store.nextAnalysis()?.let { idle = false; runJob(it) }
-            } finally { ownership.close() }
+            } finally {
+                runCatching { Files.deleteIfExists(config.nativeYield) }
+                ownership.close()
+            }
             if (idle) Thread.sleep(IDLE_POLL_MS)
         }
     }

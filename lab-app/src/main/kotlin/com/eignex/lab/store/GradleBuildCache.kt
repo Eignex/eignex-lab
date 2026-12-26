@@ -66,11 +66,13 @@ class GradleBuildCache(private val root: Path, private val maxBytes: Long, priva
                 }
             }
             if (!complete(temporary)) return Put.INCOMPLETE
-            val replaced = if (Files.isRegularFile(path, NOFOLLOW_LINKS)) Files.size(path) else 0L
-            Files.move(temporary, path, ATOMIC_MOVE, REPLACE_EXISTING)
-            verified.add(path)
-            usage().addAndGet(total - replaced)
-            if (used.get() > maxBytes) evict()
+            synchronized(evicting) {
+                val replaced = if (Files.isRegularFile(path, NOFOLLOW_LINKS)) Files.size(path) else 0L
+                Files.move(temporary, path, ATOMIC_MOVE, REPLACE_EXISTING)
+                verified.add(path)
+                usage().addAndGet(total - replaced)
+                if (used.get() > maxBytes) evictLocked()
+            }
             return Put.STORED
         } finally { Files.deleteIfExists(temporary) }
     }
@@ -80,7 +82,7 @@ class GradleBuildCache(private val root: Path, private val maxBytes: Long, priva
         return used
     }
 
-    private fun evict(): Unit = synchronized(evicting) {
+    private fun evictLocked() {
         if (used.get() <= maxBytes) return
         val target = maxBytes - maxBytes / 10
         for ((path, bytes) in entries().sortedBy { runCatching { Files.getLastModifiedTime(it.first).toMillis() }.getOrDefault(0L) }) {

@@ -56,15 +56,16 @@ class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, pr
     /** Run [block] in one IMMEDIATE transaction on the writer; a write inside another joins it. */
     fun <T> write(block: (Connection) -> T): T = synchronized(lock) {
         if (writeDepth > 0) return block(writer)
+        // Issue explicit SQL rather than toggling JDBC autoCommit: sqlite-jdbc flips its internal autoCommit flag to
+        // false before BEGIN IMMEDIATE runs, so a SQLITE_BUSY failure leaves autoCommit=false with no active transaction.
+        writer.createStatement().use { it.execute("BEGIN IMMEDIATE") }
         writeDepth++
-        writer.autoCommit = false
         try {
-            block(writer).also { writer.commit() }
+            block(writer).also { writer.createStatement().use { s -> s.execute("COMMIT") } }
         } catch (e: Throwable) {
-            writer.rollback()
+            runCatching { writer.createStatement().use { s -> s.execute("ROLLBACK") } }.onFailure(e::addSuppressed)
             throw e
         } finally {
-            writer.autoCommit = true
             writeDepth--
         }
     }
@@ -77,14 +78,16 @@ class Database(file: Path, private val busyTimeoutMs: Long = BUSY_TIMEOUT_MS, pr
         if (Thread.holdsLock(lock)) return block(writer)
         return synchronized(readLock) {
             if (readDepth > 0) return block(reader)
+            reader.createStatement().use { it.execute("BEGIN DEFERRED") }
             readDepth++
-            reader.autoCommit = false
             try {
                 block(reader)
             } finally {
-                runCatching { reader.rollback() }
-                reader.autoCommit = true
-                readDepth--
+                try {
+                    try { reader.createStatement().use { s -> s.execute("ROLLBACK") } } catch (_: Throwable) {}
+                } finally {
+                    readDepth--
+                }
             }
         }
     }

@@ -41,7 +41,9 @@ internal object BenchRuns {
             require(java == null || java in 8..100)
             NodeTags.validate(NodeSelector(require = requiredTags))
             require(tools.all { it.matches(Regex("[A-Za-z0-9_.+-]+")) })
-            require(environment.keys.all { it.matches(Regex("[A-Z][A-Z0-9_]*")) && !it.startsWith("LAB_") && it !in setOf("PATH", "HOME", "JAVA_HOME", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS") })
+            require(environment.keys.all {
+                it.matches(Regex("[A-Z][A-Z0-9_]*")) && !it.startsWith("LAB_") && it !in BLOCKED_ENV
+            })
             require(environment.values.none { value -> value.any(Char::isISOControl) })
         }
     }
@@ -289,7 +291,7 @@ internal object BenchRuns {
         val envelope = BenchProtocol.json.encodeToJsonElement(BenchResult.serializer(), result)
         return if (case.attributes["recordSchema"] == "solver-v1" && result.details != null) {
             val domain = requireNotNull(result.details) { "solver adapter omitted its domain record" }
-            require("labBench" !in domain)
+            require(RESERVED_RECORD_KEYS.none { it in domain }) { "solver adapter cannot set reserved lab keys" }
             JsonObject(domain + ("labBench" to envelope)).toString()
         } else envelope.toString()
     }
@@ -318,11 +320,16 @@ internal object BenchRuns {
     fun metricsCsv(cases: List<CaseResult>): String = buildString {
         fun cell(value: String) = "\"" + value.replace("\"", "\"\"") + "\""
         appendLine("index,arm,seed,repeat,caseId,status,metric,value,unit,direction,host")
-        cases.forEach { case -> result(case.record?.toString())?.let { result ->
+        cases.forEach { case -> case.record?.let(::result)?.let { result ->
             result.metrics.forEach { metric -> appendLine(listOf(case.index.toString(), case.arm, case.seed?.toString().orEmpty(), case.repeat.toString(), result.caseId,
                 result.status.name.lowercase(), metric.name, metric.value.toString(), metric.unit,
                 metric.direction.name.lowercase(), case.host?.text.orEmpty()).joinToString(",", transform = ::cell)) }
         } }
     }
 
+    private val BLOCKED_ENV = setOf(
+        "PATH", "HOME", "JAVA_HOME", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "CLASSPATH",
+    )
+    private val RESERVED_RECORD_KEYS = setOf("labBench", "labCheck", "labOptimumClaim")
 }

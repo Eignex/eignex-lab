@@ -91,10 +91,39 @@ fun Application.workerApi(
         exception<IllegalStateException> { call, _ -> call.respond(HttpStatusCode.ServiceUnavailable, "worker service unavailable") }
     }
     fun requireWritableStorage() { if (!workAllowed()) throw WorkerStorageHeld() }
-    /** One partition per repository and platform of the session's built bundle, so entries never cross either. */
-    fun cachePartition(cache: GradleBuildCache, session: String): String {
-        val bundle = store.execution.manifest(session).bundles.first { it.build != null }
-        return cache.partition(bundle.repository, bundle.os, bundle.arch, bundle.toolchain)
+    val cachePartitions = Lru<String, String>(256)
+    /**
+     * One partition per repository and platform of the session's built bundle, so entries never cross either.
+     * Resolved from the session's placed platform and lightweight bundle summaries (never full manifest JSON)
+     * and cached per session; returns null if a multi-platform manifest's session target is ambiguous.
+     */
+    fun cachePartition(cache: GradleBuildCache, session: String): String? {
+        cachePartitions.get(session)?.let { return it }
+        val placement = store.execution.placement(session)
+        val built = store.execution.manifestBundles(store.execution.manifestSummary(session)).filter { it.build != null }
+        if (built.isEmpty()) return null
+        val (targetOs, targetArch) = when {
+            placement.targetOs != null && placement.targetArch != null -> placement.targetOs to placement.targetArch
+            placement.preparationIteration != null -> {
+                val parts = placement.preparationIteration.split(':')
+                if (parts.size == 3 && parts[0] == ExecutionStore.PREPARATION) parts[1] to parts[2] else null to null
+            }
+            else -> null to null
+        }
+        val matched = when {
+            targetOs != null && targetArch != null -> built.filter { it.os == targetOs && it.arch == targetArch }
+            else -> {
+                val byOs = when (placement.enforcement) {
+                    CpuEnforcement.ADVISORY_NATIVE -> built.filter { it.os == "mac" }
+                    CpuEnforcement.HARD_QUOTA -> built.filter { it.os == "linux" }
+                    null -> built
+                }
+                val platforms = byOs.map { it.os to it.arch }.distinct()
+                if (platforms.size == 1) byOs else emptyList()
+            }
+        }
+        val bundle = matched.firstOrNull() ?: return null
+        return cache.partition(bundle.repository, bundle.os, bundle.arch, bundle.toolchain).also { cachePartitions[session] = it }
     }
     routing {
         route("/worker/v1/sessions/{id}") {
@@ -120,16 +149,23 @@ fun Application.workerApi(
             get("/gradle-cache/{key}") {
                 val s = call.session
                 val cache = gradleCache?.takeIf { s.executionClass == ExecutionClass.PREPARE }
-                val entry = cache?.let { withContext(CoordinatorIo.artifacts) { it.get(cachePartition(it, s.id), call.parameters["key"]!!) } }
+                val entry = cache?.let {
+                    withContext(CoordinatorIo.artifacts) {
+                        cachePartition(it, s.id)?.let { partition -> it.get(partition, call.parameters["key"]!!) }
+                    }
+                }
                 if (entry == null) call.respond(HttpStatusCode.NotFound) else call.respondFile(entry.toFile())
             }
             put("/gradle-cache/{key}") {
                 requireWritableStorage(); val s = call.session
+                if (s.desired == Desired.STOP) throw ExecutionFenced("session stopped")
                 val cache = gradleCache?.takeIf { s.executionClass == ExecutionClass.PREPARE }
                 if (cache == null) { call.respond(HttpStatusCode.NotFound); return@put }
                 val stored = withContext(CoordinatorIo.artifacts) {
-                    call.receiveChannel().toInputStream().use { cache.put(cachePartition(cache, s.id), call.parameters["key"]!!, it) }
+                    val partition = cachePartition(cache, s.id) ?: return@withContext null
+                    call.receiveChannel().toInputStream().use { cache.put(partition, call.parameters["key"]!!, it) }
                 }
+                if (stored == null) { call.respond(HttpStatusCode.NotFound); return@put }
                 call.respond(when (stored) {
                     GradleBuildCache.Put.STORED -> HttpStatusCode.Created
                     GradleBuildCache.Put.TOO_LARGE -> HttpStatusCode.PayloadTooLarge

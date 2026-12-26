@@ -192,6 +192,7 @@ object Confirm {
         return runCatching {
             val decimal = BigDecimal(value)
             val scale = decimal.scale()
+            require(scale in -MAX_DECIMAL_SCALE..MAX_DECIMAL_SCALE)
             if (scale >= 0) Exact(decimal.unscaledValue(), BigInteger.TEN.pow(scale))
             else Exact(decimal.unscaledValue() * BigInteger.TEN.pow(-scale), BigInteger.ONE)
         }.getOrNull()
@@ -267,4 +268,5 @@ object Confirm {
     fun signTest(a: Int, b: Int): Double = Stats.signTest(a, b)
 
     private const val SHA_LENGTH = 9
+    private const val MAX_DECIMAL_SCALE = 4096
 }
