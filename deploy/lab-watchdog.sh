@@ -548,11 +548,13 @@ run_watchdog() {
               (.host // "auto") as $host
               | (.experiment.nodeTags.require // []) as $req
               | (.experiment.nodeTags.exclude // []) as $excl
-              | ((.experiment.profile != null) and (($req | index("spot")) == null) and (($excl | index("on-demand")) == null)) as $profileOnDemand
+              | (((($req | index("on-demand")) != null) or (($excl | index("spot")) != null))
+                  or ((.experiment.profile != null) and (($req | index("spot")) == null) and (($excl | index("on-demand")) == null))) as $onDemand
+              | (if $onDemand then "on-demand" else "spot" end) as $jobMarket
               | (($req + (.caseTags // [])) | unique) as $allReq
               | any($targets[];
                   (($host == "lab" and .native) or ($host == "aws" and (.native | not)) or ($host == "auto"))
-                  and (if $profileOnDemand and (.native | not) then (.caps | index("on-demand") != null) else true end)
+                  and (if (.native | not) then (.caps | index($jobMarket) != null) else true end)
                   and (.caps as $c | all($allReq[]; . as $r | $c | index($r) != null))
                   and (.caps as $c | all($excl[]; . as $e | $c | index($e) == null)))
             )' <<< "${jobs_json:-[]}" >/dev/null 2>&1; then

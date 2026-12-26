@@ -223,13 +223,17 @@ test_skips_starvation_when_idle_nodes_do_not_match_job_node_tags() {
 {
   "targets": [
     {"tags": ["arch:arm64", "simd:neon"], "template": {"platform": "mac", "nodeClass": "mac-arm64"}},
+    {"tags": ["arch:x86_64", "simd:avx512"], "market": "on_demand", "template": {"platform": "linux", "nodeClass": "linux-amd64-ondemand"}},
     {"tags": ["arch:x86_64", "simd:avx512"], "market": "spot", "template": {"platform": "linux", "nodeClass": "linux-amd64-spot"}}
   ]
 }
 JSON
-  # Only the ARM Mac is idle; the queued auto job requires arch:x86_64.
+  # Only the ARM Mac and an on-demand x86_64 node are idle; the queued job requires arch:x86_64 and defaults to Spot.
   cat > "$root/nomad/nodes.json" <<'JSON'
-[{"ID":"n-mac","Name":"mac-1","NodeClass":"mac-arm64","Status":"ready","SchedulingEligibility":"eligible","Meta":{}}]
+[
+  {"ID":"n-mac","Name":"mac-1","NodeClass":"mac-arm64","Status":"ready","SchedulingEligibility":"eligible","Meta":{}},
+  {"ID":"n-od","Name":"gcp-od","NodeClass":"linux-amd64-ondemand","Status":"ready","SchedulingEligibility":"eligible","Meta":{"lab_capacity_id":"gcp:od"}}
+]
 JSON
   sqlite3 "$data/lab.db" "INSERT INTO jobs (id, name, ref, status, created_at, backend, host, experiment)
     VALUES (1, 'x86-job', 'main', 'QUEUED', 100, 'nomad', 'auto', '{\"name\":\"x86-job\",\"host\":\"auto\",\"nodeTags\":{\"require\":[\"arch:x86_64\"]}}');"
@@ -240,8 +244,8 @@ JSON
   equal false "$(jq '.restarted' <<< "$out")" "pass 1 does not restart"
   write_heartbeats 1500000 100000 '{"nomad-admission":{"inProgress":false,"passes":12,"ok":true}}'
   out="$(run_wd --now 1500 --starvation-sec 300)"
-  equal false "$(jq '.restarted' <<< "$out")" "never restarts when only incompatible ARM Mac is idle"
-  equal 0 "$(jq '.stalls | length' <<< "$out")" "no false starvation stall for incompatible idle node"
+  equal false "$(jq '.restarted' <<< "$out")" "never restarts when only incompatible ARM Mac or on-demand cloud node is idle"
+  equal 0 "$(jq '.stalls | length' <<< "$out")" "no false starvation stall for wrong arch or wrong market"
 
   # Now a compatible x86_64 cloud node becomes idle -> starvation starts and triggers after threshold.
   cat > "$root/nomad/nodes.json" <<'JSON'
