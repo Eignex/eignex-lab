@@ -1415,6 +1415,15 @@ class NomadBackendTest {
         val cloudOnly = frozen.copy(targets = listOf(NomadQueueTarget(hetznerTemplate, setOf("arch:x86_64"))))
         assertEquals(listOf("hetzner-linux-amd64", "oci-linux-amd64-e3"),
             NomadWorkerRuntime(replaced).queue(cloudOnly).targets.map { it.template.nodeClass })
+
+        // A new architecture not present in the frozen recipe is never appended (its source bundles were not published).
+        val ociArmTemplate = NomadBatchJob("oci-arm", NomadPlatform.LINUX, "oci-linux-arm64", NomadCpuCapacity(8000, 8),
+            ResourceBudget(4000, 8192), listOf("worker"), "registry/worker@sha256:" + "d".repeat(64))
+        val withNewArch = replaced.copy(targets = replaced.targets + NomadQueueTarget(ociArmTemplate, setOf("arch:arm64")))
+        assertEquals(listOf("lab-native", "hetzner-linux-amd64", "oci-linux-amd64-e3"),
+            NomadWorkerRuntime(withNewArch).queue(frozen).targets.map { it.template.nodeClass })
+        assertEquals(listOf("lab-native", "hetzner-linux-amd64", "oci-linux-amd64-e3"),
+            NomadWorkerRuntime(withNewArch.copy(release = "old", workerReplaces = emptySet())).queue(frozen).targets.map { it.template.nodeClass })
     }
 
     private fun cpuNode(id: String, mhz: Int, nodeClass: String = "fixture", cores: Int = 4) = buildJsonObject {

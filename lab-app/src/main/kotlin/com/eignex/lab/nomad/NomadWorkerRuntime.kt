@@ -33,11 +33,9 @@ internal class NomadWorkerRuntime(private val settings: NomadQueueSettings) {
         if (kept.isEmpty()) return frozen
         val frozenClasses = frozen.targets.mapTo(hashSetOf()) { it.template.nodeClass }
         val added = settings.targets.filter { candidate ->
-            candidate.template.nodeClass !in frozenClasses &&
-                !candidate.native &&
-                frozen.targets.any { !it.native && it.os == candidate.os } &&
-                frozen.targets.filter { !it.native && it.os == candidate.os && it.arch == candidate.arch }
-                    .all { it.template.image == candidate.template.image }
+            if (candidate.native || candidate.template.nodeClass in frozenClasses) return@filter false
+            val samePlatform = frozen.targets.filter { !it.native && it.os == candidate.os && it.arch == candidate.arch }
+            samePlatform.isNotEmpty() && samePlatform.all { it.template.image == candidate.template.image }
         }
         val targets = kept + added
         return if (targets == frozen.targets) frozen else frozen.copy(targets = targets)
@@ -53,9 +51,9 @@ internal class NomadWorkerRuntime(private val settings: NomadQueueSettings) {
         if (kept.isEmpty()) return frozen
         val frozenClasses = frozen.targets.mapTo(hashSetOf()) { it.template.nodeClass }
         val added = settings.targets.filter { candidate ->
-            candidate.template.nodeClass !in frozenClasses &&
-                !candidate.native &&
-                frozen.targets.any { !it.native && it.os == candidate.os }
+            !candidate.native &&
+                candidate.template.nodeClass !in frozenClasses &&
+                frozen.targets.any { !it.native && it.os == candidate.os && it.arch == candidate.arch }
         }
         return frozen.copy(release = settings.release, targets = kept + added)
     }

@@ -283,6 +283,10 @@ class OciCloudTest {
             OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"Free tier account limit reached for secret-user"}"""),
         )
         assertEquals(
+            "LimitExceeded.free_trial",
+            OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"Your resource creation limit has been reached. To unblock resource creation, please upgrade to a Pay As You Go or Oracle Universal Credits account."}"""),
+        )
+        assertEquals(
             OciRestCloud.LIMIT_EXCEEDED,
             OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"Unrecognized opaque error text"}"""),
         )

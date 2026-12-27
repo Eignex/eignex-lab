@@ -482,7 +482,8 @@ class OciRestCloud(
                 "memory" in lower -> "memory"
                 "ocpu" in lower || "core" in lower -> "cores"
                 "vnic" in lower -> "vnic"
-                "free tier" in lower || "always free" in lower || "trial" in lower -> "free_trial"
+                "free tier" in lower || "always free" in lower || "trial" in lower ||
+                    "resource creation limit" in lower || "pay as you go" in lower -> "free_trial"
                 "instance" in lower -> "instances"
                 else -> null
             }
