@@ -142,6 +142,8 @@ class PagesTest {
             assertContains(page, "<option value=\"\">All verdicts</option>")
             assertContains(page, "value=\"$collection\"")
             assertTrue(page.contains("value=\"klause-bench/smoke-corpus/smtlib\""))
+            assertContains(page, "data-family=\"klause-bench/smoke-corpus\"")
+            assertContains(page, "data-in=\"klause-bench/smoke-corpus\"")
         }
     }
 

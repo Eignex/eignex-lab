@@ -933,8 +933,13 @@ private val FAMILIES: List<Pair<String, (String) -> Boolean>> =
         "qfnra" to { collection -> collection == "smtlib-qf_nra" },
         "smtlib" to { it.startsWith("smtlib-") },
         "pb" to { it.startsWith("pb-") || it.startsWith("pb07-") },
-        "orlib" to { it.startsWith("orlib-") },
+        "orlib" to { it == "orlib" || it.startsWith("orlib-") },
         "miplib" to { it.startsWith("miplib") },
+        "meszaros" to { it.startsWith("meszaros-") },
+        "netlib" to { it.startsWith("netlib-") },
+        "klause-bench/smoke-corpus" to {
+            it == "klause-bench/smoke-corpus" || it.startsWith("klause-bench/smoke-corpus/")
+        },
     )
 
 /** One collection's coverage cells: the collection (linked to its results), solver, and counts. */
