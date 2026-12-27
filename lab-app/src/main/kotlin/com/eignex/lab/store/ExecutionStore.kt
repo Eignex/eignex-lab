@@ -1165,11 +1165,12 @@ class ExecutionStore internal constructor(private val store: Store) {
         }.singleOrNull() == true
     }
 
-    /** Invalidate cached names on both new commits, result pruning and retention changes. */
+    /** Monotonically increasing version across new commits, result pruning and retention changes. */
     fun acceptedArtifactVersion(jobId: Long): Int = store.executionRead { db ->
-        db.sqlRows("""SELECT (SELECT COUNT(*) + COUNT(result) FROM iteration_attempts WHERE job_id = ? AND state = 'committed') +
+        db.sqlRows("""SELECT (SELECT COUNT(*) + COUNT(CASE WHEN result IS NULL THEN 1 END) FROM iteration_attempts WHERE job_id = ? AND state = 'committed') +
+            COALESCE((SELECT results_pruned FROM jobs WHERE id = ?), 0) +
             (SELECT COUNT(*) FROM execution_events WHERE job_id = ? AND detail = 'outputs-trimmed')""",
-            jobId, jobId) { it.getInt(1) }.single()
+            jobId, jobId, jobId) { it.getInt(1) }.single()
     }
     /** Read accepted logical names without decoding their potentially large case records and preparations. */
     fun acceptedArtifacts(jobId: Long): Map<String, String> = acceptedArtifacts(jobId) { sha, _ -> sha }

@@ -1058,9 +1058,10 @@ class ExecutionStoreTest {
             finishedAt: Long,
             ingest: Boolean = true,
             status: Status = Status.DONE,
+            origin: JobOrigin? = null,
             sessionSuffix: String,
         ): Pair<Long, Pair<AttemptOwner, IterationResult>> {
-            val id = store.create(name, "main", emptyList(), experiment = spec.copy(name = name))
+            val id = store.create(name, "main", emptyList(), experiment = spec.copy(name = name), origin = origin ?: JobOrigin.Submitted(name))
             val problem = Problem("s", "p0", benchCase = benchCase)
             val arms = Experiments.arms(spec).map { PlannedArm(it, bundle.commit) }
             val cases = Experiments.cases(1, arms.size, emptyList())
@@ -1106,11 +1107,13 @@ class ExecutionStoreTest {
             return id to (solveClaim.owner to solveResult)
         }
 
-        // Schedule with 3 finished bench runs: the newest 2 must stay replay-protected, the oldest (schedOld) may stage-2 prune.
+        // Schedule with 3 finished bench runs using real `${schedule.name}@${sha.take(9)}` naming and JobOrigin.Scheduled:
+        // the newest 2 must stay replay-protected via `jobs.series`, while the oldest (schedOld) may stage-2 prune.
         store.schedules.create("bench-sweep", "main", spec, 3600)
-        val (schedOld, _) = createDoneJob("bench-sweep", bundleA, listOf(sharedInput), finishedAt = 10_000L, sessionSuffix = "s1")
-        val (schedPrev, _) = createDoneJob("bench-sweep", bundleA, listOf(sharedInput), finishedAt = 20_000L, sessionSuffix = "s2")
-        val (schedLatest, _) = createDoneJob("bench-sweep", bundleA, listOf(sharedInput), finishedAt = 30_000L, sessionSuffix = "s3")
+        val scheduledOrigin = JobOrigin.Scheduled("bench-sweep")
+        val (schedOld, _) = createDoneJob("bench-sweep@111111111", bundleA, listOf(sharedInput), finishedAt = 10_000L, origin = scheduledOrigin, sessionSuffix = "s1")
+        val (schedPrev, _) = createDoneJob("bench-sweep@222222222", bundleA, listOf(sharedInput), finishedAt = 20_000L, origin = scheduledOrigin, sessionSuffix = "s2")
+        val (schedLatest, _) = createDoneJob("bench-sweep@333333333", bundleA, listOf(sharedInput), finishedAt = 30_000L, origin = scheduledOrigin, sessionSuffix = "s3")
         // Ordinary done job (with empty sharedInputs), held job, un-ingested job, and failed job.
         val (plainDone, plainSolve) = createDoneJob("ad-hoc", bundleB, emptyList(), finishedAt = 15_000L, sessionSuffix = "plain")
         val (heldDone, _) = createDoneJob("held-job", bundleB, listOf(sharedInput), finishedAt = 12_000L, sessionSuffix = "held")
@@ -1162,8 +1165,9 @@ class ExecutionStoreTest {
         assertEquals(2, stage2Jobs)
         assertEquals(0, store.executionMaintenance.pruneEndedResults(doneBefore = 100_000L, artifactsBefore = 100_000L, now = 100_000L))
 
-        // plainDone solve and preparation (empty sharedInputs) are now NULL; version bumped; retry fencing & case records survive.
-        assertNotEquals(versionBeforeStage2, store.execution.acceptedArtifactVersion(plainDone))
+        // plainDone solve and preparation (empty sharedInputs) are now NULL; version strictly increases so AcceptedArtifactFiles updates its cache; retry fencing & case records survive.
+        val versionAfterStage2 = store.execution.acceptedArtifactVersion(plainDone)
+        assertTrue(versionAfterStage2 > versionBeforeStage2, "expected version $versionAfterStage2 > $versionBeforeStage2")
         assertNull(store.execution.accepted(plainDone, "0:none:0"))
         assertNull(store.execution.acceptedPreparation(plainDone))
         assertTrue(store.execution.acceptedPreparations(plainDone).isEmpty())

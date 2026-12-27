@@ -369,24 +369,29 @@ class SchemaTest {
         assertEquals(Schema.version, version(file))
 
         val plans = DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
-            c.createStatement().use { s ->
-                listOf(
-                    """SELECT rowid, result FROM iteration_attempts
-                        WHERE state = 'committed' AND (iteration_id = 'preparation' OR iteration_id GLOB 'preparation:*') AND rowid > 0
-                        ORDER BY rowid LIMIT 10""",
-                    """SELECT j.id FROM jobs j
-                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2 AND j.finished_at < 1000
-                        ORDER BY j.finished_at ASC LIMIT 1""",
-                ).map { sql ->
-                    s.executeQuery("EXPLAIN QUERY PLAN $sql").use { r ->
-                        buildList { while (r.next()) add(r.getString("detail")) }.joinToString(" | ")
-                    }
+            fun explain(sql: String, vararg args: Any): String = c.prepareStatement("EXPLAIN QUERY PLAN $sql").use { ps ->
+                args.forEachIndexed { i, v -> ps.setObject(i + 1, v) }
+                ps.executeQuery().use { r ->
+                    buildList { while (r.next()) add(r.getString("detail")) }.joinToString(" | ")
                 }
             }
+            listOf(
+                explain(ExecutionMaintenance.COMMITTED_PREPARATION_SCAN_SQL, 0L, 10),
+                explain(ExecutionMaintenance.COMMITTED_PREPARATION_RESULT_SCAN_SQL, 0L, 500),
+                explain(ExecutionMaintenance.COMMITTED_PREPARATION_RECHECK_SQL, 0L),
+                explain(
+                    """SELECT j.id FROM jobs j
+                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2 AND j.finished_at < ?
+                        ORDER BY j.finished_at ASC LIMIT 1""",
+                    1000L,
+                ),
+            )
         }
-        assertTrue("attempt_committed_preparation" in plans[0], plans[0])
-        assertFalse("USE TEMP B-TREE FOR ORDER BY" in plans[0], plans[0])
-        assertTrue("jobs_done_prunable" in plans[1], plans[1])
+        for (i in 0..2) {
+            assertTrue("attempt_committed_preparation" in plans[i], plans[i])
+            assertFalse("USE TEMP B-TREE FOR ORDER BY" in plans[i], plans[i])
+        }
+        assertTrue("jobs_done_prunable" in plans[3], plans[3])
 
         assertFalse(store.executionMaintenance.isBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL))
         store.executionMaintenance.markBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL)

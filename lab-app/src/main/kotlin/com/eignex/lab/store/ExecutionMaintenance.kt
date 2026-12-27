@@ -29,26 +29,27 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
     fun splitPreparationResults(after: Long, batch: Int = 10): Long? {
         val rows = store.executionRead { db ->
             db.sqlRows(
-                """SELECT rowid, result FROM iteration_attempts
-                    WHERE state = 'committed' AND (iteration_id = ? OR iteration_id GLOB ?) AND rowid > ?
-                    ORDER BY rowid LIMIT ?""",
-                ExecutionStore.PREPARATION, "${ExecutionStore.PREPARATION}:*", after, batch,
-            ) { it.getLong(1) to it.getString(2) }
+                COMMITTED_PREPARATION_SCAN_SQL,
+                after, batch,
+            ) { AttemptKeyRow(it.getLong(1), it.getLong(2), it.getString(3), it.getInt(4), it.getString(5)) }
         }
-        val updates = rows.mapNotNull { (rowid, text) ->
-            val split = text?.let(::prepareSplitResult) ?: return@mapNotNull null
-            Triple(rowid, text, split)
+        val updates = rows.mapNotNull { row ->
+            val text = row.result ?: return@mapNotNull null
+            val split = prepareSplitResult(text) ?: return@mapNotNull null
+            Triple(row, text, split)
         }
         if (updates.isNotEmpty()) {
             store.executionTransaction { db ->
-                for ((rowid, oldText, split) in updates) {
+                for ((row, oldText, split) in updates) {
                     db.storeManifestParts(split.second)
-                    db.sqlUpdate("UPDATE iteration_attempts SET result = ? WHERE rowid = ? AND result IS ?",
-                        split.first, rowid, oldText)
+                    db.sqlUpdate(
+                        "UPDATE iteration_attempts SET result = ? WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed' AND result IS ?",
+                        split.first, row.jobId, row.iterationId, row.generation, oldText,
+                    )
                 }
             }
         }
-        return rows.lastOrNull()?.first
+        return rows.lastOrNull()?.rowid
     }
 
     /**
@@ -57,20 +58,20 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
      */
     fun splitManifests(after: Long, batch: Int = 5): Long? {
         val rows = store.executionRead { db ->
-            db.sqlRows("SELECT rowid, manifest FROM execution_manifests WHERE rowid > ? ORDER BY rowid LIMIT ?", after, batch) {
-                it.getLong(1) to it.getString(2)
+            db.sqlRows("SELECT rowid, session_id, manifest FROM execution_manifests WHERE rowid > ? ORDER BY rowid LIMIT ?", after, batch) {
+                Triple(it.getLong(1), it.getString(2), it.getString(3))
             }
         }
-        val updates = rows.mapNotNull { (rowid, text) ->
+        val updates = rows.mapNotNull { (_, sessionId, text) ->
             val split = prepareSplitManifest(text) ?: return@mapNotNull null
-            Triple(rowid, text, split)
+            Triple(sessionId, text, split)
         }
         if (updates.isNotEmpty()) {
             store.executionTransaction { db ->
-                for ((rowid, oldText, split) in updates) {
+                for ((sessionId, oldText, split) in updates) {
                     db.storeManifestParts(split.second)
-                    db.sqlUpdate("UPDATE execution_manifests SET manifest = ? WHERE rowid = ? AND manifest IS ?",
-                        split.first, rowid, oldText)
+                    db.sqlUpdate("UPDATE execution_manifests SET manifest = ? WHERE session_id = ? AND manifest IS ?",
+                        split.first, sessionId, oldText)
                 }
             }
         }
@@ -109,10 +110,8 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
             var pCursor = 0L
             while (true) {
                 val chunk = db.sqlRows(
-                    """SELECT rowid, result FROM iteration_attempts
-                        WHERE state = 'committed' AND (iteration_id = ? OR iteration_id GLOB ?) AND rowid > ?
-                        ORDER BY rowid LIMIT ?""",
-                    ExecutionStore.PREPARATION, "${ExecutionStore.PREPARATION}:*", pCursor, SCAN_BATCH,
+                    COMMITTED_PREPARATION_RESULT_SCAN_SQL,
+                    pCursor, SCAN_BATCH,
                 ) { it.getLong(1) to it.getString(2) }
                 if (chunk.isEmpty()) break
                 for ((rowid, result) in chunk) {
@@ -142,20 +141,19 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
                     findTopLevelPartRefs(manifest).forEach { newlyReferenced += it.sha }
                 }
                 for (result in db.sqlRows(
-                    """SELECT result FROM iteration_attempts
-                        WHERE state = 'committed' AND (iteration_id = ? OR iteration_id GLOB ?) AND rowid > ?
-                          AND result IS NOT NULL""",
-                    ExecutionStore.PREPARATION, "${ExecutionStore.PREPARATION}:*", maxPrepRowid,
+                    COMMITTED_PREPARATION_RECHECK_SQL,
+                    maxPrepRowid,
                 ) { it.getString(1) }) {
-                    findPreparationPartRefs(result).forEach { newlyReferenced += it.sha }
+                    if (result != null) findPreparationPartRefs(result).forEach { newlyReferenced += it.sha }
                 }
                 for (result in db.sqlRows(
                     """SELECT a.result FROM jobs j
                         JOIN iteration_attempts a ON a.job_id = j.id
                         WHERE (j.status IN ('QUEUED', 'RUNNING') OR j.finished_at >= ?)
-                          AND a.state = 'committed' AND (a.iteration_id = ? OR a.iteration_id GLOB ?)
+                          AND a.state = 'committed'
+                          AND (a.iteration_id = '${ExecutionStore.PREPARATION}' OR a.iteration_id GLOB '${ExecutionStore.PREPARATION}:*')
                           AND a.result IS NOT NULL""",
-                    recentCutoff, ExecutionStore.PREPARATION, "${ExecutionStore.PREPARATION}:*",
+                    recentCutoff,
                 ) { it.getString(1) }) {
                     findPreparationPartRefs(result).forEach { newlyReferenced += it.sha }
                 }
@@ -260,24 +258,24 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
     fun slimAcceptedResults(after: Long, batch: Int = 20): Long? {
         val rows = store.executionRead { db ->
             db.sqlRows(
-                "SELECT rowid, result FROM iteration_attempts WHERE rowid > ? AND state = 'committed' AND result_sha256 IS NULL ORDER BY rowid LIMIT ?",
+                "SELECT rowid, job_id, iteration_id, generation, result FROM iteration_attempts WHERE rowid > ? AND state = 'committed' AND result_sha256 IS NULL ORDER BY rowid LIMIT ?",
                 after, batch,
-            ) { it.getLong(1) to it.getString(2) }
+            ) { AttemptKeyRow(it.getLong(1), it.getLong(2), it.getString(3), it.getInt(4), it.getString(5)) }
         }
         if (rows.isEmpty()) return null
-        val updates = rows.map { (rowid, text) ->
-            val slimmed = text?.let { runCatching { Json.encodeToString(ExecutionStore.slim(Json.decodeFromString<IterationResult>(it))) }.getOrNull() } ?: text
-            Quad(rowid, text, slimmed, text?.let(ExecutionStore::digest))
+        val updates = rows.map { row ->
+            val slimmed = row.result?.let { runCatching { Json.encodeToString(ExecutionStore.slim(Json.decodeFromString<IterationResult>(it))) }.getOrNull() } ?: row.result
+            Triple(row, slimmed, row.result?.let(ExecutionStore::digest))
         }
         store.executionTransaction { db ->
-            for ((rowid, oldText, slimmed, digest) in updates) {
+            for ((row, slimmed, digest) in updates) {
                 db.sqlUpdate(
-                    "UPDATE iteration_attempts SET result = ?, result_sha256 = ? WHERE rowid = ? AND result_sha256 IS NULL AND result IS ?",
-                    slimmed, digest, rowid, oldText,
+                    "UPDATE iteration_attempts SET result = ?, result_sha256 = ? WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed' AND result_sha256 IS NULL AND result IS ?",
+                    slimmed, digest, row.jobId, row.iterationId, row.generation, row.result,
                 )
             }
         }
-        return rows.last().first
+        return rows.last().rowid
     }
 
     /**
@@ -351,13 +349,13 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
             if (!idle()) return 0
             val rows = store.executionRead { db ->
                 db.sqlRows(
-                    """SELECT a.rowid, a.iteration_id, a.result, a.result_sha256
+                    """SELECT a.rowid, a.iteration_id, a.generation, a.result, a.result_sha256
                         FROM iteration_attempts a
                         WHERE a.job_id = ? AND a.state = 'committed' AND a.result IS NOT NULL AND a.rowid > ?
                           AND EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
                         ORDER BY a.rowid LIMIT ?""",
                     candidate.jobId, cursor, rowBatch,
-                ) { AttemptPruneRow(it.getLong(1), it.getString(2), it.getString(3), it.getString(4)) }
+                ) { AttemptPruneRow(it.getLong(1), it.getString(2), it.getInt(3), it.getString(4), it.getString(5)) }
             }
             if (rows.isEmpty()) break
             val updates = rows.mapNotNull { row ->
@@ -369,7 +367,7 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
                     replayProtected = candidate.replayProtected,
                 )
                 if (prunedText == row.result && row.sha256 != null && parts.isEmpty()) null
-                else AttemptPruneUpdate(row.rowid, row.result, prunedText, sha, parts)
+                else AttemptPruneUpdate(row.iterationId, row.generation, row.result, prunedText, sha, parts)
             }
             if (updates.isNotEmpty()) {
                 val applied = store.executionTransaction { db ->
@@ -379,8 +377,8 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
                     for (u in updates) {
                         if (u.parts.isNotEmpty()) db.storeManifestParts(u.parts)
                         db.sqlUpdate(
-                            "UPDATE iteration_attempts SET result = ?, result_sha256 = ? WHERE rowid = ? AND result IS ?",
-                            u.newResult, u.sha256, u.rowid, u.oldResult,
+                            "UPDATE iteration_attempts SET result = ?, result_sha256 = ? WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed' AND result IS ?",
+                            u.newResult, u.sha256, candidate.jobId, u.iterationId, u.generation, u.oldResult,
                         )
                     }
                     true
@@ -413,10 +411,10 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
             spec.work.bench?.replayJobs?.values?.let(protectedIds::addAll)
         }
         val scheduleNames = sqlRows("SELECT name FROM schedules") { it.getString(1) }
-        for (name in scheduleNames) {
+        for (series in scheduleNames) {
             val recent = sqlRows(
-                "SELECT id, experiment FROM jobs WHERE name = ? AND status IN ('DONE', 'FAILED') AND experiment IS NOT NULL ORDER BY id DESC LIMIT ?",
-                name, CONFIRMATION_LOOKBACK,
+                "SELECT id, experiment FROM jobs WHERE series = ? AND status IN ('DONE', 'FAILED') AND experiment IS NOT NULL ORDER BY id DESC LIMIT ?",
+                series, CONFIRMATION_LOOKBACK,
             ) { it.getLong(1) to it.getString(2) }
             val byFingerprint = LinkedHashMap<String, MutableList<Long>>()
             for ((id, expJson) in recent) {
@@ -431,15 +429,23 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
     }
 
     private data class PruneTarget(val jobId: Long, val stage: Int, val replayProtected: Boolean)
-    private data class AttemptPruneRow(val rowid: Long, val iterationId: String, val result: String, val sha256: String?)
-    private data class AttemptPruneUpdate(val rowid: Long, val oldResult: String, val newResult: String?, val sha256: String, val parts: List<Pair<String, String>>)
-    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+    private data class AttemptKeyRow(val rowid: Long, val jobId: Long, val iterationId: String, val generation: Int, val result: String?)
+    private data class AttemptPruneRow(val rowid: Long, val iterationId: String, val generation: Int, val result: String, val sha256: String?)
+    private data class AttemptPruneUpdate(val iterationId: String, val generation: Int, val oldResult: String, val newResult: String?, val sha256: String, val parts: List<Pair<String, String>>)
 
     internal companion object {
         const val SLIM_RESULTS_BACKFILL = "slim_accepted_results_v1"
         const val SPLIT_PREPARATIONS_BACKFILL = "split_preparation_results_v2"
         const val PRUNE_STAGE_METADATA = 1
         const val PRUNE_STAGE_ARTIFACTS = 2
+        private const val COMMITTED_PREPARATION_WHERE =
+            "state = 'committed' AND (iteration_id = '${ExecutionStore.PREPARATION}' OR iteration_id GLOB '${ExecutionStore.PREPARATION}:*')"
+        internal const val COMMITTED_PREPARATION_SCAN_SQL =
+            "SELECT rowid, job_id, iteration_id, generation, result FROM iteration_attempts WHERE $COMMITTED_PREPARATION_WHERE AND rowid > ? ORDER BY rowid LIMIT ?"
+        internal const val COMMITTED_PREPARATION_RESULT_SCAN_SQL =
+            "SELECT rowid, result FROM iteration_attempts WHERE $COMMITTED_PREPARATION_WHERE AND rowid > ? ORDER BY rowid LIMIT ?"
+        internal const val COMMITTED_PREPARATION_RECHECK_SQL =
+            "SELECT result FROM iteration_attempts WHERE $COMMITTED_PREPARATION_WHERE AND rowid > ?"
         private const val SCAN_BATCH = 500
         private const val RECENT_FINISH_GRACE_MS = 60_000L
         private const val CONFIRMATION_LOOKBACK = 50
