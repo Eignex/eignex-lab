@@ -276,12 +276,14 @@ internal fun scoreboardView(
         )
     val (cases, references, features) = inputs(job, label).let { Triple(it.cases, it.references, it.features) }
     val problems = cases.distinctBy { it.problem.referenceKey }.map { it.problem }
-    val profiles = Scoreboard.profiles(cases)
     val options = Dimension.entries.associateWith { d ->
-        problems.flatMap { p ->
-            val key = p.referenceKey
-            Scoreboard.values(d, p, features[key], references[key].orEmpty(), profiles[key])
-        }.distinct().sorted()
+        Scoreboard.sortOptions(
+            d,
+            problems.flatMap { p ->
+                val key = p.referenceKey
+                Scoreboard.values(d, p, features[key], references[key].orEmpty())
+            }.distinct(),
+        )
     }
     val by = explicitBy ?: defaultDimension(options)
     val board = Scoreboard.board(cases, arm, references, features, by, filters, scoring)

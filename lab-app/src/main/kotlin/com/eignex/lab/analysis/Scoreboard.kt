@@ -7,8 +7,6 @@ import com.eignex.lab.store.*
 import com.eignex.lab.util.*
 
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * The MiniZinc Challenge's two scoring classes. [COMPLETE] (its free, fixed, parallel and open classes) ranks a proof
@@ -21,8 +19,6 @@ enum class Scoring { COMPLETE, INCOMPLETE }
 enum class Dimension(val label: String) {
     /** The source-text classifier's themes, which match the named sets. */
     THEME("theme"),
-    /** Klause's cross-cutting profile traits: resource or placement constraints, values past 32 bits. */
-    TRAIT("trait"),
     FORMAT("format"),
     KIND("kind"),
     SUITE("suite"),
@@ -115,18 +111,6 @@ data class Board(val solvers: List<String>, val rows: List<ScoreRow>, val total:
 object Scoreboard {
     const val BEST = "best"
 
-    /** Klause's profile traits for a model, as its `profile` statistic reports them: `<class> optimizing=… wide=… scheduling=…`. */
-    data class Profile(val wide: Boolean, val scheduling: Boolean) {
-        companion object {
-            fun of(text: String?): Profile? {
-                val words = text?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: return null
-                if (words.isEmpty()) return null
-                val flags = words.drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
-                return Profile(flags["wide"] == "true", flags["scheduling"] == "true")
-            }
-        }
-    }
-
     /** Combine stored problem features with any declared on the cases' bench workloads. */
     fun mergedFeatures(cases: List<CaseResult>, stored: Map<ProblemKey, ProblemFeatures>): Map<ProblemKey, ProblemFeatures> {
         val declared = cases.mapNotNull { ProblemFeatures.from(it.problem) }.associateBy { ProblemKey(it.collection, it.problem) }
@@ -148,14 +132,6 @@ object Scoreboard {
         }
     }
 
-    /** Each problem's reported solver profile traits, from the first of its runs that reports one. */
-    fun profiles(cases: List<CaseResult>): Map<ProblemKey, Profile> =
-        cases.groupBy { it.problem.referenceKey }.mapNotNull { (key, runs) ->
-            val stats = runs.map { ((it.record as? JsonObject)?.get("stats") as? JsonObject).orEmpty() }
-            val profile = stats.firstNotNullOfOrNull { (it["profile"] as? JsonPrimitive)?.content }?.let(Profile::of)
-            profile?.let { key to it }
-        }.toMap()
-
     private data class ScoredRun(val outcome: Outcome, val instrumented: Boolean)
 
     /** Each problem of [cases] (keyed by [Problem.referenceKey]) with its representative [Problem] and runs' outcomes. */
@@ -166,22 +142,24 @@ object Scoreboard {
             .values
             .map { group -> group.first().first to group.map { it.second } }
 
-    /** The values [problem] takes in [dimension]: several themes or traits at once, one value otherwise. */
+    /** The values [problem] takes in [dimension]: several themes at once, one value otherwise. */
     fun values(
         dimension: Dimension,
         problem: Problem,
         features: ProblemFeatures?,
         references: List<Reference>,
-        profile: Profile? = null,
     ): List<String> = when (dimension) {
         Dimension.THEME -> features?.themes?.takeIf { it.isNotEmpty() } ?: listOf(UNCLASSIFIED)
-        Dimension.TRAIT -> profile?.let { p ->
-            listOfNotNull("scheduling".takeIf { p.scheduling }, "wide domains".takeIf { p.wide }).ifEmpty { listOf("neither") }
-        } ?: listOf(UNKNOWN)
         Dimension.FORMAT -> listOf(problem.format.ifEmpty { UNKNOWN }.lowercase())
         Dimension.KIND -> listOf(problem.category.ifEmpty { UNKNOWN }.lowercase())
         Dimension.SUITE -> listOf(problem.suite.ifEmpty { problem.collection })
         Dimension.DIFFICULTY -> listOf(difficulty(references))
+    }
+
+    /** Order filter options for [dimension]: easiest to hardest for difficulty, alphabetical otherwise. */
+    fun sortOptions(dimension: Dimension, values: List<String>): List<String> = when (dimension) {
+        Dimension.DIFFICULTY -> values.sortedWith(DIFFICULTY_COMPARATOR)
+        else -> values.sorted()
     }
 
     /** Whether [value] is one of the catch-all buckets used when metadata is missing. */
@@ -194,7 +172,8 @@ object Scoreboard {
             best.feasible == null -> "undecided by reference"
             best.elapsedMs < SECOND -> "under 1 s"
             best.elapsedMs < TEN_SECONDS -> "1-10 s"
-            else -> "10 s or more"
+            best.elapsedMs < MINUTE -> "10-60 s"
+            else -> "60 s or more"
         }
     }
 
@@ -210,7 +189,6 @@ object Scoreboard {
         val allFeatures = mergedFeatures(cases, features)
         val matched = References.matching(references, cases)
         val scored = scoredProblems(cases, arm, matched, allFeatures, filters, scoring)
-        val profiles = profiles(cases)
         val named = scored.flatMap { it.second.keys }.filter { it != BEST }.distinct().sorted()
         val solvers = listOfNotNull(BEST.takeIf { scored.any { BEST in it.second } }) + named
         fun row(group: String, members: List<Pair<Problem, Map<String, ScoreProblem>>>) = ScoreRow(
@@ -232,12 +210,15 @@ object Scoreboard {
         )
         val groups = scored.flatMap { entry ->
             val key = entry.first.referenceKey
-            values(groupBy, entry.first, allFeatures[key], matched[key].orEmpty(), profiles[key]).map { it to entry }
+            values(groupBy, entry.first, allFeatures[key], matched[key].orEmpty()).map { it to entry }
         }.groupBy({ it.first }, { it.second })
+        val rowOrder = when (groupBy) {
+            Dimension.DIFFICULTY -> compareBy(DIFFICULTY_COMPARATOR) { row: ScoreRow -> row.group }
+            else -> compareBy<ScoreRow> { it.group in CATCH_ALL }.thenByDescending { it.problems }
+        }
         return Board(
             solvers,
-            groups.map { (group, members) -> row(group, members) }
-                .sortedWith(compareBy<ScoreRow> { it.group in CATCH_ALL }.thenByDescending { it.problems }),
+            groups.map { (group, members) -> row(group, members) }.sortedWith(rowOrder),
             row("all", scored),
         )
     }
@@ -255,12 +236,11 @@ object Scoreboard {
         scoring: Scoring = Scoring.COMPLETE,
     ): List<ScoreProblem> {
         val allFeatures = mergedFeatures(cases, features)
-        val profiles = profiles(cases)
         val matched = References.matching(references, cases)
         return scoredProblems(cases, arm, matched, allFeatures, filters, scoring)
             .filter { (problem, _) ->
                 val key = problem.referenceKey
-                group == null || group == "all" || group in values(groupBy, problem, allFeatures[key], matched[key].orEmpty(), profiles[key])
+                group == null || group == "all" || group in values(groupBy, problem, allFeatures[key], matched[key].orEmpty())
             }
             .mapNotNull { it.second[solver] }
             .sortedWith(compareBy<ScoreProblem> { it.candidate - it.reference }.thenBy { it.problem.referenceKey.collection }.thenBy { it.problem.referenceKey.problem })
@@ -275,13 +255,12 @@ object Scoreboard {
         filters: Map<Dimension, String>,
         scoring: Scoring,
     ): List<Pair<Problem, Map<String, ScoreProblem>>> {
-        val profiles = profiles(cases)
         return outcomes(cases).mapNotNull { (problem, runs) ->
             val key = problem.referenceKey
             val rows = References.trusted(references[key].orEmpty())
             if (rows.isEmpty()) return@mapNotNull null
             val passes = filters.all { (dimension, value) ->
-                value in values(dimension, problem, features[key], references[key].orEmpty(), profiles[key])
+                value in values(dimension, problem, features[key], references[key].orEmpty())
             }
             if (!passes) return@mapNotNull null
             val bySolver = rows.associateBy { it.solver }.mapValues { (solver, row) -> score(problem, solver, runs, row, arm, scoring) }
@@ -470,7 +449,12 @@ object Scoreboard {
 
     /** Groups that hold what could not be placed: listed after the real ones. */
     private val CATCH_ALL = setOf(UNCLASSIFIED, UNKNOWN, "no reference", "undecided by reference")
+    private val DIFFICULTY_ORDER = listOf("under 1 s", "1-10 s", "10-60 s", "60 s or more", "undecided by reference", "no reference")
+    private val DIFFICULTY_COMPARATOR = compareBy<String> {
+        DIFFICULTY_ORDER.indexOf(it).let { index -> if (index >= 0) index else Int.MAX_VALUE }
+    }.thenBy { it }
     private const val SECOND = 1_000L
     private const val TEN_SECONDS = 10_000L
+    private const val MINUTE = 60_000L
     private const val HALF = 0.5
 }
