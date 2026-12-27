@@ -46,7 +46,7 @@ class ReferencesTest {
         val sat = Reference("kissat", false, null, true, true, 10, 60_000)
         val optimum = Reference("scip", false, 10.0, true, true, 10, 60_000)
 
-        assertEquals(listOf("clasp proves infeasible, kissat found a solution"), References.conflicts(listOf(unsat, sat)))
+        assertEquals(listOf("clasp reports infeasible, kissat reports an unchecked solution"), References.conflicts(listOf(unsat, sat)))
         assertEquals(listOf("highs proves optimum 9, scip proves 10"), References.conflicts(listOf(optimum, optimum.copy(solver = "highs", objective = 9.0))))
         assertEquals(listOf("highs's solution 8 beats scip's proven optimum 10"),
             References.conflicts(listOf(optimum, optimum.copy(solver = "highs", objective = 8.0, proven = false))))
@@ -155,7 +155,7 @@ class ReferencesTest {
     @Test
     fun `a proof another solver's checked solution contradicts is set aside, the rows kept as evidence`() {
         val infeasible = mps("highs", false, null, proven = true)
-        val witness = mps("scip", true, 619244367.66, proven = false)
+        val witness = mps("scip", true, 619244367.66, proven = false).copy(validation = "valid")
         val excluded = mps("highs", true, 317080.0, proven = true, dualBound = 317070.0)
         val better = mps("scip", true, 317056.21, proven = false)
         val agreed = mps("scip", true, 10.0, proven = true)
@@ -169,10 +169,23 @@ class ReferencesTest {
     }
 
     @Test
+    fun `only a checked witness on the disputed source settles feasibility`() {
+        val infeasible = mps("highs", false, null, proven = true).copy(sourceIdentity = "a")
+        val solution = mps("scip", true, 1.0, proven = true).copy(sourceIdentity = "a", validation = "unchecked")
+        val other = solution.copy(solver = "shot", sourceIdentity = "b", validation = "valid")
+
+        assertEquals(listOf(other), References.trusted(listOf(solution, other, infeasible)))
+        assertEquals(emptyList(), References.trusted(listOf(infeasible, solution.copy(validation = null, proven = false))))
+        assertEquals(listOf(solution), References.trusted(listOf(solution)))
+        val checked = other.copy(sourceIdentity = "a")
+        assertEquals(listOf(null, true, true), References.trusted(listOf(infeasible, solution, checked)).map { it.feasible })
+    }
+
+    @Test
     fun `the lab's comparisons take neither stale rows nor disputed proofs`() {
         val store = Store(testDir("lab").resolve("lab.db"))
         val key = ProblemKey("miplib2017", "neos-1603965")
-        store.references.put(listOf(key to mps("scip", true, 637213553.1165, proven = false)), "scip")
+        store.references.put(listOf(key to mps("scip", true, 637213553.1165, proven = false).copy(validation = "repaired")), "scip")
         store.references.put(listOf(key to mps("highs", false, null, proven = true)), "highs")
         val stale = ProblemKey("miplib2017", "marne")
         store.references.put(listOf(stale to mps("scip", true, 317056.2, proven = true, version = "")), "old")

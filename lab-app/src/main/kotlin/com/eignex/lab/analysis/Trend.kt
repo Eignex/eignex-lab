@@ -510,8 +510,8 @@ class TrendCache(
                 (confirmation?.let { "/" + confirmationPart(it) + if (confirmationRevision == 0L) "" else "/confirmed-checks-$confirmationRevision" } ?: "")
 
         private const val CONFIRMATION = "confirmation-"
-        /** Both formats count satisfaction verdicts as fully decided and retain disagreement details. */
-        private fun pointFormat(job: Job): String = if (job.experiment.isBench) "format-10" else "format-7"
+        /** Recompute disagreement counts without unresolved reference conflicts. */
+        private fun pointFormat(job: Job): String = if (job.experiment.isBench) "format-11" else "format-8"
         private fun confirmationPart(confirmation: Job) = "$CONFIRMATION${confirmation.id}-${confirmation.status}-${confirmation.finishedAt}"
 
         private const val DEFAULT_REFERENCE_LAG_MS = 10 * 60_000L

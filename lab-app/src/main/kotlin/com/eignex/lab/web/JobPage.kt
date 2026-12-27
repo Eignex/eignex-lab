@@ -17,7 +17,7 @@ internal fun jobPage(
     arms: List<PlannedArm> = emptyList(),
     cases: List<CaseResult> = emptyList(),
     showCommands: Boolean = true,
-    references: Map<ProblemKey, Reference> = emptyMap(),
+    references: Map<ProblemKey, List<Reference>> = emptyMap(),
     /** The downloads' holds on this job that have not lapsed ([Hold]). */
     holds: List<Hold> = emptyList(),
     /** Each host's part of the job ([Store.hostProgress]). */
@@ -72,7 +72,7 @@ internal class JobPageModel(
     val cases: List<CaseResult>,
     /** Whether the commands are listed, or only linked. */
     val showCommands: Boolean,
-    val references: Map<ProblemKey, Reference>,
+    val references: Map<ProblemKey, List<Reference>>,
     val holds: List<Hold>,
     val hosts: List<HostProgress>,
     val nodes: List<JobNode>,

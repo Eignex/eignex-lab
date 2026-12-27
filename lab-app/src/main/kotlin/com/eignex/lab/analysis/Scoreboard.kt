@@ -167,7 +167,7 @@ object Scoreboard {
 
     /** How long the strongest trusted reference took: what the reference needed to decide it. */
     fun difficulty(references: List<Reference>): String {
-        val best = strongest(References.trusted(references)) ?: return "no reference"
+        val best = References.strongest(References.trusted(references)) ?: return "no reference"
         return when {
             best.feasible == null -> "undecided by reference"
             best.elapsedMs < SECOND -> "under 1 s"
@@ -264,7 +264,7 @@ object Scoreboard {
             }
             if (!passes) return@mapNotNull null
             val bySolver = rows.associateBy { it.solver }.mapValues { (solver, row) -> score(problem, solver, runs, row, arm, scoring) }
-            val best = strongest(rows)?.let { score(problem, BEST, runs, it, arm, scoring) }
+            val best = References.strongest(rows)?.let { score(problem, BEST, runs, it, arm, scoring) }
             problem to (bySolver + listOfNotNull(best?.let { BEST to it }))
         }
     }
@@ -441,8 +441,6 @@ object Scoreboard {
         val close = kotlin.math.abs(a.timeMs - b.timeMs) <= maxOf(Compare.TIE_MS, (Compare.TIE_SHARE * maxOf(a.timeMs, b.timeMs)).toLong())
         return if (close) HALF else b.timeMs.toDouble() / (a.timeMs + b.timeMs)
     }
-
-    private fun strongest(rows: List<Reference>): Reference? = rows.reduceOrNull { a, b -> if (References.stronger(b, a)) b else a }
 
     private const val UNCLASSIFIED = "unclassified"
     private const val UNKNOWN = "unknown"

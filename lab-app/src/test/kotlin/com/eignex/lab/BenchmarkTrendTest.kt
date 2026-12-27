@@ -147,14 +147,14 @@ class BenchmarkTrendTest {
             BenchmarkTrends.summarize(listOf(skipped), "Eignex/other").workloads)
     }
 
-    @Test fun `native completion migration refreshes both benchmark and solver points`() {
+    @Test fun `reference conflict migration refreshes both benchmark and solver points`() {
         val store = Store(testDir("benchmark-overview-upgrade").resolve("lab.db"))
         val benchmark = store.job(run(store, "a".repeat(40)))!!
         val solver = store.job(store.create("solver", "main", emptyList(), experiment = ExperimentSpec("solver")))!!
-        val oldBenchmark = TrendPoints.Point(TrendCache.version(benchmark).replace("format-10", "format-9"),
+        val oldBenchmark = TrendPoints.Point(TrendCache.version(benchmark).replace("format-11", "format-10"),
             null, System.currentTimeMillis(), null, emptySet())
         val solverPoint = TrendPoints.Point(TrendCache.version(solver), null, System.currentTimeMillis(), null, emptySet())
-        val oldSolver = TrendPoints.Point(solverPoint.version.replace("format-7", "format-6"),
+        val oldSolver = TrendPoints.Point(solverPoint.version.replace("format-8", "format-7"),
             null, System.currentTimeMillis(), null, emptySet())
 
         TrendCache().use { cache ->
