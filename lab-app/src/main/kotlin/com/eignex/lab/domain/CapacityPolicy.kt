@@ -131,17 +131,11 @@ data class CapacityDecision(val desired: Map<String, Int>, val placements: List<
 @Serializable
 data class CapacitySettings(
     val pools: List<CapacityPool>,
-    /** Optional global physical vCPU ceiling across all pools; when omitted, every pool must belong to a [quotaGroups] entry. */
-    val maxVcpus: Int? = null,
-    /** Optional per-group physical vCPU ceilings shared by pools naming the same [CapacityPool.quotaGroup]. */
+    /** Optional per-provider physical vCPU ceilings shared by pools naming the same [CapacityPool.quotaGroup]. */
     val quotaGroups: Map<String, Int> = emptyMap(),
 ) {
     init {
         require(pools.isNotEmpty() && pools.map { it.id }.distinct().size == pools.size && pools.map { it.nodeClass }.distinct().size == pools.size)
-        require(maxVcpus == null || maxVcpus > 0) { "maxVcpus must be positive" }
-        require(maxVcpus != null || pools.all { it.quotaGroup != null }) {
-            "set maxVcpus or assign every pool a quotaGroup"
-        }
         for ((group, limit) in quotaGroups) {
             require(group.matches(Regex("[a-z][a-z0-9-]{0,47}"))) { "invalid quotaGroup $group" }
             require(limit > 0) { "quotaGroup $group limit must be positive" }
@@ -172,22 +166,17 @@ data class CapacitySettings(
         }
     }
 
-    /** Effective physical vCPU ceiling for [pool]: the lesser of optional [maxVcpus] and its [CapacityPool.quotaGroup] ceiling. */
-    fun vcpuLimit(pool: CapacityPool): Int {
-        val groupLimit = pool.quotaGroup?.let { quotaGroups.getValue(it) }
-        return when {
-            maxVcpus != null && groupLimit != null -> minOf(maxVcpus, groupLimit)
-            groupLimit != null -> groupLimit
-            else -> requireNotNull(maxVcpus)
-        }
-    }
+    /** Effective physical vCPU ceiling for [pool]: its [CapacityPool.quotaGroup] ceiling when grouped, else its own node limit. */
+    fun vcpuLimit(pool: CapacityPool): Int =
+        pool.quotaGroup?.let { quotaGroups.getValue(it) } ?: Math.multiplyExact(pool.maxNodes, pool.vcpus)
 
-    /** Maximum nodes [pool] can hold within both its own [CapacityPool.maxNodes] and effective vCPU ceilings. */
-    fun maxNodesFor(pool: CapacityPool): Int = minOf(pool.maxNodes, vcpuLimit(pool) / pool.vcpus)
+    /** Maximum nodes [pool] can hold within both its own [CapacityPool.maxNodes] and its [CapacityPool.quotaGroup] ceiling. */
+    fun maxNodesFor(pool: CapacityPool): Int =
+        pool.quotaGroup?.let { minOf(pool.maxNodes, quotaGroups.getValue(it) / pool.vcpus) } ?: pool.maxNodes
 
     companion object {
         /** Settings an older lab read that decide nothing now: a file still naming one is refused, saying which. */
-        private val RETIRED = setOf("localCores", "localPressureHours")
+        private val RETIRED = setOf("localCores", "localPressureHours", "maxVcpus")
         private val RETIRED_POOL = setOf("reserveCpuMillis", "minLaunchVcpus", "minLaunchAfterMs")
 
         fun read(path: Path): CapacitySettings {
@@ -213,16 +202,10 @@ object CapacityPolicy {
                  launched: Map<String, Int> = emptyMap(),
                  /** Pools no active job could use ([CapacityPool.idleUnqueuedMs]). */
                  unqueued: Set<String> = emptySet(),
-                 /** Quota held outside [nodes] by providers whose inventory is stale. */
-                 reservedVcpus: Long = 0,
                  /** Per-group quota held outside [nodes] by providers whose inventory is stale. */
                  reservedGroupVcpus: Map<String, Long> = emptyMap()): CapacityDecision {
-        require(reservedVcpus >= 0)
         require(reservedGroupVcpus.all { (group, vcpus) -> group in settings.quotaGroups && vcpus >= 0 }) {
             "reservedGroupVcpus must reference configured quotaGroups with non-negative vCPUs"
-        }
-        require(reservedGroupVcpus.values.sum() <= reservedVcpus) {
-            "reservedGroupVcpus cannot exceed reservedVcpus"
         }
         require(nodes.map { it.id }.distinct().size == nodes.size && demands.map { it.id }.distinct().size == demands.size)
         val pools = settings.pools.associateBy { it.id }
@@ -234,14 +217,12 @@ object CapacityPolicy {
         val counts = settings.pools.associate { it.id to nodes.count { node -> node.pool == it.id && node.countedInTarget } }.toMutableMap()
         val history = previous.toMutableMap()
         val placements = mutableListOf<CapacityPlacement>(); val waiting = mutableListOf<CapacityWait>()
-        var quota = settings.maxVcpus?.let { it.toLong() - reservedVcpus - nodes.sumOf { n -> pools.getValue(n.pool).vcpus.toLong() } }
-            ?: Long.MAX_VALUE
         val groupQuota = settings.quotaGroups.mapValues { (group, limit) ->
             limit.toLong() - (reservedGroupVcpus[group] ?: 0L) -
                 nodes.filter { pools.getValue(it.pool).quotaGroup == group }.sumOf { pools.getValue(it.pool).vcpus.toLong() }
         }.toMutableMap()
         fun hasQuota(p: CapacityPool): Boolean =
-            quota >= p.vcpus && (p.quotaGroup == null || groupQuota.getValue(p.quotaGroup) >= p.vcpus)
+            p.quotaGroup == null || groupQuota.getValue(p.quotaGroup) >= p.vcpus
         fun compatible(d: CapacityDemand, p: CapacityPool) = (d.pool == null || d.pool == p.id) && d.market == p.market && NodeTags.matches(d.selector, p.capabilities) && d.budget.cpuMillis <= p.cpuMillis && d.budget.memoryMiB <= p.availableMemoryMiB
         fun fits(d: CapacityDemand, b: Bin): Boolean {
             val p = pools.getValue(b.node.pool)
@@ -264,7 +245,6 @@ object CapacityPolicy {
         }
         fun grow(p: CapacityPool) {
             counts[p.id] = counts.getValue(p.id) + 1
-            if (settings.maxVcpus != null) quota -= p.vcpus
             p.quotaGroup?.let { group -> groupQuota[group] = groupQuota.getValue(group) - p.vcpus }
         }
         // Nodes an earlier decision added that the provider does not list yet: the autoscaler and the provider's inventory
@@ -296,7 +276,7 @@ object CapacityPolicy {
             val old = previous[p.id] ?: CapacityHistory()
             history[p.id] = old.copy(pressureSince = if (qualified) old.pressureSince ?: at else null)
         }
-        val globalQuotaWaiting = mutableListOf<CapacityDemand>()
+        val groupQuotaWaiting = mutableListOf<CapacityDemand>()
         for (d in remaining) {
             // Fit warm and booting bins before considering growth.
             var bin = bestFit(d)
@@ -306,15 +286,14 @@ object CapacityPolicy {
                         .thenByDescending { it.vcpus }.thenByDescending { it.memoryMiB }.thenBy { it.id })
                 // The cooldown runs from the previous decision's growth: one decision adds as many nodes as its
                 // backlog needs (each filled before the next), rather than one per cooldown.
-                fun mayGrowIgnoringGlobalQuota(p: CapacityPool): Boolean {
+                fun mayGrowIgnoringGroupQuota(p: CapacityPool): Boolean {
                     val h = history.getValue(p.id)
                     val increased = previous[p.id]?.lastIncrease
                     return p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) && h.pressureSince != null && at - h.pressureSince >= p.sustainedMs &&
                         (increased == null || at - increased >= p.cooldownMs) && counts.getValue(p.id) < p.maxNodes &&
-                        (p.quotaGroup == null || groupQuota.getValue(p.quotaGroup) >= p.vcpus) &&
                         (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
                 }
-                fun mayGrow(p: CapacityPool): Boolean = mayGrowIgnoringGlobalQuota(p) && quota >= p.vcpus
+                fun mayGrow(p: CapacityPool): Boolean = mayGrowIgnoringGroupQuota(p) && hasQuota(p)
                 val p = candidates.firstOrNull { mayGrow(it) }
                 if (p != null) {
                     val node = CapacityNode("new:${p.id}:${counts.getValue(p.id)}", p.id, CapacityNodeState.BOOTING)
@@ -322,8 +301,8 @@ object CapacityPolicy {
                     grow(p)
                     history[p.id] = history.getValue(p.id).copy(lastIncrease = at)
                 } else {
-                    if (candidates.any { mayGrowIgnoringGlobalQuota(it) && quota < it.vcpus }) {
-                        globalQuotaWaiting += d
+                    if (candidates.any { mayGrowIgnoringGroupQuota(it) && it.quotaGroup != null && !hasQuota(it) }) {
+                        groupQuotaWaiting += d
                     }
                     waiting += CapacityWait(d.id, when {
                         candidates.isEmpty() -> "no compatible ${d.market.tag} pool"
@@ -335,14 +314,13 @@ object CapacityPolicy {
             }
             if (bin != null) place(d, bin)
         }
-        // Estimate global vCPU shortfall for demands blocked solely by global maxVcpus (pool and group quota still have room).
-        var globalQuotaShortfall = 0L
-        if (globalQuotaWaiting.isNotEmpty()) {
+        // Estimate per-group vCPU shortfall for demands blocked solely by their provider's quotaGroup ceiling.
+        val groupQuotaShortfall = mutableMapOf<String, Long>()
+        if (groupQuotaWaiting.isNotEmpty()) {
             val simBins = mutableListOf<Bin>()
             val simCounts = counts.toMutableMap()
-            val simGroupQuota = groupQuota.toMutableMap()
-            var simNeeded = 0L
-            for (d in globalQuotaWaiting) {
+            val simNeededByGroup = mutableMapOf<String, Long>()
+            for (d in groupQuotaWaiting) {
                 if (simBins.any { fits(d, it) }) {
                     simBins.first { fits(d, it) }.allocations += CapacityReservation(d.id, d.job, d.budget, d.work)
                     continue
@@ -353,20 +331,23 @@ object CapacityPolicy {
                     .firstOrNull { p ->
                         val h = history.getValue(p.id)
                         val increased = previous[p.id]?.lastIncrease
-                        p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) &&
+                        p.quotaGroup != null &&
+                            p.id !in growthBlocked && (d.priority >= p.minPriority || !d.localEligible) &&
                             h.pressureSince != null && at - h.pressureSince >= p.sustainedMs &&
                             (increased == null || at - increased >= p.cooldownMs) &&
                             simCounts.getValue(p.id) < p.maxNodes &&
-                            (p.quotaGroup == null || simGroupQuota.getValue(p.quotaGroup) >= p.vcpus) &&
                             (d.perHostParallel == null || d.caseParallel <= d.perHostParallel)
                     } ?: continue
+                val group = checkNotNull(candidate.quotaGroup)
                 simCounts[candidate.id] = simCounts.getValue(candidate.id) + 1
-                candidate.quotaGroup?.let { group -> simGroupQuota[group] = simGroupQuota.getValue(group) - candidate.vcpus }
-                simNeeded += candidate.vcpus
+                simNeededByGroup[group] = (simNeededByGroup[group] ?: 0L) + candidate.vcpus
                 simBins += Bin(CapacityNode("sim:${candidate.id}:${simCounts.getValue(candidate.id)}", candidate.id, CapacityNodeState.BOOTING),
                     mutableListOf(CapacityReservation(d.id, d.job, d.budget, d.work)))
             }
-            globalQuotaShortfall = (simNeeded - quota.coerceAtLeast(0L)).coerceAtLeast(0L)
+            for ((group, needed) in simNeededByGroup) {
+                val shortfall = (needed - groupQuota.getValue(group).coerceAtLeast(0L)).coerceAtLeast(0L)
+                if (shortfall > 0L) groupQuotaShortfall[group] = shortfall
+            }
         }
         val poolFloors = settings.pools.associate { p ->
             p.id to maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
@@ -393,20 +374,29 @@ object CapacityPolicy {
             val after = maxOf(current - retiring.size - unusedLaunches, minOf(floor, current))
             val actualRetired = (current - after).coerceAtLeast(0)
             retiring.take(actualRetired).forEach { retiredNodes += it.node.id }
-            if (actualRetired > 0) globalQuotaShortfall = (globalQuotaShortfall - actualRetired.toLong() * p.vcpus).coerceAtLeast(0L)
+            if (actualRetired > 0) {
+                p.quotaGroup?.let { group ->
+                    groupQuotaShortfall[group]?.let { remainingShortfall ->
+                        groupQuotaShortfall[group] = (remainingShortfall - actualRetired.toLong() * p.vcpus).coerceAtLeast(0L)
+                    }
+                }
+            }
             counts[p.id] = after
             // Manual capacity is still finite, quota-bounded and expires. It cannot change purchasing market.
             while (p.id !in growthBlocked && counts.getValue(p.id) < floor && counts.getValue(p.id) < p.maxNodes && hasQuota(p)) {
                 grow(p)
             }
         }
-        // When another pool is starved solely by global maxVcpus, release idle hourly-billed nodes in unused pools
-        // (least paid time remaining first) so sunk-cost retention never deadlocks cross-provider scaling.
-        if (globalQuotaShortfall > 0L) {
+        // When another pool in the same quotaGroup is starved by that group's vCPU ceiling, release idle hourly-billed
+        // nodes in unused pools of that same group (least paid time remaining first) so sunk-cost retention never
+        // deadlocks scaling within a provider.
+        if (groupQuotaShortfall.values.any { it > 0L }) {
             val activeDemandPools = settings.pools.filter { p -> (remaining + booting).any { compatible(it, p) } }.mapTo(hashSetOf()) { it.id }
             val heldHourlyEmpty = bins.filter { bin ->
                 val p = pools.getValue(bin.node.pool)
-                bin.node.id !in retiredNodes &&
+                val group = p.quotaGroup
+                group != null && (groupQuotaShortfall[group] ?: 0L) > 0L &&
+                    bin.node.id !in retiredNodes &&
                     bin.node.pool !in activeDemandPools &&
                     bin.node.state == CapacityNodeState.READY &&
                     bin.allocations.isEmpty() &&
@@ -419,13 +409,15 @@ object CapacityPolicy {
                 .thenBy { it.node.emptySince ?: Long.MAX_VALUE }
                 .thenBy { it.node.id })
             for (bin in heldHourlyEmpty) {
-                if (globalQuotaShortfall <= 0L) break
                 val p = pools.getValue(bin.node.pool)
+                val group = p.quotaGroup ?: continue
+                val shortfall = groupQuotaShortfall[group] ?: 0L
+                if (shortfall <= 0L) continue
                 val floor = poolFloors.getValue(p.id)
                 val current = counts.getValue(p.id)
                 if (current <= floor) continue
                 counts[p.id] = current - 1
-                globalQuotaShortfall = (globalQuotaShortfall - p.vcpus).coerceAtLeast(0L)
+                groupQuotaShortfall[group] = (shortfall - p.vcpus).coerceAtLeast(0L)
             }
         }
         return CapacityDecision(counts, placements, waiting, history)

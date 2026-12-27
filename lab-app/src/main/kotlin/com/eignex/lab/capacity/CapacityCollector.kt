@@ -368,14 +368,13 @@ class CapacityCollector(
             val extra = (target - counted.getValue(pool)).coerceAtLeast(0)
             (staleInstances[pool].orEmpty().size.toLong() + extra) * pools.getValue(pool).vcpus
         }
-        val reservedVcpus = staleVcpusByPool.values.sum()
         val reservedGroupVcpus = staleVcpusByPool.entries
             .mapNotNull { (pool, vcpus) -> pools.getValue(pool).quotaGroup?.let { it to vcpus } }
             .groupingBy { it.first }
             .fold(0L) { acc, (_, vcpus) -> acc + vcpus }
         val evaluated = CapacityPolicy.evaluate(effective, observations, demands, manual, state.history, at,
             growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued,
-            reservedVcpus = reservedVcpus, reservedGroupVcpus = reservedGroupVcpus)
+            reservedGroupVcpus = reservedGroupVcpus)
         val decision = evaluated.copy(desired = evaluated.desired + held)
         state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired,
             spotWaitingSince = spotWaitingSince, reclaims = reclaims)
@@ -396,7 +395,6 @@ class CapacityCollector(
             val extraDesired = (decision.desired.getValue(pool.id) - (countedByPool[pool.id] ?: 0)).coerceAtLeast(0)
             pool.id to (observedCount.toLong() + extraDesired) * pool.vcpus
         }
-        val globalRemaining = settings.maxVcpus?.let { it.toLong() - reservedVcpus - freshVcpusByPool.values.sum() } ?: Long.MAX_VALUE
         val spentByGroup = settings.quotaGroups.keys.associateWith { group ->
             settings.pools.filter { it.quotaGroup == group && it.id !in stalePools }
                 .sumOf { freshVcpusByPool.getValue(it.id) } + (reservedGroupVcpus[group] ?: 0L)
@@ -405,7 +403,7 @@ class CapacityCollector(
             val groupRemaining = pool.quotaGroup?.let { group ->
                 settings.quotaGroups.getValue(group).toLong() - spentByGroup.getValue(group)
             } ?: Long.MAX_VALUE
-            minOf(globalRemaining, groupRemaining) < pool.vcpus
+            groupRemaining < pool.vcpus
         }.mapTo(hashSetOf()) { it.id }
         val snapshot = CapacitySnapshot(at - inventoryAge, inventoryAge, decision, observations, failures, settings.pools,
             spotFallbacks = fallbacks, spotShortages = short, quotaLimitedPools = quotaLimitedPools)

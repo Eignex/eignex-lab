@@ -49,7 +49,7 @@ internal class LocalUi(val root: Path, port: Int = 8080, private val clock: () -
             warmNodes = 1, sustainedMs = 0, cooldownMs = 0, idleMs = 1000),
         CapacityPool("arm-spot", "preview-arm64", 8, 32768, 4, setOf("arch:arm64", "simd:neon"),
             sustainedMs = 0, cooldownMs = 0, idleMs = 1000),
-    ), 64)
+    ))
     val config: Config
     val store: Store
     val host = HostReport("Local UI preview/arm64", 10, System.getProperty("java.runtime.version"))

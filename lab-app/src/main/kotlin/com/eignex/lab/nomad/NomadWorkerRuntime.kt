@@ -29,18 +29,35 @@ internal class NomadWorkerRuntime(private val settings: NomadQueueSettings) {
 
     private fun activeTargets(frozen: NomadQueueSettings): NomadQueueSettings {
         val active = settings.targets.mapTo(hashSetOf()) { it.template.nodeClass }
-        val targets = frozen.targets.filter { it.template.nodeClass in active }
-        return if (targets.isEmpty() || targets.size == frozen.targets.size) frozen else frozen.copy(targets = targets)
+        val kept = frozen.targets.filter { it.template.nodeClass in active }
+        if (kept.isEmpty()) return frozen
+        val frozenClasses = frozen.targets.mapTo(hashSetOf()) { it.template.nodeClass }
+        val added = settings.targets.filter { candidate ->
+            candidate.template.nodeClass !in frozenClasses &&
+                !candidate.native &&
+                frozen.targets.any { !it.native && it.os == candidate.os } &&
+                frozen.targets.filter { !it.native && it.os == candidate.os && it.arch == candidate.arch }
+                    .all { it.template.image == candidate.template.image }
+        }
+        val targets = kept + added
+        return if (targets == frozen.targets) frozen else frozen.copy(targets = targets)
     }
 
     private fun currentLaunchers(frozen: NomadQueueSettings): NomadQueueSettings {
-        val targets = frozen.targets.mapNotNull { old ->
+        val kept = frozen.targets.mapNotNull { old ->
             val next = settings.targets.singleOrNull { it.template.nodeClass == old.template.nodeClass } ?: return@mapNotNull null
             require(old.os == next.os && old.arch == next.arch)
             old.copy(template = old.template.copy(command = next.template.command, image = next.template.image,
                 environment = old.template.environment + next.template.environment.filterKeys { it in setOf("LAB_WORKER_LAUNCHER", "LAB_WORKER_API", "LAB_NATIVE_PREPARED_ROOT", "LAB_JOBS_ARCHIVE") }))
         }
-        return if (targets.isEmpty()) frozen else frozen.copy(release = settings.release, targets = targets)
+        if (kept.isEmpty()) return frozen
+        val frozenClasses = frozen.targets.mapTo(hashSetOf()) { it.template.nodeClass }
+        val added = settings.targets.filter { candidate ->
+            candidate.template.nodeClass !in frozenClasses &&
+                !candidate.native &&
+                frozen.targets.any { !it.native && it.os == candidate.os }
+        }
+        return frozen.copy(release = settings.release, targets = kept + added)
     }
 
     fun replace(job: JsonObject, manifest: WorkManifest): Pair<JsonObject, WorkManifest> {

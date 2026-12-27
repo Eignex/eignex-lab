@@ -415,7 +415,12 @@ class OciRestCloud(
             uri,
             bytes,
             // OCI reports "Out of host capacity." with HTTP 500 InternalError; fail fast so AD failover runs immediately.
-            transient = { it.status == 429 || (it.status >= 500 && !isOutOfHostCapacity(it.text)) },
+            // Never retry HTTP 429 on LaunchInstance inside a single exchange: retrying immediately drains Free Trial
+            // tenant rate limits; the adapter backs off across reconcile ticks instead.
+            transient = {
+                (it.status == 429 && !(method == "POST" && path == "/instances")) ||
+                    (it.status >= 500 && !isOutOfHostCapacity(it.text))
+            },
         ) {
             signer.signHeaders(method, uri, bytes) + extraHeaders
         }
@@ -423,6 +428,10 @@ class OciRestCloud(
 
     companion object {
         const val OUT_OF_HOST_CAPACITY = "OutOfHostCapacity"
+        const val LIMIT_EXCEEDED = "LimitExceeded"
+        const val TOO_MANY_REQUESTS = "TooManyRequests"
+
+        fun isLimitExceeded(code: String): Boolean = code == LIMIT_EXCEEDED || code.startsWith("$LIMIT_EXCEEDED.")
 
         internal fun parseInstance(obj: JsonObject): OciInstance {
             val id = obj.getValue("id").jsonPrimitive.content
@@ -449,9 +458,35 @@ class OciRestCloud(
 
         internal fun errorCode(text: String): String? = try {
             if (isOutOfHostCapacity(text)) OUT_OF_HOST_CAPACITY
-            else (Json.parseToJsonElement(text) as? JsonObject)?.get("code")?.jsonPrimitive?.contentOrNull
+            else {
+                val obj = Json.parseToJsonElement(text) as? JsonObject
+                val code = obj?.get("code")?.jsonPrimitive?.contentOrNull
+                if (code == LIMIT_EXCEEDED) classifyLimitExceeded(obj["message"]?.jsonPrimitive?.contentOrNull.orEmpty())
+                else code
+            }
         } catch (_: Exception) {
             null
+        }
+
+        internal fun classifyLimitExceeded(message: String): String {
+            val serviceLimit = Regex("service limits? (?:were|was) exceeded:\\s*([a-z0-9][a-z0-9-]{0,60})", RegexOption.IGNORE_CASE)
+                .find(message)?.groupValues?.get(1)?.lowercase()?.replace('-', '_')
+            if (serviceLimit != null) return "$LIMIT_EXCEEDED.$serviceLimit".take(80)
+            val lower = message.lowercase()
+            val detail = when {
+                "preemptible" in lower -> "preemptible"
+                "ephemeral" in lower -> "ephemeral_ip"
+                "public ip" in lower || "public_ip" in lower -> "public_ip"
+                "boot volume" in lower || "boot_volume" in lower -> "boot_volume"
+                "block volume" in lower || "storage" in lower -> "storage"
+                "memory" in lower -> "memory"
+                "ocpu" in lower || "core" in lower -> "cores"
+                "vnic" in lower -> "vnic"
+                "free tier" in lower || "always free" in lower || "trial" in lower -> "free_trial"
+                "instance" in lower -> "instances"
+                else -> null
+            }
+            return if (detail != null) "$LIMIT_EXCEEDED.$detail" else LIMIT_EXCEEDED
         }
 
         private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")

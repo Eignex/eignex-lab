@@ -49,7 +49,7 @@ class CapacityPolicyTest {
         val busy = CapacityNode("busy", pool.id, CapacityNodeState.READY,
             List(2) { CapacityReservation("build-$it", it.toLong(), ResourceBudget(2000, 4096), CapacityWork.BUILD) })
         val build = demand("next-build", 2000, 4096, work = CapacityWork.BUILD).copy(maxConcurrentBuildsPerNode = 2)
-        val plan = CapacityPolicy.evaluate(settings.copy(maxVcpus = pool.vcpus), listOf(busy), listOf(build))
+        val plan = CapacityPolicy.evaluate(CapacitySettings(listOf(pool.copy(quotaGroup = "gcp")), quotaGroups = mapOf("gcp" to pool.vcpus)), listOf(busy), listOf(build))
         assertTrue(plan.placements.isEmpty())
         assertEquals("capacity or vCPU limit", plan.waiting.single().reason)
         assertEquals(1, plan.desired[pool.id])
@@ -82,7 +82,10 @@ class CapacityPolicyTest {
         val small = pool.copy(id = "small", nodeClass = "small", vcpus = 2, memoryMiB = 8192)
         val config = settings.copy(pools = listOf(small, pool))
         val ask = demand("small", 1000, 4608)
-        val limited = CapacityPolicy.evaluate(config.copy(maxVcpus = 2), emptyList(), listOf(ask))
+        val limited = CapacityPolicy.evaluate(
+            CapacitySettings(listOf(small.copy(quotaGroup = "gcp"), pool.copy(quotaGroup = "gcp")), quotaGroups = mapOf("gcp" to 2)),
+            emptyList(), listOf(ask),
+        )
         assertEquals(small.id, limited.placements.single().pool)
         val full = CapacityNode("full", pool.id, CapacityNodeState.READY,
             listOf(CapacityReservation("busy", 2, ResourceBudget(pool.cpuMillis, pool.availableMemoryMiB))))
@@ -144,8 +147,9 @@ class CapacityPolicyTest {
         val nodes = (0..2).map { CapacityNode("booting-$it", p.id, CapacityNodeState.BOOTING) }
         val later = CapacityPolicy.evaluate(configuration, nodes, asks + demand("wide-4", 15000, 16384), previous = plan.history, at = 30_000)
         assertEquals(3, later.desired[p.id]); assertEquals("sustained pressure or cooldown", later.waiting.single().reason)
-        // The quota and the pool's size still bound one decision.
-        assertEquals(2, CapacityPolicy.evaluate(configuration.copy(maxVcpus = 32), emptyList(), asks, at = 1000).desired[p.id])
+        // The provider quota group and the pool's size still bound one decision.
+        assertEquals(2, CapacityPolicy.evaluate(
+            CapacitySettings(listOf(p.copy(quotaGroup = "gcp")), quotaGroups = mapOf("gcp" to 32)), emptyList(), asks, at = 1000).desired[p.id])
         assertEquals(2, CapacityPolicy.evaluate(settings.copy(pools = listOf(p.copy(maxNodes = 2))), emptyList(), asks, at = 1000).desired[p.id])
     }
 
@@ -191,13 +195,16 @@ class CapacityPolicyTest {
         val root = testDir("capacity-settings")
         try {
             val poolJson = """{"id": "general", "nodeClass": "general", "vcpus": 16, "memoryMiB": 65536, "maxNodes": 4, "tags": ["arch:x86_64"]"""
-            val current = root.resolve("current.json").also { java.nio.file.Files.writeString(it, """{"maxVcpus": 64, "pools": [$poolJson}]}""") }
-            assertEquals(64, CapacitySettings.read(current).maxVcpus)
-            val top = root.resolve("top.json").also { java.nio.file.Files.writeString(it, """{"maxVcpus": 64, "localCores": 8, "pools": [$poolJson}]}""") }
+            val current = root.resolve("current.json").also { java.nio.file.Files.writeString(it, """{"pools": [$poolJson}]}""") }
+            assertEquals(64, CapacitySettings.read(current).vcpuLimit(CapacitySettings.read(current).pools.single()))
+            val retiredMax = root.resolve("max.json").also { java.nio.file.Files.writeString(it, """{"maxVcpus": 64, "pools": [$poolJson}]}""") }
+            assertEquals("remove retired capacity setting maxVcpus from $retiredMax",
+                assertFailsWith<IllegalArgumentException> { CapacitySettings.read(retiredMax) }.message)
+            val top = root.resolve("top.json").also { java.nio.file.Files.writeString(it, """{"localCores": 8, "pools": [$poolJson}]}""") }
             assertEquals("remove retired capacity setting localCores from $top",
                 assertFailsWith<IllegalArgumentException> { CapacitySettings.read(top) }.message)
             val both = root.resolve("both.json").also { java.nio.file.Files.writeString(it,
-                """{"maxVcpus": 64, "localPressureHours": 0.25, "pools": [$poolJson, "reserveCpuMillis": 2000, "minLaunchVcpus": 4, "minLaunchAfterMs": 60000}]}""") }
+                """{"localPressureHours": 0.25, "pools": [$poolJson, "reserveCpuMillis": 2000, "minLaunchVcpus": 4, "minLaunchAfterMs": 60000}]}""") }
             assertEquals("remove retired capacity settings localPressureHours, minLaunchAfterMs, minLaunchVcpus, reserveCpuMillis from $both",
                 assertFailsWith<IllegalArgumentException> { CapacitySettings.read(both) }.message)
         } finally { deleteTree(root) }
@@ -213,7 +220,7 @@ class CapacityPolicyTest {
     }
 
     private val pool = CapacityPool("general", "general", 16, 65536, 4, setOf("arch:x86_64", "simd:avx2"), sustainedMs = 0, cooldownMs = 0)
-    private val settings = CapacitySettings(listOf(pool), 64)
+    private val settings = CapacitySettings(listOf(pool))
     private fun demand(id: String, cpu: Int = 4000, memory: Int = 8192, job: Long = id.hashCode().toLong(), work: CapacityWork = CapacityWork.SOLVE) =
         CapacityDemand(id, job, ResourceBudget(cpu, memory, 1), 10, 4, work = work)
 
@@ -240,7 +247,10 @@ class CapacityPolicyTest {
         val plan = CapacityPolicy.evaluate(settings, listOf(node), listOf(demand("replacement")))
         assertEquals(2, plan.desired[pool.id])
         assertTrue(plan.placements.none { it.node == node.id })
-        val limited = CapacityPolicy.evaluate(settings.copy(maxVcpus = pool.vcpus), listOf(node), listOf(demand("replacement")))
+        val limited = CapacityPolicy.evaluate(
+            CapacitySettings(listOf(pool.copy(quotaGroup = "gcp")), quotaGroups = mapOf("gcp" to pool.vcpus)),
+            listOf(node), listOf(demand("replacement")),
+        )
         assertEquals(1, limited.desired[pool.id])
         assertTrue(limited.placements.isEmpty())
         assertEquals("capacity or vCPU limit", limited.waiting.single().reason)
@@ -261,9 +271,10 @@ class CapacityPolicyTest {
         val plan = CapacityPolicy.evaluate(config, listOf(CapacityNode("warm", "explicit", CapacityNodeState.READY)), listOf(demand("spot")))
         assertTrue(plan.placements.isEmpty()); assertTrue(plan.waiting.single().reason.contains("spot"))
     }
-    @Test fun `global vCPU quota counts booting and draining pools and hardware requirements`() {
-        val second = pool.copy(id = "arm", nodeClass = "arm", tags = setOf("arch:arm64", "simd:neon"))
-        val config = settings.copy(pools = listOf(pool, second), maxVcpus = 16)
+    @Test fun `provider quotaGroup counts booting and draining pools and hardware requirements`() {
+        val grouped = pool.copy(quotaGroup = "gcp")
+        val second = pool.copy(id = "arm", nodeClass = "arm", tags = setOf("arch:arm64", "simd:neon"), quotaGroup = "gcp")
+        val config = CapacitySettings(listOf(grouped, second), quotaGroups = mapOf("gcp" to 16))
         val nodes = listOf(CapacityNode("departing", "general", CapacityNodeState.DRAINING))
         val asked = demand("arm").copy(selector = NodeSelector(require = setOf("arch:arm64")))
         val plan = CapacityPolicy.evaluate(config, nodes, listOf(asked))
@@ -288,7 +299,7 @@ class CapacityPolicyTest {
         assertEquals(1, CapacityPolicy.evaluate(settings, nodes, emptyList(), listOf(manual), at = 400000).desired[pool.id])
     }
     @Test fun `warm nodes stay ready without demand and never exceed the pool`() {
-        val warm = CapacitySettings(listOf(pool.copy(warmNodes = 1)), 64)
+        val warm = CapacitySettings(listOf(pool.copy(warmNodes = 1)))
         assertEquals(1, CapacityPolicy.evaluate(warm, emptyList(), emptyList(), at = 0).desired[pool.id], "an empty pool starts its warm node")
         val idle = listOf(CapacityNode("old", pool.id, CapacityNodeState.READY, emptySince = 0), CapacityNode("older", pool.id, CapacityNodeState.READY, emptySince = 0))
         assertEquals(1, CapacityPolicy.evaluate(warm, idle, emptyList(), at = 1_000_000).desired[pool.id], "idle retirement stops at the warm floor")
@@ -349,7 +360,7 @@ class CapacityPolicyTest {
         assertEquals(0, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = 345_000).desired[pool.id])
 
         // Warm floors and billing-increment retention still protect excess nodes.
-        val warmTwo = CapacitySettings(listOf(pool.copy(warmNodes = 2)), 64)
+        val warmTwo = CapacitySettings(listOf(pool.copy(warmNodes = 2)))
         assertEquals(2, CapacityPolicy.evaluate(warmTwo, nodes, emptyList(), at = 105_000).desired[pool.id])
         val hourly = pool.copy(id = "hetzner", nodeClass = "hetzner", idleMs = 300_000,
             billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
@@ -357,12 +368,12 @@ class CapacityPolicyTest {
             CapacityNode("h1", hourly.id, CapacityNodeState.READY, emptySince = 10_000, launchedAt = 1_000),
             CapacityNode("h2", hourly.id, CapacityNodeState.READY, emptySince = 20_000, launchedAt = 1_000),
         )
-        assertEquals(2, CapacityPolicy.evaluate(CapacitySettings(listOf(hourly), 64), paidNodes, emptyList(), at = 1_000_000).desired[hourly.id])
+        assertEquals(2, CapacityPolicy.evaluate(CapacitySettings(listOf(hourly)), paidNodes, emptyList(), at = 1_000_000).desired[hourly.id])
     }
 
     @Test fun `a terminating instance still consumes quota but cannot restore an old desired count`() {
         val node = CapacityNode("terminating", pool.id, CapacityNodeState.DRAINING, countedInTarget = false)
-        val plan = CapacityPolicy.evaluate(settings.copy(maxVcpus = 16), listOf(node), listOf(demand("new")))
+        val plan = CapacityPolicy.evaluate(CapacitySettings(listOf(pool.copy(quotaGroup = "gcp")), quotaGroups = mapOf("gcp" to 16)), listOf(node), listOf(demand("new")))
         assertEquals(0, plan.desired[pool.id]); assertTrue(plan.placements.isEmpty())
     }
     @Test fun `pending sessions remain pinned to their selected capability pool`() {
@@ -387,12 +398,12 @@ class CapacityPolicyTest {
         assertEquals("warm", plan.placements.single { it.request == "build" }.node)
     }
 
-    @Test fun `quotaGroups cap pools per provider while other groups still grow within global maxVcpus`() {
+    @Test fun `quotaGroups cap pools per provider independently`() {
         val gcpX86 = pool.copy(id = "gcp-x86", nodeClass = "gcp-x86", vcpus = 8, memoryMiB = 32768, maxNodes = 4, hourlyUsd = 0.20, quotaGroup = "gcp")
         val gcpArm = pool.copy(id = "gcp-arm", nodeClass = "gcp-arm", vcpus = 8, memoryMiB = 32768, maxNodes = 4,
             tags = setOf("arch:arm64", "simd:neon"), hourlyUsd = 0.10, quotaGroup = "gcp")
         val hetzner = pool.copy(id = "hetzner-x86", nodeClass = "hetzner-x86", vcpus = 8, memoryMiB = 32768, maxNodes = 4, hourlyUsd = 0.25, quotaGroup = "hetzner")
-        val multi = CapacitySettings(listOf(gcpX86, gcpArm, hetzner), maxVcpus = 48, quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
+        val multi = CapacitySettings(listOf(gcpX86, gcpArm, hetzner), quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
 
         // GCP already uses 16/16 vCPUs across a ready arm node and a draining x86 node.
         val nodes = listOf(
@@ -407,45 +418,29 @@ class CapacityPolicyTest {
         assertEquals("capacity or vCPU limit", plan.waiting.single().reason)
         assertEquals(armAsk.id, plan.waiting.single().request)
         assertTrue(plan.placements.all { it.pool == hetzner.id })
-
-        // Global maxVcpus still caps total growth across groups even when individual groups have headroom.
-        val globalTight = multi.copy(maxVcpus = 24)
-        val tightPlan = CapacityPolicy.evaluate(globalTight, nodes, x86Asks)
-        assertEquals(mapOf(gcpX86.id to 0, gcpArm.id to 1, hetzner.id to 1), tightPlan.desired)
-        assertEquals(2, tightPlan.waiting.size)
-        assertTrue(tightPlan.waiting.all { it.reason == "capacity or vCPU limit" })
+        assertEquals(16, multi.vcpuLimit(gcpX86))
+        assertEquals(32, multi.vcpuLimit(hetzner))
 
         // Manual leases and warm nodes also respect quotaGroups.
         val lease = ManualCapacityLease("manual", gcpX86.id, 3, 10_000)
         val manualPlan = CapacityPolicy.evaluate(multi, listOf(nodes.first()), emptyList(), listOf(lease), at = 1000)
         assertEquals(1, manualPlan.desired[gcpX86.id], "1 ready arm node (8 vCPU) leaves room for 1 gcp-x86 node within gcp's 16 vCPU cap")
-
-        // Omitting global maxVcpus enforces per-provider quotaGroups alone without a separate global ceiling.
-        val perProviderOnly = CapacitySettings(listOf(gcpX86, gcpArm, hetzner), maxVcpus = null, quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
-        val perProviderPlan = CapacityPolicy.evaluate(perProviderOnly, nodes, x86Asks)
-        assertEquals(mapOf(gcpX86.id to 0, gcpArm.id to 1, hetzner.id to 3), perProviderPlan.desired)
-        assertEquals(16, perProviderOnly.vcpuLimit(gcpX86))
-        assertEquals(32, perProviderOnly.vcpuLimit(hetzner))
-        assertFailsWith<IllegalArgumentException> {
-            CapacitySettings(listOf(pool), maxVcpus = null)
-        }
     }
 
     @Test fun `quotaGroups settings validate names limits references and JSON reading`() {
         val grouped = pool.copy(quotaGroup = "gcp")
         assertFailsWith<IllegalArgumentException> { pool.copy(quotaGroup = "Bad_Name") }
-        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), 64) }
-        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), 64, mapOf("gcp" to 0)) }
-        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), 64, mapOf("gcp" to 32, "unused" to 16)) }
+        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped)) }
+        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), mapOf("gcp" to 0)) }
+        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(grouped), mapOf("gcp" to 32, "unused" to 16)) }
         assertFailsWith<IllegalArgumentException> {
-            CapacityPolicy.evaluate(CapacitySettings(listOf(grouped), 64, mapOf("gcp" to 32)), emptyList(), emptyList(),
-                reservedVcpus = 8, reservedGroupVcpus = mapOf("gcp" to 16))
+            CapacityPolicy.evaluate(CapacitySettings(listOf(grouped), mapOf("gcp" to 32)), emptyList(), emptyList(),
+                reservedGroupVcpus = mapOf("unknown" to 8))
         }
         val root = testDir("quota-groups-settings")
         try {
             val file = root.resolve("capacity.json")
             java.nio.file.Files.writeString(file, """{
-                "maxVcpus": 96,
                 "quotaGroups": {"gcp": 32},
                 "pools": [{"id": "gcp-a", "nodeClass": "gcp-a", "vcpus": 8, "memoryMiB": 32768, "maxNodes": 4, "tags": ["arch:x86_64"], "quotaGroup": "gcp"}]
             }""")
@@ -459,7 +454,7 @@ class CapacityPolicyTest {
 
     @Test fun `billingIncrementMs holds idle nodes warm until near rollover and retires inside the rollover window`() {
         val hourly = pool.copy(id = "hetzner", nodeClass = "hetzner", idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
-        val config = CapacitySettings(listOf(hourly), 64)
+        val config = CapacitySettings(listOf(hourly))
         val launchedAt = 1_000_000L
         val node = CapacityNode("h-1", hourly.id, CapacityNodeState.READY, emptySince = launchedAt + 600_000L, launchedAt = launchedAt)
 
@@ -488,7 +483,7 @@ class CapacityPolicyTest {
 
     @Test fun `bestFit prefers an empty node with more paid billing time remaining so a near-rollover node retires`() {
         val hourly = pool.copy(id = "hetzner", nodeClass = "hetzner", idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
-        val config = CapacitySettings(listOf(hourly), 64)
+        val config = CapacitySettings(listOf(hourly))
         val now = 10_000_000L
         val nearRollover = CapacityNode("a-near", hourly.id, CapacityNodeState.READY, emptySince = now - 600_000L, launchedAt = now - 3_360_000L) // 4m left
         val freshHour = CapacityNode("z-fresh", hourly.id, CapacityNodeState.READY, emptySince = now - 600_000L, launchedAt = now - 1_200_000L) // 40m left
@@ -507,7 +502,6 @@ class CapacityPolicyTest {
         try {
             val file = root.resolve("capacity.json")
             java.nio.file.Files.writeString(file, """{
-                "maxVcpus": 64,
                 "pools": [{
                     "id": "hetzner-a", "nodeClass": "hetzner-a", "vcpus": 8, "memoryMiB": 32768, "maxNodes": 3,
                     "tags": ["arch:x86_64"], "idleMs": 60000, "billingIncrementMs": 3600000, "billingRolloverBufferMs": 300000
@@ -519,40 +513,43 @@ class CapacityPolicyTest {
         } finally { deleteTree(root) }
     }
 
-    @Test fun `idle hourly-billed nodes retire early only when another pool is starved solely by global maxVcpus`() {
-        val arm = pool.copy(id = "gcp-arm", nodeClass = "gcp-arm", vcpus = 8, memoryMiB = 32768, maxNodes = 4,
-            tags = setOf("arch:arm64", "simd:neon"), hourlyUsd = 0.10, quotaGroup = "gcp", sustainedMs = 10_000)
-        val hetzner = pool.copy(id = "hetzner", nodeClass = "hetzner", vcpus = 8, memoryMiB = 32768, maxNodes = 3,
+    @Test fun `idle hourly-billed nodes retire early only when another pool in the same quotaGroup is starved`() {
+        val arm = pool.copy(id = "hetzner-arm", nodeClass = "hetzner-arm", vcpus = 8, memoryMiB = 32768, maxNodes = 4,
+            tags = setOf("arch:arm64", "simd:neon"), hourlyUsd = 0.10, quotaGroup = "hetzner", sustainedMs = 10_000)
+        val x86 = pool.copy(id = "hetzner-x86", nodeClass = "hetzner-x86", vcpus = 8, memoryMiB = 32768, maxNodes = 3,
             tags = setOf("arch:x86_64", "simd:avx2"), hourlyUsd = 0.20, quotaGroup = "hetzner",
             idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
-        val config = CapacitySettings(listOf(arm, hetzner), maxVcpus = 48, quotaGroups = mapOf("gcp" to 32, "hetzner" to 24))
+        val config = CapacitySettings(listOf(arm, x86), quotaGroups = mapOf("hetzner" to 48))
         val now = 2_000_000L
-        // 3 full arm nodes (24 vCPU) + 3 idle Hetzner nodes (24 vCPU) = 48/48 global vCPU.
-        // Hetzner nodes have 40m left in their paid hour and have been empty for 90s (>= 60s).
+        // 3 full arm nodes (24 vCPU) + 3 idle x86 nodes (24 vCPU) = 48/48 hetzner group vCPU.
+        // x86 nodes have 40m left in their paid hour and have been empty for 90s (>= 60s).
         val fullArm = (1..3).map { i ->
             CapacityNode("arm-$i", arm.id, CapacityNodeState.READY,
                 listOf(CapacityReservation("r-$i", 1, ResourceBudget(8000, 8192))))
         }
-        val idleHetzner = (1..3).map { i ->
-            CapacityNode("h-$i", hetzner.id, CapacityNodeState.READY, emptySince = now - 90_000L, launchedAt = now - 1_200_000L)
+        val idleX86 = (1..3).map { i ->
+            CapacityNode("h-$i", x86.id, CapacityNodeState.READY, emptySince = now - 90_000L, launchedAt = now - 1_200_000L)
         }
-        val nodes = fullArm + idleHetzner
+        val nodes = fullArm + idleX86
         val armDemand = demand("arm-wait", 2000, 4096).copy(selector = NodeSelector(require = setOf("arch:arm64")))
         val history = mapOf(arm.id to CapacityHistory(pressureSince = now - 20_000L))
 
-        // Arm needs 1 more node (8 vCPU), has both maxNodes (3 < 4) and gcp groupQuota (24 < 32), blocked ONLY by global 48 vCPU.
-        // Exactly 1 idle Hetzner node retires early to free 8 vCPU while the other 2 paid nodes stay warm.
+        // Arm needs 1 more node (8 vCPU), has maxNodes (3 < 4), blocked by hetzner's 48 vCPU quotaGroup.
+        // Exactly 1 idle x86 node retires early to free 8 vCPU while the other 2 paid nodes stay warm.
         val starved = CapacityPolicy.evaluate(config, nodes, listOf(armDemand), previous = history, at = now)
-        assertEquals(mapOf(arm.id to 3, hetzner.id to 2), starved.desired)
+        assertEquals(mapOf(arm.id to 3, x86.id to 2), starved.desired)
         assertEquals("capacity or vCPU limit", starved.waiting.single().reason)
 
-        // When GCP's own quotaGroup is already full (32/32 across 4 arm nodes), retiring Hetzner cannot help arm: keep Hetzner warm.
-        val gcpFullConfig = config.copy(quotaGroups = mapOf("gcp" to 24, "hetzner" to 24))
-        val groupBlocked = CapacityPolicy.evaluate(gcpFullConfig, nodes, listOf(armDemand), previous = history, at = now)
-        assertEquals(mapOf(arm.id to 3, hetzner.id to 3), groupBlocked.desired)
+        // When arm is in a separate provider quotaGroup (gcp), retiring hetzner cannot help arm: keep hetzner warm.
+        val separateProviders = CapacitySettings(
+            listOf(arm.copy(quotaGroup = "gcp"), x86),
+            quotaGroups = mapOf("gcp" to 24, "hetzner" to 24),
+        )
+        val groupBlocked = CapacityPolicy.evaluate(separateProviders, nodes, listOf(armDemand), previous = history, at = now)
+        assertEquals(mapOf(arm.id to 3, x86.id to 3), groupBlocked.desired)
 
-        // When no demand is starved on global quota, all 3 paid Hetzner nodes stay warm.
+        // When no demand is starved on group quota, all 3 paid x86 nodes stay warm.
         val quiet = CapacityPolicy.evaluate(config, nodes, emptyList(), at = now)
-        assertEquals(mapOf(arm.id to 3, hetzner.id to 3), quiet.desired)
+        assertEquals(mapOf(arm.id to 3, x86.id to 3), quiet.desired)
     }
 }

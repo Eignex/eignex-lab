@@ -1,5 +1,4 @@
 {
-  "maxVcpus": 128,
   "pools": [
     {
       "id": "avx512-spot",

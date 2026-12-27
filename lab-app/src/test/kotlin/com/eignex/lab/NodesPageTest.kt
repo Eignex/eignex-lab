@@ -22,9 +22,9 @@ import kotlin.test.*
 
 class NodesPageTest {
     private val host = HostReport("Mac/Arm64", 10, "java")
-    private val pool = CapacityPool("avx512", "linux-avx512-spot", 16, 65536, 8, setOf("arch:x86_64", "simd:avx512"))
-    private val arm = CapacityPool("arm", "linux-arm-spot", 8, 32768, 8, setOf("arch:arm64", "simd:neon"))
-    private val settings = CapacitySettings(listOf(pool, arm), 64)
+    private val pool = CapacityPool("avx512", "linux-avx512-spot", 16, 65536, 8, setOf("arch:x86_64", "simd:avx512"), quotaGroup = "gcp")
+    private val arm = CapacityPool("arm", "linux-arm-spot", 8, 32768, 8, setOf("arch:arm64", "simd:neon"), quotaGroup = "gcp")
+    private val settings = CapacitySettings(listOf(pool, arm), quotaGroups = mapOf("gcp" to 64))
     private fun config(): Config {
         val root = testDir("nodes-page")
         val path = root.resolve("capacity.json")
@@ -132,7 +132,6 @@ class NodesPageTest {
     @Test fun `manual capacity UI and route enforce pool quotaGroup vCPU limits`() = testApplication {
         val grouped = CapacitySettings(
             listOf(pool.copy(quotaGroup = "gcp"), arm.copy(quotaGroup = "gcp")),
-            maxVcpus = 96,
             quotaGroups = mapOf("gcp" to 32),
         )
         val root = testDir("nodes-page-groups")
@@ -143,8 +142,9 @@ class NodesPageTest {
         application { api(config, store, host) }
 
         val page = client.get("/nodes").bodyAsText()
-        // pool is 16 vCPU with gcp quotaGroup=32 -> max 2 nodes (not 96/16=6).
+        // pool is 16 vCPU with maxNodes=8 and gcp quotaGroup=32 -> effective pool limit 2 (shown in both form and table).
         assertContains(page, "value=\"avx512\" data-limit=\"2\"")
+        assertContains(page, "<td class=\"num\">2</td>")
         assertEquals(HttpStatusCode.BadRequest, client.post("/capacity/leases") {
             contentType(ContentType.Application.Json); setBody("""{"pool":"avx512","nodes":3,"ttlSec":900}""")
         }.status)

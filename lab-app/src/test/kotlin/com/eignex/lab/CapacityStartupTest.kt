@@ -104,14 +104,14 @@ class CapacityStartupTest {
         val pool = CapacityPool("general", "general", 16, 65536, 1, setOf("arch:x86_64"), sustainedMs = 0)
         val node = CapacityNode(key, pool.id, CapacityNodeState.REPLACING)
         val demand = CapacityDemand("solve", 1, ResourceBudget(4000, 4096), 100, pool = pool.id)
-        val plan = CapacityPolicy.evaluate(CapacitySettings(listOf(pool), 16), listOf(node), listOf(demand), at = at)
+        val plan = CapacityPolicy.evaluate(CapacitySettings(listOf(pool)), listOf(node), listOf(demand), at = at)
         assertEquals(1, plan.desired[pool.id]); assertFalse(plan.placements.single().ready)
         assertEquals(key, plan.placements.single().node); assertTrue(plan.waiting.isEmpty())
     }
 
     @Test fun `open circuit prevents new launches and manual growth without removing healthy work`() {
         val pool = CapacityPool("general", "general", 16, 65536, 4, setOf("arch:x86_64"), sustainedMs = 0)
-        val settings = CapacitySettings(listOf(pool), 64)
+        val settings = CapacitySettings(listOf(pool))
         val ready = CapacityNode("ready", pool.id, CapacityNodeState.READY)
         val demand = CapacityDemand("solve", 1, ResourceBudget(16000, 4096), 100, pool = pool.id)
         val manual = listOf(ManualCapacityLease("manual", pool.id, 4, at + 1000))
@@ -119,7 +119,7 @@ class CapacityStartupTest {
         assertEquals(1, plan.desired[pool.id]); assertEquals("ready", plan.placements.single().node)
         assertEquals("startup replacement circuit open", plan.waiting.single().reason)
         assertEquals(0, CapacityPolicy.evaluate(settings, emptyList(), listOf(demand), manual, at = at, growthBlocked = setOf(pool.id)).desired[pool.id])
-        val warmSettings = CapacitySettings(listOf(pool.copy(warmNodes = 4)), 64)
+        val warmSettings = CapacitySettings(listOf(pool.copy(warmNodes = 4)))
         assertEquals(4, CapacityPolicy.evaluate(warmSettings, emptyList(), emptyList(), at = at).desired[pool.id])
         assertEquals(0, CapacityPolicy.evaluate(warmSettings, emptyList(), emptyList(), at = at, growthBlocked = setOf(pool.id)).desired[pool.id],
             "a standing warm-node floor must not bypass the startup recovery circuit")

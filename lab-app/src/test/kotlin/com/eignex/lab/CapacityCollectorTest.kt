@@ -25,7 +25,7 @@ class CapacityCollectorTest {
     @Test fun `a fresh shortage is published at once but buys on-demand capacity only after its wait`() {
         val spot = pool.copy(onDemandFallback = "on-demand")
         val fallback = pool.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND)
-        val settings = CapacitySettings(listOf(spot, fallback), 16)
+        val settings = CapacitySettings(listOf(spot, fallback))
         store.capacityLeases.request(pool.id, 1, 1_800_000, at)
         fun inventory() = Files.writeString(inventory, Json.encodeToString(CapacityInventory(at,
             settings.pools.map { it.id }.toSet(), emptyList(), capacityErrors = mapOf(pool.id to CapacityError("UnfulfillableCapacity", at)))))
@@ -45,7 +45,7 @@ class CapacityCollectorTest {
     @Test fun `a reclaimed Spot instance makes its pool short without any failed launch`() {
         val spot = pool.copy(onDemandFallback = "on-demand")
         val fallback = pool.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND)
-        val settings = CapacitySettings(listOf(spot, fallback), 64)
+        val settings = CapacitySettings(listOf(spot, fallback))
         fun inventory(vararg instances: CapacityInstance) = Files.writeString(inventory,
             Json.encodeToString(CapacityInventory(at, settings.pools.map { it.id }.toSet(), instances.toList())))
         store.capacityLeases.request(pool.id, 1, 3_600_000, at)
@@ -69,7 +69,7 @@ class CapacityCollectorTest {
     @Test fun `manual Spot requests fall back on a fresh capacity shortage and retain expiry and shared limits`() {
         val spot = pool.copy(onDemandFallback = "on-demand", onDemandAfterMs = 0)
         val fallback = pool.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND)
-        val settings = CapacitySettings(listOf(spot, fallback), 16)
+        val settings = CapacitySettings(listOf(spot, fallback))
         val lease = store.capacityLeases.request(pool.id, 1, 60000, at)
         fun inventory(errorAt: Long) = Files.writeString(inventory, Json.encodeToString(CapacityInventory(at,
             settings.pools.map { it.id }.toSet(), emptyList(), capacityErrors = mapOf(pool.id to CapacityError("UnfulfillableCapacity", errorAt)))))
@@ -112,7 +112,7 @@ class CapacityCollectorTest {
     private val inventory = root.resolve("inventory.json")
     private val state = root.resolve("state.json")
     private val pool = CapacityPool("general", "general", 16, 65536, 4, setOf("arch:x86_64", "simd:avx2"), sustainedMs = 0)
-    private val settings = CapacitySettings(listOf(pool), 64)
+    private val settings = CapacitySettings(listOf(pool))
     private var at = 1000L
     private var nanos = 0L
     private var writable = true
@@ -457,9 +457,10 @@ class CapacityCollectorTest {
     }
 
     @Test fun `a stale target and its terminating instances still spend the shared quota`() {
-        val other = pool.copy(id = "other", nodeClass = "other")
+        val grouped = pool.copy(quotaGroup = "gcp")
+        val other = pool.copy(id = "other", nodeClass = "other", quotaGroup = "gcp")
         val otherInventory = root.resolve("other-inventory.json")
-        val c = CapacityCollector(CapacitySettings(listOf(pool, other), 64), listOf(inventory, otherInventory), tokenFile, state,
+        val c = CapacityCollector(CapacitySettings(listOf(grouped, other), quotaGroups = mapOf("gcp" to 64)), listOf(inventory, otherInventory), tokenFile, state,
             store, control, { true }, setOf("local"), { at }, { nanos })
         sample()
         Files.writeString(otherInventory, Json.encodeToString(CapacityInventory(at, setOf(other.id), listOf(
@@ -484,7 +485,7 @@ class CapacityCollectorTest {
         val armInventory = root.resolve("arm-inventory.json")
         fun armSample(instances: List<CapacityInstance>) =
             Files.writeString(armInventory, Json.encodeToString(CapacityInventory(at, setOf(other.id), instances)))
-        val c = CapacityCollector(CapacitySettings(listOf(pool, other), 64), listOf(inventory, armInventory), tokenFile, state, store, control,
+        val c = CapacityCollector(CapacitySettings(listOf(pool, other)), listOf(inventory, armInventory), tokenFile, state, store, control,
             { writable }, setOf("local"), { at }, { nanos })
         sample(); armSample(listOf(CapacityInstance("a1", other.id), CapacityInstance("a2", other.id)))
         val lease = store.capacityLeases.request(other.id, 2, 3_600_000, at)
@@ -509,7 +510,7 @@ class CapacityCollectorTest {
         val gcpA = CapacityPool("gcp-a", "gcp-a", 8, 32768, 4, setOf("arch:x86_64"), sustainedMs = 0, quotaGroup = "gcp")
         val gcpB = CapacityPool("gcp-b", "gcp-b", 8, 32768, 4, setOf("arch:arm64", "simd:neon"), sustainedMs = 0, quotaGroup = "gcp")
         val hetzner = CapacityPool("hetzner-a", "hetzner-a", 8, 32768, 4, setOf("arch:x86_64"), sustainedMs = 0, quotaGroup = "hetzner")
-        val multi = CapacitySettings(listOf(gcpA, gcpB, hetzner), maxVcpus = 48, quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
+        val multi = CapacitySettings(listOf(gcpA, gcpB, hetzner), quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
         val gcpAInv = root.resolve("gcp-a.json")
         val gcpBInv = root.resolve("gcp-b.json")
         val hetznerInv = root.resolve("hetzner.json")
@@ -533,7 +534,7 @@ class CapacityCollectorTest {
         c.collect()
         // gcp-a holds 8 vCPU of gcp's 16 vCPU limit, so gcp-b gets only 1 node (8 vCPU) while hetzner still gets all 4 (32 vCPU).
         assertEquals(mapOf(gcpA.id to 1, gcpB.id to 1, hetzner.id to 4), c.snapshot().decision.desired)
-        // All 48/48 global vCPUs are now committed, so every pool is quota-limited.
+        // Both provider groups are now at their ceilings (gcp 16/16, hetzner 32/32), so every pool is quota-limited.
         assertEquals(setOf(gcpA.id, gcpB.id, hetzner.id), c.snapshot().quotaLimitedPools)
 
         // With hetzner requesting only 2 nodes (16/32 vCPUs), gcp is still full (16/16) while hetzner has headroom.
@@ -559,7 +560,7 @@ class CapacityCollectorTest {
         )
         assertEquals(launchedAt, nodes.single().launchedAt)
         assertEquals(launchedAt + 600_000L, idle["${hourly.id}:hetzner/42"])
-        val settings = CapacitySettings(listOf(hourly), 16)
+        val settings = CapacitySettings(listOf(hourly))
         assertEquals(1, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = atMidHour).desired[hourly.id])
         assertEquals(0, CapacityPolicy.evaluate(settings, nodes, emptyList(), at = launchedAt + 3_300_000L).desired[hourly.id])
     }
@@ -584,7 +585,7 @@ class CapacityCollectorTest {
 
     @Test fun `idleUnqueuedMs retires empty Linux pool when only active job has Mac-pinned accepted preparation`() {
         val quick = pool.copy(idleMs = 300_000, idleUnqueuedMs = 60_000)
-        val settings = CapacitySettings(listOf(quick), 16)
+        val settings = CapacitySettings(listOf(quick))
         val spec = ExperimentSpec("mac-prepared", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val jobId = store.create(spec.name, "main", emptyList(), experiment = spec)
         val sha = "a".repeat(40)
@@ -628,7 +629,7 @@ class CapacityCollectorTest {
 
     @Test fun `idleUnqueuedMs keeps empty Linux pool when Mac-pinned auto bench job has Linux source bundles`() {
         val quick = pool.copy(idleMs = 300_000, idleUnqueuedMs = 60_000)
-        val settings = CapacitySettings(listOf(quick), 16)
+        val settings = CapacitySettings(listOf(quick))
         val spec = ExperimentSpec("mac-prepared-portable", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
         val jobId = store.create(spec.name, "main", emptyList(), experiment = spec)
         val sha = "a".repeat(40)
@@ -697,7 +698,7 @@ class CapacityCollectorTest {
             override fun nodeAllocations(id: String) = emptyList<JsonObject>()
             override fun hasActiveAllocation(job: String) = false
         }
-        val settings = CapacitySettings(listOf(pool), 16)
+        val settings = CapacitySettings(listOf(pool))
         Files.writeString(inventory, Json.encodeToString(CapacityInventory(at, setOf(pool.id), listOf(CapacityInstance(capacityId, pool.id)))))
         val collector = CapacityCollector(settings, listOf(inventory), tokenFile, state, store, multiControl, { true }, setOf("local"), { at }, { nanos })
         collector.collect()

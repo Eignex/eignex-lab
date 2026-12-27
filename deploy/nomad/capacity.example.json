@@ -1,5 +1,4 @@
 {
-  "maxVcpus": 64,
   "pools": [
     {
       "id": "general-spot",

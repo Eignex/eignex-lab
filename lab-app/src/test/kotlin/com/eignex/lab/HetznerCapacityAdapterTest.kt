@@ -423,7 +423,7 @@ class HetznerCapacityAdapterTest {
             val state = if (it.id == 10L) CapacityNodeState.READY else CapacityNodeState.BOOTING
             CapacityNode("hetzner/${it.id}", p.id, state, emptySince = it.createdAt, launchedAt = it.createdAt)
         }
-        val decision = CapacityPolicy.evaluate(CapacitySettings(listOf(p), 32), nodes, emptyList(), at = now)
+        val decision = CapacityPolicy.evaluate(CapacitySettings(listOf(p)), nodes, emptyList(), at = now)
         assertEquals(1, decision.desired[p.id])
         val outcome = HetznerCapacityAdapter.reconcilePool(pool, signedGrant(desired = decision.desired.getValue(p.id), issuedAt = now),
             key, cloud, nomad, { error("no launch") }, nowMs = { now })

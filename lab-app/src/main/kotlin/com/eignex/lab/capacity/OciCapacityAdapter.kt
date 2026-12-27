@@ -54,6 +54,10 @@ object OciCapacityAdapter {
     const val DRAIN_DEADLINE_SECONDS = 60L
     /** Proactively stop placing new rows on an OCI instance 10 minutes before its 6h lifetime cap. */
     const val LIFETIME_DRAIN_MARGIN_MS = 10 * 60_000L
+    /** Pause scale-out launches after OCI reports a service limit so repeated 10s ticks do not trip 429 rate limits. */
+    const val LIMIT_BACKOFF_MS = 120_000L
+    /** Pause scale-out launches after OCI reports HTTP 429 TooManyRequests so the tenant bucket refills. */
+    const val RATE_LIMIT_BACKOFF_MS = 60_000L
 
     private val CAPACITY_EXHAUSTION_CODES = setOf(
         OciRestCloud.OUT_OF_HOST_CAPACITY,
@@ -277,6 +281,8 @@ object OciCapacityAdapter {
         val renewed: List<String> = emptyList(),
         val capacityExhausted: Boolean = false,
         val failure: String? = null,
+        val backoffMs: Long = 0L,
+        val launchDeferred: Boolean = false,
     )
 
     /**
@@ -302,6 +308,7 @@ object OciCapacityAdapter {
         seenNonces: MutableMap<String, Long>? = null,
         drainWaitMs: Long = 10_000L,
         sleepMs: (Long) -> Unit = Thread::sleep,
+        launchAllowed: Boolean = true,
     ): ReconcileOutcome {
         val at = nowMs()
         val verified = CapacityGrants.verify(grant, key, pool.pool, pool.maxNodes, at, seenNonces = seenNonces)
@@ -415,57 +422,82 @@ object OciCapacityAdapter {
         // 3. Scale out up to desired, never exceeding pool.maxNodes across all non-terminated provider instances.
         var capacityExhausted = false
         var failure: String? = null
+        var backoffMs = 0L
         var totalInstances = allInstances.size - deleted.size
         val toLaunch = minOf(
             (desired - liveInstances.size).coerceAtLeast(0),
             (pool.maxNodes - totalInstances).coerceAtLeast(0),
         )
-        for (i in 0 until toLaunch) {
-            val token = issueBootstrapToken(pool.pool)
-            val userData = renderUserData(pool, token)
-            val name = instanceName(pool.pool, instanceNameSuffix())
-            val startAd = (liveInstances.size + i) % pool.availabilityDomains.size
-            var created: OciInstance? = null
-            var lastCapacityError: ProviderError? = null
-            for (offset in pool.availabilityDomains.indices) {
-                val ad = pool.availabilityDomains[(startAd + offset) % pool.availabilityDomains.size]
-                try {
-                    created = cloud.launchInstance(
-                        OciCreateSpec(
-                            compartmentId = pool.compartmentId,
-                            availabilityDomain = ad,
-                            displayName = name,
-                            shape = pool.shape,
-                            ocpus = pool.ocpus,
-                            memoryInGBs = pool.memoryInGBs,
-                            imageId = pool.imageId,
-                            subnetId = pool.subnetId,
-                            assignPublicIp = pool.assignPublicIp,
-                            nsgIds = pool.nsgIds,
-                            bootVolumeSizeInGBs = pool.bootVolumeSizeInGBs,
-                            preemptible = pool.preemptible,
-                            userData = userData,
-                            sshAuthorizedKeys = pool.sshAuthorizedKeys,
-                            freeformTags = OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, leaseUntil),
+        val launchDeferred = toLaunch > 0 && !launchAllowed
+        if (launchAllowed) {
+            for (i in 0 until toLaunch) {
+                val token = issueBootstrapToken(pool.pool)
+                val userData = renderUserData(pool, token)
+                val name = instanceName(pool.pool, instanceNameSuffix())
+                val startAd = (liveInstances.size + i) % pool.availabilityDomains.size
+                var created: OciInstance? = null
+                var lastCapacityError: ProviderError? = null
+                var lastLimitError: ProviderError? = null
+                var rateLimited: ProviderError? = null
+                for (offset in pool.availabilityDomains.indices) {
+                    val ad = pool.availabilityDomains[(startAd + offset) % pool.availabilityDomains.size]
+                    try {
+                        created = cloud.launchInstance(
+                            OciCreateSpec(
+                                compartmentId = pool.compartmentId,
+                                availabilityDomain = ad,
+                                displayName = name,
+                                shape = pool.shape,
+                                ocpus = pool.ocpus,
+                                memoryInGBs = pool.memoryInGBs,
+                                imageId = pool.imageId,
+                                subnetId = pool.subnetId,
+                                assignPublicIp = pool.assignPublicIp,
+                                nsgIds = pool.nsgIds,
+                                bootVolumeSizeInGBs = pool.bootVolumeSizeInGBs,
+                                preemptible = pool.preemptible,
+                                userData = userData,
+                                sshAuthorizedKeys = pool.sshAuthorizedKeys,
+                                freeformTags = OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, leaseUntil),
+                            )
                         )
-                    )
-                    break
-                } catch (error: ProviderError) {
-                    if (error.code in CAPACITY_EXHAUSTION_CODES) {
-                        lastCapacityError = error
-                        continue
+                        break
+                    } catch (error: ProviderError) {
+                        when {
+                            error.code in CAPACITY_EXHAUSTION_CODES -> {
+                                lastCapacityError = error
+                                continue
+                            }
+                            OciRestCloud.isLimitExceeded(error.code) -> {
+                                lastLimitError = error
+                                if ("_ad_" in error.code) continue else break
+                            }
+                            error.code == OciRestCloud.TOO_MANY_REQUESTS || error.status == 429 -> {
+                                rateLimited = error
+                                break
+                            }
+                            else -> throw error
+                        }
                     }
-                    throw error
                 }
-            }
-            if (created != null) {
-                liveInstances += created
-                totalInstances++
-                launched += created.id
-            } else {
-                capacityExhausted = true
-                failure = "OCI capacity unavailable (${lastCapacityError?.code ?: OciRestCloud.OUT_OF_HOST_CAPACITY})"
-                break
+                if (created != null) {
+                    liveInstances += created
+                    totalInstances++
+                    launched += created.id
+                } else if (rateLimited != null) {
+                    backoffMs = RATE_LIMIT_BACKOFF_MS
+                    failure = "OCI launch rate-limited (${rateLimited.code})"
+                    break
+                } else if (lastLimitError != null) {
+                    capacityExhausted = true
+                    backoffMs = LIMIT_BACKOFF_MS
+                    failure = "OCI limit exceeded (${lastLimitError.code})"
+                    break
+                } else {
+                    capacityExhausted = true
+                    failure = "OCI capacity unavailable (${lastCapacityError?.code ?: OciRestCloud.OUT_OF_HOST_CAPACITY})"
+                    break
+                }
             }
         }
 
@@ -503,7 +535,7 @@ object OciCapacityAdapter {
             }
         }
 
-        return ReconcileOutcome(launched, deleted, renewed, capacityExhausted, failure)
+        return ReconcileOutcome(launched, deleted, renewed, capacityExhausted, failure, backoffMs, launchDeferred)
     }
 
     /** Publish every configured pool's inventory atomically, rejecting observations older than [CapacityAdapter.FRESHNESS_MS]. */
@@ -535,6 +567,7 @@ object OciCapacityAdapter {
         val drainingNodesByPool = ConcurrentHashMap<String, MutableMap<String, String>>()
         val failuresByPool = ConcurrentHashMap<String, String>()
         val shortagesByPool = ConcurrentHashMap<String, Long>()
+        val launchBackoffUntilByPool = ConcurrentHashMap<String, Long>()
         val seenNonces = ConcurrentHashMap<String, Long>()
         val observedAt = AtomicReference<Long?>(null)
 
@@ -581,6 +614,8 @@ object OciCapacityAdapter {
                         val grant = CapacityAdapter.grant(coordinator, pool.pool, key)
                         val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
                         val drainingNodes = drainingNodesByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap() }
+                        val now = System.currentTimeMillis()
+                        val launchAllowed = now >= (launchBackoffUntilByPool[pool.pool] ?: 0L)
                         val outcome = reconcilePool(
                             pool = pool,
                             grant = grant,
@@ -593,13 +628,22 @@ object OciCapacityAdapter {
                             drainingIds = draining,
                             drainingNodes = drainingNodes,
                             seenNonces = seenNonces,
+                            launchAllowed = launchAllowed,
                         )
+                        if (outcome.backoffMs > 0L) {
+                            launchBackoffUntilByPool[pool.pool] = System.currentTimeMillis() + outcome.backoffMs
+                        }
                         if (outcome.capacityExhausted) {
                             shortagesByPool.putIfAbsent(pool.pool, System.currentTimeMillis())
                             outcome.failure?.let { failuresByPool[pool.pool] = it }
-                        } else {
+                        } else if (outcome.failure != null) {
+                            failuresByPool[pool.pool] = outcome.failure
+                        } else if (!outcome.launchDeferred) {
                             failuresByPool.remove(pool.pool)
-                            if (outcome.launched.isNotEmpty()) shortagesByPool.remove(pool.pool)
+                            if (outcome.launched.isNotEmpty()) {
+                                shortagesByPool.remove(pool.pool)
+                                launchBackoffUntilByPool.remove(pool.pool)
+                            }
                         }
                         null
                     } catch (error: Exception) {

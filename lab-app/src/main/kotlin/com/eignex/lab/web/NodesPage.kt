@@ -217,18 +217,9 @@ internal fun nodesPage(
                 }
 
                 p(classes = "muted small") {
-                    val globalMax = settings.maxVcpus
-                    if (globalMax != null) {
-                        text("Requests share the global ")
-                        emit(globalMax)
-                        text(
-                            " vCPU limit and expire automatically. Jobs can use these nodes; releasing a request lets automatic scaling retire idle capacity.",
-                        )
-                    } else {
-                        text(
-                            "Requests share each provider's vCPU limit and expire automatically. Jobs can use these nodes; releasing a request lets automatic scaling retire idle capacity.",
-                        )
-                    }
+                    text(
+                        "Requests share each pool and provider's vCPU limit and expire automatically. Jobs can use these nodes; releasing a request lets automatic scaling retire idle capacity.",
+                    )
                 }
             } else
                 p(classes = "muted") {
@@ -243,7 +234,7 @@ internal fun nodesPage(
                 h2 { text("Cloud pools") }
                 p(classes = "muted small") {
                     text(
-                        "Observed nodes are reported by the provider. Desired is the scaling target. The pool limit is also subject to the global vCPU limit.",
+                        "Observed nodes are reported by the provider. Desired is the scaling target. Pools in the same quota group share that provider's vCPU limit.",
                     )
                 }
                 for ((source, target) in snapshot?.spotFallbacks.orEmpty()) {
@@ -338,7 +329,7 @@ internal fun nodesPage(
                                             emit(snapshot?.decision?.desired?.get(pool.id) ?: "?")
                                         }
                                         td(classes = "num") {
-                                            emit(pool.maxNodes)
+                                            emit(settings?.maxNodesFor(pool) ?: pool.maxNodes)
                                         }
                                         td {
                                             if (configured && settings.maxNodesFor(pool) > 0) {
