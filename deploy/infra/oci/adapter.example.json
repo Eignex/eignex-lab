@@ -1,0 +1,51 @@
+{
+  "region": "eu-frankfurt-1",
+  "tenancyOcid": "ocid1.tenancy.oc1..COPY_TENANCY_OCID",
+  "userOcid": "ocid1.user.oc1..COPY_USER_OCID",
+  "fingerprint": "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99",
+  "privateKeyFile": "/Users/lab/eignex-lab-data/nomad/oci-api-key.pem",
+  "compartmentId": "ocid1.compartment.oc1..COPY_COMPARTMENT_OCID",
+  "deploymentId": "lab-prod",
+  "inventoryFile": "/Users/lab/eignex-lab-data/nomad/oci-inventory.json",
+  "capacityTokenFile": "/Users/lab/eignex-lab-data/nomad/capacity.token",
+  "coordinator": "http://127.0.0.1:8091",
+  "workerEndpoint": "https://lab.eignex.com/worker/v1",
+  "nomad": {
+    "address": "https://127.0.0.1:4646",
+    "tokenFile": "/Users/lab/eignex-lab-data/nomad/autoscaler.token",
+    "keyStore": "/Users/lab/eignex-lab-data/nomad/cli.p12",
+    "trustStore": "/Users/lab/eignex-lab-data/nomad/ca.p12",
+    "passwordFile": "/Users/lab/eignex-lab-data/nomad/p12.password",
+    "namespace": "default"
+  },
+  "nomadServers": ["lab.eignex.com:4647"],
+  "datacenter": "lab",
+  "pools": [
+    {
+      "pool": "oci-e4-8-fra",
+      "nodeClass": "oci-e4-8-fra",
+      "ownership": "COPY_POOL_OWNERSHIP",
+      "availabilityDomains": [
+        "COPY:EU-FRANKFURT-1-AD-1",
+        "COPY:EU-FRANKFURT-1-AD-2",
+        "COPY:EU-FRANKFURT-1-AD-3"
+      ],
+      "shape": "VM.Standard.E4.Flex",
+      "ocpus": 4,
+      "memoryInGBs": 16,
+      "imageId": "ocid1.image.oc1.eu-frankfurt-1.COPY_BAKED_X86_IMAGE_OCID",
+      "subnetId": "ocid1.subnet.oc1.eu-frankfurt-1.COPY_SUBNET_OCID",
+      "bootVolumeSizeInGBs": 50,
+      "preemptible": true,
+      "vcpus": 8,
+      "memoryMiB": 16384,
+      "bootstrapMemoryMiB": 15360,
+      "maxNodes": 4,
+      "architecture": "x86_64",
+      "minimumFeatures": ["avx2"],
+      "reservedMHz": 2000,
+      "workerImage": "europe-north1-docker.pkg.dev/PROJECT/REPO/lab-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "assignPublicIp": true
+    }
+  ]
+}

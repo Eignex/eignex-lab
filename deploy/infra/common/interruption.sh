@@ -27,6 +27,14 @@ interrupted() {
       { echo "metadata unavailable"; return 2; }
     return 1
     ;;
+  oci)
+    # OCI IMDSv2 exposes instancePreemptionAction ~2 minutes before terminating a preemptible instance.
+    status="$(curl -fsS -m 2 -H 'Authorization: Bearer Oracle' "$metadata/opc/v2/instance/")" ||
+      { echo "metadata unavailable"; return 2; }
+    jq -e 'type == "object"' <<< "$status" > /dev/null 2>&1 ||
+      { echo "metadata unavailable"; return 2; }
+    jq -e '(.instancePreemptionAction // null) != null' <<< "$status" > /dev/null 2>&1
+    ;;
   *) echo "unknown infrastructure interruption adapter"; return 2 ;;
   esac
 }

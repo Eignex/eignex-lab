@@ -360,4 +360,90 @@ JSON
   equal $'GET-1\nGET-2\nDELETE-21\nDELETE-22' "$(cat "$root/order")" "all pages fetched before any delete"
 }
 
+test_oci_secret_reaches_bootstrap_on_stdin_with_one_time_token() {
+  setup
+  wrapper oci bootstrap-oci.sh
+  printf '%s' "$secret" > "$root/secret"
+  mkdir -p "$root/host/var/lib/cloud/instance"
+  printf 'cached-userdata' > "$root/host/var/lib/cloud/instance/user-data.txt"
+  local ocid="ocid1.instance.oc1.eu-frankfurt-1.aaaaaaaworker1"
+  metadata_stub 'case "$url" in
+    http://169.254.169.254/opc/v2/instance/id) printf "%s\n" "'"$ocid"'" ;;
+    https://lab.eignex.com/worker/v1/host-bootstrap) cat "$root/secret" ;;
+    *) exit 22 ;;
+    esac'
+  check "bootstraps" bash -c 'printf "OCI-ONE-TIME-TOKEN\n" | env LAB_HOST_ROOT="$1" PATH="$2:$PATH" "$3" https://lab.eignex.com/worker/v1 /etc/node.json' \
+    _ "$root/host" "$root/bin" "$root/opt/bootstrap-oci.sh"
+  equal "$secret" "$(cat "$root/stdin")" "secret on stdin"
+  equal $'/etc/node.json\noci/'"$ocid" "$(cat "$root/args")" "configuration and OCI instance OCID"
+  check "uses IMDSv2 header" grep -q 'Authorization: Bearer Oracle' "$root/argv"
+  check "keeps the one-time token out of argv" test -z "$(grep OCI-ONE-TIME-TOKEN "$root/argv")"
+  check "passes the one-time token as curl config" grep -qx 'header = "Authorization: Bearer OCI-ONE-TIME-TOKEN"' "$root/config"
+  check "scrubs cached cloud-init user-data" test ! -e "$root/host/var/lib/cloud/instance/user-data.txt"
+}
+
+test_oci_interruption_adapter_drains_on_preemption_and_independent_expiry_terminates_unrenewed() {
+  setup
+  metadata_stub 'n=$(cat "$root/polls" 2>/dev/null || echo 0); echo $((n + 1)) > "$root/polls"
+    case "$n" in
+      0) exit 7 ;;
+      1) printf "{\"id\":\"ocid1.instance.oc1.eu-frankfurt-1.aaa\"}" ;;
+      *) printf "{\"id\":\"ocid1.instance.oc1.eu-frankfurt-1.aaa\",\"instancePreemptionAction\":{\"type\":\"TERMINATE\"}}" ;;
+    esac'
+  interruption oci > "$root/out"
+  check "drains on OCI preemption" test -f "$root/host/run/eignex-lab/status/draining"
+  equal "interruption adapter held: metadata unavailable" "$(cat "$root/out")" "held once on OCI metadata miss"
+  check "asks OCI IMDSv2" grep -q 'Authorization: Bearer Oracle .*/opc/v2/instance/' "$root/argv"
+
+  # Independent OCI expiry watchdog signs requests, paginates opc-next-page before DELETE, and sets preserveBootVolume=false.
+  setup
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$root/oci.pem" 2>/dev/null
+  local now=1797840000
+  local comp="ocid1.compartment.oc1..aaaaaaacomp"
+  local ten="ocid1.tenancy.oc1..aaaaaaaten"
+  local usr="ocid1.user.oc1..aaaaaaausr"
+  local fp="aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+  local i1="ocid1.instance.oc1.eu-frankfurt-1.aaaaaaa1"
+  local i2="ocid1.instance.oc1.eu-frankfurt-1.aaaaaaa2"
+  local i3="ocid1.instance.oc1.eu-frankfurt-1.aaaaaaa3"
+  local i4="ocid1.instance.oc1.eu-frankfurt-1.aaaaaaa4"
+  metadata_stub 'hdr=""; prev=""
+    for a in "$@"; do
+      if [[ "$prev" == -D ]]; then hdr="$a"; break; fi
+      prev="$a"
+    done
+    case "$url" in
+      *"/instances?compartmentId="*"&page=p2")
+        echo "GET-2" >> "$root/order"
+        cat <<JSON
+[
+  {"id":"'"$i3"'","lifecycleState":"RUNNING","timeCreated":"2026-12-21T00:00:00Z","freeformTags":{"eignex-managed":"true","eignex-deployment":"lab-prod","eignex-pool":"oci-e4","eignex-lease-until":"'"$((now + 900))"'"}},
+  {"id":"'"$i4"'","lifecycleState":"TERMINATED","timeCreated":"2026-12-21T00:00:00Z","freeformTags":{"eignex-managed":"true","eignex-deployment":"lab-prod","eignex-pool":"oci-e4","eignex-lease-until":"0"}}
+]
+JSON
+        ;;
+      *"/instances?compartmentId="*)
+        echo "GET-1" >> "$root/order"
+        [[ -z "$hdr" ]] || printf "HTTP/1.1 200 OK\r\nopc-next-page: p2\r\n\r\n" > "$hdr"
+        cat <<JSON
+[
+  {"id":"'"$i1"'","lifecycleState":"RUNNING","timeCreated":"2026-12-21T07:00:00.500Z","freeformTags":{"eignex-managed":"true","eignex-deployment":"lab-prod","eignex-pool":"oci-e4","eignex-lease-until":"'"$((now + 900))"'"}},
+  {"id":"'"$i2"'","lifecycleState":"RUNNING","timeCreated":"2026-12-21T07:00:00Z","freeformTags":{"eignex-managed":"true","eignex-deployment":"lab-prod","eignex-pool":"oci-e4","eignex-lease-until":"'"$((now - 10))"'"}}
+]
+JSON
+        ;;
+      *"/instances/'"$i2"'?preserveBootVolume=false") echo "DELETE-2" >> "$root/order"; printf "204" ;;
+      *"/instances/'"$i3"'?preserveBootVolume=false") echo "DELETE-3" >> "$root/order"; printf "204" ;;
+      *) exit 22 ;;
+    esac'
+  local summary
+  summary="$(env PATH="$root/bin:$PATH" OCI_TENANCY_OCID="$ten" OCI_USER_OCID="$usr" OCI_FINGERPRINT="$fp" \
+    OCI_PRIVATE_KEY_FILE="$root/oci.pem" OCI_NOW_EPOCH="$now" \
+    bash "$infra/oci/expire-oci.sh" --deployment lab-prod --compartment "$comp" --region eu-frankfurt-1)"
+  equal '{"deployment":"lab-prod","checked":3,"expired":2,"deleted":["'"$i2"'","'"$i3"'"]}' "$summary" "OCI expiry summary"
+  equal $'GET-1\nGET-2\nDELETE-2\nDELETE-3' "$(cat "$root/order")" "all OCI pages fetched before any terminate"
+  check "keeps signature out of argv" test -z "$(grep 'Signature version' "$root/argv")"
+  check "passes OCI Signature via curl config" grep -q 'header = "Authorization: Signature version="1",headers="date (request-target) host",keyId="'"$ten/$usr/$fp"'"' "$root/config"
+}
+
 run_tests "$@"

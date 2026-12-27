@@ -55,8 +55,8 @@ data class NomadNodeSummary(
     val createIndex: Long = 0,
 )
 
-/** Narrow Nomad node management port used by [HetznerCapacityAdapter] to drain empty workers before deleting servers. */
-interface HetznerNodeDrain {
+/** Narrow Nomad node management port used by self-scaling capacity adapters to drain empty workers before deleting instances. */
+interface NomadNodeDrain {
     fun nodes(nodeClass: String): List<NomadNodeSummary>
     fun hasActiveAllocations(nodeId: String): Boolean
     fun setEligibility(nodeId: String, eligible: Boolean)
@@ -64,7 +64,9 @@ interface HetznerNodeDrain {
     fun purge(nodeId: String)
 }
 
-/** [HetznerNodeDrain] over Nomad's mTLS HTTP API using the autoscaler ACL token (`node { policy = "write" }`). */
+typealias HetznerNodeDrain = NomadNodeDrain
+
+/** [NomadNodeDrain] over Nomad's mTLS HTTP API using the autoscaler ACL token (`node { policy = "write" }`). */
 class NomadHttpNodeDrain(
     private val address: URI,
     private val tokenFile: Path,
