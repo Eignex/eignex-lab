@@ -435,9 +435,14 @@ object HetznerCapacityAdapter {
         // 0. Finish any previously committed retirements (scale-in or startup) regardless of recalculated desired count.
         for (server in allServers.filter { it.id in drainingIds }) {
             val nodeId = drainingNodes[server.id]
-            if (nodeId != null) {
-                nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
-                awaitEmptyDrain(nodeId)
+            if (nodeId != null && server.status != "off") {
+                val missing = try {
+                    nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
+                    false
+                } catch (error: ProviderError) {
+                    if (error.status == 404) true else throw error
+                }
+                if (!missing) awaitEmptyDrain(nodeId)
             }
             cloud.deleteServer(server.id)
             if (nodeId != null) {

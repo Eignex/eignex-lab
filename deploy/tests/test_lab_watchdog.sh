@@ -22,6 +22,7 @@ setup() {
   printf '"127.0.0.1:4647"\n' > "$root/nomad/leader"
   printf '[]\n' > "$root/nomad/nodes.json"
   : > "$root/nomad/purges"
+  : > "$root/nomad/reenabled"
   : > "$root/restarts"
 
   # Stub curl speaking to fixture files in $root/nomad.
@@ -33,7 +34,7 @@ url=""
 while (( $# )); do
   case "$1" in
   -X) method="$2"; shift 2 ;;
-  -H | --max-time | --cacert | --cert | --key) shift 2 ;;
+  -H | -d | --max-time | --cacert | --cert | --key) shift 2 ;;
   -*) shift ;;
   *) url="$1"; shift ;;
   esac
@@ -63,6 +64,10 @@ GET:/v1/node/*)
 POST:/v1/node/*/purge)
   id="${path#/v1/node/}"; id="${id%/purge}"
   printf '%s\n' "$id" >> "$WATCHDOG_TEST_ROOT/nomad/purges"
+  echo '{}' ;;
+POST:/v1/node/*/eligibility)
+  id="${path#/v1/node/}"; id="${id%/eligibility}"
+  printf '%s\n' "$id" >> "$WATCHDOG_TEST_ROOT/nomad/reenabled"
   echo '{}' ;;
 *)
   echo "unexpected curl $method $path" >&2; exit 1 ;;
@@ -117,6 +122,74 @@ JSON
   out="$(run_wd --now 1700 --stale-node-sec 600)"
   equal '["n-old"]' "$(jq -c '.purgedNodes' <<< "$out")" "purges expired disconnected empty node"
   equal $'n-shadow\nn-old' "$(cat "$root/nomad/purges")" "never purges node with active allocation"
+}
+
+test_purges_disconnected_node_with_only_stopped_allocations() {
+  setup
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[
+  {"ID":"n-stopped","Name":"hetzner-1","NodeClass":"hetzner-linux-amd64-ccx33","Status":"disconnected","SchedulingEligibility":"ineligible","Meta":{"lab_capacity_id":"hetzner/1"}},
+  {"ID":"n-running","Name":"hetzner-2","NodeClass":"hetzner-linux-amd64-ccx33","Status":"disconnected","SchedulingEligibility":"ineligible","Meta":{"lab_capacity_id":"hetzner/2"}}
+]
+JSON
+  printf '[{"ID":"a-stop","ClientStatus":"running","DesiredStatus":"stop"}]\n' > "$root/nomad/allocs-n-stopped.json"
+  printf '[{"ID":"a-run","ClientStatus":"running","DesiredStatus":"run"}]\n' > "$root/nomad/allocs-n-running.json"
+
+  local out
+  out="$(run_wd --now 1000 --stale-node-sec 600)"
+  equal '[]' "$(jq -c '.purgedNodes' <<< "$out")" "waits for stale-node-sec before purging unshadowed node"
+
+  out="$(run_wd --now 1700 --stale-node-sec 600)"
+  equal '["n-stopped"]' "$(jq -c '.purgedNodes' <<< "$out")" "purges expired disconnected node whose remaining allocation has DesiredStatus=stop"
+  equal "n-stopped" "$(cat "$root/nomad/purges")" "keeps disconnected node that still has DesiredStatus=run allocation"
+}
+
+test_recovers_zombie_ineligible_cloud_node_after_shutdown_drain_reconnect() {
+  setup
+  cat > "$root/nomad/nodes.json" <<'JSON'
+[
+  {"ID":"n-zombie","Name":"gcp-ss2j","NodeClass":"gcp-linux-arm64-sve2-spot","Status":"ready","SchedulingEligibility":"ineligible","Meta":{"lab_capacity_id":"gcp/ss2j"}},
+  {"ID":"n-mac","Name":"mac-1","NodeClass":"lab-native","Status":"ready","SchedulingEligibility":"ineligible","Meta":{}},
+  {"ID":"n-cordon","Name":"hetzner-aging","NodeClass":"hetzner-linux-amd64-ccx33","Status":"ready","SchedulingEligibility":"ineligible","Meta":{"lab_capacity_id":"hetzner/9"}},
+  {"ID":"n-draining","Name":"gcp-drain","NodeClass":"gcp-linux-arm64-sve2-spot","Status":"ready","SchedulingEligibility":"ineligible","Meta":{"lab_capacity_id":"gcp/drain"}},
+  {"ID":"n-busy","Name":"gcp-busy","NodeClass":"gcp-linux-arm64-sve2-spot","Status":"ready","SchedulingEligibility":"ineligible","Meta":{"lab_capacity_id":"gcp/busy"}},
+  {"ID":"n-pre","Name":"gcp-pre","NodeClass":"gcp-linux-arm64-sve2-spot","Status":"ready","SchedulingEligibility":"ineligible","Meta":{"lab_capacity_id":"gcp/pre"}}
+]
+JSON
+  # n-zombie: client drain_on_shutdown completed at 07:36:33+01:00 (=1798353393), client reconnected 10s later (=1798353403).
+  cat > "$root/nomad/node-n-zombie.json" <<'JSON'
+{"ID":"n-zombie","Status":"ready","SchedulingEligibility":"ineligible","Drain":false,"DrainStrategy":null,"StatusUpdatedAt":1798353403,"LastDrain":{"Status":"complete","AccessorID":"client:n-zombie","UpdatedAt":"2026-12-27T07:36:33+01:00","Meta":{"message":"shutting down"}}}
+JSON
+  # n-mac: native node, never auto-recovered even with matching LastDrain.
+  cat > "$root/nomad/node-n-mac.json" <<'JSON'
+{"ID":"n-mac","Status":"ready","SchedulingEligibility":"ineligible","Drain":false,"DrainStrategy":null,"StatusUpdatedAt":1798353403,"LastDrain":{"Status":"complete","AccessorID":"client:n-mac","UpdatedAt":"2026-12-27T07:36:33+01:00","Meta":{"message":"shutting down"}}}
+JSON
+  # n-cordon: cordoned intentionally without a client shutdown drain (e.g., Hetzner aging cordon or operator).
+  cat > "$root/nomad/node-n-cordon.json" <<'JSON'
+{"ID":"n-cordon","Status":"ready","SchedulingEligibility":"ineligible","Drain":false,"DrainStrategy":null,"StatusUpdatedAt":1798353403,"LastDrain":null}
+JSON
+  # n-draining: active DrainStrategy in progress.
+  cat > "$root/nomad/node-n-draining.json" <<'JSON'
+{"ID":"n-draining","Status":"ready","SchedulingEligibility":"ineligible","Drain":true,"DrainStrategy":{"Deadline":60000000000},"StatusUpdatedAt":1798353403,"LastDrain":{"Status":"complete","AccessorID":"client:n-draining","UpdatedAt":"2026-12-27T07:36:33+01:00","Meta":{"message":"shutting down"}}}
+JSON
+  # n-busy: still has a running allocation.
+  cat > "$root/nomad/node-n-busy.json" <<'JSON'
+{"ID":"n-busy","Status":"ready","SchedulingEligibility":"ineligible","Drain":false,"DrainStrategy":null,"StatusUpdatedAt":1798353403,"LastDrain":{"Status":"complete","AccessorID":"client:n-busy","UpdatedAt":"2026-12-27T07:36:33+01:00","Meta":{"message":"shutting down"}}}
+JSON
+  printf '[{"ID":"a-busy","ClientStatus":"running","DesiredStatus":"stop"}]\n' > "$root/nomad/allocs-n-busy.json"
+  # n-pre: StatusUpdatedAt is NOT after LastDrain.UpdatedAt (client has not reconnected after drain).
+  cat > "$root/nomad/node-n-pre.json" <<'JSON'
+{"ID":"n-pre","Status":"ready","SchedulingEligibility":"ineligible","Drain":false,"DrainStrategy":null,"StatusUpdatedAt":1798353300,"LastDrain":{"Status":"complete","AccessorID":"client:n-pre","UpdatedAt":"2026-12-27T07:36:33+01:00","Meta":{"message":"shutting down"}}}
+JSON
+
+  local out
+  out="$(run_wd --now 2000 --ineligible-node-sec 120)"
+  equal '[]' "$(jq -c '.recoveredNodes' <<< "$out")" "pass 1 starts grace timer before re-enabling"
+  equal "" "$(cat "$root/nomad/reenabled")" "no node re-enabled before grace elapses"
+
+  out="$(run_wd --now 2150 --ineligible-node-sec 120)"
+  equal '["n-zombie"]' "$(jq -c '.recoveredNodes' <<< "$out")" "recovers only the zombie ready+ineligible cloud node"
+  equal "n-zombie" "$(cat "$root/nomad/reenabled")" "never touches native, cordoned, draining, busy, or non-reconnected nodes"
 }
 
 test_restarts_coordinator_on_hung_loop_captures_jstack_and_enforces_rate_limits() {

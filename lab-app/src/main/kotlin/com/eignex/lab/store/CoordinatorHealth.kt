@@ -130,6 +130,7 @@ data class WatchdogReport(
     val coordinatorPid: Long? = null,
     val stalls: List<String> = emptyList(),
     val purgedNodes: List<String> = emptyList(),
+    val recoveredNodes: List<String> = emptyList(),
     val scalerNudged: Boolean = false,
     val restarted: Boolean = false,
     val restartSkipped: String? = null,

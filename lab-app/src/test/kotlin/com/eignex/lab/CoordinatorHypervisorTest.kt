@@ -260,7 +260,7 @@ class CoordinatorHypervisorTest {
         val wdPath = root.resolve("maintenance/watchdog.json")
         Files.createDirectories(wdPath.parent)
         val wd = WatchdogReport(at = 1_700_000_000L, ok = true, coordinatorPid = 4242L,
-            purgedNodes = listOf("stale-node-1"), restartsLastHour = 0)
+            purgedNodes = listOf("stale-node-1"), recoveredNodes = listOf("zombie-node-1"), restartsLastHour = 0)
         Files.writeString(wdPath, Json.encodeToString(wd))
 
         val config = Config(dataDir = root, auth = Auth.Disabled)
@@ -280,6 +280,7 @@ class CoordinatorHypervisorTest {
         val reportedWd = assertNotNull(health.watchdog)
         assertTrue(reportedWd.ok)
         assertEquals(listOf("stale-node-1"), reportedWd.purgedNodes)
+        assertEquals(listOf("zombie-node-1"), reportedWd.recoveredNodes)
 
         // Volume problem propagates into snapshot when set.
         volumeIssue = "archive volume missing"

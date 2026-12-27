@@ -4,8 +4,10 @@
 # agents or the process supervisor.
 #
 # Checks:
-#   1. Stale Nomad nodes: purges down/disconnected nodes with 0 active allocations (immediately if shadowed by a ready
-#      node of the same class and lab_capacity_id/name, or after --stale-node-sec).
+#   1. Stale Nomad nodes: purges down/disconnected nodes with 0 active (DesiredStatus=run) allocations (immediately if
+#      shadowed by a ready node of the same class and lab_capacity_id/name, or after --stale-node-sec), and re-enables
+#      zombie ready+ineligible cloud nodes that reconnected after a completed client shutdown drain (after
+#      --ineligible-node-sec with 0 holding allocations).
 #   2. Per-loop coordinator heartbeats ($LAB_DATA/nomad/coordinator-heartbeats.json): detects a frozen JVM or a loop
 #      wedged inside a single pass longer than --loop-stall-sec.
 #   3. Outbox stall ($LAB_DATA/lab.db execution_outbox): detects unacknowledged intents persisting longer than
@@ -30,7 +32,7 @@ fail() { printf 'lab-watchdog: %s\n' "$*" >&2; exit 1; }
 usage() {
   echo "usage: lab-watchdog.sh --data DIR [--coordinator-config FILE] [--queue-settings FILE] [--nomad-addr URL]" >&2
   echo "  [--nomad-token-file FILE] [--nomad-cacert FILE] [--nomad-cert FILE] [--nomad-key FILE]" >&2
-  echo "  [--loop-stall-sec N] [--outbox-stall-sec N] [--starvation-sec N] [--stale-node-sec N]" >&2
+  echo "  [--loop-stall-sec N] [--outbox-stall-sec N] [--starvation-sec N] [--stale-node-sec N] [--ineligible-node-sec N]" >&2
   echo "  [--async-work-grace-sec N] [--idle-nudge-sec N] [--startup-grace-sec N] [--cooldown-sec N] [--max-restarts-per-hour N]" >&2
   echo "  [--now N] [--quiet]" >&2
   [[ -z "${1:-}" ]] || echo "lab-watchdog.sh: error: $1" >&2
@@ -96,6 +98,7 @@ parse() {
   outbox_stall_sec="${LAB_WATCHDOG_OUTBOX_STALL_SEC:-120}"
   starvation_sec="${LAB_WATCHDOG_STARVATION_SEC:-300}"
   stale_node_sec="${LAB_WATCHDOG_STALE_NODE_SEC:-600}"
+  ineligible_node_sec="${LAB_WATCHDOG_INELIGIBLE_NODE_SEC:-120}"
   async_work_grace_sec="${LAB_WATCHDOG_ASYNC_WORK_GRACE_SEC:-1200}"
   idle_nudge_sec="${LAB_WATCHDOG_IDLE_NUDGE_SEC:-600}"
   startup_grace_sec="${LAB_WATCHDOG_STARTUP_GRACE_SEC:-120}"
@@ -110,7 +113,7 @@ parse() {
     --quiet) quiet=1; shift; continue ;;
     --*=*) value="${option#*=}"; option="${option%%=*}"; shift ;;
     --data | --coordinator-config | --queue-settings | --nomad-addr | --nomad-token-file | --nomad-cacert | --nomad-cert | --nomad-key | \
-    --loop-stall-sec | --outbox-stall-sec | --starvation-sec | --stale-node-sec | --async-work-grace-sec | --idle-nudge-sec | \
+    --loop-stall-sec | --outbox-stall-sec | --starvation-sec | --stale-node-sec | --ineligible-node-sec | --async-work-grace-sec | --idle-nudge-sec | \
     --startup-grace-sec | --cooldown-sec | --max-restarts-per-hour | --now)
       (( $# >= 2 )) || usage "argument $option: expected one argument"
       value="$2"; shift 2 ;;
@@ -129,6 +132,7 @@ parse() {
     --outbox-stall-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --outbox-stall-sec: $value"; outbox_stall_sec="$(integer "$value")" ;;
     --starvation-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --starvation-sec: $value"; starvation_sec="$(integer "$value")" ;;
     --stale-node-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --stale-node-sec: $value"; stale_node_sec="$(integer "$value")" ;;
+    --ineligible-node-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --ineligible-node-sec: $value"; ineligible_node_sec="$(integer "$value")" ;;
     --async-work-grace-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --async-work-grace-sec: $value"; async_work_grace_sec="$(integer "$value")" ;;
     --idle-nudge-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --idle-nudge-sec: $value"; idle_nudge_sec="$(integer "$value")" ;;
     --startup-grace-sec) [[ "$value" =~ ^[0-9]+$ ]] || usage "invalid --startup-grace-sec: $value"; startup_grace_sec="$(integer "$value")" ;;
@@ -157,9 +161,9 @@ parse() {
   fi
 }
 
-# nomad_curl <method> <path>: call Nomad HTTP API using resolved TLS/token settings.
+# nomad_curl <method> <path> [json-body]: call Nomad HTTP API using resolved TLS/token settings.
 nomad_curl() {
-  local method="$1" path="$2" token=""
+  local method="$1" path="$2" body="${3:-}" token=""
   local -a args
   args=(-fsS --max-time 5 -X "$method")
   if [[ "$nomad_addr" == https://* ]]; then
@@ -170,6 +174,9 @@ nomad_curl() {
   if [[ -n "$nomad_token_file" && -r "$nomad_token_file" ]]; then
     token="$(tr -d '[:space:]' < "$nomad_token_file")"
     [[ -n "$token" ]] && args+=(-H "X-Nomad-Token: $token")
+  fi
+  if [[ -n "$body" ]]; then
+    args+=(-H "Content-Type: application/json" -d "$body")
   fi
   curl "${args[@]}" "${nomad_addr%/}${path}"
 }
@@ -328,20 +335,21 @@ run_watchdog() {
   if [[ -r "$state_file" ]] && jq -e 'type == "object"' "$state_file" >/dev/null 2>&1; then
     state="$(cat "$state_file")"
   else
-    state='{"restarts":[],"downNodes":{},"outboxFirstSeen":{},"starvationSince":0,"starvationWatermark":"","idleCloudSince":0,"lastScalerNudgeAt":0}'
+    state='{"restarts":[],"downNodes":{},"ineligibleNodes":{},"outboxFirstSeen":{},"starvationSince":0,"starvationWatermark":"","idleCloudSince":0,"lastScalerNudgeAt":0}'
   fi
 
-  local stalls_json='[]' purged_json='[]' errors_json='[]'
+  local stalls_json='[]' purged_json='[]' recovered_json='[]' errors_json='[]'
   local scaler_nudged=false restarted=false restart_skipped=""
   local last_restart_at="null" last_restart_reason="null" last_jstack="null"
 
   add_stall() { stalls_json="$(jq -cn --argjson a "$stalls_json" --arg s "$1" '$a + [$s]')"; }
   add_purged() { purged_json="$(jq -cn --argjson a "$purged_json" --arg s "$1" '$a + [$s]')"; }
+  add_recovered() { recovered_json="$(jq -cn --argjson a "$recovered_json" --arg s "$1" '$a + [$s]')"; }
   add_error() { errors_json="$(jq -cn --argjson a "$errors_json" --arg s "$1" '$a + [$s]')"; }
 
   # 1. Nomad API reachability + stale node hygiene + ready/idle node inventory.
   local nomad_ok=0 nodes_json='[]' ready_cloud_total=0 ready_cloud_busy=0
-  local idle_classes_json='[]' new_down_nodes='{}'
+  local idle_classes_json='[]' new_down_nodes='{}' new_ineligible_nodes='{}'
   if [[ -n "$nomad_addr" ]] && command -v curl >/dev/null 2>&1; then
     local leader
     if leader="$(nomad_curl GET /v1/status/leader 2>/dev/null)" && [[ -n "$leader" && "$leader" != '""' ]]; then
@@ -368,6 +376,54 @@ run_watchdog() {
                 # Treat failed allocation queries (active_allocs < 0) as unknown/busy rather than idle.
                 (( active_allocs == 0 )) || ready_cloud_busy=$((ready_cloud_busy + 1))
               fi
+            elif [[ "$node_class" != *mac* && "$node_class" != *native* && "$node_class" != *darwin* ]]; then
+              # Detect zombie ready+ineligible cloud nodes that reconnected after a completed client shutdown drain
+              # (drain_on_shutdown persists SchedulingEligibility=ineligible across client restarts on the same disk).
+              local detail_json zombie_drain=0
+              if detail_json="$(nomad_curl GET "/v1/node/$node_id" 2>/dev/null)" &&
+                jq -e --arg id "$node_id" '
+                  def rfc3339_epoch:
+                    capture("^(?<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.[0-9]+)?(?<tz>Z|[+-][0-9]{2}:[0-9]{2})$")
+                    | (.dt + "Z" | fromdateiso8601)
+                      - (if .tz == "Z" then 0 else
+                          (if .tz[0:1] == "-" then -1 else 1 end)
+                          * ((.tz[1:3] | tonumber) * 3600 + (.tz[4:6] | tonumber) * 60)
+                        end);
+                  (.Status // "") == "ready"
+                  and (.SchedulingEligibility // "") == "ineligible"
+                  and (.Drain // false) == false
+                  and (.DrainStrategy == null)
+                  and ((.LastDrain.Status // "") == "complete")
+                  and ((.LastDrain.AccessorID // "") == ("client:" + $id))
+                  and ((.LastDrain.Meta.message // "") == "shutting down")
+                  and ((.StatusUpdatedAt | type) == "number")
+                  and ((.LastDrain.UpdatedAt | type) == "string")
+                  and ((.StatusUpdatedAt) > (.LastDrain.UpdatedAt | rfc3339_epoch))
+                ' <<< "$detail_json" >/dev/null 2>&1; then
+                zombie_drain=1
+              fi
+              if (( zombie_drain == 1 )); then
+                active_allocs=-1
+                if allocs_json="$(nomad_curl GET "/v1/node/$node_id/allocations" 2>/dev/null)" && jq -e 'type == "array"' <<< "$allocs_json" >/dev/null 2>&1; then
+                  active_allocs="$(jq '[.[] | select(.ClientStatus == "pending" or .ClientStatus == "running" or .ClientStatus == "unknown")] | length' <<< "$allocs_json")"
+                fi
+                if (( active_allocs == 0 )); then
+                  local first_inelig
+                  first_inelig="$(jq -r --arg id "$node_id" --argjson now "$now" '(.ineligibleNodes // {})[$id] // $now' <<< "$state")"
+                  if (( now - first_inelig >= ineligible_node_sec )); then
+                    local elig_body
+                    elig_body="$(jq -cn --arg id "$node_id" '{NodeID: $id, Eligibility: "eligible"}')"
+                    if nomad_curl POST "/v1/node/$node_id/eligibility" "$elig_body" >/dev/null 2>&1; then
+                      add_recovered "$node_id"
+                    else
+                      add_error "failed to re-enable zombie ineligible Nomad node $node_id"
+                      new_ineligible_nodes="$(jq -cn --argjson m "$new_ineligible_nodes" --arg id "$node_id" --argjson t "$first_inelig" '$m + {($id): $t}')"
+                    fi
+                  else
+                    new_ineligible_nodes="$(jq -cn --argjson m "$new_ineligible_nodes" --arg id "$node_id" --argjson t "$first_inelig" '$m + {($id): $t}')"
+                  fi
+                fi
+              fi
             fi
           fi
         done < <(jq -r '.[] | [(.ID // ""), (.Name // ""), (.NodeClass // ""), (.Status // ""), (.SchedulingEligibility // "eligible"), (.Meta.lab_capacity_id // "")] | join("|")' <<< "$nodes_json")
@@ -384,7 +440,9 @@ run_watchdog() {
           fi
           active_allocs=-1
           if allocs_json="$(nomad_curl GET "/v1/node/$node_id/allocations" 2>/dev/null)" && jq -e 'type == "array"' <<< "$allocs_json" >/dev/null 2>&1; then
-            active_allocs="$(jq '[.[] | select(.ClientStatus == "pending" or .ClientStatus == "running" or .ClientStatus == "unknown")] | length' <<< "$allocs_json")"
+            # Ignore allocations already marked DesiredStatus=stop: a node that powered off mid-kill never reports
+            # ClientStatus=complete, leaving ClientStatus=running + DesiredStatus=stop indefinitely.
+            active_allocs="$(jq '[.[] | select((.ClientStatus == "pending" or .ClientStatus == "running" or .ClientStatus == "unknown") and (.DesiredStatus // "run") == "run")] | length' <<< "$allocs_json")"
           fi
           local first_down shadowed=0
           first_down="$(jq -r --arg id "$node_id" --argjson now "$now" '.downNodes[$id] // $now' <<< "$state")"
@@ -677,12 +735,13 @@ run_watchdog() {
   new_state="$(jq -n \
     --argjson restarts "$recent_restarts" \
     --argjson downNodes "$new_down_nodes" \
+    --argjson ineligibleNodes "$new_ineligible_nodes" \
     --argjson outboxFirstSeen "$new_outbox_first_seen" \
     --argjson starvationSince "$starvation_since" \
     --arg starvationWatermark "$starvation_wm" \
     --argjson idleCloudSince "$idle_cloud_since" \
     --argjson lastScalerNudgeAt "$last_scaler_nudge" \
-    '{restarts: $restarts, downNodes: $downNodes, outboxFirstSeen: $outboxFirstSeen,
+    '{restarts: $restarts, downNodes: $downNodes, ineligibleNodes: $ineligibleNodes, outboxFirstSeen: $outboxFirstSeen,
       starvationSince: $starvationSince, starvationWatermark: $starvationWatermark,
       idleCloudSince: $idleCloudSince, lastScalerNudgeAt: $lastScalerNudgeAt}')"
   atomic_write "$state_file" "$new_state" || fail "cannot write $state_file"
@@ -698,6 +757,7 @@ run_watchdog() {
     --arg pid "$coord_pid" \
     --argjson stalls "$stalls_json" \
     --argjson purgedNodes "$purged_json" \
+    --argjson recoveredNodes "$recovered_json" \
     --argjson scalerNudged "$scaler_nudged" \
     --argjson restarted "$restarted" \
     --arg restartSkipped "$restart_skipped" \
@@ -712,6 +772,7 @@ run_watchdog() {
       coordinatorPid: (if $pid == "" then null else ($pid | tonumber) end),
       stalls: $stalls,
       purgedNodes: $purgedNodes,
+      recoveredNodes: $recoveredNodes,
       scalerNudged: $scalerNudged,
       restarted: $restarted,
       restartSkipped: (if $restartSkipped == "" then null else $restartSkipped end),
@@ -723,9 +784,10 @@ run_watchdog() {
     }')"
   atomic_write "$report_file" "$report" || fail "cannot write $report_file"
 
-  local purged_count
+  local purged_count recovered_count
   purged_count="$(jq 'length' <<< "$purged_json")"
-  if [[ -z "$quiet" || "$restarted" == true || "$scaler_nudged" == true || "$purged_count" -gt 0 || "$err_count" -gt 0 ]]; then
+  recovered_count="$(jq 'length' <<< "$recovered_json")"
+  if [[ -z "$quiet" || "$restarted" == true || "$scaler_nudged" == true || "$purged_count" -gt 0 || "$recovered_count" -gt 0 || "$err_count" -gt 0 ]]; then
     jq -c . <<< "$report"
   fi
   return 0
