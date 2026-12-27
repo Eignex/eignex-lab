@@ -226,13 +226,25 @@ object References {
         else -> incoming != stored && !stronger(stored, incoming)
     }
 
+    private fun Reference.checkedSolution(): Boolean =
+        feasible == true && (validation == "valid" || validation == "repaired")
+
     /**
-     * [rows] of one problem as far as they can be trusted. A proof another solver's solution contradicts is set aside,
-     * whichever solver made it: an infeasibility proof against a solution becomes undecided, and an optimum beaten by
-     * a better solution, or whose dual bound excludes one, keeps its solution but loses its proof. The rows themselves
-     * stay as they were, as evidence of the contradiction ([conflicts]). Only a row on the same source can dispute one.
+     * An unchecked solution cannot settle an infeasibility dispute. Withhold the whole source from comparisons until
+     * a checked witness establishes feasibility or the conflicting claim goes away. Keep the original rows for [conflicts].
      */
-    fun trusted(rows: List<Reference>): List<Reference> = rows.map { a ->
+    fun trusted(rows: List<Reference>): List<Reference> {
+        if (rows.size < 2) return rows
+        if (rows.none { it.feasible == false && it.proven }) return qualifyProofs(rows)
+        val unresolved = rows.filter { it.transcript == null }.groupBy { it.sourceIdentity }.filterValues { group ->
+            group.any { it.feasible == false && it.proven } && group.any { it.feasible == true } &&
+                group.none { it.checkedSolution() }
+        }.keys
+        return qualifyProofs(rows.filterNot { it.transcript == null && it.sourceIdentity in unresolved })
+    }
+
+    /** Set aside refuted proofs, retaining feasible points and undisputed incremental queries. */
+    private fun qualifyProofs(rows: List<Reference>): List<Reference> = rows.map { a ->
         if (a.transcript != null) {
             val disputedIndices = rows.filter { b ->
                 b.solver != a.solver && b.sourceIdentity == a.sourceIdentity && b.transcript != null
@@ -260,6 +272,9 @@ object References {
             }
         }
     }
+
+    internal fun strongest(rows: List<Reference>): Reference? =
+        rows.reduceOrNull { a, b -> if (stronger(b, a)) b else a }
 
     /** Whether [a] is the better verdict on a problem than [b]: decided over undecided, proven over unproven,
      *  then the better objective, then the bigger budget, which makes an equal verdict the more telling one.
@@ -401,7 +416,10 @@ object References {
                     }
                     continue
                 }
-                if (a.feasible == false && a.proven && b.feasible == true) add("${a.solver} proves infeasible, ${b.solver} found a solution")
+                if (a.feasible == false && a.proven && b.feasible == true) {
+                    if (b.checkedSolution()) add("${a.solver} proves infeasible, ${b.solver} found a solution")
+                    else add("${a.solver} reports infeasible, ${b.solver} reports an unchecked solution")
+                }
                 val (x, y) = a.objective to b.objective
                 if (a.solver < b.solver && a.proven && b.proven && x != null && y != null && !same(x, y)) {
                     add("${a.solver} proves optimum ${fmt(x)}, ${b.solver} proves ${fmt(y)}")

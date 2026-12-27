@@ -61,7 +61,7 @@ internal fun Route.jobRoutes(services: ApiServices) {
                         cases.any { it.problem.benchCase?.attributes?.get("recordSchema") == "solver-v1" }
                     val referenceRun = arms.isNotEmpty() && arms.all { it.arm.values["backend"] == REFERENCE_BACKEND }
                     if (!solverJob || referenceRun || arms.isEmpty() || cases.isEmpty()) emptyMap()
-                    else store.references.matching(cases.map { it.problem.referenceKey }, sources = References.sources(cases))
+                    else References.matching(store.references.current(cases.map { it.problem.referenceKey }), cases)
                 }
                 val holds = timings.measure("holds") { store.holds.active().filter { it.job == job.id } }
                 val hosts = timings.measure("hosts") { store.hostProgress(listOf(job.id))[job.id].orEmpty() }

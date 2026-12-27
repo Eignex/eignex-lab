@@ -666,6 +666,48 @@ class PagesTest {
     }
 
     @Test
+    fun `an unchecked optimum against infeasibility is a reference conflict on the sweep and absent from trend disagreements`() = testApplication {
+        val config = Config(dataDir = testDir("job-ref-conflict"), auth = Auth.Disabled)
+        val store = Store(config.database)
+        val spec = ExperimentSpec("sweep", bench = BenchSpec("bench.json"))
+        val id = store.create("sweep@abc", "main", emptyList(), experiment = spec)
+        store.startForTest()
+        val key = ProblemKey("meszaros-problematic", "iprob")
+        val problem = BenchRuns.problem(com.eignex.lab.bench.BenchCase("iprob/1/0", attributes = mapOf(
+            "suite" to "meszaros", "collection" to key.collection, "problem" to key.problem, "recordSchema" to "solver-v1",
+        )))
+        store.plan(id, listOf(PlannedArm(Arm("klause", emptyMap()), "abc")), listOf(problem),
+            Experiments.cases(1, 1, emptyList()), listOf("true" to 1L))
+        val record = """{"kind":"optimize","feasible":false,"proven":true,"budgetMs":10000,"sourceHashes":{"model":"abc"}}"""
+        store.caseRecord(id, 0, record)
+        store.finish(id, Status.DONE)
+        val source = References.identity(Json.parseToJsonElement(record))
+        val highs = Reference("highs", false, null, false, true, 10, 10000, "highs|v1", sourceIdentity = source)
+        val scip = Reference("scip", false, 1.0, true, true, 10, 10000, "scip|v1", validation = "unchecked", sourceIdentity = source)
+        store.references.put(listOf(key to highs, key to scip), "test")
+        application { api(config, store, host) }
+
+        val page = client.get("/jobs/$id") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
+        assertContains(page, "Unresolved reference conflicts")
+        assertContains(page, "highs reports infeasible, scip reports an unchecked solution")
+        assertContains(page, """href="/problem?collection=meszaros-problematic&amp;problem=iprob"""")
+        assertFalse("""id="disagreements"""" in page)
+        assertFalse("""data-disagreement="true"""" in page)
+        val problemPage = client.get("/problem?collection=meszaros-problematic&problem=iprob") {
+            header(HttpHeaders.Accept, "text/html")
+        }.bodyAsText()
+        assertContains(problemPage, "unresolved reference conflict")
+        assertFalse("proof set aside" in problemPage)
+
+        fun trend() = Trend.runs(TrendData.of(store), "sweep").single()
+        val point = trend()
+        assertEquals(0, point.disagreements)
+        assertTrue(point.disagreementDetails.isEmpty() && point.disagreementsBySuite.isEmpty())
+        store.references.put(listOf(key to scip.copy(validation = "valid")), "checked")
+        assertEquals(1, trend().disagreements)
+    }
+
+    @Test
     fun `a bench solver job page shows reference disagreements, worse objectives, and working problem links`() = testApplication {
         val config = Config(dataDir = testDir("job-ref-disagreement"), auth = Auth.Disabled)
         val store = Store(config.database)

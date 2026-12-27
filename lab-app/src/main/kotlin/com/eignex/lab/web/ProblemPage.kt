@@ -59,17 +59,19 @@ internal fun problemPage(report: ProblemReport, repoUrl: String): Html =
                         th { text("source") }
                         th { text("trust") }
                     }
-                    // What the lab's comparisons take from each row: a stale one nothing, a
-                    // disputed proof only its solution.
                     val current = report.references.filter { !it.stale }
-                    val trusted = current.zip(References.trusted(current)).toMap()
+                    val trusted = References.trusted(current).associateBy { it.solver }
                     for (r in report.references) {
                         val trust =
                             when {
                                 r.stale -> "stale: unregistered importer or unchecked legacy policy"
-                                trusted[r] != r && r.transcript != null ->
+                                r.solver !in trusted -> {
+                                    val claim = if (r.feasible == true) "unchecked solution · " else ""
+                                    "${claim}unresolved reference conflict · excluded from comparisons"
+                                }
+                                trusted[r.solver] != r && r.transcript != null ->
                                     "disputed query verdict(s) set aside: another solver contradicts it"
-                                trusted[r] != r ->
+                                trusted[r.solver] != r ->
                                     "proof set aside: another solver's solution contradicts it"
                                 else -> r.validation?.let { "solution ${it}" } ?: ""
                             }

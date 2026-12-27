@@ -23,7 +23,7 @@ internal fun experimentSection(
     job: Long?,
     arms: List<PlannedArm>,
     cases: List<CaseResult>,
-    references: Map<ProblemKey, Reference> = emptyMap(),
+    referenceRows: Map<ProblemKey, List<Reference>> = emptyMap(),
     notes: List<String> = emptyList(),
 ): Html = buildHtml {
     if (arms.isEmpty()) {
@@ -84,8 +84,11 @@ internal fun experimentSection(
             )
         }
     }
+    val references = referenceRows.mapNotNull { (key, rows) ->
+        References.strongest(References.trusted(rows))?.let { key to it }
+    }.toMap()
     val referenceComparison =
-        if (references.isNotEmpty() && !referenceRun) References.compare(labels, cases, references) else null
+        if (referenceRows.isNotEmpty() && !referenceRun) References.compare(labels, cases, references) else null
     val allDisagreements = comparison.disagreements + referenceComparison?.disagreements.orEmpty()
     emit(disagreements(allDisagreements, job, cases))
     h2 {
@@ -213,7 +216,9 @@ internal fun experimentSection(
     emit(armEvidence(job, arms, comparison.arms, seeds))
     emit(readingNotes(compared, notes))
     if (stats.noise.isNotEmpty()) emit(noiseTable(stats.noise))
-    if (referenceComparison != null) emit(referenceSection(labels, cases, references, referenceComparison))
+    if (referenceComparison != null) {
+        emit(referenceSection(labels, cases, references, referenceComparison, referenceRows - references.keys))
+    }
     emit(
         problemGrid(
             labels,
@@ -470,6 +475,7 @@ private fun referenceSection(
     cases: List<CaseResult>,
     references: Map<ProblemKey, Reference>,
     comparison: ReferenceComparison,
+    unresolved: Map<ProblemKey, List<Reference>>,
 ): Html = buildHtml {
     val single = labels.size == 1
     section {
@@ -490,6 +496,19 @@ private fun referenceSection(
                         emit(comparison.disagreements.size)
                         text(if (comparison.disagreements.size == 1) " disagreement" else " disagreements")
                     }
+                }
+            }
+        }
+        if (unresolved.isNotEmpty()) {
+            h3 { text("Unresolved reference conflicts") }
+            p { text("These problems are excluded from reference comparisons and solver disagreement counts.") }
+            ul {
+                for ((key, rows) in unresolved) li {
+                    a(href = problemLink(key.collection, key.problem)) {
+                        code { emit(key.toString()) }
+                    }
+                    text(" · ")
+                    emit(References.conflicts(rows).joinToString(" · "))
                 }
             }
         }

@@ -93,7 +93,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
 
     /**
      * The strongest trusted reference row of each of [keys] that has any, keyed by (collection, problem): stale rows
-     * left out, and across solvers a proof another solver's solution contradicts set aside ([References.trusted]).
+     * and unresolved feasibility conflicts left out, refuted proofs set aside ([References.trusted]).
      * With [solver], that solver's own current row, whatever the others say: what its backfill needs to know.
      *
      * Only rows that speak for one source count ([References.applicable]): with [sources] ([References.sources]), the
@@ -120,7 +120,7 @@ class ReferenceRepository internal constructor(db: Database, lock: Any) : Reposi
                 val candidate = if (solver == null) allCurrent else allCurrent.filter { it.first.solver == solver }
                 val rows = References.applicable(candidate.map { it.first }, source)
                     .let { if (solver == null) References.trusted(it) else it }
-                rows.reduceOrNull { a, b -> if (References.stronger(b, a)) b else a }?.let { key to it }
+                References.strongest(rows)?.let { key to it }
             }.toMap()
         }
     }
