@@ -95,6 +95,7 @@ bootstrap_install() {
   fi
   mkdir -p "$root/run/eignex-lab/status"
   chmod 755 "$root/run/eignex-lab/status"
+  rm -f "$root/run/eignex-lab/status/draining"
   systemctl enable --now nomad-client.service lab-interruption.service lab-lifetime.timer
 }
 

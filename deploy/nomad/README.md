@@ -12,8 +12,10 @@ pool and error code without logging signed grants or response bodies.
 An independent out-of-process watchdog (`deploy/lab-watchdog.sh`, run every minute by `com.eignex.lab.watchdog` on the
 Mac and also invoked from `deploy/host-maintenance.sh`) monitors per-loop coordinator heartbeats
 (`$LAB_DATA/nomad/coordinator-heartbeats.json`), unacknowledged intents in `execution_outbox`, end-to-end queue
-starvation against Nomad's ready nodes, and stale `down`/`disconnected` Nomad nodes. It purges empty stale Nomad nodes,
-nudges a wedged autoscaler when cloud nodes stay idle with no active jobs or leases, and on a coordinator stall captures
+starvation against Nomad's ready nodes, and stale `down`/`disconnected` or zombie `ready`/`ineligible` cloud Nomad nodes.
+It purges stale Nomad nodes with no `DesiredStatus=run` allocations, re-enables zombie `ready`/`ineligible` cloud nodes
+that reconnected after a completed client shutdown drain, nudges a wedged autoscaler when cloud nodes stay idle with no
+active jobs or leases, and on a coordinator stall captures
 a `jstack` dump to `$LAB_DATA/logs/` before restarting only `nomad-coordinator` on the current release (never rolling
 back and never restarting Nomad agents or the process supervisor). Both the loop heartbeats and the watchdog report
 (`$LAB_DATA/maintenance/watchdog.json`) are surfaced on `/health`.

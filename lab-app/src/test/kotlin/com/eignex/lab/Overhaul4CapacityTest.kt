@@ -174,6 +174,55 @@ class Overhaul4CapacityTest {
         assertTrue(("n-4" to true) in eligibility, "zombie ineligible healthy node must be restored when desired >= live")
     }
 
+    @Test fun `Hetzner Step 0 deletes committed draining servers even when powered off or already purged from Nomad`() {
+        val digest = "europe-north1-docker.pkg.dev/p/r/lab-worker@sha256:" + "a".repeat(64)
+        val pool = HetznerCapacityAdapter.PoolDefinition(
+            pool = "hetzner-hel1", nodeClass = "hetzner-hel1", deploymentId = "dep", ownership = "own",
+            location = "hel1", serverType = "cx43", image = "1", vcpus = 8, memoryMiB = 16384, bootstrapMemoryMiB = 15360,
+            maxNodes = 4, architecture = "x86_64", minimumFeatures = listOf("avx2"), cpuFamily = null, reservedMHz = 2000,
+            workerImage = digest, workerEndpoint = "https://lab.eignex.com/worker/v1", nomadServers = listOf("lab.eignex.com:4647"),
+            datacenter = "lab", firewallIds = emptyList(), networkIds = emptyList(), sshKeys = emptyList(),
+            enableIpv4 = true, enableIpv6 = true,
+        )
+        val now = 1_766_300_000_000L
+        val labels = HetznerLabels.serverLabels("dep", "hetzner-hel1", "own", now / 1000L + 1500)
+        val servers = mutableListOf(
+            HetznerServer(10L, "off-committed", "off", "cx43", "hel1", now - 60_000L, labels),
+            HetznerServer(11L, "purged-committed", "running", "cx43", "hel1", now - 60_000L, labels),
+        )
+        val deleted = mutableListOf<Long>()
+        val cloud = object : HetznerCloud {
+            override fun listServers(labelSelector: String) = servers.toList()
+            override fun createServer(spec: HetznerCreateSpec) = error("no launch")
+            override fun deleteServer(id: Long) { deleted += id; servers.removeAll { it.id == id } }
+            override fun updateLabels(id: Long, labels: Map<String, String>) = Unit
+        }
+        val drained = mutableListOf<String>()
+        val nomad = object : HetznerNodeDrain {
+            override fun nodes(nodeClass: String) = emptyList<NomadNodeSummary>()
+            override fun hasActiveAllocations(nodeId: String) = false
+            override fun setEligibility(nodeId: String, eligible: Boolean) = Unit
+            override fun drain(nodeId: String, deadlineSeconds: Long) {
+                drained += nodeId
+                if (nodeId == "n-11") throw com.eignex.lab.cloud.ProviderError("NOMAD_HTTP_404", 404)
+            }
+            override fun purge(nodeId: String) = Unit
+        }
+        val grant = CapacityGrants.sign(buildJsonObject {
+            put("schemaVersion", 1); put("pool", "hetzner-hel1"); put("maxNodes", 4); put("desired", 0); put("issuedAt", now)
+        }.toString().toByteArray(), key)
+
+        val outcome = HetznerCapacityAdapter.reconcilePool(
+            pool = pool, grant = grant, key = key, cloud = cloud, nomad = nomad,
+            issueBootstrapToken = { error("no launch") },
+            drainingIds = mutableSetOf(10L, 11L),
+            drainingNodes = mutableMapOf(10L to "n-10", 11L to "n-11"),
+            nowMs = { now },
+        )
+        assertEquals(listOf(10L, 11L), outcome.deleted)
+        assertEquals(listOf("n-11"), drained, "powered-off server skips drain; 404 on purged node still deletes server")
+    }
+
     @Test fun `HostBootstrapTokens persists across restarts and enforces expectedPool when provided`() {
         val secretFile = root.resolve("secret.json")
         val stateFile = root.resolve("bootstrap-state.json")

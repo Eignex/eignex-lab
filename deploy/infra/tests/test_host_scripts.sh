@@ -142,6 +142,8 @@ install_host() {  # install_host [secret]: bootstrap.sh on the stub host
 
 test_install_writes_private_identity_blocks_metadata_and_starts_services() {
   host
+  mkdir -p "$root/host/run/eignex-lab/status"
+  : > "$root/host/run/eignex-lab/status/draining"
   check "installs" install_host "$(jq --arg join "$root/join" '.networkCommand = [$join, "a b", "c"]' <<< "$secret")"
   local etc="$root/host/etc/eignex-lab" name
   equal 700 "$(stat -c %a "$etc")" "private directory"
@@ -153,6 +155,7 @@ test_install_writes_private_identity_blocks_metadata_and_starts_services() {
   equal "i-instance" "$(jq -r .client.meta.lab_capacity_id "$etc/client.json")" "client configuration"
   equal "a b|c|" "$(cat "$root/joined")" "network join arguments"
   equal 755 "$(stat -c %a "$root/host/run/eignex-lab/status")" "status directory"
+  check "clears stale draining marker on boot" test ! -e "$root/host/run/eignex-lab/status/draining"
   equal "nomad version
 docker image inspect registry/worker@sha256:$(printf 'a%.0s' {1..64})
 iptables -C DOCKER-USER -d 169.254.169.254/32 -p tcp --dport 80 -j REJECT
