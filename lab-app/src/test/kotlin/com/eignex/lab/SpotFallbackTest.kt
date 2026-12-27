@@ -9,7 +9,7 @@ import kotlin.test.*
 class SpotFallbackTest {
     private val spot = CapacityPool("general-spot", "linux-spot", 4, 8192, 4, setOf("arch:x86_64", "simd:avx2"), onDemandFallback = "general-on-demand")
     private val demand = spot.copy(id = "general-on-demand", nodeClass = "linux-on-demand", market = CapacityMarket.ON_DEMAND, onDemandFallback = null)
-    private val capacity = CapacitySettings(listOf(spot, demand), 16)
+    private val capacity = CapacitySettings(listOf(spot, demand))
     private val template = NomadBatchJob("worker", NomadPlatform.LINUX, spot.nodeClass, NomadCpuCapacity(8000, 4),
         ResourceBudget(2000, 2048), listOf("worker"), "registry/worker@sha256:" + "d".repeat(64), statusHostVolume = "lab-status",
         environment = mapOf("LAB_WORKER_EXPERIMENT" to "7"))
@@ -116,7 +116,7 @@ class SpotFallbackTest {
     }
 
     @Test fun `only recent explicit Spot shortages enable configured fallback`() {
-        val capacity = CapacitySettings(listOf(spot.copy(onDemandAfterMs = 0), demand), 16)
+        val capacity = CapacitySettings(listOf(spot.copy(onDemandAfterMs = 0), demand))
         fun active(code: String = "UnfulfillableCapacity", time: Long = 1000) = SpotFallback.active(capacity,
             listOf(CapacityInventory(2000, capacity.pools.map { it.id }.toSet(), emptyList(), capacityErrors = mapOf(spot.id to CapacityError(code, time)))), 2000)
         assertEquals(mapOf(spot.id to demand.id), active())
@@ -160,17 +160,17 @@ class SpotFallbackTest {
 
     @Test fun `fallback configuration refuses hardware market and worker-runtime mismatches`() {
         for (wrong in listOf(demand.copy(tags = setOf("arch:arm64")), demand.copy(vcpus = 8), demand.copy(market = CapacityMarket.SPOT), demand.copy(reserveMemoryMiB = 2048))) {
-            assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(spot, wrong), 16) }
+            assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(spot, wrong)) }
         }
         assertFailsWith<IllegalArgumentException> { ClusterSettings(queue.copy(targets = listOf(target,
             fallback.copy(template = fallback.template.copy(environment = mapOf("DIFFERENT" to "runtime"))))), capacity) }
-        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(spot), 16) }
+        assertFailsWith<IllegalArgumentException> { CapacitySettings(listOf(spot)) }
     }
 
     @Test fun `fallback demand stays under the shared vCPU budget including real failed Spot instances`() {
         val requested = CapacityDemand("pending", 7, template.budget, 100, pool = demand.id, market = CapacityMarket.ON_DEMAND, localEligible = false)
         val ready = CapacityNode("existing", spot.id, CapacityNodeState.UNAVAILABLE)
-        val full = CapacitySettings(capacity.pools, 4)
+        val full = CapacitySettings(capacity.pools.map { it.copy(quotaGroup = "gcp") }, quotaGroups = mapOf("gcp" to 4))
         val decision = CapacityPolicy.evaluate(full, listOf(ready), listOf(requested), at = 1000000)
         assertEquals(0, decision.desired[demand.id]); assertTrue(decision.placements.isEmpty())
         assertEquals("capacity or vCPU limit", decision.waiting.single().reason)

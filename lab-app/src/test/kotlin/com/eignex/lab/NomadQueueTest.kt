@@ -853,7 +853,7 @@ class NomadQueueTest {
         val preferred = target(NomadPlatform.LINUX, "preferred")
         val other = preferred.copy(template = preferred.template.copy(nodeClass = "other", budget = ResourceBudget(4000, 3072, 2)))
         return settings.copy(targets = listOf(other, preferred)) to CapacitySettings(listOf(
-            CapacityPool("preferred-spot", "preferred", 8, 8192, 2, setOf("arch:x86_64")), CapacityPool("other-spot", "other", 8, 8192, 2, setOf("arch:x86_64"))), 32)
+            CapacityPool("preferred-spot", "preferred", 8, 8192, 2, setOf("arch:x86_64")), CapacityPool("other-spot", "other", 8, 8192, 2, setOf("arch:x86_64"))))
     }
 
     @Test fun `a cloud preparation avoids a Spot pool its provider cannot fill`() {
@@ -888,7 +888,6 @@ class NomadQueueTest {
                 if (pool.id == "other-spot") pool.copy(hourlyUsd = 0.05, quotaGroup = "cheap")
                 else pool.copy(hourlyUsd = 0.10, quotaGroup = "fallback")
             },
-            maxVcpus = 32,
             quotaGroups = mapOf("cheap" to 8, "fallback" to 24),
         )
         val snap = CapacitySnapshot(
@@ -915,7 +914,6 @@ class NomadQueueTest {
                 if (pool.id == "other-spot") pool.copy(hourlyUsd = 0.05, quotaGroup = "cheap")
                 else pool.copy(hourlyUsd = 0.10, quotaGroup = "fallback")
             },
-            maxVcpus = 32,
             quotaGroups = mapOf("cheap" to 8, "fallback" to 24),
         )
         var snap: CapacitySnapshot? = null
@@ -1152,7 +1150,7 @@ class NomadQueueTest {
     }
 
     private fun pools() = CapacitySettings(listOf(CapacityPool("fixture-spot", "portable-spot", 8, 8192, 2,
-        setOf("arch:x86_64"), minPriority = 0)), 16)
+        setOf("arch:x86_64"), minPriority = 0)))
 
     @Test fun `low priority local work does not reserve cloud slots that cannot grow capacity`() {
         val id = job(ExperimentSpec("background", priority = -2, host = HostPlacement.AUTO))
@@ -2228,7 +2226,7 @@ class NomadQueueTest {
         val capacity = CapacitySettings(listOf(
             CapacityPool("small", "gcp-general-small-spot", 2, 6144, 4, setOf("arch:x86_64"), hourlyUsd = 0.02),
             CapacityPool("large", "gcp-general-spot", 8, 28672, 4, setOf("arch:x86_64"), hourlyUsd = 0.08),
-        ), 32)
+        ))
         // A warm two-vCPU node cannot host preparation, even when it costs less.
         control.nodeInventory["warm-small"] = buildJsonObject {
             put("ID", "warm-small"); put("NodeClass", "gcp-general-small-spot"); put("Status", "ready")
@@ -2328,7 +2326,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(
             CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
-        ), 16)
+        ))
         val high = job(ExperimentSpec("high-p20", host = HostPlacement.AUTO))
         store.setPriority(high, 20)
         val low = job(ExperimentSpec("low-p0", host = HostPlacement.AUTO))
@@ -2482,7 +2480,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(
             CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
-        ), 16)
+        ))
         var now = 1_000_000L
         val id = job(ExperimentSpec("warm-move", host = HostPlacement.AUTO))
         store.setPriority(id, 20)
@@ -2555,7 +2553,7 @@ class NomadQueueTest {
         val gcpPool = CapacityPool("gcp", "gcp-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10)
         val hetznerPool = CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
             billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
-        val cap = CapacitySettings(listOf(gcpPool, hetznerPool), 32)
+        val cap = CapacitySettings(listOf(gcpPool, hetznerPool))
         val now = 10_000_000L
         control.nodeInventory["gcp-1"] = buildJsonObject {
             put("ID", "gcp-1"); put("NodeClass", "gcp-spot"); put("Status", "ready")
@@ -2696,7 +2694,7 @@ class NomadQueueTest {
         }
         val policy = settings.copy(targets = listOf(native, cloud),
             preparationBudget = ResourceBudget(2000, 4096), sessionMemoryMiB = 512, maxSessionsPerJob = 1, maxVcpusPerJob = 4, localFirstMs = 0)
-        val cap = CapacitySettings(listOf(CapacityPool("cloud", cloud.template.nodeClass, 8, 28672, 2, setOf("arch:x86_64"))), 16)
+        val cap = CapacitySettings(listOf(CapacityPool("cloud", cloud.template.nodeClass, 8, 28672, 2, setOf("arch:x86_64"))))
         control.nodeInventory["warm-cloud"] = buildJsonObject {
             put("ID", "warm-cloud"); put("NodeClass", cloud.template.nodeClass); put("Status", "ready")
             putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "24000"); put("cpu.numcores", "8") }
@@ -2752,7 +2750,7 @@ class NomadQueueTest {
         val policy = settings.copy(targets = listOf(arm, x86), maxSessionsPerJob = 4, localFirstMs = 0)
         val armPool = CapacityPool("arm", "gcp-arm-spot", 8, 32768, 4, setOf("arch:arm64"), hourlyUsd = 0.10)
         val x86Pool = CapacityPool("x86", "hetzner-x86-spot", 8, 32768, 4, setOf("arch:x86_64"), hourlyUsd = 0.20)
-        val cap = CapacitySettings(listOf(armPool, x86Pool), 64)
+        val cap = CapacitySettings(listOf(armPool, x86Pool))
         val q = queue(policy = policy, capacity = cap, nativeFree = false)
 
         // First job prepares on cheaper arm pool and leaves an unallocated pending solve waiting on arm.
@@ -2779,7 +2777,7 @@ class NomadQueueTest {
         val policy = settings.copy(targets = listOf(arm, x86), maxSessionsPerJob = 1, localFirstMs = 0, reuseAcceptedBuilds = true)
         val armPool = CapacityPool("arm", "gcp-arm-spot", 8, 32768, 4, setOf("arch:arm64"), hourlyUsd = 0.10)
         val x86Pool = CapacityPool("x86", "gcp-x86-spot", 8, 32768, 4, setOf("arch:x86_64"), hourlyUsd = 0.20)
-        val cap = CapacitySettings(listOf(armPool, x86Pool), 64)
+        val cap = CapacitySettings(listOf(armPool, x86Pool))
         val sha = "a".repeat(40)
         val builtSha = "b".repeat(64)
         val x86Source = WorkerBundle("1".repeat(64), listOf(InputFile("src.bundle", "1".repeat(64), 10)),
@@ -2858,7 +2856,7 @@ class NomadQueueTest {
         val gcpPool = CapacityPool("gcp", "gcp-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10)
         val hetznerPool = CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
             billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
-        val cap = CapacitySettings(listOf(gcpPool, hetznerPool), 32)
+        val cap = CapacitySettings(listOf(gcpPool, hetznerPool))
         val now = 10_000_000L
         control.nodeInventory["hetzner-1"] = buildJsonObject {
             put("ID", "hetzner-1"); put("NodeClass", "hetzner-spot"); put("Status", "ready")
@@ -2889,7 +2887,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(
             CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
-        ), 32)
+        ))
         val split = config.copy(cores = 2, buildCores = 4)
         var short = emptySet<String>()
         val now = 10_000_000L
@@ -2926,7 +2924,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(
             CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
                 billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000),
-        ), 16)
+        ))
         val split = config.copy(cores = 4, buildCores = 4)
         val now = 10_000_000L
         val sha = "a".repeat(40)
@@ -3026,7 +3024,7 @@ class NomadQueueTest {
         val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
         val native = settings.targets.single { it.native }
         val policy = settings.copy(targets = listOf(native, hetzner), maxSessionsPerJob = 2, localFirstMs = 0)
-        val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))), 16)
+        val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))))
         val split = config.copy(cores = 4, buildCores = 4)
         val sha = "a".repeat(40)
         val spec = ExperimentSpec("supp-fail-safe", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
@@ -3072,7 +3070,7 @@ class NomadQueueTest {
             CapacityPool("arm", "gcp-arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("x86", "hetzner-x86-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20,
                 billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000),
-        ), 32)
+        ))
         val now = 10_000_000L
         val sha = "a".repeat(40)
         val spec = ExperimentSpec("arm-node-closed-fzn", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
@@ -3173,7 +3171,7 @@ class NomadQueueTest {
         val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
         val native = settings.targets.single { it.native }
         val policy = settings.copy(targets = listOf(native, hetzner), maxSessionsPerJob = 2, localFirstMs = 0)
-        val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))), 16)
+        val cap = CapacitySettings(listOf(CapacityPool("hetzner", "hetzner-spot", 8, 8192, 2, setOf("arch:x86_64"))))
         val split = config.copy(cores = 4, buildCores = 4)
         val sha = "a".repeat(40)
         val spec = ExperimentSpec("supp-input-validation", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
@@ -3304,7 +3302,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(
             CapacityPool("arm", "arm-spot", 8, 8192, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("amd", "amd-spot", 8, 8192, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
-        ), 32)
+        ))
         val split = config.copy(cores = 2, buildCores = 4)
         val now = 10_000_000L
         var waiting = emptyList<CapacityWait>()
@@ -3364,7 +3362,7 @@ class NomadQueueTest {
         val cap = CapacitySettings(listOf(
             CapacityPool("arm", "arm-spot", 8, 8192, 4, setOf("arch:arm64"), hourlyUsd = 0.10),
             CapacityPool("amd", "amd-spot", 8, 8192, 4, setOf("arch:x86_64"), hourlyUsd = 0.20),
-        ), 64)
+        ))
         var now = 10_000_000L
         // First job prepares on arm-spot and leaves an unallocated solve waiting there, marking arm-spot congested.
         val first = job(ExperimentSpec("arm-congested", host = Experiments.AWS_HOST))

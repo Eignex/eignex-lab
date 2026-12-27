@@ -81,7 +81,7 @@ class Overhaul7WebRunnerTest {
     }
 
     @Test
-    fun `POST capacity leases enforces cumulative active pool, global, and quota group limits atomically`() = testApplication {
+    fun `POST capacity leases enforces cumulative active pool and quota group limits atomically`() = testApplication {
         val dir = testDir("overhaul7-capacity-leases")
         val settingsFile = dir.resolve("capacity.json")
         val settings = CapacitySettings(
@@ -89,7 +89,6 @@ class Overhaul7WebRunnerTest {
                 CapacityPool(id = "p1", nodeClass = "c1", vcpus = 4, memoryMiB = 8192, tags = setOf("cloud", "arch:x86_64"), maxNodes = 2, quotaGroup = "shared"),
                 CapacityPool(id = "p2", nodeClass = "c2", vcpus = 4, memoryMiB = 8192, tags = setOf("cloud", "arch:x86_64"), maxNodes = 3, quotaGroup = "shared"),
             ),
-            maxVcpus = 16,
             quotaGroups = mapOf("shared" to 12),
         )
         Files.writeString(settingsFile, Json.encodeToString(CapacitySettings.serializer(), settings))

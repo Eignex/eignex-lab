@@ -367,8 +367,8 @@ A small sustained backlog can grow capacity without a core-hour estimate; `local
 spikes from starting nodes. CPU packing uses all logical vCPU quota; Nomad's MHz conversion already incorporates its host
 reserve. When pools span providers or regions with separate vCPU quotas, set optional top-level `quotaGroups`
 (for example `{"gcp": 32, "hetzner": 64}`) and assign each bounded pool its `"quotaGroup"` key: every pool in a group
-shares that sub-ceiling in addition to the global `maxVcpus` ceiling, including booting, draining, unavailable and stale
-provider instances. A settings file that still names the retired `localCores`, `localPressureHours` or a pool's `reserveCpuMillis`,
+shares that per-provider ceiling, including booting, draining, unavailable and stale
+provider instances. A settings file that still names the retired `localCores`, `localPressureHours`, `maxVcpus` or a pool's `reserveCpuMillis`,
 `minLaunchVcpus` or `minLaunchAfterMs` is refused with the key and file to fix.
 
 Set each pool's `hourlyUsd`, the price you expect one of its nodes to cost per hour, to send cloud work where it costs

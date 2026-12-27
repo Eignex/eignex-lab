@@ -51,7 +51,7 @@ class BenchRunsTest {
         val template = NomadBatchJob("host", NomadPlatform.LINUX, pool.nodeClass, NomadCpuCapacity(16000, 16), legacy.budget,
             listOf("worker"), "registry/worker@sha256:" + "d".repeat(64), statusHostVolume = "lab-status")
         val queue = NomadQueueSettings("release", "http://127.0.0.1:8091", listOf(NomadQueueTarget(template, pool.tags, pool.market)))
-        val cluster = ClusterSettings(queue, CapacitySettings(listOf(pool), 16))
+        val cluster = ClusterSettings(queue, CapacitySettings(listOf(pool)))
         Placement.admit(cluster, cross, template, 4, 4)
         assertFailsWith<IllegalArgumentException> { Placement.admit(cluster, legacy, template, 4, 4) }
         assertNull(BenchRuns.preparation("""{"runtime":{"requiredTags":["arch:arm64"]}}"""))

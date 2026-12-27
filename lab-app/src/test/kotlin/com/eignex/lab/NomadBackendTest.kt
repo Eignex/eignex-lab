@@ -207,7 +207,7 @@ class NomadBackendTest {
     private fun fallbackPolicy(shortage: Boolean = true): Pair<NomadSpotFallback, () -> Unit> {
         val spot = CapacityPool("spot", "fixture", 4, 8192, 4, setOf("arch:x86_64"), onDemandFallback = "on-demand")
         val demand = spot.copy(id = "on-demand", nodeClass = "on-demand", market = CapacityMarket.ON_DEMAND, onDemandFallback = null)
-        val capacity = CapacitySettings(listOf(spot, demand), 16)
+        val capacity = CapacitySettings(listOf(spot, demand))
         val template = NomadBatchJob("placeholder", NomadPlatform.LINUX, "fixture", NomadCpuCapacity(4000, 4), ResourceBudget(2000, 1024, 2),
             listOf("worker"), "registry/worker@sha256:" + "d".repeat(64))
         val original = NomadQueueTarget(template, spot.tags)
@@ -1217,7 +1217,7 @@ class NomadBackendTest {
             Files.writeString(it, Json.encodeToString(CapacityInventory(now(), setOf("fixture"), emptyList())))
         }
         val pool = CapacityPool("fixture", "fixture", 4, 8192, 1, setOf("arch:x86_64"))
-        val collector = CapacityCollector(CapacitySettings(listOf(pool), 16), listOf(inventory), key,
+        val collector = CapacityCollector(CapacitySettings(listOf(pool)), listOf(inventory), key,
             root.resolve("capacity-state.json"), store, control, { true }, emptySet())
         collector.collect()
         val server = embeddedServer(Netty, configure = {
@@ -1370,6 +1370,60 @@ class NomadBackendTest {
         val submission = Json.parseToJsonElement(store.execution.submission(session.id)).jsonObject
         val untouched = NomadWorkerRuntime(current.copy(workerReplaces = setOf("release"))).replace(submission, manifest)
         assertEquals(submission to manifest, untouched)
+    }
+
+    @Test fun `worker runtime refresh appends newly configured compatible cloud targets without widening native-only recipes`() {
+        val image = "registry/worker@sha256:" + "b".repeat(64)
+        val nativeTemplate = NomadBatchJob("native", NomadPlatform.MAC, "lab-native", NomadCpuCapacity(4000, 4),
+            ResourceBudget(2000, 4096), listOf("/new/bin/eignex-lab", "worker"))
+        val hetznerTemplate = NomadBatchJob("hetzner", NomadPlatform.LINUX, "hetzner-linux-amd64", NomadCpuCapacity(8000, 8),
+            ResourceBudget(4000, 8192), listOf("worker"), image)
+        val ociTemplate = NomadBatchJob("oci", NomadPlatform.LINUX, "oci-linux-amd64-e3", NomadCpuCapacity(8000, 8),
+            ResourceBudget(4000, 8192), listOf("worker"), image)
+        val mismatchedOci = ociTemplate.copy(image = "registry/worker@sha256:" + "c".repeat(64))
+
+        val frozen = NomadQueueSettings("old", "http://localhost:8091", listOf(
+            NomadQueueTarget(nativeTemplate, setOf("arch:arm64")),
+            NomadQueueTarget(hetznerTemplate, setOf("arch:x86_64")),
+        ))
+        // Approved replacement release appends newly configured cloud targets of the same OS.
+        val replaced = NomadQueueSettings("new", "http://localhost:8091", listOf(
+            NomadQueueTarget(nativeTemplate, setOf("arch:arm64")),
+            NomadQueueTarget(hetznerTemplate, setOf("arch:x86_64")),
+            NomadQueueTarget(ociTemplate, setOf("arch:x86_64")),
+        ), workerReplaces = setOf("old"))
+        val refreshedReplaced = NomadWorkerRuntime(replaced).queue(frozen)
+        assertEquals("new", refreshedReplaced.release)
+        assertEquals(listOf("lab-native", "hetzner-linux-amd64", "oci-linux-amd64-e3"),
+            refreshedReplaced.targets.map { it.template.nodeClass })
+
+        // Same release appends newly configured cloud targets only when their pinned image matches the frozen arch.
+        val sameRelease = replaced.copy(release = "old", workerReplaces = emptySet())
+        assertEquals(listOf("lab-native", "hetzner-linux-amd64", "oci-linux-amd64-e3"),
+            NomadWorkerRuntime(sameRelease).queue(frozen).targets.map { it.template.nodeClass })
+        val sameReleaseMismatch = sameRelease.copy(targets = listOf(
+            NomadQueueTarget(nativeTemplate, setOf("arch:arm64")),
+            NomadQueueTarget(hetznerTemplate.copy(image = mismatchedOci.image), setOf("arch:x86_64")),
+            NomadQueueTarget(mismatchedOci, setOf("arch:x86_64")),
+        ))
+        assertEquals(listOf("lab-native", "hetzner-linux-amd64"),
+            NomadWorkerRuntime(sameReleaseMismatch).queue(frozen).targets.map { it.template.nodeClass })
+
+        // A native-only frozen recipe never gains cloud targets, and a cloud-only recipe never gains native.
+        val nativeOnly = frozen.copy(targets = listOf(NomadQueueTarget(nativeTemplate, setOf("arch:arm64"))))
+        assertEquals(listOf("lab-native"), NomadWorkerRuntime(replaced).queue(nativeOnly).targets.map { it.template.nodeClass })
+        val cloudOnly = frozen.copy(targets = listOf(NomadQueueTarget(hetznerTemplate, setOf("arch:x86_64"))))
+        assertEquals(listOf("hetzner-linux-amd64", "oci-linux-amd64-e3"),
+            NomadWorkerRuntime(replaced).queue(cloudOnly).targets.map { it.template.nodeClass })
+
+        // A new architecture not present in the frozen recipe is never appended (its source bundles were not published).
+        val ociArmTemplate = NomadBatchJob("oci-arm", NomadPlatform.LINUX, "oci-linux-arm64", NomadCpuCapacity(8000, 8),
+            ResourceBudget(4000, 8192), listOf("worker"), "registry/worker@sha256:" + "d".repeat(64))
+        val withNewArch = replaced.copy(targets = replaced.targets + NomadQueueTarget(ociArmTemplate, setOf("arch:arm64")))
+        assertEquals(listOf("lab-native", "hetzner-linux-amd64", "oci-linux-amd64-e3"),
+            NomadWorkerRuntime(withNewArch).queue(frozen).targets.map { it.template.nodeClass })
+        assertEquals(listOf("lab-native", "hetzner-linux-amd64", "oci-linux-amd64-e3"),
+            NomadWorkerRuntime(withNewArch.copy(release = "old", workerReplaces = emptySet())).queue(frozen).targets.map { it.template.nodeClass })
     }
 
     private fun cpuNode(id: String, mhz: Int, nodeClass: String = "fixture", cores: Int = 4) = buildJsonObject {

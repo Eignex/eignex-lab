@@ -120,8 +120,8 @@ class OciCloudTest {
                     seenRetryTokens += retryToken
                     postAttempts++
                     if (postAttempts == 1) {
-                        val err = """{"code":"TooManyRequests","message":"retry"}""".toByteArray()
-                        exchange.sendResponseHeaders(429, err.size.toLong())
+                        val err = """{"code":"ServiceUnavailable","message":"retry"}""".toByteArray()
+                        exchange.sendResponseHeaders(503, err.size.toLong())
                         exchange.responseBody.write(err)
                         exchange.close()
                         return@createContext
@@ -267,6 +267,73 @@ class OciCloudTest {
         assertEquals(OciRestCloud.OUT_OF_HOST_CAPACITY, error.code)
         assertEquals(500, error.status)
         assertTrue("secret-tenancy-hint" !in error.message)
+    }
+
+    @Test fun `REST client classifies LimitExceeded details safely and does not retry LaunchInstance 429`() {
+        assertEquals(
+            "LimitExceeded.standard_e3_core_ad_count",
+            OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"The following service limits were exceeded: standard-e3-core-ad-count. Request a service limit increase."}"""),
+        )
+        assertEquals(
+            "LimitExceeded.preemptible",
+            OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"Cannot launch more preemptible instances on secret-tenancy-hint"}"""),
+        )
+        assertEquals(
+            "LimitExceeded.free_trial",
+            OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"Free tier account limit reached for secret-user"}"""),
+        )
+        assertEquals(
+            "LimitExceeded.free_trial",
+            OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"Your resource creation limit has been reached. To unblock resource creation, please upgrade to a Pay As You Go or Oracle Universal Credits account."}"""),
+        )
+        assertEquals(
+            OciRestCloud.LIMIT_EXCEEDED,
+            OciRestCloud.errorCode("""{"code":"LimitExceeded","message":"Unrecognized opaque error text"}"""),
+        )
+        assertTrue(OciRestCloud.isLimitExceeded("LimitExceeded"))
+        assertTrue(OciRestCloud.isLimitExceeded("LimitExceeded.standard_e3_core_ad_count"))
+        assertTrue(!OciRestCloud.isLimitExceeded("TooManyRequests"))
+
+        var attempts = 0
+        val http = object : ProviderHttp(attempts = 3) {
+            override fun backoff(attempt: Int) {}
+            override fun exchange(
+                method: String,
+                uri: java.net.URI,
+                body: ByteArray,
+                timeout: java.time.Duration,
+                transient: (ProviderResponse) -> Boolean,
+                prepare: () -> Map<String, String>,
+            ): ProviderResponse {
+                var response: ProviderResponse
+                var attempt = 0
+                while (true) {
+                    attempt++
+                    attempts++
+                    response = ProviderResponse(429, emptyMap(), """{"code":"TooManyRequests","message":"Too many requests for the tenant"}""".toByteArray())
+                    if (attempt < 3 && transient(response)) continue
+                    return response
+                }
+            }
+        }
+        val cloud = OciRestCloud(creds(), http)
+        val rateError = assertFailsWith<ProviderError> {
+            cloud.launchInstance(
+                OciCreateSpec(
+                    compartmentId = compartment,
+                    availabilityDomain = "AD-1",
+                    displayName = "lab-1",
+                    shape = "VM.Standard.E3.Flex",
+                    imageId = imageId,
+                    subnetId = subnetId,
+                    userData = "#!/bin/sh",
+                    freeformTags = emptyMap(),
+                )
+            )
+        }
+        assertEquals(OciRestCloud.TOO_MANY_REQUESTS, rateError.code)
+        assertEquals(429, rateError.status)
+        assertEquals(1, attempts, "LaunchInstance must fail fast on HTTP 429 instead of retrying inside the same exchange")
     }
 
     @Test fun `labels validate syntax, OCIDs and capacity ids`() {

@@ -126,7 +126,7 @@ the VPC and Cloud NAT or supply an existing private subnetwork with outbound rou
    `DOCKER-USER` rules block container metadata HTTP access. Keep host networking off.
 
 Use a **dedicated GCP project**, with finite Spot/preemptible CPU and regional machine-family quotas matching the
-intended aggregate `maxVcpus`. The module validates each pool's `maxNodes * vcpus` against its budget; MIG itself
+intended provider `quotaGroups` vCPU ceiling. The module validates each pool's `maxNodes * vcpus` against its budget; MIG itself
 has no hard maximum. Verify the actual project quotas and denial of an oversized resize before rollout. A dedicated
 project also bounds the project-level Compute/IAM permissions needed by this adapter.
 

@@ -89,7 +89,7 @@ class OciCapacityAdapterTest {
         key,
     )
 
-    private class FakeOciCloud(initial: List<OciInstance> = emptyList()) : OciCloud {
+    private open class FakeOciCloud(initial: List<OciInstance> = emptyList()) : OciCloud {
         val instances = initial.toMutableList()
         val launched = mutableListOf<OciCreateSpec>()
         val terminated = mutableListOf<String>()
@@ -349,5 +349,91 @@ class OciCapacityAdapterTest {
             ) { pool -> OciCapacityAdapter.inventory(pool, emptyList()) }
         }
         assertFalse(Files.exists(invFile), "stale inventory exceeding freshness deadline must not be published")
+    }
+
+    @Test fun `LimitExceeded and TooManyRequests back off cleanly without throwing and defer launches while cooling down`() {
+        val pool = poolDef(ads = listOf("AD-1", "AD-2", "AD-3"))
+        val now = 1_766_300_000_000L
+        val nomad = FakeNomadDrain()
+
+        // Non-AD-scoped LimitExceeded stops immediately (1 call), marks capacityExhausted and returns LIMIT_BACKOFF_MS.
+        val triedTenancyLimit = mutableListOf<String>()
+        val tenancyLimitCloud = object : FakeOciCloud() {
+            override fun launchInstance(spec: OciCreateSpec): OciInstance {
+                triedTenancyLimit += spec.availabilityDomain
+                throw ProviderError("LimitExceeded.instances", 400)
+            }
+        }
+        val limitOutcome = OciCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 3, issuedAt = now),
+            key = key,
+            cloud = tenancyLimitCloud,
+            nomad = nomad,
+            issueBootstrapToken = { "tok" },
+            nowMs = { now },
+        )
+        assertEquals(listOf("AD-1"), triedTenancyLimit)
+        assertTrue(limitOutcome.capacityExhausted)
+        assertEquals(OciCapacityAdapter.LIMIT_BACKOFF_MS, limitOutcome.backoffMs)
+        assertTrue(limitOutcome.failure?.contains("LimitExceeded.instances") == true, limitOutcome.failure)
+
+        // AD-scoped LimitExceeded fails over across ADs before backing off.
+        val triedAdLimit = mutableListOf<String>()
+        val adLimitCloud = object : FakeOciCloud() {
+            override fun launchInstance(spec: OciCreateSpec): OciInstance {
+                triedAdLimit += spec.availabilityDomain
+                throw ProviderError("LimitExceeded.standard_e3_core_ad_count", 400)
+            }
+        }
+        val adLimitOutcome = OciCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 2, issuedAt = now),
+            key = key,
+            cloud = adLimitCloud,
+            nomad = nomad,
+            issueBootstrapToken = { "tok" },
+            nowMs = { now },
+        )
+        assertEquals(listOf("AD-1", "AD-2", "AD-3"), triedAdLimit)
+        assertTrue(adLimitOutcome.capacityExhausted)
+        assertEquals(OciCapacityAdapter.LIMIT_BACKOFF_MS, adLimitOutcome.backoffMs)
+
+        // TooManyRequests (429) stops immediately without throwing and returns RATE_LIMIT_BACKOFF_MS.
+        val triedRateLimit = mutableListOf<String>()
+        val rateLimitCloud = object : FakeOciCloud() {
+            override fun launchInstance(spec: OciCreateSpec): OciInstance {
+                triedRateLimit += spec.availabilityDomain
+                throw ProviderError(OciRestCloud.TOO_MANY_REQUESTS, 429)
+            }
+        }
+        val rateOutcome = OciCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 2, issuedAt = now),
+            key = key,
+            cloud = rateLimitCloud,
+            nomad = nomad,
+            issueBootstrapToken = { "tok" },
+            nowMs = { now },
+        )
+        assertEquals(listOf("AD-1"), triedRateLimit)
+        assertFalse(rateOutcome.capacityExhausted)
+        assertEquals(OciCapacityAdapter.RATE_LIMIT_BACKOFF_MS, rateOutcome.backoffMs)
+        assertTrue(rateOutcome.failure?.contains("TooManyRequests") == true, rateOutcome.failure)
+
+        // While backed off (launchAllowed = false), scale-out is deferred without issuing any LaunchInstance call.
+        val deferred = OciCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 2, issuedAt = now),
+            key = key,
+            cloud = rateLimitCloud,
+            nomad = nomad,
+            issueBootstrapToken = { error("must not issue bootstrap token when launchAllowed=false") },
+            nowMs = { now },
+            launchAllowed = false,
+        )
+        assertEquals(listOf("AD-1"), triedRateLimit, "no additional LaunchInstance call while backed off")
+        assertTrue(deferred.launchDeferred)
+        assertNull(deferred.failure)
     }
 }
