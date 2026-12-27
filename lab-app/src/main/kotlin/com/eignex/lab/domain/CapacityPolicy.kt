@@ -131,13 +131,17 @@ data class CapacityDecision(val desired: Map<String, Int>, val placements: List<
 @Serializable
 data class CapacitySettings(
     val pools: List<CapacityPool>,
-    val maxVcpus: Int,
+    /** Optional global physical vCPU ceiling across all pools; when omitted, every pool must belong to a [quotaGroups] entry. */
+    val maxVcpus: Int? = null,
     /** Optional per-group physical vCPU ceilings shared by pools naming the same [CapacityPool.quotaGroup]. */
     val quotaGroups: Map<String, Int> = emptyMap(),
 ) {
     init {
         require(pools.isNotEmpty() && pools.map { it.id }.distinct().size == pools.size && pools.map { it.nodeClass }.distinct().size == pools.size)
-        require(maxVcpus > 0)
+        require(maxVcpus == null || maxVcpus > 0) { "maxVcpus must be positive" }
+        require(maxVcpus != null || pools.all { it.quotaGroup != null }) {
+            "set maxVcpus or assign every pool a quotaGroup"
+        }
         for ((group, limit) in quotaGroups) {
             require(group.matches(Regex("[a-z][a-z0-9-]{0,47}"))) { "invalid quotaGroup $group" }
             require(limit > 0) { "quotaGroup $group limit must be positive" }
@@ -168,9 +172,15 @@ data class CapacitySettings(
         }
     }
 
-    /** Effective physical vCPU ceiling for [pool]: the lesser of [maxVcpus] and its [CapacityPool.quotaGroup] ceiling. */
-    fun vcpuLimit(pool: CapacityPool): Int =
-        pool.quotaGroup?.let { minOf(maxVcpus, quotaGroups.getValue(it)) } ?: maxVcpus
+    /** Effective physical vCPU ceiling for [pool]: the lesser of optional [maxVcpus] and its [CapacityPool.quotaGroup] ceiling. */
+    fun vcpuLimit(pool: CapacityPool): Int {
+        val groupLimit = pool.quotaGroup?.let { quotaGroups.getValue(it) }
+        return when {
+            maxVcpus != null && groupLimit != null -> minOf(maxVcpus, groupLimit)
+            groupLimit != null -> groupLimit
+            else -> requireNotNull(maxVcpus)
+        }
+    }
 
     /** Maximum nodes [pool] can hold within both its own [CapacityPool.maxNodes] and effective vCPU ceilings. */
     fun maxNodesFor(pool: CapacityPool): Int = minOf(pool.maxNodes, vcpuLimit(pool) / pool.vcpus)
@@ -224,7 +234,8 @@ object CapacityPolicy {
         val counts = settings.pools.associate { it.id to nodes.count { node -> node.pool == it.id && node.countedInTarget } }.toMutableMap()
         val history = previous.toMutableMap()
         val placements = mutableListOf<CapacityPlacement>(); val waiting = mutableListOf<CapacityWait>()
-        var quota = settings.maxVcpus.toLong() - reservedVcpus - nodes.sumOf { pools.getValue(it.pool).vcpus.toLong() }
+        var quota = settings.maxVcpus?.let { it.toLong() - reservedVcpus - nodes.sumOf { n -> pools.getValue(n.pool).vcpus.toLong() } }
+            ?: Long.MAX_VALUE
         val groupQuota = settings.quotaGroups.mapValues { (group, limit) ->
             limit.toLong() - (reservedGroupVcpus[group] ?: 0L) -
                 nodes.filter { pools.getValue(it.pool).quotaGroup == group }.sumOf { pools.getValue(it.pool).vcpus.toLong() }
@@ -253,7 +264,7 @@ object CapacityPolicy {
         }
         fun grow(p: CapacityPool) {
             counts[p.id] = counts.getValue(p.id) + 1
-            quota -= p.vcpus
+            if (settings.maxVcpus != null) quota -= p.vcpus
             p.quotaGroup?.let { group -> groupQuota[group] = groupQuota.getValue(group) - p.vcpus }
         }
         // Nodes an earlier decision added that the provider does not list yet: the autoscaler and the provider's inventory

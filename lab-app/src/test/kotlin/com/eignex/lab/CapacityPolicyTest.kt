@@ -419,6 +419,16 @@ class CapacityPolicyTest {
         val lease = ManualCapacityLease("manual", gcpX86.id, 3, 10_000)
         val manualPlan = CapacityPolicy.evaluate(multi, listOf(nodes.first()), emptyList(), listOf(lease), at = 1000)
         assertEquals(1, manualPlan.desired[gcpX86.id], "1 ready arm node (8 vCPU) leaves room for 1 gcp-x86 node within gcp's 16 vCPU cap")
+
+        // Omitting global maxVcpus enforces per-provider quotaGroups alone without a separate global ceiling.
+        val perProviderOnly = CapacitySettings(listOf(gcpX86, gcpArm, hetzner), maxVcpus = null, quotaGroups = mapOf("gcp" to 16, "hetzner" to 32))
+        val perProviderPlan = CapacityPolicy.evaluate(perProviderOnly, nodes, x86Asks)
+        assertEquals(mapOf(gcpX86.id to 0, gcpArm.id to 1, hetzner.id to 3), perProviderPlan.desired)
+        assertEquals(16, perProviderOnly.vcpuLimit(gcpX86))
+        assertEquals(32, perProviderOnly.vcpuLimit(hetzner))
+        assertFailsWith<IllegalArgumentException> {
+            CapacitySettings(listOf(pool), maxVcpus = null)
+        }
     }
 
     @Test fun `quotaGroups settings validate names limits references and JSON reading`() {

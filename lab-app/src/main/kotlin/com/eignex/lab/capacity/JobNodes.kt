@@ -33,6 +33,15 @@ internal fun compactNodeName(id: String, pool: String? = null): String {
         val suffix = MIG_INSTANCE_SUFFIX.matchEntire(stripped)?.groupValues?.get(1) ?: stripped
         return if (!prefix.isNullOrBlank()) "$prefix · $suffix" else suffix
     }
+    if (raw.startsWith("oci/")) {
+        val instance = raw.removePrefix("oci/")
+        val suffix = instance.substringAfterLast('.').takeLast(8).ifEmpty { instance.takeLast(8) }
+        return if (!prefix.isNullOrBlank()) "$prefix · $suffix" else "oci · $suffix"
+    }
+    if (raw.startsWith("hetzner/")) {
+        val suffix = raw.removePrefix("hetzner/")
+        if (suffix.isNotEmpty()) return if (!prefix.isNullOrBlank()) "$prefix · $suffix" else raw
+    }
     return id
 }
 

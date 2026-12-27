@@ -50,7 +50,9 @@ internal fun Route.capacityRoutes(services: ApiServices) {
         val request = call.receive<CapacityRequest>()
         val pool = settings.pools.singleOrNull { it.id == request.pool } ?: throw ApiError.NotFound("unknown pool ${request.pool}")
         require(request.nodes in 1..pool.maxNodes && request.ttlSec in 1..3600) { "capacity requests must fit the pool limit and expire within one hour" }
-        require(request.nodes.toLong() * pool.vcpus <= settings.maxVcpus) { "capacity request exceeds the global vCPU limit" }
+        settings.maxVcpus?.let { limit ->
+            require(request.nodes.toLong() * pool.vcpus <= limit) { "capacity request exceeds the global vCPU limit" }
+        }
         pool.quotaGroup?.let { group ->
             require(request.nodes.toLong() * pool.vcpus <= settings.quotaGroups.getValue(group)) {
                 "capacity request exceeds quota group $group vCPU limit"
@@ -63,9 +65,11 @@ internal fun Route.capacityRoutes(services: ApiServices) {
                 if (activePoolNodes + request.nodes > pool.maxNodes) {
                     throw ApiError.Conflict("active capacity leases on pool ${pool.id} ($activePoolNodes) plus ${request.nodes} exceed pool limit ${pool.maxNodes}")
                 }
-                val activeVcpus = active.sumOf { lease -> (poolsById[lease.pool]?.vcpus?.toLong() ?: 0L) * lease.nodes }
-                if (activeVcpus + request.nodes.toLong() * pool.vcpus > settings.maxVcpus) {
-                    throw ApiError.Conflict("active capacity leases ($activeVcpus vCPUs) plus request exceed global limit ${settings.maxVcpus}")
+                settings.maxVcpus?.let { limit ->
+                    val activeVcpus = active.sumOf { lease -> (poolsById[lease.pool]?.vcpus?.toLong() ?: 0L) * lease.nodes }
+                    if (activeVcpus + request.nodes.toLong() * pool.vcpus > limit) {
+                        throw ApiError.Conflict("active capacity leases ($activeVcpus vCPUs) plus request exceed global limit $limit")
+                    }
                 }
                 pool.quotaGroup?.let { group ->
                     val groupLimit = settings.quotaGroups.getValue(group)

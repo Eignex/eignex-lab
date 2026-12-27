@@ -40,7 +40,7 @@ bootstrap_render() {
       then refuse("mutual TLS material required") else . end
     | {
         data_dir: "/var/lib/nomad", datacenter: $c.datacenter, bind_addr: ($secret | get("bindAddress"; "0.0.0.0")),
-        name: ($c.pool + "-" + ($instance | split("/") | last)), leave_on_terminate: true,
+        name: ($c.pool + "-" + ($instance | split("/") | last | if startswith("ocid1.") then split(".") | last | .[-8:] else . end)), leave_on_terminate: true,
         acl: {enabled: true},
         tls: {http: true, rpc: true, verify_server_hostname: true, verify_https_client: true,
           ca_file: "/etc/eignex-lab/ca.pem", cert_file: "/etc/eignex-lab/client.pem",

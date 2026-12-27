@@ -61,6 +61,9 @@ EOF
   equal "general-instance-7" "$(render projects/p/zones/z/instances/instance-7 | jq -r .name)" "name from a GCP path"
   equal "projects/p/zones/z/instances/instance-7" \
     "$(render projects/p/zones/z/instances/instance-7 | jq -r .client.meta.lab_capacity_id)" "full capacity id"
+  local oci_id="oci/ocid1.instance.oc1.eu-frankfurt-1.antheljrq4mtfwqctapkicdnnhrwpgp3g2jenaozndrtvsbofypbynazhbfa"
+  equal "general-ynazhbfa" "$(render "$oci_id" | jq -r .name)" "short Nomad name from an OCI OCID"
+  equal "$oci_id" "$(render "$oci_id" | jq -r .client.meta.lab_capacity_id)" "full OCI capacity id preserved"
 }
 
 test_capacity_id_meta_is_the_shared_wire_format() {

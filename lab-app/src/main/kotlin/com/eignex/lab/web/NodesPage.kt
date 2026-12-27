@@ -217,11 +217,18 @@ internal fun nodesPage(
                 }
 
                 p(classes = "muted small") {
-                    text("Requests share the global ")
-                    emit(settings.maxVcpus)
-                    text(
-                        " vCPU limit and expire automatically. Jobs can use these nodes; releasing a request lets automatic scaling retire idle capacity.",
-                    )
+                    val globalMax = settings.maxVcpus
+                    if (globalMax != null) {
+                        text("Requests share the global ")
+                        emit(globalMax)
+                        text(
+                            " vCPU limit and expire automatically. Jobs can use these nodes; releasing a request lets automatic scaling retire idle capacity.",
+                        )
+                    } else {
+                        text(
+                            "Requests share each provider's vCPU limit and expire automatically. Jobs can use these nodes; releasing a request lets automatic scaling retire idle capacity.",
+                        )
+                    }
                 }
             } else
                 p(classes = "muted") {
@@ -334,13 +341,7 @@ internal fun nodesPage(
                                             emit(pool.maxNodes)
                                         }
                                         td {
-                                            if (
-                                                configured &&
-                                                    minOf(
-                                                        pool.maxNodes,
-                                                        settings.maxVcpus / pool.vcpus,
-                                                    ) > 0
-                                            ) {
+                                            if (configured && settings.maxNodesFor(pool) > 0) {
                                                 button {
                                                     attributes["type"] = "button"
                                                     attributes["data-select-pool"] =

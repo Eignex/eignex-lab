@@ -396,7 +396,7 @@ class CapacityCollector(
             val extraDesired = (decision.desired.getValue(pool.id) - (countedByPool[pool.id] ?: 0)).coerceAtLeast(0)
             pool.id to (observedCount.toLong() + extraDesired) * pool.vcpus
         }
-        val globalRemaining = settings.maxVcpus.toLong() - reservedVcpus - freshVcpusByPool.values.sum()
+        val globalRemaining = settings.maxVcpus?.let { it.toLong() - reservedVcpus - freshVcpusByPool.values.sum() } ?: Long.MAX_VALUE
         val spentByGroup = settings.quotaGroups.keys.associateWith { group ->
             settings.pools.filter { it.quotaGroup == group && it.id !in stalePools }
                 .sumOf { freshVcpusByPool.getValue(it.id) } + (reservedGroupVcpus[group] ?: 0L)

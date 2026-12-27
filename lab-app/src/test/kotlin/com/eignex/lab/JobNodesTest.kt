@@ -133,6 +133,11 @@ class JobNodesTest {
 
         assertEquals("gcp-general-spot · 9jzn", compactNodeName(fullId, gcpPool.id))
         assertEquals("gcp-sve2-spot · custom-vm", compactNodeName("gcp-sve2-spot:projects/p/zones/z/instances/custom-vm", "gcp-sve2-spot"))
+        assertEquals(
+            "oci-e3-8-fra · ynazhbfa",
+            compactNodeName("oci-e3-8-fra:oci/ocid1.instance.oc1.eu-frankfurt-1.antheljrq4mtfwqctapkicdnnhrwpgp3g2jenaozndrtvsbofypbynazhbfa", "oci-e3-8-fra"),
+        )
+        assertEquals("hetzner-ccx33-hel1 · 183159911", compactNodeName("hetzner-ccx33-hel1:hetzner/183159911", "hetzner-ccx33-hel1"))
         assertEquals("avx2:i-worker", compactNodeName("avx2:i-worker", "avx2"))
 
         val queue = client.queuePage()
