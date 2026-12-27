@@ -17,6 +17,7 @@ internal fun jobPage(
     arms: List<PlannedArm> = emptyList(),
     cases: List<CaseResult> = emptyList(),
     showCommands: Boolean = true,
+    references: Map<ProblemKey, Reference> = emptyMap(),
     /** The downloads' holds on this job that have not lapsed ([Hold]). */
     holds: List<Hold> = emptyList(),
     /** Each host's part of the job ([Store.hostProgress]). */
@@ -32,7 +33,7 @@ internal fun jobPage(
     drainingForUpdate: Boolean =
         java.nio.file.Files.exists(status.paths.nativeYield) && Placement.restrictedToLocal(job.experiment, job.origin),
 ): Html {
-    val model = JobPageModel(status, job, failedOnly, arms, cases, showCommands, holds, hosts,
+    val model = JobPageModel(status, job, failedOnly, arms, cases, showCommands, references, holds, hosts,
         nodes, preparation, files, parallelism, drainingForUpdate)
     return page("${job.id} ${job.name} · eignex lab", live = model.active) {
         jobHeader(job)
@@ -71,6 +72,7 @@ internal class JobPageModel(
     val cases: List<CaseResult>,
     /** Whether the commands are listed, or only linked. */
     val showCommands: Boolean,
+    val references: Map<ProblemKey, Reference>,
     val holds: List<Hold>,
     val hosts: List<HostProgress>,
     val nodes: List<JobNode>,

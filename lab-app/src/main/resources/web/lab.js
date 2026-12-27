@@ -6,13 +6,15 @@ function applyResultFilters() {
     const arm = list.querySelector('[data-result-arm]')?.value;
     const status = list.querySelector('[data-result-status]')?.value;
     const differ = list.querySelector('#differ')?.checked;
+    const disagreementsOnly = list.querySelector('#disagreements-only')?.checked;
     const rows = Array.from(list.querySelectorAll('[data-result-row]'));
     let count = 0;
     const limit = Number(list.dataset.resultShown || list.dataset.resultLimit) || Infinity;
     rows.forEach(function (row) {
       const matches = row.dataset.search.toLowerCase().includes(query) &&
         (!arm || row.dataset.arm === arm) && (!status || row.dataset.status === status) &&
-        (!differ || row.dataset.differ === 'true');
+        (!differ || row.dataset.differ === 'true') &&
+        (!disagreementsOnly || row.dataset.disagreement === 'true');
       if (matches) count++;
       row.hidden = !matches || count > limit;
     });
@@ -44,6 +46,13 @@ function openOnHash(hash) {
   document.querySelectorAll('details[data-open-on-hash]').forEach(function (details) {
     if (hash === '#' + details.dataset.openOnHash) details.open = true;
   });
+  if (hash && hash.startsWith('#case-')) {
+    const target = document.getElementById(hash.slice(1));
+    if (target && target.tagName === 'DETAILS') {
+      target.hidden = false;
+      target.open = true;
+    }
+  }
 }
 document.addEventListener('click', function (e) {
   const link = e.target.closest('a[href^="#"]');

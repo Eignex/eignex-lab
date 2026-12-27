@@ -341,7 +341,8 @@ internal fun trendPage(
                                     emit(
                                         if (run.disagreements > 0)
                                             buildHtml {
-                                                a(classes = "FAILED", href = "/jobs/${run.job}") {
+                                                a(classes = "FAILED", href = "/jobs/${run.job}#disagreements") {
+                                                    disagreementTitle(run)?.let { title = it }
                                                     emit(run.disagreements)
                                                 }
                                             }
@@ -349,8 +350,12 @@ internal fun trendPage(
                                     )
                                 }
                                 td(classes = "num") {
-                                    a(classes = "plain", href = "/jobs/${run.job}") {
-                                        emit(run.worse)
+                                    if (run.worse > 0) {
+                                        a(classes = "plain", href = "/jobs/${run.job}#worse-objectives") {
+                                            emit(run.worse)
+                                        }
+                                    } else {
+                                        text("0")
                                     }
                                 }
                                 td(classes = "num") {
@@ -486,6 +491,16 @@ private fun flipCell(run: TrendRun): Html = buildHtml {
 
 /** Below this, a run's flips against the one before lean one way more than chance would. */
 private const val FLIP_SIGNIFICANCE = 0.05
+
+private fun disagreementTitle(run: TrendRun): String? {
+    if (run.disagreementDetails.isEmpty()) return null
+    val lines = run.disagreementDetails.map { d ->
+        val name = if (d.collection.isEmpty()) d.problem else "${d.collection}/${d.problem}"
+        "$name: ${d.reason}"
+    }
+    val extra = run.disagreements - run.disagreementDetails.size
+    return (if (extra > 0) lines + "+$extra more" else lines).joinToString("\n")
+}
 
 private fun percent(share: Double) = "%.1f%%".format(share * 100)
 

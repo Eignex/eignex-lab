@@ -17,6 +17,15 @@ data class SuiteShare(
     val proven: Double? = null,
 )
 
+/** One reference disagreement summarized for trend tooltips and run tables. */
+@Serializable
+data class TrendDisagreement(
+    val collection: String,
+    val problem: String,
+    val reason: String,
+    val themes: List<String> = emptyList(),
+)
+
 /**
  * One run of a schedule, as a point in its trend: shares of the problems it ran with results so far, so a run still
  * going plots what it has. Shares are fractions of problems, a problem's seeds and repeats averaged, which keeps runs
@@ -52,6 +61,8 @@ data class TrendRun(
     val disagreementsBySuite: Map<String, Int> = emptyMap(),
     /** [disagreements] by the themes of the problem each is on ([themes]). */
     val disagreementsByTheme: Map<String, Int> = emptyMap(),
+    /** Summary of up to [Trend.MAX_DISAGREEMENT_DETAILS] disagreements so trend tooltips can name them. */
+    val disagreementDetails: List<TrendDisagreement> = emptyList(),
     /** Problems the run solved to a worse objective than the reference. */
     val worse: Int = 0,
     /** Against the run before it of the same experiment: problems lost and gained, and the sign test on them. Null for
@@ -355,6 +366,15 @@ object Trend {
             disagreementsBySuite = comparison.disagreements.groupingBy { it.problem.suite.ifEmpty { "(none)" } }.eachCount(),
             disagreementsByTheme = comparison.disagreements.flatMap { themesOf[it.problem.referenceKey].orEmpty() }
                 .groupingBy { it }.eachCount(),
+            disagreementDetails = comparison.disagreements.take(MAX_DISAGREEMENT_DETAILS).map { d ->
+                val key = d.problem.referenceKey
+                TrendDisagreement(
+                    collection = key.collection,
+                    problem = key.problem,
+                    reason = d.reason,
+                    themes = themesOf[key].orEmpty(),
+                )
+            },
             worse = comparison.shortfalls.size,
             par2 = stats.par2,
             suites = suites,
@@ -368,6 +388,7 @@ object Trend {
     }
 
     private const val MAX_RUNS = 500
+    internal const val MAX_DISAGREEMENT_DETAILS = 10
 }
 
 /**
@@ -489,8 +510,8 @@ class TrendCache(
                 (confirmation?.let { "/" + confirmationPart(it) + if (confirmationRevision == 0L) "" else "/confirmed-checks-$confirmationRevision" } ?: "")
 
         private const val CONFIRMATION = "confirmation-"
-        /** Both formats count satisfaction verdicts as fully decided. */
-        private fun pointFormat(job: Job): String = if (job.experiment.isBench) "format-9" else "format-6"
+        /** Both formats count satisfaction verdicts as fully decided and retain disagreement details. */
+        private fun pointFormat(job: Job): String = if (job.experiment.isBench) "format-10" else "format-7"
         private fun confirmationPart(confirmation: Job) = "$CONFIRMATION${confirmation.id}-${confirmation.status}-${confirmation.finishedAt}"
 
         private const val DEFAULT_REFERENCE_LAG_MS = 10 * 60_000L

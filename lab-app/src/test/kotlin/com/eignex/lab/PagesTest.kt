@@ -664,4 +664,65 @@ class PagesTest {
         assertContains(activeSection, "<td class=\"job-parallel\"><span class=\"muted\">—</span></td>")
         assertFalse("In parallel" in historySection)
     }
+
+    @Test
+    fun `a bench solver job page shows reference disagreements, worse objectives, and working problem links`() = testApplication {
+        val config = Config(dataDir = testDir("job-ref-disagreement"), auth = Auth.Disabled)
+        val store = Store(config.database)
+        val spec = ExperimentSpec("klause-sweep", bench = BenchSpec("bench.json"))
+        val id = store.create("klause-sweep@abc", "main", emptyList(), experiment = spec)
+        val disagreeCase = com.eignex.lab.bench.BenchCase(
+            "miplib2017/foo/1/0",
+            attributes = mapOf(
+                "suite" to "miplib2017",
+                "collection" to "miplib2017",
+                "problem" to "foo",
+                "recordSchema" to "solver-v1",
+            ),
+        )
+        val worseCase = com.eignex.lab.bench.BenchCase(
+            "miplib2017/bar/1/0",
+            attributes = mapOf(
+                "suite" to "miplib2017",
+                "collection" to "miplib2017",
+                "problem" to "bar",
+                "recordSchema" to "solver-v1",
+            ),
+        )
+        val problems = listOf(BenchRuns.problem(disagreeCase), BenchRuns.problem(worseCase))
+        val arms = listOf(PlannedArm(Arm("base", emptyMap()), "abc"))
+        store.plan(id, arms, problems, Experiments.cases(2, 1, emptyList()), listOf("true" to 1L, "true" to 1L))
+        store.caseRecord(id, 0, """{"kind":"optimize","maximize":false,"feasible":true,"objective":15,"proven":true,"timeToBestMs":50,"budgetMs":10000}""")
+        store.caseRecord(id, 1, """{"kind":"optimize","maximize":false,"feasible":true,"objective":25,"proven":false,"timeToBestMs":50,"budgetMs":10000}""")
+        store.references.put(
+            listOf(
+                ProblemKey("miplib2017", "foo") to Reference("highs", false, 10.0, true, true, 100, 60_000, version = "HiGHS 1.15.1"),
+                ProblemKey("miplib2017", "bar") to Reference("scip", false, 20.0, true, true, 100, 60_000, version = "scip|v1"),
+            ),
+            "test",
+        )
+        application { api(config, store, host) }
+
+        val response = client.get("/jobs/$id") { header(HttpHeaders.Accept, "text/html") }
+        val page = response.bodyAsText()
+
+        assertContains(response.headers["Server-Timing"]!!, "references;dur=")
+        assertContains(page, """<section class="disagreements" id="disagreements">""")
+        assertContains(page, """href="/problem?collection=miplib2017&amp;problem=foo"""")
+        assertContains(page, "base proves optimum 15.0, highs proves 10.0")
+        assertContains(page, """href="#case-0">case #0</a>""")
+        assertContains(page, """href="/jobs/$id/files/0.out">out</a>""")
+        assertContains(page, """href="/jobs/$id/files/0.err">err</a>""")
+        assertContains(page, """<section id="reference">""")
+        assertContains(page, """href="#reference">Reference</a>""")
+        assertContains(page, """<details class="result-diagnostics" id="worse-objectives" data-open-on-hash="worse-objectives">""")
+        assertContains(page, """href="/problem?collection=miplib2017&amp;problem=bar"""")
+        assertContains(page, """<th class="ref">reference</th>""")
+        assertContains(page, """id="disagreements-only"""")
+        assertContains(page, """class="disagreement" data-result-row="" data-search="miplib2017/miplib2017/foo/1/0" data-differ="false" data-disagreement="true"""")
+        // Clicking the problem link resolves to the real /problem page with both reference and lab run.
+        val problemHtml = client.get("/problem?collection=miplib2017&problem=foo") { header(HttpHeaders.Accept, "text/html") }.bodyAsText()
+        assertContains(problemHtml, "highs")
+        assertContains(problemHtml, "klause-sweep@abc")
+    }
 }

@@ -621,4 +621,31 @@ class ReferencesTest {
         // Historical default (requireBound = false) still returns unbound rows when no bound source exists.
         assertEquals(chuffedUnbound, store.references.matching(listOf(unboundOnly), solver = "chuffed")[unboundOnly])
     }
+
+    @Test
+    fun `References compare groups multi-seed bench cases by canonical problem name`() {
+        fun benchCase(seed: Long) = com.eignex.lab.bench.BenchCase(
+            "miplib2017/foo/$seed/0",
+            attributes = mapOf("suite" to "miplib2017", "collection" to "miplib2017", "problem" to "foo"),
+        )
+        val cases = listOf(1L to 10.0, 2L to 15.0).mapIndexed { idx, (seed, obj) ->
+            CaseResult(
+                idx,
+                Status.DONE,
+                BenchRuns.problem(benchCase(seed)),
+                "base",
+                seed = seed,
+                record = Json.parseToJsonElement("""{"kind":"optimize","maximize":false,"feasible":true,"proven":true,"objective":$obj,"budgetMs":10000}"""),
+            )
+        }
+        val key = ProblemKey("miplib2017", "foo")
+        val ref = Reference("highs", false, 10.0, true, true, 100, 60_000)
+
+        val comparison = References.compare(listOf("base"), cases, mapOf(key to ref))
+
+        assertEquals(1, comparison.summaries.single().covered)
+        assertEquals(1, comparison.disagreements.size)
+        assertEquals("foo", comparison.disagreements.single().problem.problem)
+        assertEquals(key, comparison.disagreements.single().problem.referenceKey)
+    }
 }

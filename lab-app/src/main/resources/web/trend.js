@@ -156,7 +156,11 @@
       show(runs[i], evt, opts);
     });
     hit.addEventListener('pointerleave', function () { cross.setAttribute('visibility', 'hidden'); tip.hidden = true; });
-    hit.addEventListener('click', function (evt) { if (opts.onSelect) opts.onSelect(runs[nearest(evt)]); else location.href = '/jobs/' + runs[nearest(evt)].job; });
+    hit.addEventListener('click', function (evt) {
+      const run = runs[nearest(evt)];
+      if (opts.onSelect) opts.onSelect(run);
+      else location.href = '/jobs/' + run.job + (opts.flagged && opts.flagged(run) ? '#disagreements' : '');
+    });
     hit.style.cursor = 'pointer';
   }
 
@@ -199,6 +203,30 @@
       const row = document.createElement('div'), label = document.createElement('span'), value = document.createElement('b');
       label.textContent = kv[0]; value.textContent = kv[1]; row.append(label, value); tip.appendChild(row);
     });
+    const details = !opts.rows ? (r.disagreementDetails || []).filter(function (d) {
+      return !suite || (d.themes || []).includes(suite);
+    }) : [];
+    const shownDetails = details.slice(0, 3);
+    shownDetails.forEach(function (d) {
+      const row = document.createElement('div');
+      row.className = 'tip-detail';
+      const name = document.createElement('span');
+      name.className = 'FAILED';
+      name.textContent = d.collection ? d.collection + '/' + d.problem : d.problem;
+      const reason = document.createElement('b');
+      reason.textContent = d.reason;
+      row.append(name, reason);
+      tip.appendChild(row);
+    });
+    const totalDisagreements = suite ? ((r.disagreementsByTheme || {})[suite] || 0) : (r.disagreements || 0);
+    if (shownDetails.length && totalDisagreements > shownDetails.length) {
+      const more = document.createElement('div');
+      more.className = 'tip-detail';
+      const span = document.createElement('span');
+      span.textContent = '+' + (totalDisagreements - shownDetails.length) + ' more — click to inspect';
+      more.appendChild(span);
+      tip.appendChild(more);
+    }
     tip.hidden = false;
     const w = tip.offsetWidth, h = tip.offsetHeight;
     // Kept inside the window on both sides, so a label never ends up off screen.

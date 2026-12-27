@@ -36,12 +36,12 @@ internal fun FlowContent.workSection(model: JobPageModel) {
         is Work.Bench -> {
             confirmedTransitions(model)
             if (model.solverRecords)
-                emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, notes))
+                emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references, notes))
             emit(benchSection(job, model.cases, model.arms))
         }
         is Work.Profile,
         is Work.Script -> emit(singleCaseSection(job, spec, model.files))
-        Work.Recipe -> emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, notes))
+        Work.Recipe -> emit(experimentSection(model.status.repoUrl, job.id, model.arms, model.cases, model.references, notes))
     }
 }
 
