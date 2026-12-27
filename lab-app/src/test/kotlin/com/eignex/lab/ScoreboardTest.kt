@@ -142,20 +142,48 @@ class ScoreboardTest {
     }
 
     @Test
-    fun `profile traits come only from solver profile stats and default to unknown when unprofiled`() {
-        fun record(stats: String) =
-            """{"kind":"satisfy","maximize":false,"feasible":true,"objective":null,"proven":true,"timeToBestMs":5,"budgetMs":60000,"stats":{$stats}}"""
+    fun `difficulty buckets split under 1 s, 1-10 s, 10-60 s, 60 s or more, and undecided in natural order`() {
+        assertEquals("no reference", Scoreboard.difficulty(emptyList()))
+        assertEquals("undecided by reference", Scoreboard.difficulty(listOf(ref("cp-sat", null, 60_000))))
+        assertEquals("under 1 s", Scoreboard.difficulty(listOf(ref("cp-sat", 10.0, 999))))
+        assertEquals("1-10 s", Scoreboard.difficulty(listOf(ref("cp-sat", 10.0, 1_000))))
+        assertEquals("1-10 s", Scoreboard.difficulty(listOf(ref("cp-sat", 10.0, 9_999))))
+        assertEquals("10-60 s", Scoreboard.difficulty(listOf(ref("cp-sat", 10.0, 10_000))))
+        assertEquals("10-60 s", Scoreboard.difficulty(listOf(ref("cp-sat", 10.0, 59_999))))
+        assertEquals("60 s or more", Scoreboard.difficulty(listOf(ref("cp-sat", 10.0, 60_000, budgetMs = 300_000))))
+        assertEquals("60 s or more", Scoreboard.difficulty(listOf(ref("cp-sat", 10.0, 120_000, budgetMs = 300_000))))
+
         val cases = listOf(
-            case("sched", record(""""profile":"FiniteCp optimizing=true wide=true scheduling=true"""")),
-            case("plain", record(""""profile":"Sat optimizing=false wide=false scheduling=false"""")),
-            case("unprofiled", record(""""solvePipeline":"polynomial-theory"""")),
+            case("fast", solved(10.0, 100)),
+            case("med1", solved(10.0, 100)),
+            case("med2", solved(10.0, 100)),
+            case("slow1", solved(10.0, 100)),
+            case("slow2", solved(10.0, 100)),
+            case("slow3", solved(10.0, 100)),
+            case("hard", solved(10.0, 100)),
+            case("open", solved(10.0, 100)),
+        )
+        val references = mapOf(
+            ProblemKey("c", "fast") to listOf(ref("cp-sat", 10.0, 200)),
+            ProblemKey("c", "med1") to listOf(ref("cp-sat", 10.0, 2_000)),
+            ProblemKey("c", "med2") to listOf(ref("cp-sat", 10.0, 5_000)),
+            ProblemKey("c", "slow1") to listOf(ref("cp-sat", 10.0, 15_000)),
+            ProblemKey("c", "slow2") to listOf(ref("cp-sat", 10.0, 30_000)),
+            ProblemKey("c", "slow3") to listOf(ref("cp-sat", 10.0, 45_000)),
+            ProblemKey("c", "hard") to listOf(ref("cp-sat", 10.0, 90_000, budgetMs = 300_000)),
+            ProblemKey("c", "open") to listOf(ref("cp-sat", null, 60_000)),
         )
 
-        val profiles = Scoreboard.profiles(cases).mapKeys { it.key.problem }
+        val board = Scoreboard.board(cases, arm, references, emptyMap(), Dimension.DIFFICULTY)
 
-        assertEquals(listOf("scheduling", "wide domains"), Scoreboard.values(Dimension.TRAIT, cases[0].problem, null, emptyList(), profiles["sched"]))
-        assertEquals(listOf("neither"), Scoreboard.values(Dimension.TRAIT, cases[1].problem, null, emptyList(), profiles["plain"]))
-        assertEquals(listOf("unknown"), Scoreboard.values(Dimension.TRAIT, cases[2].problem, null, emptyList(), profiles["unprofiled"]))
+        assertEquals(
+            listOf("under 1 s", "1-10 s", "10-60 s", "60 s or more", "undecided by reference"),
+            board.rows.map { it.group },
+        )
+        assertEquals(
+            listOf("under 1 s", "1-10 s", "10-60 s", "60 s or more", "undecided by reference"),
+            Scoreboard.sortOptions(Dimension.DIFFICULTY, board.rows.map { it.group }.reversed()),
+        )
     }
 
     private val shortArm = Arm("candidate", mapOf("timeout" to "10000"))
@@ -321,7 +349,7 @@ class ScoreboardTest {
         store.caseRecord(
             jobId,
             0,
-            """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":10,"budgetMs":10000,"stats":{"profile":"FiniteCp optimizing=false wide=false scheduling=false"}}""",
+            """{"kind":"satisfy","maximize":false,"feasible":true,"proven":true,"timeToBestMs":10,"budgetMs":10000}""",
         )
         store.finish(jobId, Status.DONE)
 

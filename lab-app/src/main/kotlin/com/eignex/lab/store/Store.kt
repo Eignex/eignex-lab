@@ -475,11 +475,11 @@ internal fun withLabCheck(record: JsonElement?, check: String?): JsonElement? {
         "benchValidationPolicy" to (record["validationPolicy"] ?: JsonNull)))
 }
 
-/** The stats scoring, the trend and the scoreboard read from a case record ([Outcome.of], [Scoreboard.profiles]). */
+/** The stats scoring and the trend read from a case record ([Outcome.of]). */
 internal val SCORING_STATS = listOf(
     "sourceValidation", "sourceValidationReason", "referenceError", "unsupported", "loadError",
     "floatApproximation",
-    "solveTime", "profile", "solvePipeline", "referenceVersion", "validation", "dualBound",
+    "solveTime", "solvePipeline", "referenceVersion", "validation", "dualBound",
     "reportedFeasible", "reportedObjective", "reportedExactObjective", "reportedProven",
     IncrementalTranscript.STAT_INCREMENTAL, IncrementalTranscript.STAT_RESPONSES,
     IncrementalTranscript.STAT_TOTAL_QUERIES, IncrementalTranscript.STAT_SOLVED_QUERIES,
