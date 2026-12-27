@@ -64,6 +64,11 @@ internal fun FlowContent.sectionLinks(model: JobPageModel) {
         a(href = "#results") {
             text("Results")
         }
+        val referenceRun = model.arms.isNotEmpty() && model.arms.all { it.arm.values["backend"] == REFERENCE_BACKEND }
+        if (model.references.isNotEmpty() && !referenceRun)
+            a(href = "#reference") {
+                text("Reference")
+            }
         if (model.spec.work == Work.Recipe || model.solverRecords)
             a(href = "#problems") {
                 text("Problems")

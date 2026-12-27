@@ -56,6 +56,13 @@ internal fun Route.jobRoutes(services: ApiServices) {
                     if (job.backend == Backend.NOMAD) store.execution.reports(job.id)
                         .filter { it.session.executionClass == ExecutionClass.PREPARE }.takeLast(1) else emptyList()
                 }
+                val references = timings.measure("references") {
+                    val solverJob = job.experiment.work == Work.Recipe ||
+                        cases.any { it.problem.benchCase?.attributes?.get("recordSchema") == "solver-v1" }
+                    val referenceRun = arms.isNotEmpty() && arms.all { it.arm.values["backend"] == REFERENCE_BACKEND }
+                    if (!solverJob || referenceRun || arms.isEmpty() || cases.isEmpty()) emptyMap()
+                    else store.references.matching(cases.map { it.problem.referenceKey }, sources = References.sources(cases))
+                }
                 val holds = timings.measure("holds") { store.holds.active().filter { it.job == job.id } }
                 val hosts = timings.measure("hosts") { store.hostProgress(listOf(job.id))[job.id].orEmpty() }
                 val nodes = timings.measure("nodes") {
@@ -73,7 +80,7 @@ internal fun Route.jobRoutes(services: ApiServices) {
                         Placement.restrictedToLocal(job.experiment, job.origin, Placement.cloudSchedule(job.origin, store.schedules.all()))
                 timings.measure("render") {
                     jobPage(config.status, job, failedOnly, arms = arms, cases = cases, preparation = preparation,
-                        showCommands = showCommands, holds = holds,
+                        references = references, showCommands = showCommands, holds = holds,
                         hosts = hosts, nodes = nodes, files = files, parallelism = parallelism,
                         drainingForUpdate = drainingForUpdate)
                 }

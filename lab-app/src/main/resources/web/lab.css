@@ -346,6 +346,10 @@ table.grid td.best {
     background: color-mix(in srgb, var(--ok) 14%, transparent);
 }
 
+table.grid tr.disagreement td {
+    background: color-mix(in srgb, var(--bad) 10%, transparent);
+}
+
 ul.error {
     color: var(--bad);
 }
@@ -1369,6 +1373,23 @@ tr[data-in] td:first-child {
     text-align: right;
     overflow-wrap: anywhere;
     min-width: 0;
+}
+
+.tip div.tip-detail {
+    flex-direction: column;
+    gap: 1px;
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px solid var(--line);
+}
+
+.tip div.tip-detail span {
+    overflow-wrap: anywhere;
+}
+
+.tip div.tip-detail b {
+    text-align: left;
+    font-weight: 500;
 }
 
 .trend-toolbar {

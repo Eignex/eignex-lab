@@ -23,6 +23,7 @@ internal fun experimentSection(
     job: Long?,
     arms: List<PlannedArm>,
     cases: List<CaseResult>,
+    references: Map<ProblemKey, Reference> = emptyMap(),
     notes: List<String> = emptyList(),
 ): Html = buildHtml {
     if (arms.isEmpty()) {
@@ -83,7 +84,10 @@ internal fun experimentSection(
             )
         }
     }
-    emit(disagreements(comparison.disagreements))
+    val referenceComparison =
+        if (references.isNotEmpty() && !referenceRun) References.compare(labels, cases, references) else null
+    val allDisagreements = comparison.disagreements + referenceComparison?.disagreements.orEmpty()
+    emit(disagreements(allDisagreements, job, cases))
     h2 {
         emit(if (compared) "Arms" else "Results")
         text(" ")
@@ -209,7 +213,16 @@ internal fun experimentSection(
     emit(armEvidence(job, arms, comparison.arms, seeds))
     emit(readingNotes(compared, notes))
     if (stats.noise.isNotEmpty()) emit(noiseTable(stats.noise))
-    emit(problemGrid(labels, cases, compared))
+    if (referenceComparison != null) emit(referenceSection(labels, cases, references, referenceComparison))
+    emit(
+        problemGrid(
+            labels,
+            cases,
+            if (referenceRun) emptyMap() else references,
+            compared,
+            allDisagreements.map { it.problem.referenceKey }.toSet(),
+        ),
+    )
 }
 
 /** A column heading whose meaning shows on hover. */
@@ -228,8 +241,13 @@ private fun flagged(count: Int, cls: String): Html =
  * Results that cannot all be right, ahead of everything else: arms that contradict each other, a checked point
  * better than a claimed optimum, or an arm against the reference.
  */
-private fun disagreements(all: List<Disagreement>): Html = buildHtml {
+private fun disagreements(
+    all: List<Disagreement>,
+    job: Long? = null,
+    cases: List<CaseResult> = emptyList(),
+): Html = buildHtml {
     if (all.isEmpty()) return@buildHtml
+    val casesByKey = cases.groupBy { it.problem.referenceKey }
     section(classes = "disagreements") {
         attributes["id"] = "disagreements"
         h2(classes = "FAILED") {
@@ -241,14 +259,57 @@ private fun disagreements(all: List<Disagreement>): Html = buildHtml {
         }
         ul(classes = "error") {
             for (d in all) li {
+                val key = d.problem.referenceKey
                 val label = buildHtml { code { emit(name(d.problem)) } }
-                if (d.problem.collection.isEmpty()) emit(label)
+                if (key.collection.isEmpty()) emit(label)
                 else
-                    a(classes = "plain", href = problemLink(d.problem.collection, d.problem.problem)) {
+                    a(classes = "plain", href = problemLink(key.collection, key.problem)) {
                         emit(label)
                     }
                 text(": ")
                 emit(d.reason)
+                if (job != null) {
+                    val matching = casesByKey[key].orEmpty()
+                    if (matching.isNotEmpty()) {
+                        val shown = matching.take(4)
+                        val multi = matching.size > 1
+                        text(" ")
+                        small(classes = "muted") {
+                            text("· ")
+                            emit(
+                                shown.joinHtml(buildHtml { text(" · ") }) { c ->
+                                    buildHtml {
+                                        if (multi) {
+                                            emit(c.arm)
+                                            c.seed?.let {
+                                                text(" seed ")
+                                                emit(it)
+                                            }
+                                            text(" ")
+                                        }
+                                        if (c.problem.benchCase != null) {
+                                            a(href = "#case-${c.index}") {
+                                                text("case #${c.index}")
+                                            }
+                                            text(" (")
+                                            a(href = "/jobs/$job/files/${c.index}.out") { text("out") }
+                                            text(" · ")
+                                            a(href = "/jobs/$job/files/${c.index}.err") { text("err") }
+                                            text(")")
+                                        } else {
+                                            a(href = "/jobs/$job/files/${c.index}.out") { text("out") }
+                                            text(" · ")
+                                            a(href = "/jobs/$job/files/${c.index}.err") { text("err") }
+                                        }
+                                    }
+                                },
+                            )
+                            if (matching.size > shown.size) {
+                                text(" · +${matching.size - shown.size} more")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -399,6 +460,165 @@ private fun count(value: Double): String =
 
 /** A number to [digits] decimals, the same whatever the server's locale. */
 private fun fixed(digits: Int, value: Double): String = String.format(Locale.ROOT, "%.${digits}f", value)
+
+/**
+ * Each arm against the lab's reference results: who solved what, optima reached, and where its objective is
+ * better or worse. Where they contradict is among the disagreements, above the totals.
+ */
+private fun referenceSection(
+    labels: List<String>,
+    cases: List<CaseResult>,
+    references: Map<ProblemKey, Reference>,
+    comparison: ReferenceComparison,
+): Html = buildHtml {
+    val single = labels.size == 1
+    section {
+        attributes["id"] = "reference"
+        h2 {
+            text("Against the reference ")
+            small {
+                emit(references.size)
+                text(" of ")
+                emit(cases.map { it.problem.referenceKey }.distinct().size)
+                text(" problems have a reference result · ")
+                a(href = "/references") {
+                    text("reference results")
+                }
+                if (comparison.disagreements.isNotEmpty()) {
+                    text(" · ")
+                    a(classes = "FAILED", href = "#disagreements") {
+                        emit(comparison.disagreements.size)
+                        text(if (comparison.disagreements.size == 1) " disagreement" else " disagreements")
+                    }
+                }
+            }
+        }
+        p(classes = "muted") {
+            small {
+                text("The reference is the best result on record from each format's reference solver, found under its own ")
+                text("time limit: this compares answers, not speed.")
+            }
+        }
+        div(classes = "scroll") {
+            table {
+                tr {
+                    th { text("arm") }
+                    heading("compared", "Problems the arm ran that have a reference result.")
+                    heading("both solved", "Problems both the arm and the reference solved.")
+                    heading(if (single) "only ${labels.single()}" else "only the arm", "Solved here, not by the reference.")
+                    heading("only the reference", "Solved by the reference, not here.")
+                    heading("known optima reached", "Of the problems whose optimum the reference proved, those where the arm found it.")
+                    heading("better objective", "Problems where the arm's best solution beats the reference's unproven best.")
+                    heading(
+                        "worse objective",
+                        "Problems where the arm's best solution is worse than the reference's, with the mean relative distance to it.",
+                    )
+                }
+                for (r in comparison.summaries) {
+                    tr {
+                        td { b { emit(r.arm) } }
+                        td(classes = "num") {
+                            emit(r.covered)
+                        }
+                        td(classes = "num") {
+                            emit(r.bothSolved)
+                        }
+                        td(classes = "num") {
+                            emit(flagged(r.armOnly, "DONE"))
+                        }
+                        td(classes = "num") {
+                            emit(flagged(r.referenceOnly, "FAILED"))
+                        }
+                        td(classes = "num") {
+                            emit(r.optimaMatched)
+                            text("/")
+                            emit(r.provenOptima)
+                        }
+                        td(classes = "num") {
+                            emit(flagged(r.better, "DONE"))
+                        }
+                        td(classes = "num") {
+                            emit(flagged(r.worse, "PARTIAL"))
+                            r.meanGap?.takeIf { r.worse > 0 }?.let {
+                                text(" ")
+                                small(classes = "muted") {
+                                    text("mean gap ")
+                                    emit(fixed(1, it * 100))
+                                    text("%")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (comparison.shortfalls.isNotEmpty()) {
+            details(classes = "result-diagnostics") {
+                attributes["id"] = "worse-objectives"
+                attributes["data-open-on-hash"] = "worse-objectives"
+                summary {
+                    b { text("Worse objectives") }
+                    text(" ")
+                    small(classes = "muted") {
+                        emit(comparison.shortfalls.size)
+                        text(" problems, the largest gap first")
+                    }
+                }
+                div(classes = "scroll") {
+                    table {
+                        tr {
+                            th { text("arm") }
+                            th { text("problem") }
+                            th(classes = "num") {
+                                text("objective")
+                            }
+                            th(classes = "num") {
+                                text("reference")
+                            }
+                            th(classes = "num") {
+                                text("gap")
+                            }
+                        }
+                        for (f in comparison.shortfalls) {
+                            val key = f.problem.referenceKey
+                            tr {
+                                td { emit(f.arm) }
+                                td {
+                                    val label = buildHtml { code { emit(name(f.problem)) } }
+                                    if (key.collection.isEmpty()) emit(label)
+                                    else
+                                        a(classes = "plain", href = problemLink(key.collection, key.problem)) {
+                                            emit(label)
+                                        }
+                                }
+                                td(classes = "num") {
+                                    emit(number(f.objective))
+                                }
+                                td(classes = "num") {
+                                    emit(number(f.reference))
+                                    emit(
+                                        if (f.referenceProven)
+                                            buildHtml {
+                                                text(" ")
+                                                small(classes = "muted") {
+                                                    text("proven")
+                                                }
+                                            }
+                                        else "",
+                                    )
+                                }
+                                td(classes = "num") {
+                                    emit(fixed(1, f.gap * 100))
+                                    text("%")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * The builds and check policies an arm's records name. A bench writes a build identity per case and each format has
@@ -584,7 +804,9 @@ private const val NOISE_ROWS = 50
 private fun problemGrid(
     labels: List<String>,
     cases: List<CaseResult>,
+    references: Map<ProblemKey, Reference> = emptyMap(),
     compared: Boolean = true,
+    disagreeingKeys: Set<ProblemKey> = emptySet(),
 ): Html = buildHtml {
     val byProblem = cases.groupBy { it.problem }
     section {
@@ -608,6 +830,18 @@ private fun problemGrid(
                     }
                 }
             }
+            if (disagreeingKeys.isNotEmpty()) {
+                text(" ")
+                small {
+                    label {
+                        input {
+                            attributes["type"] = "checkbox"
+                            attributes["id"] = "disagreements-only"
+                        }
+                        text(" only disagreements (${disagreeingKeys.size})")
+                    }
+                }
+            }
         }
         emit(resultFilters("problem"))
         div(classes = "scroll problem-scroll") {
@@ -617,6 +851,10 @@ private fun problemGrid(
                 tr {
                     th { text("problem") }
                     for (label in labels) th { emit(label) }
+                    if (references.isNotEmpty())
+                        th(classes = "ref") {
+                            text("reference")
+                        }
                 }
                 for ((problem, ofProblem) in byProblem) {
                     val outcomeByCase = java.util.IdentityHashMap<CaseResult, Outcome?>(ofProblem.size).apply {
@@ -641,24 +879,26 @@ private fun problemGrid(
                     }
                     val best =
                         points.values.maxOrNull()?.takeIf { top -> points.values.any { it < top } }
+                    val key = problem.referenceKey
+                    val disagrees = key in disagreeingKeys
                     val label = buildHtml { code { emit(name(problem)) } }
                     val cell =
-                        if (problem.collection.isEmpty()) label
+                        if (key.collection.isEmpty()) label
                         else
                             buildHtml {
                                 a(
                                     classes = "plain",
-                                    href =
-                                        (problemLink(problem.collection, problem.problem))
-                                            ,
+                                    href = problemLink(key.collection, key.problem),
                                 ) {
                                     emit(label)
                                 }
                             }
                     tr {
+                        if (disagrees) classes = setOf("disagreement")
                         attributes["data-result-row"] = ""
                         attributes["data-search"] = (name(problem))
                         attributes["data-differ"] = (verdicts.distinct().size > 1).toString()
+                        attributes["data-disagreement"] = disagrees.toString()
                         td { emit(cell) }
                         for (label in labels) {
                             td {
@@ -687,6 +927,10 @@ private fun problemGrid(
                                 )
                             }
                         }
+                        if (references.isNotEmpty())
+                            td(classes = "ref") {
+                                emit(referenceVerdict(references[key]))
+                            }
                     }
                 }
             }

@@ -407,7 +407,14 @@ class TrendTest {
         assertEquals(SuiteShare(1, 1.0, proven = 1.0), point.themes.getValue("sat"))
         assertEquals(1, point.disagreements)
         assertEquals(mapOf("sat" to 1), point.disagreementsByTheme)
+        assertEquals(
+            listOf(TrendDisagreement("hakank", "model", "base solved it, reference proved it infeasible", listOf("sat"))),
+            point.disagreementDetails,
+        )
         assertEquals(listOf(point), Trend.stored(TrendData.of(store), "sweep", cache, missing = mutableListOf()))
+        val html = trendPage("sweep", listOf(point), "https://example.com/repo").toString()
+        assertTrue("""href="/jobs/$id#disagreements"""" in html)
+        assertTrue("hakank/model: base solved it, reference proved it infeasible" in html)
     }
 
     @Test

@@ -292,7 +292,11 @@ object References {
         val disagreements = ArrayList<Disagreement>()
         val shortfalls = ArrayList<Shortfall>()
         val summaries = labels.map { label ->
-            val own = qualified.filter { it.arm == label }
+            val own = qualified.filter { it.arm == label }.map { case ->
+                val canonical = case.problem.benchCase?.attributes?.get("problem")
+                if (canonical == null) case
+                else case.copy(problem = case.problem.copy(problem = canonical, benchCase = null))
+            }
             val sources = sources(own)
             val byProblem = own
                 .mapNotNull { case -> Outcome.of(case.record)?.let { case.problem to it } }
