@@ -1,9 +1,11 @@
 # Cloud capacity modules
 
-OpenTofu modules and host scripts for disposable Linux cloud workers (GCP Spot and Hetzner Cloud) that join the Mac's Nomad server:
+OpenTofu modules and host scripts for disposable Linux cloud workers (GCP Spot, Hetzner Cloud and Oracle Cloud Infrastructure) that join the Mac's Nomad server:
 `gcp/` (one GCP pool), `gcp-fleet/` (multi-pool GCP fleet with shared read-only adapter/build identities,
 independent per-pool scaler identities, and optional VPC/Cloud NAT), `hetzner/` (Hetzner Cloud outbound-only firewall,
 optional private network, host bootstrap/bake scripts and independent expiry watchdog for self-scaling EU shared pools),
+`oci/` (Oracle Cloud Infrastructure outbound-only VCN/subnet/security list, optional least-privilege IAM policy and
+compartment quotas, host bootstrap/bake scripts and independent expiry watchdog for self-scaling preemptible or on-demand pools),
 `common/` (image bake, bootstrap and interruption scripts), `tests/` (bash tests against stubs) and `validate.sh`
 (offline format/schema check). The renewal and expiry functions they deploy are built from the `lab-capacity` module.
 
@@ -213,12 +215,64 @@ groups, Cloud Functions, or Secrets Manager:
    stay warm for reuse until the last five minutes of their paid hour, and pass a registered key in `"sshKeys"` in the
    Hetzner adapter config to suppress per-server root-password emails.
 
+## Oracle Cloud Infrastructure (OCI)
+
+`oci/` provisions a dedicated worker VCN, Internet Gateway, route table, outbound-only `oci_core_security_list`
+(TCP 443, TCP 4647, DNS 53, NTP 123; zero ingress rules), regional subnet, optional least-privilege IAM group/policy
+scoped strictly to the worker compartment (`create_iam_policy = true`), and optional hard compartment OCPU quotas
+(`quota_statements`).
+
+> **Bill safety on OCI Free Trial (\$300 / 30 days):** Oracle does not automatically charge your card when the 30-day
+> trial or \$300 credit expires. Leave the account on Free Trial (do **not** click "Upgrade to Pay-As-You-Go") for a
+> hard \$0 ceiling — Oracle stops and reclaims paid trial instances automatically. Preemptible Flex shapes
+> (`preemptible = true`, 50% discount) work during the Free Trial, and 10 TB/month of outbound transfer is free.
+> If you later upgrade to PAYG, set `quota_statements` in `oci/` to enforce a cloud-side OCPU ceiling alongside the
+> lab's `maxNodes`, `quotaGroups`, signed leases, and independent expiry watchdog.
+
+1. **Self-scaling adapter (`capacity-adapter oci CONFIG`):** Every ten seconds it lists OCI Compute instances in the
+   configured compartment (using pure-JDK RSA-SHA256 HTTP Signature v1 — no OCI SDK; both PKCS#8 and OCI Console
+   PKCS#1 PEM private keys are supported), filters to non-`TERMINATED` instances tagged
+   `eignex-managed=true,eignex-deployment=ID,eignex-pool=POOL,eignex-ownership=OWN`, publishes `CapacityInventory`,
+   verifies each pool's signed coordinator grant (`/capacity/grant/POOL`), renews `eignex-lease-until` freeform tags,
+   launches instances up to `desired` (capped at `maxNodes`) while failing over across configured `availabilityDomains`
+   on `Out of host capacity`, reaps `STOPPED` instances, retires stuck unregistered instances named in schema-2 startup
+   retirement grants, and drains+terminates only Nomad-empty nodes on scale-in. Every termination passes
+   `preserveBootVolume=false` (and `preemptibleInstanceConfig` sets `preserveBootVolume=false`), so orphaned boot
+   volumes never linger or bill. List OCI pool IDs under `externalPools` in Autoscaler settings when running alongside
+   GCP pools.
+2. **OCPU vs. vCPU mapping on Flex shapes:** OCI bills x86_64 Flex shapes (`VM.Standard.E4.Flex`, `VM.Standard.E5.Flex`)
+   at **1 OCPU = 2 vCPUs** (`ocpus = 4` for `vcpus = 8`), and ARM64 Ampere Flex shapes (`VM.Standard.A1.Flex`) at
+   **1 OCPU = 1 vCPU** (`ocpus = 8` for `vcpus = 8`). `OciCapacityAdapter` validates `ocpus` and `memoryInGBs` on Flex
+   shapes and `bootVolumeSizeInGBs >= 50`.
+3. **One-time host mTLS bootstrap and IMDSv2 preemption draining:** Launched instances disable legacy IMDSv1
+   (`areLegacyImdsEndpointsDisabled = true`). On boot, `oci/bootstrap-oci.sh` reads the instance OCID from IMDSv2
+   (`http://169.254.169.254/opc/v2/instance/id` with `Authorization: Bearer Oracle`), exchanges its single-use
+   coordinator bootstrap token at `https://lab.eignex.com/worker/v1/host-bootstrap`, and pipes the mTLS secret to
+   `common/bootstrap.sh` on stdin (`oci/<instance-ocid>`). `common/interruption.sh` polls IMDSv2
+   `/opc/v2/instance/` every five seconds and drains Nomad cleanly when `instancePreemptionAction` appears (~2 minutes
+   before preemption).
+4. **Baking an OCI Custom Image:** Launch a temporary Ubuntu 24.04 VM of the target architecture (`x86_64` for
+   `VM.Standard.E4/E5.Flex`, `arm64` for `VM.Standard.A1.Flex`), run
+   `LAB_WORKER_IMAGE=REGISTRY/WORKER@sha256:DIGEST sudo -E bash deploy/infra/oci/bake-oci.sh`, create a Custom Image
+   in OCI Console (or via `oci compute image create`), terminate the builder VM with `preserveBootVolume=false`, and
+   record the Custom Image OCID as `image_id` / `imageId`.
+5. **Independent offline expiry:** Enable `.github/workflows/oci-expiry.yml` (set repository variables
+   `OCI_EXPIRY_DEPLOYMENT_ID`, `OCI_COMPARTMENT_ID`, `OCI_REGION` and secrets `OCI_TENANCY_OCID`, `OCI_USER_OCID`,
+   `OCI_FINGERPRINT`, `OCI_PRIVATE_KEY_PEM`) or run `bash deploy/infra/oci/expire-oci.sh` /
+   `eignex-lab oci-expire` from an independent scheduler every 10 minutes to terminate (with
+   `preserveBootVolume=false`) any managed instance whose `eignex-lease-until` tag has expired or whose age exceeds
+   6 hours.
+6. **Shared input reads, cost ranking & per-second billing:** Set `LAB_SHARED_INPUT_SIGNED_READS=true` on OCI queue
+   targets and set `hourlyUsd` on each pool in `capacity.json` (with `quotaGroups` if running alongside GCP/Hetzner).
+   OCI bills compute per second (60-second minimum), so no hourly `billingIncrementMs` wait is needed and idle nodes
+   retire promptly after `idleMs` / `idleUnqueuedMs`.
+
 ## Validation and live gates
 
 `./gradlew :lab-capacity:check` tests grant freshness, ownership, IAM lease renewal and expiry ordering and checks
-the function package holds its Java 21 handlers. `CapacityAdapterTest`, `GcpCapacityAdapterTest` and
-`HetznerCapacityAdapterTest` test the inventory adapters' boot accounting, publication, independent renewals and
-self-scaling reconciliation.
+the function package holds its Java 21 handlers. `CapacityAdapterTest`, `GcpCapacityAdapterTest`,
+`HetznerCapacityAdapterTest` and `OciCapacityAdapterTest` test the inventory adapters' boot accounting, publication,
+independent renewals and self-scaling reconciliation.
 `bash deploy/infra/tests/test_host_scripts.sh` tests host bootstrap rejection, the rendered Nomad client, secret
 handling and preemption draining against stubs. `bash deploy/infra/validate.sh` installs a checksum-pinned OpenTofu
 on Linux amd64 and checks formatting/schema without account credentials or applying changes. Provider schemas and

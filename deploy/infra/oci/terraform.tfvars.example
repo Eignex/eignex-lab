@@ -1,0 +1,60 @@
+# Copy outside Git before running `tofu apply` in deploy/infra/oci.
+# Authenticate OpenTofu with ~/.oci/config or OCI_* environment variables (never commit private keys or OCIDs).
+#
+# Bill safety: on an OCI Free Trial ($300 / 30 days), do NOT click "Upgrade to Pay-As-You-Go" — Oracle automatically
+# stops and reclaims paid trial instances when credits or 30 days expire without charging your card.
+# If you later upgrade to PAYG, set `tenancy_ocid` and `quota_statements` below to enforce a hard OCPU ceiling.
+region          = "eu-frankfurt-1"
+compartment_id  = "ocid1.compartment.oc1..COPY_COMPARTMENT_OCID"
+deployment_id   = "lab-prod"
+worker_endpoint = "https://lab.eignex.com/worker/v1"
+nomad_servers   = ["lab.eignex.com:4647"]
+datacenter      = "lab"
+max_vcpus       = 64
+
+# Optional: create least-privilege IAM group/policy and/or hard compartment quotas (requires tenancy_ocid).
+# tenancy_ocid      = "ocid1.tenancy.oc1..COPY_TENANCY_OCID"
+# create_iam_policy = true
+# quota_statements  = ["set compute-core quota standard-e4-core-count to 16 in compartment lab-workers"]
+
+# Note on OCI OCPUs vs vCPUs:
+# - x86_64 Flex shapes (VM.Standard.E4.Flex, VM.Standard.E5.Flex): 1 OCPU = 2 vCPUs (4 OCPUs -> 8 vCPUs).
+# - ARM64 Ampere Flex shapes (VM.Standard.A1.Flex):                1 OCPU = 1 vCPU  (8 OCPUs -> 8 vCPUs).
+# Replace `image_id` with the Custom Image OCID baked via deploy/infra/oci/bake-oci.sh,
+# and `worker_image` with the pinned immutable worker digest from queue.json.
+pools = {
+  "oci-e4-8-fra" = {
+    availability_domains = ["COPY:EU-FRANKFURT-1-AD-1", "COPY:EU-FRANKFURT-1-AD-2", "COPY:EU-FRANKFURT-1-AD-3"]
+    shape                = "VM.Standard.E4.Flex"
+    ocpus                = 4
+    memory_in_gbs        = 16
+    image_id             = "ocid1.image.oc1.eu-frankfurt-1.COPY_BAKED_X86_IMAGE_OCID"
+    boot_volume_size_gb  = 50
+    preemptible          = true
+    vcpus                = 8
+    memory_mib           = 16384
+    bootstrap_memory_mib = 15360
+    max_nodes            = 4
+    node_class           = "oci-e4-8-fra"
+    architecture         = "x86_64"
+    minimum_features     = ["avx2"]
+    worker_image         = "europe-north1-docker.pkg.dev/PROJECT/REPO/lab-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
+  "oci-a1-8-fra" = {
+    availability_domains = ["COPY:EU-FRANKFURT-1-AD-1", "COPY:EU-FRANKFURT-1-AD-2", "COPY:EU-FRANKFURT-1-AD-3"]
+    shape                = "VM.Standard.A1.Flex"
+    ocpus                = 8
+    memory_in_gbs        = 16
+    image_id             = "ocid1.image.oc1.eu-frankfurt-1.COPY_BAKED_ARM64_IMAGE_OCID"
+    boot_volume_size_gb  = 50
+    preemptible          = true
+    vcpus                = 8
+    memory_mib           = 16384
+    bootstrap_memory_mib = 15360
+    max_nodes            = 4
+    node_class           = "oci-a1-8-fra"
+    architecture         = "arm64"
+    minimum_features     = ["asimd"]
+    worker_image         = "europe-north1-docker.pkg.dev/PROJECT/REPO/lab-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}
