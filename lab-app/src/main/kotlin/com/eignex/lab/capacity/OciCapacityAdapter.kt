@@ -506,12 +506,15 @@ object OciCapacityAdapter {
         return ReconcileOutcome(launched, deleted, renewed, capacityExhausted, failure)
     }
 
-    /** Publish every configured pool's inventory atomically. */
-    fun publish(config: JsonObject, observe: (PoolDefinition) -> JsonObject) {
-        val started = System.nanoTime()
+    /** Publish every configured pool's inventory atomically, rejecting observations older than [CapacityAdapter.FRESHNESS_MS]. */
+    fun publish(
+        config: JsonObject,
+        startedNanos: Long = System.nanoTime(),
+        observe: (PoolDefinition) -> JsonObject,
+    ) {
         val observations = CapacityAdapter.parallel(definitions(config), observe)
         val value = CapacityAdapter.merge(observations)
-        if (System.nanoTime() - started > CapacityAdapter.FRESHNESS_MS * 1_000_000) {
+        if (System.nanoTime() - startedNanos > CapacityAdapter.FRESHNESS_MS * 1_000_000) {
             throw CapacityRejected("inventory request exceeded freshness bound")
         }
         CapacityAdapter.writeAtomic(Path.of(config.text("inventoryFile")), value)
@@ -545,10 +548,13 @@ object OciCapacityAdapter {
             "OCI",
             once,
             inventory = {
-                // Fetch each distinct compartment once per poll so multi-pool configs share one listing call.
+                val startedNanos = System.nanoTime()
+                val observedStartMs = System.currentTimeMillis()
+                // Fetch each distinct compartment once per poll so multi-pool configs share one listing call,
+                // while charging the full listing duration against the freshness deadline and observedAt timestamp.
                 val compartments = pools.map { it.compartmentId }.distinct()
                 val byCompartment = CapacityAdapter.parallel(compartments) { id -> id to cloud.listInstances(id) }.toMap()
-                publish(config) { pool ->
+                publish(config, startedNanos = startedNanos) { pool ->
                     val instances = byCompartment[pool.compartmentId].orEmpty()
                     val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
                     val entry = inventory(
@@ -557,13 +563,14 @@ object OciCapacityAdapter {
                         drainingIds = draining,
                         failure = failuresByPool[pool.pool],
                         shortageAt = shortagesByPool[pool.pool],
+                        at = { observedStartMs },
                     )
                     val recorded = ((entry["capacityErrors"] as? JsonObject)?.get(pool.pool) as? JsonObject)
                         ?.get("at")?.jsonPrimitive?.longOrNull
                     if (recorded != null) shortagesByPool[pool.pool] = recorded else shortagesByPool.remove(pool.pool)
                     entry
                 }
-                observedAt.set(System.nanoTime())
+                observedAt.set(startedNanos)
             },
             renewal = {
                 val fresh = observedAt.get()?.let { System.nanoTime() - it in 0..CapacityAdapter.FRESHNESS_MS * 1_000_000 } == true

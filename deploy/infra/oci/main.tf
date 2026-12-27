@@ -158,6 +158,7 @@ resource "oci_identity_policy" "capacity_adapter" {
     "Allow group ${oci_identity_group.capacity_adapter[0].name} to manage instances in compartment id ${var.compartment_id}",
     "Allow group ${oci_identity_group.capacity_adapter[0].name} to use subnets in compartment id ${var.compartment_id}",
     "Allow group ${oci_identity_group.capacity_adapter[0].name} to use vnics in compartment id ${var.compartment_id}",
+    "Allow group ${oci_identity_group.capacity_adapter[0].name} to use network-security-groups in compartment id ${var.compartment_id}",
     "Allow group ${oci_identity_group.capacity_adapter[0].name} to read instance-images in compartment id ${var.compartment_id}",
   ]
 }

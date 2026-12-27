@@ -336,5 +336,18 @@ class OciCapacityAdapterTest {
         assertFailsWith<CapacityRejected> { OciCapacityAdapter.definitions(baseConfig(ocpus = null)) }
         assertFailsWith<CapacityRejected> { OciCapacityAdapter.definitions(baseConfig(bootGb = 30L)) }
         assertFailsWith<CapacityRejected> { OciCapacityAdapter.definitions(baseConfig(maxNodes = 8)) }
+
+        val invFile = root.resolve("stale-inv.json")
+        val staleConfig = buildJsonObject {
+            baseConfig().forEach { (k, v) -> put(k, v) }
+            put("inventoryFile", invFile.toString())
+        }
+        assertFailsWith<CapacityRejected> {
+            OciCapacityAdapter.publish(
+                staleConfig,
+                startedNanos = System.nanoTime() - (CapacityAdapter.FRESHNESS_MS + 1_000L) * 1_000_000L,
+            ) { pool -> OciCapacityAdapter.inventory(pool, emptyList()) }
+        }
+        assertFalse(Files.exists(invFile), "stale inventory exceeding freshness deadline must not be published")
     }
 }
