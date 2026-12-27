@@ -286,6 +286,24 @@ internal object Schema {
             s.execute("DELETE FROM trend_points")
             s.execute("DELETE FROM trend_point_problems")
         } },
+        // 34: track per-job committed-attempt result pruning (`jobs.results_pruned`), index prunable DONE jobs and
+        // committed preparation attempts so hourly maintenance never full-scans `iteration_attempts`, and add
+        // `maintenance_state` so one-time legacy backfills stop re-scanning once completed.
+        { db -> db.createStatement().use { s ->
+            if ("results_pruned" !in s.columns("jobs")) {
+                s.execute("ALTER TABLE jobs ADD COLUMN results_pruned INTEGER NOT NULL DEFAULT 0")
+            }
+            s.execute("""CREATE INDEX IF NOT EXISTS jobs_done_prunable
+                ON jobs (status, finished_at, results_pruned)
+                WHERE status = 'DONE' AND finished_at IS NOT NULL AND results_pruned < 2""")
+            s.execute("""CREATE INDEX IF NOT EXISTS attempt_committed_preparation
+                ON iteration_attempts (state)
+                WHERE state = 'committed' AND (iteration_id = 'preparation' OR iteration_id GLOB 'preparation:*')""")
+            s.execute("""CREATE TABLE IF NOT EXISTS maintenance_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )""")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */

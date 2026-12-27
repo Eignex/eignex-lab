@@ -80,9 +80,22 @@ class Runner(
             if (dropped > 0) println("dropped the manifests of $dropped stopped sessions of ended jobs")
             val deadSelections = drain(200) { store.executionMaintenance.dropDeadSelections() }
             if (deadSelections > 0) println("dropped $deadSelections dead preparation selections")
-            // Committed attempts from before results were kept slim: their case records already live in `cases`.
-            val slimmed = drainCursor { store.executionMaintenance.slimAcceptedResults(it) }
-            if (slimmed > 0) println("slimmed $slimmed batches of committed results to their metadata")
+            // One-time legacy backfill for committed attempts from before results were kept slim: their case records already live in `cases`.
+            if (!store.executionMaintenance.isBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL)) {
+                val slimmed = drainCursor { store.executionMaintenance.slimAcceptedResults(it) }
+                if (slimmed > 0) println("slimmed $slimmed batches of committed results to their metadata")
+                if (!stopping) store.executionMaintenance.markBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL)
+            }
+            val prunedResults = drain(50) {
+                store.executionMaintenance.pruneEndedResults(
+                    doneBefore = now - MS_PER_DAY,
+                    artifactsBefore = now - maxOf(config.trimAgeMs, MS_PER_DAY),
+                    now = now,
+                    pauseMs = 20L,
+                    idle = { !stopping },
+                )
+            }
+            if (prunedResults > 0) println("pruned committed attempt results for $prunedResults done jobs")
             // Provenances stored whole before their shared parts were kept once.
             val split = drainCursor { store.plans.splitProvenances(it) }
             if (split > 0) println("split the shared parts out of $split batches of provenances")
@@ -92,8 +105,11 @@ class Runner(
             if (droppedParts > 0) println("dropped $droppedParts provenance parts no kept provenance names")
             val manifests = drainCursor { store.executionMaintenance.splitManifests(it) }
             if (manifests > 0) println("split the shared parts out of $manifests batches of session manifests")
-            val preparations = drainCursor { store.executionMaintenance.splitPreparationResults(it) }
-            if (preparations > 0) println("split the bundles out of $preparations batches of preparation results")
+            if (!store.executionMaintenance.isBackfillDone(ExecutionMaintenance.SPLIT_PREPARATIONS_BACKFILL)) {
+                val preparations = drainCursor { store.executionMaintenance.splitPreparationResults(it) }
+                if (preparations > 0) println("split the shared parts out of $preparations batches of preparation results")
+                if (!stopping) store.executionMaintenance.markBackfillDone(ExecutionMaintenance.SPLIT_PREPARATIONS_BACKFILL)
+            }
             val unused = store.executionMaintenance.dropUnusedManifestParts()
             if (unused > 0) println("dropped $unused manifest parts no kept manifest names")
         }

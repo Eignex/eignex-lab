@@ -363,6 +363,37 @@ class SchemaTest {
     }
 
     @Test
+    fun `migration 34 adds results_pruned, maintenance_state, and partial indexes used by maintenance queries`() {
+        val file = file()
+        val store = Store(file)
+        assertEquals(Schema.version, version(file))
+
+        val plans = DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            c.createStatement().use { s ->
+                listOf(
+                    """SELECT rowid, result FROM iteration_attempts
+                        WHERE state = 'committed' AND (iteration_id = 'preparation' OR iteration_id GLOB 'preparation:*') AND rowid > 0
+                        ORDER BY rowid LIMIT 10""",
+                    """SELECT j.id FROM jobs j
+                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2 AND j.finished_at < 1000
+                        ORDER BY j.finished_at ASC LIMIT 1""",
+                ).map { sql ->
+                    s.executeQuery("EXPLAIN QUERY PLAN $sql").use { r ->
+                        buildList { while (r.next()) add(r.getString("detail")) }.joinToString(" | ")
+                    }
+                }
+            }
+        }
+        assertTrue("attempt_committed_preparation" in plans[0], plans[0])
+        assertFalse("USE TEMP B-TREE FOR ORDER BY" in plans[0], plans[0])
+        assertTrue("jobs_done_prunable" in plans[1], plans[1])
+
+        assertFalse(store.executionMaintenance.isBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL))
+        store.executionMaintenance.markBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL)
+        assertTrue(Store(file).executionMaintenance.isBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL))
+    }
+
+    @Test
     fun `a write inside a write joins it, and a read sees one committed snapshot`() {
         val store = Store(file())
         val id = store.create("e", "main", listOf("true" to 1L), experiment = ExperimentSpec("e"))
