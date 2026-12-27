@@ -443,7 +443,42 @@ JSON
   equal '{"deployment":"lab-prod","checked":3,"expired":2,"deleted":["'"$i2"'","'"$i3"'"]}' "$summary" "OCI expiry summary"
   equal $'GET-1\nGET-2\nDELETE-2\nDELETE-3' "$(cat "$root/order")" "all OCI pages fetched before any terminate"
   check "keeps signature out of argv" test -z "$(grep 'Signature version' "$root/argv")"
-  check "passes OCI Signature via curl config" grep -q 'header = "Authorization: Signature version="1",headers="date (request-target) host",keyId="'"$ten/$usr/$fp"'"' "$root/config"
+  check "passes escaped OCI Signature via curl config" grep -qF 'header = "Authorization: Signature version=\"1\",headers=\"date (request-target) host\",keyId=\"'"$ten/$usr/$fp"'\",algorithm=\"rsa-sha256\",signature=\"' "$root/config"
+
+  # Exercise real curl -K parsing against a local loopback server to prove embedded quotes survive intact.
+  if command -v python3 >/dev/null 2>&1; then
+    local port_file="$root/port" auth_log="$root/real_auth" srv_pid
+    python3 - "$port_file" "$auth_log" <<'PY' &
+import http.server, sys
+port_file, auth_log = sys.argv[1], sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(auth_log, "a") as f:
+            f.write(self.headers.get("Authorization", "") + "\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"[]")
+    def log_message(self, *args): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.handle_request()
+PY
+    srv_pid=$!
+    local wait_i=0
+    while [[ ! -s "$port_file" && "$wait_i" -lt 50 ]]; do sleep 0.05; wait_i=$((wait_i + 1)); done
+    local port
+    port="$(cat "$port_file")"
+    local real_summary
+    real_summary="$(env OCI_TENANCY_OCID="$ten" OCI_USER_OCID="$usr" OCI_FINGERPRINT="$fp" \
+      OCI_PRIVATE_KEY_FILE="$root/oci.pem" OCI_API_BASE="http://127.0.0.1:${port}/20160918" OCI_NOW_EPOCH="$now" \
+      bash "$infra/oci/expire-oci.sh" --deployment lab-prod --compartment "$comp" --region eu-frankfurt-1)"
+    wait "$srv_pid" || true
+    equal '{"deployment":"lab-prod","checked":0,"expired":0,"deleted":[]}' "$real_summary" "real curl summary"
+    check "real curl sends full OCI Signature header" \
+      grep -qE '^Signature version="1",headers="date \(request-target\) host",keyId="'"$ten/$usr/$fp"'",algorithm="rsa-sha256",signature="[A-Za-z0-9+/=]+"$' "$auth_log"
+  fi
 }
 
 run_tests "$@"

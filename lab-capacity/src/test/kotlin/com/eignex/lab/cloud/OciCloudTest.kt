@@ -77,6 +77,8 @@ class OciCloudTest {
 
         // Verify end-to-end against real JDK HttpClient and a loopback HttpServer (catches restricted-header issues).
         val verifiedRequests = mutableListOf<String>()
+        val seenRetryTokens = mutableListOf<String>()
+        var postAttempts = 0
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         try {
             server.createContext("/20160918/instances") { exchange ->
@@ -112,6 +114,20 @@ class OciCloudTest {
                 assertTrue(ok, "RSA-SHA256 signature failed verification for $method $target")
                 verifiedRequests += method
 
+                if (method == "POST") {
+                    val retryToken = exchange.requestHeaders.getFirst("opc-retry-token")
+                    assertTrue(!retryToken.isNullOrBlank(), "LaunchInstance must send opc-retry-token")
+                    seenRetryTokens += retryToken
+                    postAttempts++
+                    if (postAttempts == 1) {
+                        val err = """{"code":"TooManyRequests","message":"retry"}""".toByteArray()
+                        exchange.sendResponseHeaders(429, err.size.toLong())
+                        exchange.responseBody.write(err)
+                        exchange.close()
+                        return@createContext
+                    }
+                }
+
                 val reply = when (method) {
                     "GET" -> "[]"
                     "POST" -> """{"id":"$instanceA","displayName":"lab-1","lifecycleState":"PROVISIONING","shape":"VM.Standard.E4.Flex","availabilityDomain":"AD-1","timeCreated":"2026-12-21T10:00:00Z","freeformTags":{"eignex-managed":"true"}}"""
@@ -141,8 +157,10 @@ class OciCloudTest {
                 )
             )
             assertEquals(instanceA, launched.id)
+            assertEquals(2, seenRetryTokens.size)
+            assertEquals(seenRetryTokens[0], seenRetryTokens[1], "retry of LaunchInstance must reuse the same opc-retry-token")
             cloud.terminateInstance(instanceA)
-            assertEquals(listOf("GET", "POST", "DELETE"), verifiedRequests)
+            assertEquals(listOf("GET", "POST", "POST", "DELETE"), verifiedRequests)
         } finally {
             server.stop(0)
         }

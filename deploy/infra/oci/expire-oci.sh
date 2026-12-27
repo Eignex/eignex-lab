@@ -94,14 +94,17 @@ uri_encode() {
 
 # Build signed curl config lines on stdout for GET or DELETE (no request body).
 oci_sign_config() {
-  local method="$1" target="$2" date_hdr signing_str sig auth_hdr
+  local method="$1" target="$2" date_hdr signing_str sig auth_hdr escaped_auth
   date_hdr="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')"
   signing_str="$(printf 'date: %s\n(request-target): %s %s\nhost: %s' \
     "$date_hdr" "$(printf '%s' "$method" | tr '[:upper:]' '[:lower:]')" "$target" "$api_host")"
   sig="$(printf '%s' "$signing_str" | openssl dgst -sha256 -sign "$key_path" | openssl base64 -A)" ||
     fail "failed to sign OCI request"
   auth_hdr="Signature version=\"1\",headers=\"date (request-target) host\",keyId=\"${key_id}\",algorithm=\"rsa-sha256\",signature=\"${sig}\""
-  printf 'header = "Date: %s"\nheader = "Authorization: %s"\n' "$date_hdr" "$auth_hdr"
+  # curl -K treats unescaped double quotes inside a double-quoted value as closing the string.
+  escaped_auth="${auth_hdr//\\/\\\\}"
+  escaped_auth="${escaped_auth//\"/\\\"}"
+  printf 'header = "Date: %s"\nheader = "Authorization: %s"\n' "$date_hdr" "$escaped_auth"
 }
 
 encoded_compartment="$(uri_encode "$compartment")"

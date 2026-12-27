@@ -28,6 +28,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.Locale
+import java.util.UUID
 
 /** OCI API key credentials used to sign REST requests with HTTP Signature version 1 (`rsa-sha256`). */
 data class OciCredentials(
@@ -374,7 +375,9 @@ class OciRestCloud(
             put("freeformTags", JsonObject(spec.freeformTags.mapValues { JsonPrimitive(it.value) }))
         }.toString()
 
-        val response = exchange("POST", "/instances", emptyMap(), body)
+        // Supply one stable opc-retry-token across HTTP retries so a lost response never launches a duplicate instance.
+        val retryToken = UUID.randomUUID().toString().replace("-", "")
+        val response = exchange("POST", "/instances", emptyMap(), body, extraHeaders = mapOf("opc-retry-token" to retryToken))
         if (response.status !in 200..299) throw ProviderError(errorCode(response.text), response.status)
         return parseInstance(Json.parseToJsonElement(response.text).jsonObject)
     }
@@ -396,7 +399,13 @@ class OciRestCloud(
         if (response.status !in 200..299) throw ProviderError(errorCode(response.text), response.status)
     }
 
-    private fun exchange(method: String, path: String, query: Map<String, String>, body: String?) = run {
+    private fun exchange(
+        method: String,
+        path: String,
+        query: Map<String, String>,
+        body: String?,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ) = run {
         val uri = URI(
             base + path + if (query.isEmpty()) "" else "?" + query.entries.joinToString("&") { (k, v) -> encode(k) + "=" + encode(v) }
         )
@@ -408,7 +417,7 @@ class OciRestCloud(
             // OCI reports "Out of host capacity." with HTTP 500 InternalError; fail fast so AD failover runs immediately.
             transient = { it.status == 429 || (it.status >= 500 && !isOutOfHostCapacity(it.text)) },
         ) {
-            signer.signHeaders(method, uri, bytes)
+            signer.signHeaders(method, uri, bytes) + extraHeaders
         }
     }
 
