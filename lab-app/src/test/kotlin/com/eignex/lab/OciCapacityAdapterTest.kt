@@ -436,4 +436,123 @@ class OciCapacityAdapterTest {
         assertTrue(deferred.launchDeferred)
         assertNull(deferred.failure)
     }
+
+    @Test fun `past max-age and down aging instances are terminated without lease renewal even after Nomad purge`() {
+        val pool = poolDef(maxNodes = 2)
+        val now = 1_766_300_000_000L
+        val nowSec = now / 1000L
+        val maxAgeMs = com.eignex.lab.cloud.oci.OciExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L
+        fun inst(n: Int, ageMs: Long) = OciInstance(
+            id = instId(n), displayName = "lab-$n", lifecycleState = "RUNNING",
+            shape = "VM.Standard.E4.Flex", availabilityDomain = "AD-1", createdAt = now - ageMs,
+            freeformTags = OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, nowSec + 300),
+        )
+        // inst 1: past 6h hard cap, already purged from Nomad (node == null), lease near expiry.
+        // inst 2: in 5h50m..6h aging window, Nomad node is down with a stale allocation entry.
+        val cloud = FakeOciCloud(listOf(
+            inst(1, maxAgeMs + 60_000L),
+            inst(2, maxAgeMs - 5 * 60_000L),
+        ))
+        val nomad = FakeNomadDrain(
+            nodeList = mutableListOf(
+                NomadNodeSummary("n-2", OciLabels.capacityId(instId(2)), "down", eligible = false, draining = false),
+            ),
+            busyNodes = mutableSetOf("n-2"),
+        )
+
+        val outcome = OciCapacityAdapter.reconcilePool(
+            pool = pool,
+            grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+            key = key,
+            cloud = cloud,
+            nomad = nomad,
+            issueBootstrapToken = { "tok" },
+            nowMs = { now },
+            drainWaitMs = 0L,
+        )
+
+        assertEquals(setOf(instId(1), instId(2)), outcome.deleted.toSet())
+        assertTrue(instId(1) !in outcome.renewed, "past max-age instance must not have its lease renewed")
+        assertTrue(nomad.drained.isEmpty(), "purged or down nodes must skip Nomad drain")
+        assertEquals(listOf("n-2"), nomad.purged)
+        assertEquals(2, outcome.launched.size, "retired aging/expired instances must be replaced within desired")
+    }
+
+    @Test fun `previously ready instance lost from Nomad is reaped after grace while never-ready boot stays with CapacityStartup`() {
+        val pool = poolDef(maxNodes = 2)
+        var now = 1_766_300_000_000L
+        val nowSec = now / 1000L
+        fun inst(n: Int) = OciInstance(
+            id = instId(n), displayName = "lab-$n", lifecycleState = "RUNNING",
+            shape = "VM.Standard.E4.Flex", availabilityDomain = "AD-1", createdAt = now - 1_800_000L,
+            freeformTags = OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, nowSec + 1500),
+        )
+        val cloud = FakeOciCloud(listOf(inst(1), inst(2)))
+        val nomadNodes = mutableListOf(
+            NomadNodeSummary("n-1", OciLabels.capacityId(instId(1)), "ready", eligible = true, draining = false),
+        )
+        val nomad = FakeNomadDrain(nodeList = nomadNodes)
+        val seenReady = mutableSetOf<String>()
+        val missingSince = mutableMapOf<String, Long>()
+
+        // Tick 1: inst 1 is ready; inst 2 never registered (no startup retirement in grant).
+        val first = OciCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { "tok" },
+            seenReadyIds = seenReady, missingSinceMs = missingSince, nowMs = { now }, drainWaitMs = 0L,
+        )
+        assertTrue(first.deleted.isEmpty())
+        assertEquals(setOf(instId(1)), seenReady)
+
+        // Tick 2: inst 1's Nomad node disappears (purged after going down). Not reaped before grace expires.
+        nomadNodes.clear()
+        now += 10_000L
+        val beforeGrace = OciCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { "tok" },
+            seenReadyIds = seenReady, missingSinceMs = missingSince, nowMs = { now }, drainWaitMs = 0L,
+        )
+        assertTrue(beforeGrace.deleted.isEmpty())
+
+        // Tick 3: once LOST_NODE_REAP_GRACE_MS elapses, inst 1 is terminated and replaced, while never-ready inst 2 is untouched.
+        now += OciCapacityAdapter.LOST_NODE_REAP_GRACE_MS
+        val afterGrace = OciCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { "tok" },
+            seenReadyIds = seenReady, missingSinceMs = missingSince, nowMs = { now }, drainWaitMs = 0L,
+        )
+        assertEquals(listOf(instId(1)), afterGrace.deleted)
+        assertEquals(1, afterGrace.launched.size)
+        assertTrue(cloud.instances.any { it.id == instId(2) }, "never-ready instance must stay under CapacityStartup circuit control")
+    }
+
+    @Test fun `Step 0 committed retirement tolerates 404 on Nomad drain and skips drain for STOPPED instances`() {
+        val pool = poolDef(maxNodes = 2)
+        val now = 1_766_300_000_000L
+        val tags = OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, now / 1000L + 1500)
+        val cloud = FakeOciCloud(listOf(
+            OciInstance(instId(1), "stopped", "STOPPED", "VM.Standard.E4.Flex", "AD-1", now - 60_000L, tags),
+            OciInstance(instId(2), "purged", "RUNNING", "VM.Standard.E4.Flex", "AD-1", now - 60_000L, tags),
+        ))
+        val drained = mutableListOf<String>()
+        val nomad = object : NomadNodeDrain {
+            override fun nodes(nodeClass: String) = emptyList<NomadNodeSummary>()
+            override fun hasActiveAllocations(nodeId: String) = false
+            override fun setEligibility(nodeId: String, eligible: Boolean) = Unit
+            override fun drain(nodeId: String, deadlineSeconds: Long) {
+                drained += nodeId
+                if (nodeId == "n-2") throw ProviderError("NOMAD_HTTP_404", 404)
+            }
+            override fun purge(nodeId: String) = Unit
+        }
+        val outcome = OciCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 0, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { error("no launch") },
+            drainingIds = mutableSetOf(instId(1), instId(2)),
+            drainingNodes = mutableMapOf(instId(1) to "n-1", instId(2) to "n-2"),
+            nowMs = { now }, drainWaitMs = 0L,
+        )
+        assertEquals(setOf(instId(1), instId(2)), outcome.deleted.toSet())
+        assertEquals(listOf("n-2"), drained, "STOPPED instance skips drain; 404 on purged node still terminates instance")
+    }
 }

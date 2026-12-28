@@ -305,7 +305,8 @@ class CapacityCollector(
                 !instance.draining && node.state !in setOf(CapacityNodeState.READY, CapacityNodeState.DRAINING) &&
                     node.id in startup.retiring && node.id !in startup.everReady &&
                     (node.id !in registered || startup.retiring.getValue(node.id).authorized) -> node.copy(state = CapacityNodeState.REPLACING)
-                node.id !in registered && CapacityStartup.expired(instance, at) -> node.copy(state = CapacityNodeState.UNAVAILABLE)
+                !instance.draining && node.state != CapacityNodeState.DRAINING &&
+                    node.id !in registered && CapacityStartup.expired(instance, at) -> node.copy(state = CapacityNodeState.UNAVAILABLE)
                 else -> node
             }
         }
@@ -379,9 +380,14 @@ class CapacityCollector(
         state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired,
             spotWaitingSince = spotWaitingSince, reclaims = reclaims)
         saveState()
-        val startupFailures = instances.filter { CapacityStartup.key(it) !in registered && CapacityStartup.expired(it, at) }
-            .groupBy { it.pool }.mapValues { (_, failed) -> "${failed.size} instances exceeded Nomad registration grace; replacement pending" } +
-            blocked.associateWith { "startup replacement circuit open after ${CapacityStartup.MAX_REPLACEMENTS} distinct authorizations; review startup failure or register a healthy new worker" }
+        val unregisteredExpired = instances.filter { !it.draining && CapacityStartup.key(it) !in registered && CapacityStartup.expired(it, at) }
+        val startupFailures = unregisteredExpired.groupBy { it.pool }.mapValues { (_, failed) ->
+            val (lost, neverJoined) = failed.partition { CapacityStartup.key(it) in startup.everReady }
+            buildList {
+                if (neverJoined.isNotEmpty()) add("${neverJoined.size} instances exceeded Nomad registration grace; replacement pending")
+                if (lost.isNotEmpty()) add("${lost.size} previously ready instances lost Nomad registration; awaiting provider retirement")
+            }.joinToString("; ")
+        } + blocked.associateWith { "startup replacement circuit open after ${CapacityStartup.MAX_REPLACEMENTS} distinct authorizations; review startup failure or register a healthy new worker" }
         scaler = ScalerWatch.observe(scaler, decision.desired, instances, pools.keys - stalePools, at)
         val stalled = ScalerWatch.stalled(scaler, at)
         if (ScalerWatch.restartDue(scaler, at)) requestScalerRestart(stalled.keys, at)

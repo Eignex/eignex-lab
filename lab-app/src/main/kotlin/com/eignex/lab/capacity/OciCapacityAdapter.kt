@@ -58,6 +58,8 @@ object OciCapacityAdapter {
     const val LIMIT_BACKOFF_MS = 120_000L
     /** Pause scale-out launches after OCI reports HTTP 429 TooManyRequests so the tenant bucket refills. */
     const val RATE_LIMIT_BACKOFF_MS = 60_000L
+    /** Wait before terminating a previously-ready instance whose Nomad node disappeared (e.g. purged after going down). */
+    const val LOST_NODE_REAP_GRACE_MS = 120_000L
 
     private val CAPACITY_EXHAUSTION_CODES = setOf(
         OciRestCloud.OUT_OF_HOST_CAPACITY,
@@ -303,6 +305,8 @@ object OciCapacityAdapter {
         issueBootstrapToken: (String) -> String,
         drainingIds: MutableSet<String> = ConcurrentHashMap.newKeySet(),
         drainingNodes: MutableMap<String, String> = ConcurrentHashMap(),
+        seenReadyIds: MutableSet<String> = ConcurrentHashMap.newKeySet(),
+        missingSinceMs: MutableMap<String, Long> = ConcurrentHashMap(),
         nowMs: () -> Long = System::currentTimeMillis,
         instanceNameSuffix: () -> String = ::randomHexSuffix,
         seenNonces: MutableMap<String, Long>? = null,
@@ -321,6 +325,8 @@ object OciCapacityAdapter {
         val presentIds = allInstances.map { it.id }.toSet()
         drainingIds.retainAll(presentIds)
         drainingNodes.keys.retainAll(presentIds)
+        seenReadyIds.retainAll(presentIds)
+        missingSinceMs.keys.retainAll(presentIds)
 
         val renewed = mutableListOf<String>()
         val deleted = mutableListOf<String>()
@@ -339,15 +345,22 @@ object OciCapacityAdapter {
         // 0. Finish any previously committed retirements regardless of recalculated desired count.
         for (instance in allInstances.filter { it.id in drainingIds && it.lifecycleState != "TERMINATING" }) {
             val nodeId = drainingNodes[instance.id]
-            if (nodeId != null) {
-                nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
-                awaitEmptyDrain(nodeId)
+            if (nodeId != null && instance.lifecycleState != "STOPPED") {
+                val missing = try {
+                    nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
+                    false
+                } catch (error: ProviderError) {
+                    if (error.status == 404) true else throw error
+                }
+                if (!missing) awaitEmptyDrain(nodeId)
             }
             cloud.terminateInstance(instance.id)
             if (nodeId != null) {
                 try { nomad.purge(nodeId) } catch (_: Exception) {}
                 drainingNodes.remove(instance.id)
             }
+            seenReadyIds.remove(instance.id)
+            missingSinceMs.remove(instance.id)
             deleted += instance.id
         }
 
@@ -361,17 +374,23 @@ object OciCapacityAdapter {
                 nomadByCap[OciLabels.capacityId(instance.id)]?.let { node ->
                     try { nomad.purge(node.id) } catch (_: Exception) {}
                 }
+                seenReadyIds.remove(instance.id)
+                missingSinceMs.remove(instance.id)
                 deleted += instance.id
             }
         }
 
         val liveInstances = allInstances.filter { it.lifecycleState !in DRAINING_STATES && it.id !in drainingIds }.toMutableList()
 
-        // 1. Renew leases on instances staying active, and proactively cordon instances nearing the 6h lifetime cap.
-        val lifetimeDrainAtMs = OciExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L - LIFETIME_DRAIN_MARGIN_MS
+        // 1. Renew leases on instances staying active, enforce the 6h lifetime cap, proactively cordon aging
+        //    instances, and reap previously-ready instances whose Nomad node has disappeared (e.g. purged after down).
+        val maxAgeMs = OciExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L
+        val lifetimeDrainAtMs = maxAgeMs - LIFETIME_DRAIN_MARGIN_MS
+        val expiredIds = liveInstances.filter { i -> i.createdAt != null && at - i.createdAt!! >= maxAgeMs }.mapTo(hashSetOf()) { it.id }
         val agingIds = liveInstances.filter { i -> i.createdAt != null && at - i.createdAt!! >= lifetimeDrainAtMs }.mapTo(hashSetOf()) { it.id }
         if (desired > 0) {
             for (instance in liveInstances) {
+                if (instance.id in expiredIds) continue
                 val currentLease = OciLabels.leaseUntil(instance.freeformTags)
                 if (currentLease < nowSec + LEASE_RENEW_THRESHOLD_SECONDS) {
                     val updated = instance.freeformTags + OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, leaseUntil)
@@ -380,28 +399,68 @@ object OciCapacityAdapter {
                 }
             }
         }
-        val nomadByCapForHealth = if (agingIds.isNotEmpty() || desired >= liveInstances.size && liveInstances.isNotEmpty()) {
+        val nomadByCapForHealth = if (liveInstances.isNotEmpty()) {
             runCatching { latestNomadNodes(nomad, pool.nodeClass) }.getOrNull()
         } else null
         if (nomadByCapForHealth != null) {
-            for (instance in liveInstances.toList()) {
-                val node = nomadByCapForHealth[OciLabels.capacityId(instance.id)] ?: continue
+            for (instance in liveInstances) {
+                val node = nomadByCapForHealth[OciLabels.capacityId(instance.id)]
+                if (node != null) {
+                    missingSinceMs.remove(instance.id)
+                    if (node.status == "ready") seenReadyIds += instance.id
+                }
+            }
+        }
+
+        fun retireInstance(instance: OciInstance, node: NomadNodeSummary?, drainLive: Boolean) {
+            val drainNode = node?.takeIf { drainLive && it.status != "down" }
+            if (drainNode != null) drainingNodes[instance.id] = drainNode.id
+            drainingIds += instance.id
+            if (drainNode != null) {
+                val missing = try {
+                    nomad.drain(drainNode.id, DRAIN_DEADLINE_SECONDS)
+                    false
+                } catch (error: ProviderError) {
+                    if (error.status == 404) true else throw error
+                }
+                if (!missing) awaitEmptyDrain(drainNode.id)
+            }
+            cloud.terminateInstance(instance.id)
+            if (node != null) {
+                try { nomad.purge(node.id) } catch (_: Exception) {}
+            }
+            drainingNodes.remove(instance.id)
+            seenReadyIds.remove(instance.id)
+            missingSinceMs.remove(instance.id)
+            liveInstances.removeAll { it.id == instance.id }
+            deleted += instance.id
+        }
+
+        for (instance in liveInstances.toList()) {
+            val node = nomadByCapForHealth?.get(OciLabels.capacityId(instance.id))
+            if (instance.id in expiredIds) {
+                if (node != null && node.status != "down" && node.eligible && !node.draining) {
+                    try { nomad.setEligibility(node.id, false) } catch (_: Exception) {}
+                }
+                retireInstance(instance, node, drainLive = true)
+            } else if (nomadByCapForHealth != null) {
                 if (instance.id in agingIds) {
-                    if (node.eligible && !node.draining) {
-                        try { nomad.setEligibility(node.id, false) } catch (_: Exception) { continue }
+                    if (node == null || node.status == "down") {
+                        retireInstance(instance, node, drainLive = false)
+                    } else {
+                        if (node.eligible && !node.draining) {
+                            try { nomad.setEligibility(node.id, false) } catch (_: Exception) { continue }
+                        }
+                        if (!nomad.hasActiveAllocations(node.id)) {
+                            retireInstance(instance, node, drainLive = true)
+                        }
                     }
-                    if (!nomad.hasActiveAllocations(node.id)) {
-                        drainingNodes[instance.id] = node.id
-                        drainingIds += instance.id
-                        nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
-                        awaitEmptyDrain(node.id)
-                        cloud.terminateInstance(instance.id)
-                        try { nomad.purge(node.id) } catch (_: Exception) {}
-                        drainingNodes.remove(instance.id)
-                        liveInstances.removeAll { it.id == instance.id }
-                        deleted += instance.id
+                } else if (node == null && instance.id in seenReadyIds) {
+                    val missingSince = missingSinceMs.putIfAbsent(instance.id, at) ?: at
+                    if (at - missingSince >= LOST_NODE_REAP_GRACE_MS) {
+                        retireInstance(instance, null, drainLive = false)
                     }
-                } else if (desired >= liveInstances.size && node.status == "ready" && !node.eligible && !node.draining) {
+                } else if (node != null && desired >= liveInstances.size && node.status == "ready" && !node.eligible && !node.draining) {
                     try { nomad.setEligibility(node.id, true) } catch (_: Exception) {}
                 }
             }
@@ -565,6 +624,8 @@ object OciCapacityAdapter {
         val capacityTokenFile = Path.of(config.text("capacityTokenFile"))
         val drainingByPool = ConcurrentHashMap<String, MutableSet<String>>()
         val drainingNodesByPool = ConcurrentHashMap<String, MutableMap<String, String>>()
+        val seenReadyByPool = ConcurrentHashMap<String, MutableSet<String>>()
+        val missingSinceByPool = ConcurrentHashMap<String, MutableMap<String, Long>>()
         val failuresByPool = ConcurrentHashMap<String, String>()
         val shortagesByPool = ConcurrentHashMap<String, Long>()
         val launchBackoffUntilByPool = ConcurrentHashMap<String, Long>()
@@ -614,6 +675,8 @@ object OciCapacityAdapter {
                         val grant = CapacityAdapter.grant(coordinator, pool.pool, key)
                         val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
                         val drainingNodes = drainingNodesByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap() }
+                        val seenReady = seenReadyByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
+                        val missingSince = missingSinceByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap() }
                         val now = System.currentTimeMillis()
                         val launchAllowed = now >= (launchBackoffUntilByPool[pool.pool] ?: 0L)
                         val outcome = reconcilePool(
@@ -627,6 +690,8 @@ object OciCapacityAdapter {
                             },
                             drainingIds = draining,
                             drainingNodes = drainingNodes,
+                            seenReadyIds = seenReady,
+                            missingSinceMs = missingSince,
                             seenNonces = seenNonces,
                             launchAllowed = launchAllowed,
                         )

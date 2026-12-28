@@ -247,6 +247,34 @@ class CapacityCollectorTest {
         assertEquals(2, durable.failed.getValue(pool.id).size, "old history remains charged without blocking the next exact identity")
     }
 
+    @Test fun `previously ready instance losing Nomad registration reports provider retirement and draining stays draining`() {
+        at = 4_000_000
+        val instance = CapacityInstance("i-was-ready", pool.id, launchedAt = at - CapacityStartup.GRACE_MS - 60_000)
+        control.full = buildJsonObject {
+            put("ID", "ready-node"); put("NodeClass", pool.nodeClass); put("Status", "ready"); put("ModifyIndex", 1)
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, instance.id) }
+        }
+        sample(listOf(instance))
+        val c = collector(); c.collect()
+        assertEquals(CapacityNodeState.READY, c.snapshot().nodes.single().state)
+        assertTrue(c.snapshot().failures.isEmpty())
+
+        // Nomad node disappears (e.g. purged after going down) while provider still lists instance as live.
+        control.full = null
+        c.collect()
+        assertEquals(CapacityNodeState.UNAVAILABLE, c.snapshot().nodes.single().state)
+        assertEquals(
+            "1 previously ready instances lost Nomad registration; awaiting provider retirement",
+            c.snapshot().failures[pool.id],
+        )
+
+        // Once the provider begins terminating it, state stays DRAINING and the failure clears.
+        sample(listOf(instance.copy(draining = true, countedInTarget = false)))
+        c.collect()
+        assertEquals(CapacityNodeState.DRAINING, c.snapshot().nodes.single().state)
+        assertTrue(c.snapshot().failures.isEmpty())
+    }
+
     @Test fun `expired capacity sample cannot authorize startup retirement`() {
         at = 4_000_000
         sample(listOf(CapacityInstance("i-overdue", pool.id, launchedAt = at - CapacityStartup.GRACE_MS)))
