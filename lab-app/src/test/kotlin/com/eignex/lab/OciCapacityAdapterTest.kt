@@ -18,6 +18,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.http.HttpClient
 import java.nio.file.Files
 import kotlin.test.*
 
@@ -554,5 +558,71 @@ class OciCapacityAdapterTest {
         )
         assertEquals(setOf(instId(1), instId(2)), outcome.deleted.toSet())
         assertEquals(listOf("n-2"), drained, "STOPPED instance skips drain; 404 on purged node still terminates instance")
+    }
+
+    @Test fun `Step 0 committed retirement finishes when Nomad returns HTTP 500 node not found and unblocks lease renewal`() {
+        val pool = poolDef(maxNodes = 2)
+        val now = 1_766_300_000_000L
+        val nowSec = now / 1000L
+        val tokenFile = Files.createTempFile(root, "nomad-oci-token", ".txt").also { Files.writeString(it, "secret-token") }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        var drainCalls = 0
+        var purgeCalls = 0
+        server.createContext("/") { ex ->
+            val (status, body) = when (ex.requestURI.path) {
+                "/v1/node/n-purged/drain" -> {
+                    drainCalls++
+                    500 to "node not found"
+                }
+                "/v1/node/n-purged/purge" -> {
+                    purgeCalls++
+                    500 to "node not found"
+                }
+                "/v1/nodes" -> 200 to """[{"ID":"n-live","NodeClass":"${pool.nodeClass}"}]"""
+                "/v1/node/n-live" -> 200 to """{"ID":"n-live","Status":"ready","SchedulingEligibility":"eligible","Drain":false,"CreateIndex":1,"Meta":{"${CapacityWire.CAPACITY_ID_META}":"${OciLabels.capacityId(instId(2))}"}}"""
+                else -> 404 to "not found"
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val nomad = NomadHttpNodeDrain(
+                address = URI.create("http://127.0.0.1:${server.address.port}"),
+                tokenFile = tokenFile,
+                client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(),
+            )
+            // inst 1: previously committed to drainingIds/drainingNodes, whose Nomad node was later purged.
+            // inst 2: healthy live instance whose lease needs renewal.
+            val cloud = FakeOciCloud(listOf(
+                OciInstance(instId(1), "stuck", "RUNNING", "VM.Standard.E4.Flex", "AD-1", now - 7 * 3_600_000L,
+                    OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, nowSec - 600)),
+                OciInstance(instId(2), "live", "RUNNING", "VM.Standard.E4.Flex", "AD-1", now - 3_600_000L,
+                    OciLabels.instanceTags(pool.deploymentId, pool.pool, pool.ownership, nowSec + 300)),
+            ))
+            val drainingIds = mutableSetOf(instId(1))
+            val drainingNodes = mutableMapOf(instId(1) to "n-purged")
+            val outcome = OciCapacityAdapter.reconcilePool(
+                pool = pool,
+                grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+                key = key,
+                cloud = cloud,
+                nomad = nomad,
+                issueBootstrapToken = { "tok" },
+                drainingIds = drainingIds,
+                drainingNodes = drainingNodes,
+                nowMs = { now },
+                drainWaitMs = 0L,
+            )
+            assertEquals(1, drainCalls)
+            assertEquals(0, purgeCalls, "missing node must skip redundant purge")
+            assertEquals(listOf(instId(1)), outcome.deleted, "stuck instance must be terminated despite Nomad 500 node not found")
+            assertTrue(instId(1) !in drainingNodes)
+            assertEquals(listOf(instId(2)), outcome.renewed, "unblocked pool must renew healthy node lease")
+            assertEquals(1, outcome.launched.size, "unblocked pool must launch replacement up to desired")
+        } finally {
+            server.stop(0)
+        }
     }
 }

@@ -109,7 +109,7 @@ variable "pools" {
     ocpus                = optional(number)
     memory_in_gbs        = optional(number)
     image_id             = string
-    boot_volume_size_gb  = optional(number, 50)
+    boot_volume_size_gb  = optional(number, 100)
     preemptible          = optional(bool, true)
     vcpus                = number
     memory_mib           = number

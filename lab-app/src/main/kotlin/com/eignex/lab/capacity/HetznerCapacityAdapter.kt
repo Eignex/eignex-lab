@@ -12,7 +12,10 @@ import com.eignex.lab.cloud.hetzner.HetznerLabels
 import com.eignex.lab.cloud.hetzner.HetznerRestCloud
 import com.eignex.lab.cloud.hetzner.HetznerServer
 import com.eignex.lab.domain.CapacityWire
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -33,6 +36,7 @@ import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyStore
@@ -40,6 +44,9 @@ import java.security.SecureRandom
 import java.time.Duration
 import java.util.HexFormat
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -72,6 +79,7 @@ class NomadHttpNodeDrain(
     private val tokenFile: Path,
     private val client: HttpClient,
     private val namespace: String = "default",
+    private val requestTimeout: Duration = Duration.ofSeconds(10),
 ) : HetznerNodeDrain {
     init {
         require(address.scheme == "https" || (address.scheme == "http" && address.host in setOf("127.0.0.1", "localhost", "::1"))) {
@@ -99,10 +107,24 @@ class NomadHttpNodeDrain(
         }
     }
 
-    override fun hasActiveAllocations(nodeId: String): Boolean =
-        request("GET", "/v1/node/${encode(nodeId)}/allocations", allowMissing = true)?.jsonArray.orEmpty()
-            .map { it.jsonObject }
-            .any { it["ClientStatus"]?.jsonPrimitive?.contentOrNull in setOf("pending", "running", "unknown") }
+    override fun hasActiveAllocations(nodeId: String): Boolean {
+        val escaped = nodeId.replace("\\", "\\\\").replace("\"", "\\\"")
+        val filter = "NodeID == \"$escaped\" and (ClientStatus == \"pending\" or ClientStatus == \"running\" or ClientStatus == \"unknown\")"
+        val rows = try {
+            requestAllocationRows(
+                "/v1/allocations",
+                query = "task_states=false&resources=false&filter=${encode(filter)}",
+            )
+        } catch (error: ProviderError) {
+            // Fall back to streaming /v1/node/<id>/allocations if the ACL token lacks namespace:read-job.
+            if (error.status == 403) {
+                requestAllocationRows("/v1/node/${encode(nodeId)}/allocations")
+            } else {
+                throw error
+            }
+        }
+        return rows.any { it.ClientStatus in ACTIVE_CLIENT_STATUSES }
+    }
 
     override fun setEligibility(nodeId: String, eligible: Boolean) {
         request(
@@ -133,21 +155,106 @@ class NomadHttpNodeDrain(
         request("POST", "/v1/node/${encode(nodeId)}/purge", allowMissing = true)
     }
 
-    private fun request(method: String, path: String, body: JsonElement? = null, allowMissing: Boolean = false): JsonElement? {
-        val uri = URI.create(address.toString().trimEnd('/') + path + "?namespace=${encode(namespace)}")
-        val req = HttpRequest.newBuilder(uri)
-            .timeout(Duration.ofSeconds(10))
+    private fun request(
+        method: String,
+        path: String,
+        body: JsonElement? = null,
+        allowMissing: Boolean = false,
+        query: String? = null,
+    ): JsonElement? {
+        val raw = requestRaw(method, path, body, allowMissing, query) ?: return null
+        return raw.takeIf { it.isNotBlank() }?.let(Json::parseToJsonElement)
+    }
+
+    private fun buildUri(path: String, query: String? = null): URI = URI.create(
+        address.toString().trimEnd('/') + path + "?namespace=${encode(namespace)}" +
+            (query?.takeIf { it.isNotEmpty() }?.let { "&$it" } ?: "")
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun requestAllocationRows(path: String, query: String? = null): List<AllocationStatusRow> {
+        val deadlineNanos = System.nanoTime() + requestTimeout.toNanos()
+        val req = HttpRequest.newBuilder(buildUri(path, query))
+            .timeout(requestTimeout)
+            .header("X-Nomad-Token", Files.readString(tokenFile).trim())
+            .header("Content-Type", "application/json")
+            .GET()
+            .build()
+        val response = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
+        val stream = response.body()
+        val timedOut = AtomicBoolean(false)
+        val remainingNanos = (deadlineNanos - System.nanoTime()).coerceAtLeast(1L)
+        val timeoutTask = BODY_TIMEOUT_SCHEDULER.schedule({
+            timedOut.set(true)
+            try { stream.close() } catch (_: Exception) {}
+        }, remainingNanos, TimeUnit.NANOSECONDS)
+        try {
+            stream.use { input ->
+                val status = response.statusCode()
+                if (status == 404) return emptyList()
+                if (status !in 200..299) {
+                    val errBody = String(input.readNBytes(4096), Charsets.UTF_8)
+                    if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out")
+                    if (isNodeNotFound(status, errBody)) return emptyList()
+                    throw ProviderError("NOMAD_HTTP_$status", status)
+                }
+                val buffered = input.buffered()
+                buffered.mark(1)
+                if (buffered.read() == -1) {
+                    if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out")
+                    return emptyList()
+                }
+                buffered.reset()
+                val rows = COMPACT_JSON.decodeFromStream<List<AllocationStatusRow>>(buffered)
+                if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out")
+                return rows
+            }
+        } catch (error: Exception) {
+            if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out").apply { initCause(error) }
+            throw error
+        } finally {
+            timeoutTask.cancel(false)
+        }
+    }
+
+    private fun requestRaw(
+        method: String,
+        path: String,
+        body: JsonElement? = null,
+        allowMissing: Boolean = false,
+        query: String? = null,
+    ): String? {
+        val req = HttpRequest.newBuilder(buildUri(path, query))
+            .timeout(requestTimeout)
             .header("X-Nomad-Token", Files.readString(tokenFile).trim())
             .header("Content-Type", "application/json")
             .method(method, body?.let { HttpRequest.BodyPublishers.ofString(it.toString()) } ?: HttpRequest.BodyPublishers.noBody())
             .build()
         val response = client.send(req, HttpResponse.BodyHandlers.ofString())
-        if (allowMissing && response.statusCode() == 404) return null
+        val notFound = isNodeNotFound(response.statusCode(), response.body())
+        if (allowMissing && notFound) return null
+        if (notFound) throw ProviderError(NODE_NOT_FOUND_CODE, 404)
         if (response.statusCode() !in 200..299) throw ProviderError("NOMAD_HTTP_${response.statusCode()}", response.statusCode())
-        return response.body().takeIf { it.isNotBlank() }?.let(Json::parseToJsonElement)
+        return response.body()
     }
 
+    @Serializable
+    private data class AllocationStatusRow(
+        val ClientStatus: String? = null,
+    )
+
     companion object {
+        const val NODE_NOT_FOUND_CODE = "NOMAD_NODE_NOT_FOUND"
+        private val ACTIVE_CLIENT_STATUSES = setOf("pending", "running", "unknown")
+        private val COMPACT_JSON = Json { ignoreUnknownKeys = true }
+        private val BODY_TIMEOUT_SCHEDULER = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "nomad-drain-body-timeout").apply { isDaemon = true }
+        }
+
+        /** Nomad returns HTTP 500 with body `node not found` (not 404) on POST /v1/node/<id>/{drain,eligibility,purge}. */
+        internal fun isNodeNotFound(status: Int, body: String): Boolean =
+            status == 404 || (status == 500 && body.trim().equals("node not found", ignoreCase = true))
+
         fun fromConfig(nomad: JsonObject): NomadHttpNodeDrain {
             val address = URI.create(nomad.text("address"))
             val tokenFile = Path.of(nomad.text("tokenFile"))
@@ -159,7 +266,11 @@ class NomadHttpNodeDrain(
                     Path.of(nomad.text("passwordFile")),
                 )
             } else {
-                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()
+                HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .connectTimeout(Duration.ofSeconds(5))
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .build()
             }
             return NomadHttpNodeDrain(address, tokenFile, httpClient, namespace)
         }
@@ -171,7 +282,12 @@ class NomadHttpNodeDrain(
                 val key = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(load(keys), password) }
                 val ca = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(load(trust)) }
                 val tls = SSLContext.getInstance("TLS").apply { init(key.keyManagers, ca.trustManagers, null) }
-                return HttpClient.newBuilder().sslContext(tls).connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()
+                return HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .sslContext(tls)
+                    .connectTimeout(Duration.ofSeconds(5))
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .build()
             } finally {
                 password.fill('\u0000')
             }
@@ -441,10 +557,11 @@ object HetznerCapacityAdapter {
         }
 
         // 0. Finish any previously committed retirements (scale-in or startup) regardless of recalculated desired count.
-        for (server in allServers.filter { it.id in drainingIds }) {
+        for (server in allServers.filter { it.id in drainingIds && it.status != "deleting" }) {
             val nodeId = drainingNodes[server.id]
+            var missing = false
             if (nodeId != null && server.status != "off") {
-                val missing = try {
+                missing = try {
                     nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
                     false
                 } catch (error: ProviderError) {
@@ -454,7 +571,9 @@ object HetznerCapacityAdapter {
             }
             cloud.deleteServer(server.id)
             if (nodeId != null) {
-                try { nomad.purge(nodeId) } catch (_: Exception) {}
+                if (!missing) {
+                    try { nomad.purge(nodeId) } catch (_: Exception) {}
+                }
                 drainingNodes.remove(server.id)
             }
             seenReadyIds.remove(server.id)
@@ -514,8 +633,9 @@ object HetznerCapacityAdapter {
             val drainNode = node?.takeIf { drainLive && it.status != "down" }
             if (drainNode != null) drainingNodes[server.id] = drainNode.id
             drainingIds += server.id
+            var missing = false
             if (drainNode != null) {
-                val missing = try {
+                missing = try {
                     nomad.drain(drainNode.id, DRAIN_DEADLINE_SECONDS)
                     false
                 } catch (error: ProviderError) {
@@ -524,7 +644,7 @@ object HetznerCapacityAdapter {
                 if (!missing) awaitEmptyDrain(drainNode.id)
             }
             cloud.deleteServer(server.id)
-            if (node != null) {
+            if (node != null && !missing) {
                 try { nomad.purge(node.id) } catch (_: Exception) {}
             }
             drainingNodes.remove(server.id)
@@ -547,7 +667,14 @@ object HetznerCapacityAdapter {
                         retireServer(server, node, drainLive = false)
                     } else {
                         if (node.eligible && !node.draining) {
-                            try { nomad.setEligibility(node.id, false) } catch (_: Exception) { continue }
+                            try {
+                                nomad.setEligibility(node.id, false)
+                            } catch (error: ProviderError) {
+                                if (error.status == 404) {
+                                    retireServer(server, null, drainLive = false)
+                                }
+                                continue
+                            } catch (_: Exception) { continue }
                         }
                         // Once an aging server drains empty (verified after cordoning), retire it immediately so Step 3
                         // can launch a fresh replacement instead of stranding the pool at maxNodes until hard expiry.
@@ -640,22 +767,47 @@ object HetznerCapacityAdapter {
                 val capacityId = HetznerLabels.capacityId(server.id)
                 val node = nomadByCapacityId[capacityId] ?: continue
                 if (nomad.hasActiveAllocations(node.id)) continue
+                var nodeMissing = false
                 // Fence new placements first, then re-verify emptiness before deleting the server.
-                if (node.eligible) nomad.setEligibility(node.id, false)
-                try {
-                    if (nomad.hasActiveAllocations(node.id)) continue
-                    // Commit before drain or delete. Step 0 retries either operation regardless of desired.
-                    drainingNodes[server.id] = node.id
-                    drainingIds += server.id
-                } finally {
-                    // An allocation race or a failed recheck must undo only our own eligibility change.
-                    if (node.eligible && server.id !in drainingIds) nomad.setEligibility(node.id, true)
+                if (node.eligible) {
+                    try {
+                        nomad.setEligibility(node.id, false)
+                    } catch (error: ProviderError) {
+                        if (error.status == 404) nodeMissing = true else throw error
+                    }
                 }
-                nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
-                awaitEmptyDrain(node.id)
-                cloud.deleteServer(server.id)
-                try { nomad.purge(node.id) } catch (_: Exception) {}
-                drainingNodes.remove(server.id)
+                if (!nodeMissing) {
+                    try {
+                        if (nomad.hasActiveAllocations(node.id)) continue
+                        // Commit before drain or delete. Step 0 retries either operation regardless of desired.
+                        drainingNodes[server.id] = node.id
+                        drainingIds += server.id
+                    } finally {
+                        // An allocation race or a failed recheck must undo only our own eligibility change.
+                        if (node.eligible && server.id !in drainingIds) {
+                            try { nomad.setEligibility(node.id, true) } catch (error: ProviderError) {
+                                if (error.status != 404) throw error
+                            }
+                        }
+                    }
+                    val missing = try {
+                        nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
+                        false
+                    } catch (error: ProviderError) {
+                        if (error.status == 404) true else throw error
+                    }
+                    if (!missing) awaitEmptyDrain(node.id)
+                    cloud.deleteServer(server.id)
+                    if (!missing) {
+                        try { nomad.purge(node.id) } catch (_: Exception) {}
+                    }
+                    drainingNodes.remove(server.id)
+                } else {
+                    drainingIds += server.id
+                    cloud.deleteServer(server.id)
+                }
+                seenReadyIds.remove(server.id)
+                missingSinceMs.remove(server.id)
                 deleted += server.id
                 removed++
             }
