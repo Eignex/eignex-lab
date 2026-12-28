@@ -18,6 +18,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.net.URI
+import java.net.http.HttpClient
 import java.nio.file.Files
 import kotlin.test.*
 
@@ -504,5 +508,92 @@ class HetznerCapacityAdapterTest {
             seenReadyIds = seenReady, missingSinceMs = missingSince, nowMs = { now },
         )
         assertEquals(listOf(11L), reaped.deleted)
+    }
+
+    @Test fun `NomadHttpNodeDrain normalizes HTTP 500 node not found and queries filtered allocations`() {
+        val tokenFile = Files.createTempFile(root, "nomad-token", ".txt").also { Files.writeString(it, "secret-token") }
+        val requests = mutableListOf<String>()
+        var allocsBody = "[]"
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val target = "${ex.requestMethod} ${ex.requestURI.rawPath}?${ex.requestURI.rawQuery.orEmpty()}"
+            requests += target
+            val (status, body) = when {
+                ex.requestURI.path == "/v1/node/missing-node/drain" -> 500 to "node not found"
+                ex.requestURI.path == "/v1/node/missing-node/eligibility" -> 500 to "node not found"
+                ex.requestURI.path == "/v1/node/missing-node/purge" -> 500 to "node not found"
+                ex.requestURI.path == "/v1/node/broken-node/drain" -> 500 to "No cluster leader"
+                ex.requestURI.path == "/v1/allocations" -> 200 to allocsBody
+                else -> 404 to "not found"
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val nomad = NomadHttpNodeDrain(
+                address = URI.create("http://127.0.0.1:${server.address.port}"),
+                tokenFile = tokenFile,
+                client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(),
+            )
+
+            val drainMissing = assertFailsWith<ProviderError> { nomad.drain("missing-node", 60L) }
+            assertEquals(404, drainMissing.status)
+            assertEquals(NomadHttpNodeDrain.NODE_NOT_FOUND_CODE, drainMissing.code)
+
+            val eligMissing = assertFailsWith<ProviderError> { nomad.setEligibility("missing-node", false) }
+            assertEquals(404, eligMissing.status)
+            assertEquals(NomadHttpNodeDrain.NODE_NOT_FOUND_CODE, eligMissing.code)
+
+            // purge uses allowMissing = true and must succeed quietly on Nomad's 500 "node not found".
+            nomad.purge("missing-node")
+
+            // Genuine server errors must still surface as HTTP 500.
+            val drainBroken = assertFailsWith<ProviderError> { nomad.drain("broken-node", 60L) }
+            assertEquals(500, drainBroken.status)
+            assertEquals("NOMAD_HTTP_500", drainBroken.code)
+
+            // hasActiveAllocations uses filtered /v1/allocations without task_states/resources, not /v1/node/<id>/allocations.
+            assertFalse(nomad.hasActiveAllocations("n-1"))
+            val allocReq = requests.last()
+            assertTrue(allocReq.startsWith("GET /v1/allocations?"), "must query /v1/allocations: $allocReq")
+            assertTrue("task_states=false" in allocReq && "resources=false" in allocReq, "must omit heavy fields: $allocReq")
+            assertTrue("filter=" in allocReq && "n-1" in allocReq, "must filter by NodeID and active ClientStatus: $allocReq")
+
+            allocsBody = """[{"ID":"a-1","ClientStatus":"complete","Ignored":{"deep":123}}]"""
+            assertFalse(nomad.hasActiveAllocations("n-1"))
+
+            allocsBody = """[{"ID":"a-2","ClientStatus":"running","ExtraField":"ignored"}]"""
+            assertTrue(nomad.hasActiveAllocations("n-1"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun `Step 4 scale-in tolerates node disappearing before drain`() {
+        val pool = poolDef(maxNodes = 2)
+        val now = 1_766_300_000_000L
+        val tags = HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, now / 1000L + 1500)
+        val cloud = FakeHetznerCloud(listOf(
+            HetznerServer(10L, "lab-10", "running", "cx43", "hel1", now - 3_500_000L, tags),
+        ))
+        var purged = false
+        val nomad = object : HetznerNodeDrain {
+            override fun nodes(nodeClass: String) = listOf(NomadNodeSummary("n-10", "hetzner/10", "ready", eligible = true, draining = false))
+            override fun hasActiveAllocations(nodeId: String) = false
+            override fun setEligibility(nodeId: String, eligible: Boolean) = Unit
+            override fun drain(nodeId: String, deadlineSeconds: Long) {
+                throw ProviderError(NomadHttpNodeDrain.NODE_NOT_FOUND_CODE, 404)
+            }
+            override fun purge(nodeId: String) { purged = true }
+        }
+        val outcome = HetznerCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 0, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { error("no launch") },
+            nowMs = { now }, drainWaitMs = 0L,
+        )
+        assertEquals(listOf(10L), outcome.deleted)
+        assertFalse(purged, "already-missing node must skip redundant purge")
     }
 }

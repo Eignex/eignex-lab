@@ -35,7 +35,7 @@
       "memoryInGBs": 16,
       "imageId": "ocid1.image.oc1.eu-frankfurt-1.COPY_BAKED_X86_IMAGE_OCID",
       "subnetId": "ocid1.subnet.oc1.eu-frankfurt-1.COPY_SUBNET_OCID",
-      "bootVolumeSizeInGBs": 50,
+      "bootVolumeSizeInGBs": 100,
       "preemptible": true,
       "vcpus": 8,
       "memoryMiB": 16384,

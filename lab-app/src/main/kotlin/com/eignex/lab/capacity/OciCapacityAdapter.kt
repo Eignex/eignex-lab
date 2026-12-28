@@ -345,8 +345,9 @@ object OciCapacityAdapter {
         // 0. Finish any previously committed retirements regardless of recalculated desired count.
         for (instance in allInstances.filter { it.id in drainingIds && it.lifecycleState != "TERMINATING" }) {
             val nodeId = drainingNodes[instance.id]
+            var missing = false
             if (nodeId != null && instance.lifecycleState != "STOPPED") {
-                val missing = try {
+                missing = try {
                     nomad.drain(nodeId, DRAIN_DEADLINE_SECONDS)
                     false
                 } catch (error: ProviderError) {
@@ -356,7 +357,9 @@ object OciCapacityAdapter {
             }
             cloud.terminateInstance(instance.id)
             if (nodeId != null) {
-                try { nomad.purge(nodeId) } catch (_: Exception) {}
+                if (!missing) {
+                    try { nomad.purge(nodeId) } catch (_: Exception) {}
+                }
                 drainingNodes.remove(instance.id)
             }
             seenReadyIds.remove(instance.id)
@@ -416,8 +419,9 @@ object OciCapacityAdapter {
             val drainNode = node?.takeIf { drainLive && it.status != "down" }
             if (drainNode != null) drainingNodes[instance.id] = drainNode.id
             drainingIds += instance.id
+            var missing = false
             if (drainNode != null) {
-                val missing = try {
+                missing = try {
                     nomad.drain(drainNode.id, DRAIN_DEADLINE_SECONDS)
                     false
                 } catch (error: ProviderError) {
@@ -426,7 +430,7 @@ object OciCapacityAdapter {
                 if (!missing) awaitEmptyDrain(drainNode.id)
             }
             cloud.terminateInstance(instance.id)
-            if (node != null) {
+            if (node != null && !missing) {
                 try { nomad.purge(node.id) } catch (_: Exception) {}
             }
             drainingNodes.remove(instance.id)
@@ -449,7 +453,14 @@ object OciCapacityAdapter {
                         retireInstance(instance, node, drainLive = false)
                     } else {
                         if (node.eligible && !node.draining) {
-                            try { nomad.setEligibility(node.id, false) } catch (_: Exception) { continue }
+                            try {
+                                nomad.setEligibility(node.id, false)
+                            } catch (error: ProviderError) {
+                                if (error.status == 404) {
+                                    retireInstance(instance, null, drainLive = false)
+                                }
+                                continue
+                            } catch (_: Exception) { continue }
                         }
                         if (!nomad.hasActiveAllocations(node.id)) {
                             retireInstance(instance, node, drainLive = true)
@@ -576,19 +587,44 @@ object OciCapacityAdapter {
                 val capacityId = OciLabels.capacityId(instance.id)
                 val node = nomadByCapacityId[capacityId] ?: continue
                 if (nomad.hasActiveAllocations(node.id)) continue
-                if (node.eligible) nomad.setEligibility(node.id, false)
-                try {
-                    if (nomad.hasActiveAllocations(node.id)) continue
-                    drainingNodes[instance.id] = node.id
-                    drainingIds += instance.id
-                } finally {
-                    if (node.eligible && instance.id !in drainingIds) nomad.setEligibility(node.id, true)
+                var nodeMissing = false
+                if (node.eligible) {
+                    try {
+                        nomad.setEligibility(node.id, false)
+                    } catch (error: ProviderError) {
+                        if (error.status == 404) nodeMissing = true else throw error
+                    }
                 }
-                nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
-                awaitEmptyDrain(node.id)
-                cloud.terminateInstance(instance.id)
-                try { nomad.purge(node.id) } catch (_: Exception) {}
-                drainingNodes.remove(instance.id)
+                if (!nodeMissing) {
+                    try {
+                        if (nomad.hasActiveAllocations(node.id)) continue
+                        drainingNodes[instance.id] = node.id
+                        drainingIds += instance.id
+                    } finally {
+                        if (node.eligible && instance.id !in drainingIds) {
+                            try { nomad.setEligibility(node.id, true) } catch (error: ProviderError) {
+                                if (error.status != 404) throw error
+                            }
+                        }
+                    }
+                    val missing = try {
+                        nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
+                        false
+                    } catch (error: ProviderError) {
+                        if (error.status == 404) true else throw error
+                    }
+                    if (!missing) awaitEmptyDrain(node.id)
+                    cloud.terminateInstance(instance.id)
+                    if (!missing) {
+                        try { nomad.purge(node.id) } catch (_: Exception) {}
+                    }
+                    drainingNodes.remove(instance.id)
+                } else {
+                    drainingIds += instance.id
+                    cloud.terminateInstance(instance.id)
+                }
+                seenReadyIds.remove(instance.id)
+                missingSinceMs.remove(instance.id)
                 deleted += instance.id
                 removed++
             }
