@@ -159,19 +159,19 @@ class VcpusTest {
         assertEquals(ResourceBudget(4000, 512 + 3 * 4096, 3), example.solveBudget(cloud, job()))
     }
 
-    @Test fun `Kotlin Native link builds enforce an 8 GiB preparation memory floor across scaling and idle growth`() {
+    @Test fun `Kotlin Native link builds enforce a 16 GiB preparation memory floor across scaling and idle growth`() {
         val floor = settings.copy(preparationBudget = ResourceBudget(2000, 4096, 1), maxVcpusPerJob = 32)
         val linkBundle = WorkerBundle("a".repeat(64), listOf(InputFile("build.gradle.kts", "b".repeat(64), 1)),
             "Eignex/klause", "c".repeat(40), "linux", "amd64", "jdk25",
             build = WorkerBuild(listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")))
         val jvmBundle = linkBundle.copy(build = WorkerBuild(listOf(":klause-cli:installDist")))
-        assertEquals(8192, floor.preparationMemoryFloorMiB(listOf(linkBundle)))
+        assertEquals(16384, floor.preparationMemoryFloorMiB(listOf(linkBundle)))
         assertEquals(4096, floor.preparationMemoryFloorMiB(listOf(jvmBundle)))
 
         val link = floor.preparationBudget(wide, minMemoryMiB = floor.preparationMemoryFloorMiB(listOf(linkBundle)))
-        assertEquals(ResourceBudget(3000, 8192), link)
+        assertEquals(ResourceBudget(3000, 16384), link)
         assertEquals(ResourceBudget(8000, 16384), floor.idlePreparationBudget(wide, link, listOf(8000L to 16384L)))
-        assertEquals(link, floor.idlePreparationBudget(wide, link, listOf(8000L to 6144L)))
-        assertEquals(8192, floor.solveBuildMemoryMiB(wide, listOf(linkBundle)))
+        assertEquals(link, floor.idlePreparationBudget(wide, link, listOf(8000L to 8192L)))
+        assertEquals(16384, floor.solveBuildMemoryMiB(wide, listOf(linkBundle)))
     }
 }

@@ -2239,7 +2239,7 @@ class NomadQueueTest {
         assertEquals("gcp-general-spot", store.execution.placement(widePrep.id).nodeClass)
         assertEquals(ResourceBudget(3000, 6144, 1), widePrep.budget)
 
-        // A 2-vCPU job running a Kotlin/Native link task also skips the 6 GiB small node and reserves at least 8,192 MiB.
+        // A Kotlin/Native link needs 16 GiB even at the minimum preparation CPU allocation.
         val linkSpec = ExperimentSpec("kn-link",
             profile = ProfileMain(script = "run.sh", buildTasks = listOf(":klause:linkLpProfileReleaseExecutableLinuxX64")), host = Experiments.AWS_HOST)
         val linkId = job(linkSpec)
@@ -2253,11 +2253,11 @@ class NomadQueueTest {
         linkQueue.reconcile()
         val linkPrep = store.execution.sessions(linkId).single()
         assertEquals("gcp-general-spot", store.execution.placement(linkPrep.id).nodeClass)
-        assertEquals(ResourceBudget(3000, 8192, 1), linkPrep.budget)
+        assertEquals(ResourceBudget(3000, 16384, 1), linkPrep.budget)
 
-        // When no compatible target satisfies the 8,192 MiB Kotlin/Native link memory floor, admission rejects rather than OOMing on 6 GiB.
+        // An 8 GiB worker can run ordinary cloud builds but cannot fit the Native linker.
         val smallOnlyPolicy = policy.copy(targets = listOf(small.copy(template = small.template.copy(
-            cpuCapacity = NomadCpuCapacity(3000, 3), budget = ResourceBudget(3000, 6144)))))
+            cpuCapacity = NomadCpuCapacity(3000, 3), budget = ResourceBudget(3000, 8192)))))
         val rejectedId = job(linkSpec.copy(name = "kn-link-too-small"))
         val smallOnlyQueue = NomadQueue(config, store, backend, artifacts, smallOnlyPolicy, { true },
             source = { j, targets, _ ->
@@ -2269,14 +2269,14 @@ class NomadQueueTest {
         smallOnlyQueue.reconcile()
         val rejected = store.job(rejectedId)!!
         assertEquals(Status.FAILED, rejected.status)
-        assertTrue(rejected.error.orEmpty().contains("8192 MiB"), "got: ${rejected.error}")
+        assertTrue(rejected.error.orEmpty().contains("16384 MiB"), "got: ${rejected.error}")
 
         // Committed bench manifests expose their buildTasks so bench Kotlin/Native link builds enforce the same floor.
         val manifestJson = Json.parseToJsonElement(
             """{"main":"fixture.Bench","classpath":["build/classes"],"buildTasks":[":klause:linkLpProfileReleaseExecutableLinuxX64"]}""").jsonObject
         val benchTasks = committedBuildTasks(manifestJson)
         assertEquals(listOf(":klause:linkLpProfileReleaseExecutableLinuxX64"), benchTasks)
-        assertEquals(8192, policy.preparationMemoryFloorMiB(listOf(
+        assertEquals(16384, policy.preparationMemoryFloorMiB(listOf(
             input(wideId, "linux", "amd64").copy(build = WorkerBuild(benchTasks, benchManifest = "bench.json")))))
     }
 

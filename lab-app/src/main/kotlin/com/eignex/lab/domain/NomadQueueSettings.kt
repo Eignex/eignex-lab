@@ -9,7 +9,8 @@ import com.eignex.lab.domain.NomadPlatform
 internal const val MIN_SOLVE_CPU_MILLIS = 1500
 internal const val DEFAULT_MAX_SESSION_VCPUS = 4
 private const val MIN_PREPARATION_CPU_MILLIS = 3000
-internal const val NATIVE_LINK_MEMORY_MIB = 8192
+// Release linking can exhaust an 8 GiB worker even when Gradle serializes compilation.
+internal const val NATIVE_LINK_MEMORY_MIB = 16384
 /** Hard-quota Linux Gradle builds (Kotlin in-process compiler plus child JVMs like AOT cache assembly) thrash or OOM below 8 GiB. */
 internal const val CLOUD_SOURCE_BUILD_MEMORY_MIB = 8192
 
@@ -25,7 +26,7 @@ internal fun sessionCpuMillis(cases: Int, caseCpus: Int): Int {
     else Math.multiplyExact(Math.addExact(Math.multiplyExact(count, perCase), 1), 1000)
 }
 
-/** Whether [task] invokes Kotlin/Native LLVM linking, which exceeds 4 GiB alongside Gradle. */
+/** Whether [task] invokes Kotlin/Native LLVM linking. */
 internal fun isNativeLinkTask(task: String): Boolean {
     val name = task.substringAfterLast(':')
     if (!name.startsWith("link") || name.length <= 4 || !name[4].isUpperCase()) return false
@@ -182,8 +183,7 @@ data class NomadQueueSettings(
 
     /**
      * Minimum memory a preparation session needs for [bundles]: at least [preparationBudget]'s memory, and at least
-     * [NATIVE_LINK_MEMORY_MIB] when any bundle runs a Kotlin/Native link task, whose LLVM linker exceeds 4 GiB
-     * alongside Gradle.
+     * [NATIVE_LINK_MEMORY_MIB] when any bundle runs a Kotlin/Native link task.
      */
     fun preparationMemoryFloorMiB(bundles: List<BundleDescriptor>): Int =
         if (bundles.any { it.build?.tasks.orEmpty().any(::isNativeLinkTask) })
