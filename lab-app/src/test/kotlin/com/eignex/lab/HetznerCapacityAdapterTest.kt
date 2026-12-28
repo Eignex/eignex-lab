@@ -458,4 +458,51 @@ class HetznerCapacityAdapterTest {
         assertFailsWith<java.io.IOException> { resize(0) }
         assertFalse(schedulable, "must preserve the operator's eligibility setting")
     }
+
+    @Test fun `past max-age and lost previously-ready servers are retired even after Nomad node is purged`() {
+        val pool = poolDef(maxNodes = 2)
+        var now = 1_766_300_000_000L
+        val maxAgeMs = com.eignex.lab.cloud.hetzner.HetznerExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L
+        fun server(id: Long, ageMs: Long) = HetznerServer(
+            id = id, name = "lab-$id", status = "running", serverType = "cx43", location = "hel1",
+            createdAt = now - ageMs,
+            labels = HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, now / 1000L + 300),
+        )
+        // Server 10 is past 6h hard cap with its Nomad node already purged.
+        // Server 11 is younger, observed ready, then disappears from Nomad.
+        val cloud = FakeHetznerCloud(listOf(server(10L, maxAgeMs + 60_000L), server(11L, 1_800_000L)))
+        val nomadNodes = mutableListOf(
+            NomadNodeSummary("n-11", "hetzner/11", "ready", eligible = true, draining = false),
+        )
+        val nomad = FakeNomadDrain(nodeList = nomadNodes)
+        val seenReady = mutableSetOf<Long>()
+        val missingSince = mutableMapOf<Long, Long>()
+
+        val first = HetznerCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { "tok" },
+            seenReadyIds = seenReady, missingSinceMs = missingSince, nowMs = { now },
+        )
+        assertEquals(listOf(10L), first.deleted, "past max-age server must be deleted even without a Nomad node")
+        assertTrue(10L !in first.renewed, "past max-age server must not have its lease renewed")
+        assertEquals(1, first.launched.size)
+        assertEquals(setOf(11L), seenReady)
+
+        // Now server 11 disappears from Nomad (purged after going down).
+        nomadNodes.clear()
+        now += 10_000L
+        assertTrue(HetznerCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { "tok" },
+            seenReadyIds = seenReady, missingSinceMs = missingSince, nowMs = { now },
+        ).deleted.isEmpty())
+
+        now += HetznerCapacityAdapter.LOST_NODE_REAP_GRACE_MS
+        val reaped = HetznerCapacityAdapter.reconcilePool(
+            pool = pool, grant = signedGrant(desired = 2, maxNodes = 2, issuedAt = now),
+            key = key, cloud = cloud, nomad = nomad, issueBootstrapToken = { "tok" },
+            seenReadyIds = seenReady, missingSinceMs = missingSince, nowMs = { now },
+        )
+        assertEquals(listOf(11L), reaped.deleted)
+    }
 }

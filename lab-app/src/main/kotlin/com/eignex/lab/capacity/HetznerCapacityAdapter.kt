@@ -202,6 +202,8 @@ object HetznerCapacityAdapter {
     const val LIFETIME_DRAIN_MARGIN_MS = 10 * 60_000L
     /** Hetzner Cloud bills servers in full started 1-hour increments. */
     const val BILLING_INCREMENT_MS = 3_600_000L
+    /** Wait before deleting a previously-ready server whose Nomad node disappeared (e.g. purged after going down). */
+    const val LOST_NODE_REAP_GRACE_MS = 120_000L
 
     /** Remaining milliseconds in the current [incrementMs] billing block, or [Long.MAX_VALUE] when unknown. */
     internal fun billingRemainingMs(createdAt: Long?, at: Long, incrementMs: Long = BILLING_INCREMENT_MS): Long {
@@ -402,6 +404,8 @@ object HetznerCapacityAdapter {
         issueBootstrapToken: (String) -> String,
         drainingIds: MutableSet<Long> = ConcurrentHashMap.newKeySet(),
         drainingNodes: MutableMap<Long, String> = ConcurrentHashMap(),
+        seenReadyIds: MutableSet<Long> = ConcurrentHashMap.newKeySet(),
+        missingSinceMs: MutableMap<Long, Long> = ConcurrentHashMap(),
         nowMs: () -> Long = System::currentTimeMillis,
         serverNameSuffix: () -> String = ::randomHexSuffix,
         seenNonces: MutableMap<String, Long>? = null,
@@ -419,6 +423,8 @@ object HetznerCapacityAdapter {
         val presentIds = allServers.map { it.id }.toSet()
         drainingIds.retainAll(presentIds)
         drainingNodes.keys.retainAll(presentIds)
+        seenReadyIds.retainAll(presentIds)
+        missingSinceMs.keys.retainAll(presentIds)
 
         val renewed = mutableListOf<Long>()
         val deleted = mutableListOf<Long>()
@@ -451,6 +457,8 @@ object HetznerCapacityAdapter {
                 try { nomad.purge(nodeId) } catch (_: Exception) {}
                 drainingNodes.remove(server.id)
             }
+            seenReadyIds.remove(server.id)
+            missingSinceMs.remove(server.id)
             deleted += server.id
         }
 
@@ -464,17 +472,23 @@ object HetznerCapacityAdapter {
                 nomadByCap[HetznerLabels.capacityId(server.id)]?.let { node ->
                     try { nomad.purge(node.id) } catch (_: Exception) {}
                 }
+                seenReadyIds.remove(server.id)
+                missingSinceMs.remove(server.id)
                 deleted += server.id
             }
         }
 
         val liveServers = allServers.filter { it.status !in setOf("deleting", "off") && it.id !in drainingIds }.toMutableList()
 
-        // 1. Renew leases on servers that are staying active, and proactively cordon servers nearing the 6h lifetime cap.
-        val lifetimeDrainAtMs = HetznerExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L - LIFETIME_DRAIN_MARGIN_MS
+        // 1. Renew leases on servers staying active, enforce the 6h lifetime cap, proactively cordon aging servers,
+        //    and reap previously-ready servers whose Nomad node has disappeared (e.g. purged after going down).
+        val maxAgeMs = HetznerExpiry.DEFAULT_MAX_AGE_SECONDS * 1000L
+        val lifetimeDrainAtMs = maxAgeMs - LIFETIME_DRAIN_MARGIN_MS
+        val expiredIds = liveServers.filter { s -> s.createdAt != null && at - s.createdAt!! >= maxAgeMs }.mapTo(hashSetOf()) { it.id }
         val agingIds = liveServers.filter { s -> s.createdAt != null && at - s.createdAt!! >= lifetimeDrainAtMs }.mapTo(hashSetOf()) { it.id }
         if (desired > 0) {
             for (server in liveServers) {
+                if (server.id in expiredIds) continue
                 val currentLease = HetznerLabels.leaseUntil(server.labels)
                 if (currentLease < nowSec + LEASE_RENEW_THRESHOLD_SECONDS) {
                     val updated = server.labels + HetznerLabels.serverLabels(pool.deploymentId, pool.pool, pool.ownership, leaseUntil)
@@ -483,30 +497,70 @@ object HetznerCapacityAdapter {
                 }
             }
         }
-        val nomadByCapForHealth = if (agingIds.isNotEmpty() || desired >= liveServers.size && liveServers.isNotEmpty()) {
+        val nomadByCapForHealth = if (liveServers.isNotEmpty()) {
             runCatching { latestNomadNodes(nomad, pool.nodeClass) }.getOrNull()
         } else null
         if (nomadByCapForHealth != null) {
-            for (server in liveServers.toList()) {
-                val node = nomadByCapForHealth[HetznerLabels.capacityId(server.id)] ?: continue
+            for (server in liveServers) {
+                val node = nomadByCapForHealth[HetznerLabels.capacityId(server.id)]
+                if (node != null) {
+                    missingSinceMs.remove(server.id)
+                    if (node.status == "ready") seenReadyIds += server.id
+                }
+            }
+        }
+
+        fun retireServer(server: HetznerServer, node: NomadNodeSummary?, drainLive: Boolean) {
+            val drainNode = node?.takeIf { drainLive && it.status != "down" }
+            if (drainNode != null) drainingNodes[server.id] = drainNode.id
+            drainingIds += server.id
+            if (drainNode != null) {
+                val missing = try {
+                    nomad.drain(drainNode.id, DRAIN_DEADLINE_SECONDS)
+                    false
+                } catch (error: ProviderError) {
+                    if (error.status == 404) true else throw error
+                }
+                if (!missing) awaitEmptyDrain(drainNode.id)
+            }
+            cloud.deleteServer(server.id)
+            if (node != null) {
+                try { nomad.purge(node.id) } catch (_: Exception) {}
+            }
+            drainingNodes.remove(server.id)
+            seenReadyIds.remove(server.id)
+            missingSinceMs.remove(server.id)
+            liveServers.removeAll { it.id == server.id }
+            deleted += server.id
+        }
+
+        for (server in liveServers.toList()) {
+            val node = nomadByCapForHealth?.get(HetznerLabels.capacityId(server.id))
+            if (server.id in expiredIds) {
+                if (node != null && node.status != "down" && node.eligible && !node.draining) {
+                    try { nomad.setEligibility(node.id, false) } catch (_: Exception) {}
+                }
+                retireServer(server, node, drainLive = true)
+            } else if (nomadByCapForHealth != null) {
                 if (server.id in agingIds) {
-                    if (node.eligible && !node.draining) {
-                        try { nomad.setEligibility(node.id, false) } catch (_: Exception) { continue }
+                    if (node == null || node.status == "down") {
+                        retireServer(server, node, drainLive = false)
+                    } else {
+                        if (node.eligible && !node.draining) {
+                            try { nomad.setEligibility(node.id, false) } catch (_: Exception) { continue }
+                        }
+                        // Once an aging server drains empty (verified after cordoning), retire it immediately so Step 3
+                        // can launch a fresh replacement instead of stranding the pool at maxNodes until hard expiry.
+                        if (!nomad.hasActiveAllocations(node.id)) {
+                            retireServer(server, node, drainLive = true)
+                        }
                     }
-                    // Once an aging server drains empty (verified after cordoning), retire it immediately so Step 3
-                    // can launch a fresh replacement instead of stranding the pool at maxNodes until hard expiry.
-                    if (!nomad.hasActiveAllocations(node.id)) {
-                        drainingNodes[server.id] = node.id
-                        drainingIds += server.id
-                        nomad.drain(node.id, DRAIN_DEADLINE_SECONDS)
-                        awaitEmptyDrain(node.id)
-                        cloud.deleteServer(server.id)
-                        try { nomad.purge(node.id) } catch (_: Exception) {}
-                        drainingNodes.remove(server.id)
-                        liveServers.removeAll { it.id == server.id }
-                        deleted += server.id
+                } else if (node == null && server.id in seenReadyIds) {
+                    val missingSince = missingSinceMs.putIfAbsent(server.id, at) ?: at
+                    if (at - missingSince >= LOST_NODE_REAP_GRACE_MS) {
+                        retireServer(server, null, drainLive = false)
                     }
-                } else if (desired >= liveServers.size && node.status == "ready" && !node.eligible && !node.draining) {
+                } else if (node != null && desired >= liveServers.size && node.status == "ready" && !node.eligible && !node.draining) {
                     // Recover a zombie ineligible node left behind if the adapter crashed between cordoning and rollback.
                     try { nomad.setEligibility(node.id, true) } catch (_: Exception) {}
                 }
@@ -635,6 +689,8 @@ object HetznerCapacityAdapter {
         val capacityTokenFile = Path.of(config.text("capacityTokenFile"))
         val drainingByPool = ConcurrentHashMap<String, MutableSet<Long>>()
         val drainingNodesByPool = ConcurrentHashMap<String, MutableMap<Long, String>>()
+        val seenReadyByPool = ConcurrentHashMap<String, MutableSet<Long>>()
+        val missingSinceByPool = ConcurrentHashMap<String, MutableMap<Long, Long>>()
         val failuresByPool = ConcurrentHashMap<String, String>()
         val shortagesByPool = ConcurrentHashMap<String, Long>()
         val latestServers = ConcurrentHashMap<String, List<HetznerServer>>()
@@ -678,6 +734,8 @@ object HetznerCapacityAdapter {
                         val grant = CapacityAdapter.grant(coordinator, pool.pool, key)
                         val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
                         val drainingNodes = drainingNodesByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap() }
+                        val seenReady = seenReadyByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
+                        val missingSince = missingSinceByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap() }
                         val outcome = reconcilePool(
                             pool = pool,
                             grant = grant,
@@ -689,6 +747,8 @@ object HetznerCapacityAdapter {
                             },
                             drainingIds = draining,
                             drainingNodes = drainingNodes,
+                            seenReadyIds = seenReady,
+                            missingSinceMs = missingSince,
                             seenNonces = seenNonces,
                         )
                         if (outcome.capacityExhausted) {
