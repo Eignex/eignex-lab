@@ -34,13 +34,14 @@ jobs:
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       # The lab's external checkers, so their tests run against the real tools (LAB_REQUIRE_CHECKERS fails them
       # rather than skipping when a tool cannot be had), and zsh, which holds Gradle's cache lock in host maintenance.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q zstd zsh libgmp-dev zlib1g-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y -q zstd zsh libgmp-dev zlib1g-dev libegl1 libgl1
       - name: Provision MiniZinc and Gecode for completion checks
         run: |
           archive=MiniZincIDE-2.10.1-x86_64-linux-gnu.tgz
           curl -fsSL --retry 3 "https://github.com/MiniZinc/MiniZincIDE/releases/download/2.10.1/$archive" -o "$RUNNER_TEMP/$archive"
           echo "b63dd88491d47b05d0eb0ff4aa1112d1e6f77292c023800b20b98851458ce01c  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/${archive%.tgz}/bin/fzn-gecode" -help
           echo "LAB_MINIZINC=$RUNNER_TEMP/${archive%.tgz}/bin/minizinc" >> "$GITHUB_ENV"
       - name: Run checks, verify bench SDK and build distribution
         run: ./gradlew check :lab-bench:verifyRelease installDist distZip
