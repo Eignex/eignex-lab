@@ -36,6 +36,7 @@ import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyStore
@@ -43,6 +44,9 @@ import java.security.SecureRandom
 import java.time.Duration
 import java.util.HexFormat
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -75,6 +79,7 @@ class NomadHttpNodeDrain(
     private val tokenFile: Path,
     private val client: HttpClient,
     private val namespace: String = "default",
+    private val requestTimeout: Duration = Duration.ofSeconds(10),
 ) : HetznerNodeDrain {
     init {
         require(address.scheme == "https" || (address.scheme == "http" && address.host in setOf("127.0.0.1", "localhost", "::1"))) {
@@ -168,26 +173,47 @@ class NomadHttpNodeDrain(
 
     @OptIn(ExperimentalSerializationApi::class)
     private fun requestAllocationRows(path: String, query: String? = null): List<AllocationStatusRow> {
+        val deadlineNanos = System.nanoTime() + requestTimeout.toNanos()
         val req = HttpRequest.newBuilder(buildUri(path, query))
-            .timeout(Duration.ofSeconds(10))
+            .timeout(requestTimeout)
             .header("X-Nomad-Token", Files.readString(tokenFile).trim())
             .header("Content-Type", "application/json")
             .GET()
             .build()
         val response = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
-        return response.body().use { stream ->
-            val status = response.statusCode()
-            if (status == 404) return emptyList()
-            if (status !in 200..299) {
-                val errBody = String(stream.readNBytes(4096), Charsets.UTF_8)
-                if (isNodeNotFound(status, errBody)) return emptyList()
-                throw ProviderError("NOMAD_HTTP_$status", status)
+        val stream = response.body()
+        val timedOut = AtomicBoolean(false)
+        val remainingNanos = (deadlineNanos - System.nanoTime()).coerceAtLeast(1L)
+        val timeoutTask = BODY_TIMEOUT_SCHEDULER.schedule({
+            timedOut.set(true)
+            try { stream.close() } catch (_: Exception) {}
+        }, remainingNanos, TimeUnit.NANOSECONDS)
+        try {
+            stream.use { input ->
+                val status = response.statusCode()
+                if (status == 404) return emptyList()
+                if (status !in 200..299) {
+                    val errBody = String(input.readNBytes(4096), Charsets.UTF_8)
+                    if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out")
+                    if (isNodeNotFound(status, errBody)) return emptyList()
+                    throw ProviderError("NOMAD_HTTP_$status", status)
+                }
+                val buffered = input.buffered()
+                buffered.mark(1)
+                if (buffered.read() == -1) {
+                    if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out")
+                    return emptyList()
+                }
+                buffered.reset()
+                val rows = COMPACT_JSON.decodeFromStream<List<AllocationStatusRow>>(buffered)
+                if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out")
+                return rows
             }
-            val buffered = stream.buffered()
-            buffered.mark(1)
-            if (buffered.read() == -1) return emptyList()
-            buffered.reset()
-            COMPACT_JSON.decodeFromStream<List<AllocationStatusRow>>(buffered)
+        } catch (error: Exception) {
+            if (timedOut.get()) throw HttpTimeoutException("Nomad response body timed out").apply { initCause(error) }
+            throw error
+        } finally {
+            timeoutTask.cancel(false)
         }
     }
 
@@ -199,7 +225,7 @@ class NomadHttpNodeDrain(
         query: String? = null,
     ): String? {
         val req = HttpRequest.newBuilder(buildUri(path, query))
-            .timeout(Duration.ofSeconds(10))
+            .timeout(requestTimeout)
             .header("X-Nomad-Token", Files.readString(tokenFile).trim())
             .header("Content-Type", "application/json")
             .method(method, body?.let { HttpRequest.BodyPublishers.ofString(it.toString()) } ?: HttpRequest.BodyPublishers.noBody())
@@ -221,6 +247,9 @@ class NomadHttpNodeDrain(
         const val NODE_NOT_FOUND_CODE = "NOMAD_NODE_NOT_FOUND"
         private val ACTIVE_CLIENT_STATUSES = setOf("pending", "running", "unknown")
         private val COMPACT_JSON = Json { ignoreUnknownKeys = true }
+        private val BODY_TIMEOUT_SCHEDULER = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "nomad-drain-body-timeout").apply { isDaemon = true }
+        }
 
         /** Nomad returns HTTP 500 with body `node not found` (not 404) on POST /v1/node/<id>/{drain,eligibility,purge}. */
         internal fun isNodeNotFound(status: Int, body: String): Boolean =

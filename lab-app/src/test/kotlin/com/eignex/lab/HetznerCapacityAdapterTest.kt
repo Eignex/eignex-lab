@@ -22,7 +22,12 @@ import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.http.HttpClient
+import java.net.http.HttpTimeoutException
 import java.nio.file.Files
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 class HetznerCapacityAdapterTest {
@@ -601,6 +606,39 @@ class HetznerCapacityAdapterTest {
             assertTrue(nomad.hasActiveAllocations("n-1"))
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test fun `NomadHttpNodeDrain enforces request timeout when allocation response body stalls`() {
+        val tokenFile = Files.createTempFile(root, "nomad-stall-token", ".txt").also { Files.writeString(it, "secret-token") }
+        val releaseServer = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        server.createContext("/") { ex ->
+            // Send 200 headers and partial chunked JSON, then stall indefinitely.
+            ex.sendResponseHeaders(200, 0L)
+            ex.responseBody.write("[".toByteArray(Charsets.UTF_8))
+            ex.responseBody.flush()
+            releaseServer.await(10, TimeUnit.SECONDS)
+            try { ex.responseBody.close() } catch (_: Exception) {}
+        }
+        server.start()
+        try {
+            val nomad = NomadHttpNodeDrain(
+                address = URI.create("http://127.0.0.1:${server.address.port}"),
+                tokenFile = tokenFile,
+                client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(),
+                requestTimeout = Duration.ofMillis(250),
+            )
+            val started = System.nanoTime()
+            assertFailsWith<HttpTimeoutException> { nomad.hasActiveAllocations("n-1") }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+            assertTrue(elapsedMs < 3_000L, "stalled allocation body must fail near requestTimeout, took ${elapsedMs}ms")
+        } finally {
+            releaseServer.countDown()
+            server.stop(0)
+            executor.shutdownNow()
         }
     }
 
