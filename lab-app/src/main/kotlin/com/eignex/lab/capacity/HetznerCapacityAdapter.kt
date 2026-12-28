@@ -12,8 +12,10 @@ import com.eignex.lab.cloud.hetzner.HetznerLabels
 import com.eignex.lab.cloud.hetzner.HetznerRestCloud
 import com.eignex.lab.cloud.hetzner.HetznerServer
 import com.eignex.lab.domain.CapacityWire
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -103,15 +105,20 @@ class NomadHttpNodeDrain(
     override fun hasActiveAllocations(nodeId: String): Boolean {
         val escaped = nodeId.replace("\\", "\\\\").replace("\"", "\\\"")
         val filter = "NodeID == \"$escaped\" and (ClientStatus == \"pending\" or ClientStatus == \"running\" or ClientStatus == \"unknown\")"
-        val body = requestRaw(
-            "GET",
-            "/v1/allocations",
-            allowMissing = true,
-            query = "task_states=false&resources=false&filter=${encode(filter)}",
-        ) ?: return false
-        if (body.isBlank()) return false
-        return COMPACT_JSON.decodeFromString<List<AllocationStatusRow>>(body)
-            .any { it.ClientStatus in ACTIVE_CLIENT_STATUSES }
+        val rows = try {
+            requestAllocationRows(
+                "/v1/allocations",
+                query = "task_states=false&resources=false&filter=${encode(filter)}",
+            )
+        } catch (error: ProviderError) {
+            // Fall back to streaming /v1/node/<id>/allocations if the ACL token lacks namespace:read-job.
+            if (error.status == 403) {
+                requestAllocationRows("/v1/node/${encode(nodeId)}/allocations")
+            } else {
+                throw error
+            }
+        }
+        return rows.any { it.ClientStatus in ACTIVE_CLIENT_STATUSES }
     }
 
     override fun setEligibility(nodeId: String, eligible: Boolean) {
@@ -154,6 +161,36 @@ class NomadHttpNodeDrain(
         return raw.takeIf { it.isNotBlank() }?.let(Json::parseToJsonElement)
     }
 
+    private fun buildUri(path: String, query: String? = null): URI = URI.create(
+        address.toString().trimEnd('/') + path + "?namespace=${encode(namespace)}" +
+            (query?.takeIf { it.isNotEmpty() }?.let { "&$it" } ?: "")
+    )
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun requestAllocationRows(path: String, query: String? = null): List<AllocationStatusRow> {
+        val req = HttpRequest.newBuilder(buildUri(path, query))
+            .timeout(Duration.ofSeconds(10))
+            .header("X-Nomad-Token", Files.readString(tokenFile).trim())
+            .header("Content-Type", "application/json")
+            .GET()
+            .build()
+        val response = client.send(req, HttpResponse.BodyHandlers.ofInputStream())
+        return response.body().use { stream ->
+            val status = response.statusCode()
+            if (status == 404) return emptyList()
+            if (status !in 200..299) {
+                val errBody = String(stream.readNBytes(4096), Charsets.UTF_8)
+                if (isNodeNotFound(status, errBody)) return emptyList()
+                throw ProviderError("NOMAD_HTTP_$status", status)
+            }
+            val buffered = stream.buffered()
+            buffered.mark(1)
+            if (buffered.read() == -1) return emptyList()
+            buffered.reset()
+            COMPACT_JSON.decodeFromStream<List<AllocationStatusRow>>(buffered)
+        }
+    }
+
     private fun requestRaw(
         method: String,
         path: String,
@@ -161,11 +198,7 @@ class NomadHttpNodeDrain(
         allowMissing: Boolean = false,
         query: String? = null,
     ): String? {
-        val uri = URI.create(
-            address.toString().trimEnd('/') + path + "?namespace=${encode(namespace)}" +
-                (query?.takeIf { it.isNotEmpty() }?.let { "&$it" } ?: "")
-        )
-        val req = HttpRequest.newBuilder(uri)
+        val req = HttpRequest.newBuilder(buildUri(path, query))
             .timeout(Duration.ofSeconds(10))
             .header("X-Nomad-Token", Files.readString(tokenFile).trim())
             .header("Content-Type", "application/json")

@@ -1,2 +1,4 @@
 node { policy = "write" }
-namespace "default" { policy = "scale" }
+namespace "default" {
+  capabilities = ["list-jobs", "read-job", "scale-job"]
+}

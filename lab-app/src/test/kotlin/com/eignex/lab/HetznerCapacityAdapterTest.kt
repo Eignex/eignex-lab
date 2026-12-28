@@ -571,6 +571,39 @@ class HetznerCapacityAdapterTest {
         }
     }
 
+    @Test fun `NomadHttpNodeDrain falls back to streaming node allocations on 403 from filtered endpoint`() {
+        val tokenFile = Files.createTempFile(root, "nomad-403-token", ".txt").also { Files.writeString(it, "secret-token") }
+        val paths = mutableListOf<String>()
+        var nodeAllocsBody = """[{"ID":"a-1","ClientStatus":"failed","Job":{"Big":"ignored"}}]"""
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            paths += ex.requestURI.path
+            val (status, body) = when (ex.requestURI.path) {
+                "/v1/allocations" -> 403 to "Permission denied"
+                "/v1/node/n-1/allocations" -> 200 to nodeAllocsBody
+                else -> 404 to "not found"
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val nomad = NomadHttpNodeDrain(
+                address = URI.create("http://127.0.0.1:${server.address.port}"),
+                tokenFile = tokenFile,
+                client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(),
+            )
+            assertFalse(nomad.hasActiveAllocations("n-1"))
+            assertEquals(listOf("/v1/allocations", "/v1/node/n-1/allocations"), paths)
+
+            nodeAllocsBody = """[{"ID":"a-1","ClientStatus":"complete"},{"ID":"a-2","ClientStatus":"pending"}]"""
+            assertTrue(nomad.hasActiveAllocations("n-1"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun `Step 4 scale-in tolerates node disappearing before drain`() {
         val pool = poolDef(maxNodes = 2)
         val now = 1_766_300_000_000L
