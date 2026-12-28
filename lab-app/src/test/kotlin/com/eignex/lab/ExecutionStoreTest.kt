@@ -984,4 +984,229 @@ class ExecutionStoreTest {
         assertEquals(1, store.execution.claim("a", token, "alloc-a", 1001)!!.parallel)
         assertEquals(1, store.execution.claim("b", token, "alloc-b", 1002)!!.parallel)
     }
+
+    @Test fun `preparation sharedInputs and sharedSourceInputs deduplicate into manifest_parts and migrate from inline rows`() {
+        val id = job()
+        val spec = store.job(id)!!.experiment
+        val bundle = WorkerBundle("b".repeat(64), listOf(InputFile("fixture", "c".repeat(64), 1)), spec.repository, "d".repeat(40), "linux", "amd64", "test")
+        val sharedInput = SharedInput(InputFile("s/p0.smt2", "e".repeat(64), 42), "input-blobs/${"e".repeat(64)}")
+        val sourceInput = SharedInput(InputFile("src/a.txt", "f".repeat(64), 7), "input-blobs/${"f".repeat(64)}")
+        store.execution.createSession("prep-split", id, ExecutionClass.PREPARE, "release", budget, token, "{}", 1000)
+        store.execution.bind("prep-split", token, "alloc-p", "node-p", "release", 1000)
+        val claim = store.execution.claim("prep-split", token, "alloc-p", 1100)!!
+        store.execution.phase(claim.owner, "uploading", 1101)
+        val prep = PreparationResult(
+            selections = emptyList(),
+            bundles = listOf(bundle),
+            sharedInputs = listOf(sharedInput),
+            sharedSourceInputs = listOf(sourceInput),
+        )
+        val committed = IterationResult(emptyList(), preparation = prep)
+        assertTrue(store.execution.commit(claim.owner, committed, 1102))
+
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+            db.prepareStatement("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = 'preparation'").use { s ->
+                s.setLong(1, id)
+                s.executeQuery().use { r ->
+                    assertTrue(r.next())
+                    val raw = r.getString(1)
+                    assertContains(raw, "bundlesPartRef")
+                    assertContains(raw, "sharedInputsPartRef")
+                    assertContains(raw, "sharedSourceInputsPartRef")
+                }
+            }
+            db.createStatement().executeQuery("SELECT count(*) FROM manifest_parts").use { r ->
+                r.next()
+                assertEquals(3, r.getInt(1))
+            }
+        }
+        assertEquals(0, store.executionMaintenance.dropUnusedManifestParts())
+        val fresh = Store(file)
+        assertEquals(prep, fresh.execution.acceptedPreparation(id))
+        assertEquals(listOf(sharedInput), fresh.execution.acceptedPreparationSharedInputs(id))
+
+        // Simulate legacy inline preparation row and verify splitPreparationResults migrates it without write locks when unchanged.
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+            db.createStatement().execute("DELETE FROM manifest_parts")
+            db.prepareStatement("UPDATE iteration_attempts SET result = ? WHERE job_id = ? AND iteration_id = 'preparation'").use { s ->
+                s.setString(1, kotlinx.serialization.json.Json.encodeToString(IterationResult.serializer(), committed))
+                s.setLong(2, id)
+                s.executeUpdate()
+            }
+        }
+        var cursor: Long? = 0L
+        while (cursor != null) cursor = store.executionMaintenance.splitPreparationResults(cursor)
+        assertEquals(0, store.executionMaintenance.dropUnusedManifestParts())
+        assertEquals(prep, Store(file).execution.acceptedPreparation(id))
+        assertEquals(listOf(sharedInput), Store(file).execution.acceptedPreparationSharedInputs(id))
+    }
+
+    @Test fun `done job result pruning runs in two stages, unpins bundles, preserves sharedInputs and replay targets, and skips held or un-ingested jobs`() {
+        val spec = ExperimentSpec("bench-sweep", bench = BenchSpec("bench.json"))
+        val bundleA = WorkerBundle("1".repeat(64), listOf(InputFile("bin/a", "2".repeat(64), 10)), spec.repository, "a".repeat(40), "linux", "amd64", "test")
+        val bundleB = WorkerBundle("3".repeat(64), listOf(InputFile("bin/b", "4".repeat(64), 10)), spec.repository, "b".repeat(40), "linux", "amd64", "test")
+        val sharedInput = SharedInput(InputFile("s/p0.smt2", "5".repeat(64), 42), "input-blobs/${"5".repeat(64)}")
+        val sourceInput = SharedInput(InputFile("src/f.txt", "6".repeat(64), 5), "input-blobs/${"6".repeat(64)}")
+        val benchCase = com.eignex.lab.bench.BenchCase(id = "c0")
+        val benchPlan = com.eignex.lab.bench.BenchPlan(listOf(benchCase))
+        val descriptor = com.eignex.lab.bench.BenchDescriptor("b", "b")
+
+        fun createDoneJob(
+            name: String,
+            bundle: WorkerBundle,
+            shared: List<SharedInput>,
+            finishedAt: Long,
+            ingest: Boolean = true,
+            status: Status = Status.DONE,
+            origin: JobOrigin? = null,
+            sessionSuffix: String,
+        ): Pair<Long, Pair<AttemptOwner, IterationResult>> {
+            val id = store.create(name, "main", emptyList(), experiment = spec.copy(name = name), origin = origin ?: JobOrigin.Submitted(name))
+            val problem = Problem("s", "p0", benchCase = benchCase)
+            val arms = Experiments.arms(spec).map { PlannedArm(it, bundle.commit) }
+            val cases = Experiments.cases(1, arms.size, emptyList())
+            store.plan(id, arms, listOf(problem), cases, cases.map { "solver --long-command ${"x".repeat(200)}" to 60L })
+            val prepSession = "prep-$sessionSuffix"
+            store.execution.createSession(prepSession, id, ExecutionClass.PREPARE, "release", budget, token, "{}", 1000)
+            store.execution.bind(prepSession, token, "alloc-p-$sessionSuffix", "node-p", "release", 1000)
+            val prepClaim = store.execution.claim(prepSession, token, "alloc-p-$sessionSuffix", 1001)!!
+            store.execution.phase(prepClaim.owner, "uploading", 1002)
+            val prep = PreparationResult(
+                selections = listOf(listOf(problem)),
+                bundles = listOf(bundle),
+                artifacts = mapOf("preparation/${bundle.commit}.zip" to bundle.sha256),
+                sharedInputs = shared,
+                benchPlan = benchPlan,
+                benchDescriptor = descriptor,
+                armPlans = mapOf(arms.single().arm.label to benchPlan),
+                sharedSourceInputs = listOf(sourceInput),
+            )
+            assertTrue(store.execution.commit(prepClaim.owner, IterationResult(emptyList(), artifacts = prep.artifacts, preparation = prep), 1003))
+            if (ingest) store.execution.markIngested(id, prepClaim.owner.iteration)
+            store.execution.loseSession(prepSession, "prepared", 1004)
+
+            val solveSession = "solve-$sessionSuffix"
+            store.execution.createSession(solveSession, id, ExecutionClass.SOLVE, "release", budget, token, "{}", 1005)
+            store.execution.bind(solveSession, token, "alloc-s-$sessionSuffix", "node-s", "release", 1005)
+            val solveClaim = store.execution.claim(solveSession, token, "alloc-s-$sessionSuffix", 1006)!!
+            store.execution.phase(solveClaim.owner, "uploading", 1007)
+            val solveResult = IterationResult(
+                cases = solveClaim.indices.map { ExecutionCaseResult(it, 0, 1006, 1008, """{"stats":{"n":1}}""", command = "solver ${"y".repeat(200)}") },
+                artifacts = mapOf("cases/0/stdout" to "7".repeat(64)),
+                regionalBlobs = mapOf("7".repeat(64) to 99L),
+            )
+            assertTrue(store.execution.commit(solveClaim.owner, solveResult, 1009))
+            if (ingest) store.execution.markIngested(id, solveClaim.owner.iteration)
+            store.execution.loseSession(solveSession, "done", 1010)
+            store.finish(id, status, if (status == Status.FAILED) "boom" else null)
+            java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+                db.prepareStatement("UPDATE jobs SET finished_at = ? WHERE id = ?").use { s ->
+                    s.setLong(1, finishedAt); s.setLong(2, id); s.executeUpdate()
+                }
+            }
+            return id to (solveClaim.owner to solveResult)
+        }
+
+        // Schedule with 3 finished bench runs using real `${schedule.name}@${sha.take(9)}` naming and JobOrigin.Scheduled:
+        // the newest 2 must stay replay-protected via `jobs.series`, while the oldest (schedOld) may stage-2 prune.
+        store.schedules.create("bench-sweep", "main", spec, 3600)
+        val scheduledOrigin = JobOrigin.Scheduled("bench-sweep")
+        val (schedOld, _) = createDoneJob("bench-sweep@111111111", bundleA, listOf(sharedInput), finishedAt = 10_000L, origin = scheduledOrigin, sessionSuffix = "s1")
+        val (schedPrev, _) = createDoneJob("bench-sweep@222222222", bundleA, listOf(sharedInput), finishedAt = 20_000L, origin = scheduledOrigin, sessionSuffix = "s2")
+        val (schedLatest, _) = createDoneJob("bench-sweep@333333333", bundleA, listOf(sharedInput), finishedAt = 30_000L, origin = scheduledOrigin, sessionSuffix = "s3")
+        // Ordinary done job (with empty sharedInputs), held job, un-ingested job, and failed job.
+        val (plainDone, plainSolve) = createDoneJob("ad-hoc", bundleB, emptyList(), finishedAt = 15_000L, sessionSuffix = "plain")
+        val (heldDone, _) = createDoneJob("held-job", bundleB, listOf(sharedInput), finishedAt = 12_000L, sessionSuffix = "held")
+        val hold = store.holds.take(heldDone, 60_000L)
+        val (uningestedDone, _) = createDoneJob("uningested", bundleB, listOf(sharedInput), finishedAt = 11_000L, ingest = false, sessionSuffix = "uning")
+        val (failedJob, _) = createDoneJob("failed-job", bundleB, listOf(sharedInput), finishedAt = 11_000L, status = Status.FAILED, sessionSuffix = "fail")
+
+        // Stage 1 only (doneBefore = 100_000, artifactsBefore = null): prunes all 5 eligible ingested DONE jobs to stage 1.
+        var stage1Jobs = 0
+        while (true) {
+            val n = store.executionMaintenance.pruneEndedResults(doneBefore = 100_000L, artifactsBefore = null, now = 100_000L)
+            if (n == 0) break
+            stage1Jobs += n
+        }
+        assertEquals(5, stage1Jobs)
+        // Re-running stage 1 does nothing.
+        assertEquals(0, store.executionMaintenance.pruneEndedResults(doneBefore = 100_000L, artifactsBefore = null, now = 100_000L))
+
+        // Solve attempts lost `cases` but kept `artifacts` and `regionalBlobs` (alongside preparation artifacts).
+        val expectedStage1Artifacts = mapOf(
+            "cases/0/stdout" to "7".repeat(64),
+            "preparation/${bundleB.commit}.zip" to bundleB.sha256,
+        )
+        assertEquals(expectedStage1Artifacts, store.execution.acceptedArtifacts(plainDone))
+        assertEquals(mapOf("7".repeat(64) to 99L), store.execution.acceptedRegionalBlobs(plainDone))
+        assertTrue(store.execution.accepted(plainDone, "0:none:0")!!.cases.isEmpty())
+        // Non-replay job lost selections & benchPlan, kept bundles & artifacts.
+        val plainPrepStage1 = store.execution.acceptedPreparation(plainDone)!!
+        assertTrue(plainPrepStage1.selections.isEmpty())
+        assertNull(plainPrepStage1.benchPlan)
+        assertEquals(listOf(bundleB), plainPrepStage1.bundles)
+        // Replay-protected schedule runs kept benchPlan, armPlans, benchDescriptor, sharedInputs.
+        assertEquals(benchPlan, store.execution.acceptedPreparation(schedPrev)!!.benchPlan)
+        assertEquals(benchPlan, store.execution.acceptedPreparation(schedLatest)!!.benchPlan)
+        // Oldest schedule run (3rd) is NOT replay-protected and lost benchPlan.
+        assertNull(store.execution.acceptedPreparation(schedOld)!!.benchPlan)
+        // Un-ingested and FAILED jobs were untouched.
+        assertEquals(1, store.execution.accepted(uningestedDone, "0:none:0")!!.cases.size)
+        assertEquals(1, store.execution.accepted(failedJob, "0:none:0")!!.cases.size)
+
+        // Stage 2 (artifactsBefore = 100_000): only schedOld and plainDone advance to stage 2 (heldDone is held, schedPrev/schedLatest replay-protected).
+        val versionBeforeStage2 = store.execution.acceptedArtifactVersion(plainDone)
+        var stage2Jobs = 0
+        while (true) {
+            val n = store.executionMaintenance.pruneEndedResults(doneBefore = 100_000L, artifactsBefore = 100_000L, now = 100_000L)
+            if (n == 0) break
+            stage2Jobs += n
+        }
+        assertEquals(2, stage2Jobs)
+        assertEquals(0, store.executionMaintenance.pruneEndedResults(doneBefore = 100_000L, artifactsBefore = 100_000L, now = 100_000L))
+
+        // plainDone solve and preparation (empty sharedInputs) are now NULL; version strictly increases so AcceptedArtifactFiles updates its cache; retry fencing & case records survive.
+        val versionAfterStage2 = store.execution.acceptedArtifactVersion(plainDone)
+        assertTrue(versionAfterStage2 > versionBeforeStage2, "expected version $versionAfterStage2 > $versionBeforeStage2")
+        assertNull(store.execution.accepted(plainDone, "0:none:0"))
+        assertNull(store.execution.acceptedPreparation(plainDone))
+        assertTrue(store.execution.acceptedPreparations(plainDone).isEmpty())
+        assertTrue(store.execution.acceptedPreparationSummaries(plainDone).isEmpty())
+        assertTrue(store.execution.acceptedPreparationSharedInputs(plainDone).isEmpty())
+        assertTrue(store.execution.commit(plainSolve.first, plainSolve.second, 200_000L), "retry digest still fences identically")
+        assertFailsWith<ExecutionFenced> {
+            store.execution.commit(plainSolve.first, plainSolve.second.copy(artifacts = emptyMap()), 200_001L)
+        }
+        assertEquals(1, store.plans.cases(plainDone).size)
+
+        // schedOld dropped bundles & artifacts, kept sharedInputs via manifest_parts so recheck/CorpusRestore work.
+        val schedOldPrep = store.execution.acceptedPreparation(schedOld)!!
+        assertTrue(schedOldPrep.bundles.isEmpty())
+        assertTrue(schedOldPrep.artifacts.isEmpty())
+        assertEquals(listOf(sharedInput), schedOldPrep.sharedInputs)
+        assertEquals(listOf(sharedInput), Store(file).execution.acceptedPreparationSharedInputs(schedOld))
+
+        // Held job stayed at stage 1 until released, then advances to stage 2.
+        assertEquals(expectedStage1Artifacts, store.execution.acceptedArtifacts(heldDone))
+        store.holds.release(heldDone, hold.id)
+        assertEquals(1, store.executionMaintenance.pruneEndedResults(doneBefore = 100_000L, artifactsBefore = 100_000L, now = 100_000L))
+        assertTrue(store.execution.acceptedArtifacts(heldDone).isEmpty())
+        assertEquals(listOf(sharedInput), Store(file).execution.acceptedPreparationSharedInputs(heldDone))
+
+        // Once no kept job references bundleB (delete uningestedDone and failedJob), dropUnusedManifestParts drops bundleB!
+        store.execution.intents().forEach { store.execution.acknowledge(it.id) }
+        assertTrue(store.deleteJob(uningestedDone))
+        assertTrue(store.deleteJob(failedJob))
+        assertTrue(store.executionMaintenance.dropUnusedManifestParts() >= 1)
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { db ->
+            val bundleBSha = ExecutionStore.digest(kotlinx.serialization.json.Json.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(WorkerBundle.serializer()), listOf(bundleB)))
+            db.prepareStatement("SELECT 1 FROM manifest_parts WHERE sha = ?").use { s ->
+                s.setString(1, bundleBSha)
+                s.executeQuery().use { r -> assertFalse(r.next(), "bundleB must be unpinned and dropped from manifest_parts") }
+            }
+        }
+        // sharedInput part is STILL retained because schedOld / heldDone / schedPrev / schedLatest reference it.
+        assertEquals(listOf(sharedInput), Store(file).execution.acceptedPreparationSharedInputs(schedOld))
+    }
 }

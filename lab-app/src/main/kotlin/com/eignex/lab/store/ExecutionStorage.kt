@@ -10,27 +10,69 @@ import kotlinx.serialization.json.*
 
 internal val MANIFEST_PARTS = setOf("cases", "bundles", "sharedInputs", "sharedSourceInputs", "reusableBuilds")
 internal const val MANIFEST_PART_REF = "PartRef"
-internal val PREPARATION_PARTS = setOf("bundles")
+internal val PREPARATION_PARTS = setOf("bundles", "sharedInputs", "sharedSourceInputs")
+
+internal fun isSplittablePart(value: JsonElement, skipEmpty: Boolean): Boolean = when (value) {
+    is JsonArray -> !skipEmpty || value.isNotEmpty()
+    is JsonObject -> !skipEmpty || value.isNotEmpty()
+    else -> false
+}
+
+/**
+ * Prepare [obj] with its [keys] replaced by `<key>PartRef` hashes outside a database transaction; returns the rewritten
+ * object and the `(sha, json)` parts to insert into `manifest_parts`, or null when nothing in [keys] needs splitting.
+ */
+internal fun prepareSplitParts(
+    obj: JsonObject,
+    keys: Set<String>,
+    skipEmpty: Boolean = false,
+): Pair<JsonObject, List<Pair<String, String>>>? {
+    if (keys.none { key -> obj[key]?.let { isSplittablePart(it, skipEmpty) } == true }) return null
+    val stored = LinkedHashMap<String, JsonElement>(obj.size)
+    val parts = ArrayList<Pair<String, String>>()
+    for ((key, value) in obj) {
+        if (key in keys && isSplittablePart(value, skipEmpty)) {
+            val text = Json.encodeToString(JsonElement.serializer(), value)
+            val sha = ExecutionStore.digest(text)
+            parts += sha to text
+            stored[key + MANIFEST_PART_REF] = JsonPrimitive(sha)
+        } else stored[key] = value
+    }
+    return JsonObject(stored) to parts
+}
+
+internal fun prepareSplitManifest(manifest: String): Pair<String, List<Pair<String, String>>>? {
+    val parsed = runCatching { Json.parseToJsonElement(manifest) }.getOrNull() as? JsonObject ?: return null
+    val (rewritten, parts) = prepareSplitParts(parsed, MANIFEST_PARTS) ?: return null
+    return Json.encodeToString(JsonElement.serializer(), rewritten) to parts
+}
+
+internal fun prepareSplitResult(result: String): Pair<String, List<Pair<String, String>>>? {
+    val parsed = runCatching { Json.parseToJsonElement(result) }.getOrNull() as? JsonObject ?: return null
+    val preparation = parsed["preparation"] as? JsonObject ?: return null
+    val (rewritten, parts) = prepareSplitParts(preparation, PREPARATION_PARTS, skipEmpty = true) ?: return null
+    return Json.encodeToString(JsonElement.serializer(), JsonObject(parsed + ("preparation" to rewritten))) to parts
+}
+
+internal fun Tx.storeManifestParts(parts: List<Pair<String, String>>) {
+    for ((sha, text) in parts) {
+        sqlUpdate("INSERT OR IGNORE INTO manifest_parts (sha, part) VALUES (?, ?)", sha, text)
+    }
+}
 
 /** [manifest] as it is stored: its [MANIFEST_PARTS], which every session of a job repeats, kept once each in
  *  `manifest_parts` by their sha256 and named as `<key>PartRef` in their place. */
 internal fun Tx.splitManifest(manifest: String): String {
-    val parsed = runCatching { Json.parseToJsonElement(manifest) }.getOrNull() as? JsonObject ?: return manifest
-    if (MANIFEST_PARTS.none { parsed[it] is JsonArray || parsed[it] is JsonObject }) return manifest
-    return Json.encodeToString(JsonElement.serializer(), splitParts(parsed, MANIFEST_PARTS))
+    val (rewritten, parts) = prepareSplitManifest(manifest) ?: return manifest
+    storeManifestParts(parts)
+    return rewritten
 }
 
 /** [obj] with its [keys] kept once each in `manifest_parts` by their sha256, named as `<key>PartRef` in their place. */
-internal fun Tx.splitParts(obj: JsonObject, keys: Set<String>): JsonObject {
-    val stored = LinkedHashMap<String, JsonElement>(obj.size)
-    for ((key, value) in obj) {
-        if (key in keys && (value is JsonArray || value is JsonObject)) {
-            val text = Json.encodeToString(JsonElement.serializer(), value); val sha = ExecutionStore.digest(text)
-            sqlUpdate("INSERT OR IGNORE INTO manifest_parts (sha, part) VALUES (?, ?)", sha, text)
-            stored[key + MANIFEST_PART_REF] = JsonPrimitive(sha)
-        } else stored[key] = value
-    }
-    return JsonObject(stored)
+internal fun Tx.splitParts(obj: JsonObject, keys: Set<String>, skipEmpty: Boolean = false): JsonObject {
+    val (rewritten, parts) = prepareSplitParts(obj, keys, skipEmpty) ?: return obj
+    storeManifestParts(parts)
+    return rewritten
 }
 
 /** [obj] as it was written: each `<key>PartRef` back to the part it names, in its place; a part no longer stored is
@@ -56,13 +98,12 @@ internal fun Tx.joinManifest(manifest: String): String {
     return splicePartRefs(manifest, spans, parts) { _, sha -> error("manifest part $sha is missing") }
 }
 
-/** A committed result as it is stored: its preparation's bundles, the file inventories every session manifest of the
- *  job repeats (about a megabyte), kept once in `manifest_parts`. */
+/** A committed result as it is stored: its preparation's bundles and shared input lists, which every session manifest
+ *  and repeated run share, kept once in `manifest_parts`. */
 internal fun Tx.splitResult(result: String): String {
-    val parsed = runCatching { Json.parseToJsonElement(result) }.getOrNull() as? JsonObject ?: return result
-    val preparation = parsed["preparation"] as? JsonObject ?: return result
-    if (PREPARATION_PARTS.none { preparation[it] is JsonArray || preparation[it] is JsonObject }) return result
-    return Json.encodeToString(JsonElement.serializer(), JsonObject(parsed + ("preparation" to splitParts(preparation, PREPARATION_PARTS))))
+    val (rewritten, parts) = prepareSplitResult(result) ?: return result
+    storeManifestParts(parts)
+    return rewritten
 }
 
 /**

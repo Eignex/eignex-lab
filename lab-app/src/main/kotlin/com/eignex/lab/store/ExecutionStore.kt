@@ -124,7 +124,10 @@ private data class RawPreparationSummary(
 private data class RawPreparationSummaryEnvelope(val preparation: RawPreparationSummary? = null)
 
 @Serializable
-private data class RawSharedInputsPrep(val sharedInputs: List<SharedInput> = emptyList())
+private data class RawSharedInputsPrep(
+    val sharedInputsPartRef: String? = null,
+    val sharedInputs: List<SharedInput>? = null,
+)
 
 @Serializable
 private data class RawSharedInputsEnvelope(val preparation: RawSharedInputsPrep? = null)
@@ -1139,7 +1142,7 @@ class ExecutionStore internal constructor(private val store: Store) {
 
     fun accepted(jobId: Long): List<Pair<String, IterationResult>> {
         val raw = store.executionRead { db ->
-            db.sqlRows("SELECT iteration_id, result FROM iteration_attempts WHERE job_id = ? AND state = 'committed' ORDER BY iteration_id", jobId) {
+            db.sqlRows("SELECT iteration_id, result FROM iteration_attempts WHERE job_id = ? AND state = 'committed' AND result IS NOT NULL ORDER BY iteration_id", jobId) {
                 it.getString(1) to it.getString(2)
             }
         }
@@ -1162,11 +1165,12 @@ class ExecutionStore internal constructor(private val store: Store) {
         }.singleOrNull() == true
     }
 
-    /** Invalidate cached names on both new commits and retention changes. */
+    /** Monotonically increasing version across new commits, result pruning and retention changes. */
     fun acceptedArtifactVersion(jobId: Long): Int = store.executionRead { db ->
-        db.sqlRows("""SELECT (SELECT COUNT(*) FROM iteration_attempts WHERE job_id = ? AND state = 'committed') +
+        db.sqlRows("""SELECT (SELECT COUNT(*) + COUNT(CASE WHEN result IS NULL THEN 1 END) FROM iteration_attempts WHERE job_id = ? AND state = 'committed') +
+            COALESCE((SELECT results_pruned FROM jobs WHERE id = ?), 0) +
             (SELECT COUNT(*) FROM execution_events WHERE job_id = ? AND detail = 'outputs-trimmed')""",
-            jobId, jobId) { it.getInt(1) }.single()
+            jobId, jobId, jobId) { it.getInt(1) }.single()
     }
     /** Read accepted logical names without decoding their potentially large case records and preparations. */
     fun acceptedArtifacts(jobId: Long): Map<String, String> = acceptedArtifacts(jobId) { sha, _ -> sha }
@@ -1189,7 +1193,7 @@ class ExecutionStore internal constructor(private val store: Store) {
     /** The job's accepted result of [iteration], read alone: results are large, and most readers want one of them. */
     fun accepted(jobId: Long, iteration: String): IterationResult? {
         val raw = store.executionRead { db ->
-            db.sqlRows("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed'", jobId, iteration) {
+            db.sqlRows("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND state = 'committed' AND result IS NOT NULL", jobId, iteration) {
                 it.getString(1)
             }.singleOrNull()
         } ?: return null
@@ -1201,13 +1205,13 @@ class ExecutionStore internal constructor(private val store: Store) {
     fun acceptedPreparations(jobId: Long): List<Pair<String, PreparationResult>> {
         val raw = store.executionRead { db ->
             db.sqlRows("""SELECT iteration_id, result FROM iteration_attempts
-                WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?) AND state = 'committed'
+                WHERE job_id = ? AND (iteration_id = ? OR iteration_id GLOB ?) AND state = 'committed' AND result IS NOT NULL
                 ORDER BY CASE WHEN iteration_id = ? THEN 0 ELSE 1 END, iteration_id""",
-                jobId, PREPARATION, "$PREPARATION:%", PREPARATION) { row ->
+                jobId, PREPARATION, "$PREPARATION:*", PREPARATION) { row ->
                 row.getString(1) to row.getString(2)
             }
         }
-        return raw.map { (iteration, text) -> iteration to requireNotNull(decodeResultOutsideLock(text).preparation) }
+        return raw.mapNotNull { (iteration, text) -> decodeResultOutsideLock(text).preparation?.let { iteration to it } }
     }
 
     /**
@@ -1218,22 +1222,23 @@ class ExecutionStore internal constructor(private val store: Store) {
     internal fun acceptedPreparationSummaries(jobId: Long): List<PreparationSummary> {
         val headers = store.executionRead { db ->
             db.sqlRows("""SELECT iteration_id, generation FROM iteration_attempts
-                WHERE job_id = ? AND (iteration_id = ? OR iteration_id LIKE ?) AND state = 'committed'
+                WHERE job_id = ? AND (iteration_id = ? OR iteration_id GLOB ?) AND state = 'committed' AND result IS NOT NULL
                 ORDER BY CASE WHEN iteration_id = ? THEN 0 ELSE 1 END, iteration_id""",
-                jobId, PREPARATION, "$PREPARATION:%", PREPARATION) { row ->
+                jobId, PREPARATION, "$PREPARATION:*", PREPARATION) { row ->
                 row.getString(1) to row.getInt(2)
             }
         }
         if (headers.isEmpty()) return emptyList()
-        return headers.map { (iteration, generation) ->
+        return headers.mapNotNull { (iteration, generation) ->
             val key = Triple(jobId, iteration, generation)
             prepSummaryCache.get(key) ?: run {
                 val raw = store.executionRead { db ->
                     db.sqlRows("""SELECT result FROM iteration_attempts
-                        WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed'""",
-                        jobId, iteration, generation) { it.getString(1) }.single()
-                }
-                val prep = requireNotNull(summaryJson.decodeFromString(RawPreparationSummaryEnvelope.serializer(), raw).preparation)
+                        WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed' AND result IS NOT NULL""",
+                        jobId, iteration, generation) { it.getString(1) }.singleOrNull()
+                } ?: return@mapNotNull null
+                val prep = summaryJson.decodeFromString(RawPreparationSummaryEnvelope.serializer(), raw).preparation
+                    ?: return@mapNotNull null
                 val bundles = prep.bundles ?: prep.bundlesPartRef?.let(::bundleSummariesBySha).orEmpty()
                 val plans = prep.armPlans.values.ifEmpty { listOfNotNull(prep.benchPlan) }
                 val resources = BenchCases.resourcesOrNull(
@@ -1256,10 +1261,17 @@ class ExecutionStore internal constructor(private val store: Store) {
         val key = jobId to generation
         prepSharedInputsCache.get(key)?.let { return it }
         val raw = store.executionRead { db ->
-            db.sqlRows("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed'",
-                jobId, PREPARATION, generation) { it.getString(1) }.single()
+            db.sqlRows("SELECT result FROM iteration_attempts WHERE job_id = ? AND iteration_id = ? AND generation = ? AND state = 'committed' AND result IS NOT NULL",
+                jobId, PREPARATION, generation) { it.getString(1) }.singleOrNull()
+        } ?: return prepSharedInputsCache.put(key, emptyList())
+        val prep = summaryJson.decodeFromString(RawSharedInputsEnvelope.serializer(), raw).preparation
+        val inputs = when {
+            prep?.sharedInputs != null -> prep.sharedInputs
+            prep?.sharedInputsPartRef != null -> store.executionRead { db ->
+                db.sqlRows("SELECT part FROM manifest_parts WHERE sha = ?", prep.sharedInputsPartRef) { it.getString(1) }.singleOrNull()
+            }?.let { summaryJson.decodeFromString(ListSerializer(SharedInput.serializer()), it) }.orEmpty()
+            else -> emptyList()
         }
-        val inputs = summaryJson.decodeFromString(RawSharedInputsEnvelope.serializer(), raw).preparation?.sharedInputs.orEmpty()
         return prepSharedInputsCache.put(key, inputs)
     }
 

@@ -363,6 +363,42 @@ class SchemaTest {
     }
 
     @Test
+    fun `migration 34 adds results_pruned, maintenance_state, and partial indexes used by maintenance queries`() {
+        val file = file()
+        val store = Store(file)
+        assertEquals(Schema.version, version(file))
+
+        val plans = DriverManager.getConnection("jdbc:sqlite:$file").use { c ->
+            fun explain(sql: String, vararg args: Any): String = c.prepareStatement("EXPLAIN QUERY PLAN $sql").use { ps ->
+                args.forEachIndexed { i, v -> ps.setObject(i + 1, v) }
+                ps.executeQuery().use { r ->
+                    buildList { while (r.next()) add(r.getString("detail")) }.joinToString(" | ")
+                }
+            }
+            listOf(
+                explain(ExecutionMaintenance.COMMITTED_PREPARATION_SCAN_SQL, 0L, 10),
+                explain(ExecutionMaintenance.COMMITTED_PREPARATION_RESULT_SCAN_SQL, 0L, 500),
+                explain(ExecutionMaintenance.COMMITTED_PREPARATION_RECHECK_SQL, 0L),
+                explain(
+                    """SELECT j.id FROM jobs j
+                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2 AND j.finished_at < ?
+                        ORDER BY j.finished_at ASC LIMIT 1""",
+                    1000L,
+                ),
+            )
+        }
+        for (i in 0..2) {
+            assertTrue("attempt_committed_preparation" in plans[i], plans[i])
+            assertFalse("USE TEMP B-TREE FOR ORDER BY" in plans[i], plans[i])
+        }
+        assertTrue("jobs_done_prunable" in plans[3], plans[3])
+
+        assertFalse(store.executionMaintenance.isBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL))
+        store.executionMaintenance.markBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL)
+        assertTrue(Store(file).executionMaintenance.isBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL))
+    }
+
+    @Test
     fun `a write inside a write joins it, and a read sees one committed snapshot`() {
         val store = Store(file())
         val id = store.create("e", "main", listOf("true" to 1L), experiment = ExperimentSpec("e"))
