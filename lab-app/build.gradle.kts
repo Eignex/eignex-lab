@@ -84,6 +84,7 @@ tasks.register("printJavaHome") {
 
 // Runs real, already-built consumer adapters through preparation, execution and coordinator ingestion.
 tasks.test {
+    inputs.property("labMiniZinc", providers.environmentVariable("LAB_MINIZINC").orElse(""))
     useJUnitPlatform { excludeTags("bench-adapters", "preparation-performance") }
     // Spread independent test classes across cores; leave one core on multi-core runners for the
     // Gradle daemon and spawned supervisor/worker child processes.

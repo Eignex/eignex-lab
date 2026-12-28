@@ -147,11 +147,12 @@ Three proven exit-126/127 or executable driver failures for the same runtime bef
 replacement across coordinator restarts. Manual retry starts a fresh budget; prior sessions, costs and accepted
 case rows remain retained. Image-pull failures, OOM, eviction and node loss keep their infrastructure recovery policy.
 
-The worker includes MiniZinc 2.10.1 and its bundled reference solvers from a pinned multi-architecture distribution.
-MiniZinc is on `PATH` for compilation and explicit reference runs. Checkers may only validate supplied assignments or
-proofs; they must never invoke a full solver, search for a missing assignment, or rerun an optimization problem.
-MiniZinc claims remain `unsupported` until an independent assignment checker is available. SMT-LIB model checking
-uses Dolmen; models it cannot evaluate stay undecided without a solver fallback.
+The worker includes MiniZinc and its bundled reference solvers from a pinned multi-architecture distribution.
+The coordinator separately needs a MiniZinc distribution with the external Gecode backend on its service
+`PATH` (or set `LAB_MINIZINC` to the MiniZinc executable). Only the
+[MiniZinc completion checker](../../docs/source-checking.md#minizinc-completions) may search, and only for a
+satisfying extension of fixed model outputs at the recorded objective. Other checkers evaluate supplied
+assignments or proofs without search. No checker reruns an optimization problem.
 
 ## Connected coordinator and worker protocol
 

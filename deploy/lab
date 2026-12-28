@@ -37,7 +37,7 @@
 #                                                            checked against its sha256 and verified before anything is extracted
 #   lab recheck <id>                                        queue a recheck job: the lab's source checkers run again over ended
 #                                                            job <id>'s stored records; supported claims get replacement verdicts,
-#                                                            unsupported cases and failures get explicit outcomes; no solver runs
+#                                                            MiniZinc may use Gecode to complete fixed outputs. Other checks run without search.
 #   lab cases <id> --paired                                 baseline and candidate outcomes in one row per workload, seed and repeat
 #   lab cases <id>                                          individual case status, arm, problem, result and host
 #   lab journal                                             pending result bytes, age, capacity and drain errors

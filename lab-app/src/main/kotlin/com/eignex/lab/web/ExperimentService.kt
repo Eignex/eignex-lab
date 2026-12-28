@@ -111,7 +111,7 @@ class ExperimentService internal constructor(
         if (refusal != null) return Submission.Refused("cannot analyse $what: $refusal")
         val id = withContext(Dispatchers.IO) { store.create(spec.name, DEFAULT_REF, emptyList(), spec.priority, spec) }
         val note = when (target) {
-            is AnalyzeTarget.OfJob -> if (target.kind == AnalyzeTarget.Kind.CHECK) "checks job ${target.job}'s solution claims again on the local machine; no solver runs"
+            is AnalyzeTarget.OfJob -> if (target.kind == AnalyzeTarget.Kind.CHECK) "rechecks job ${target.job}'s saved solutions locally, with Gecode completion for MiniZinc"
                 else "analyses job ${target.job}'s retained captures on the local machine; no solver runs"
             is AnalyzeTarget.OfArchive -> "checks the lab-local archive against its sha256, verifies it and analyses its captures on the local machine; no solver runs"
         }

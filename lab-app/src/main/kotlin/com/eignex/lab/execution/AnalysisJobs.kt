@@ -70,7 +70,7 @@ internal class AnalysisJobs(private val paths: DataPaths, private val archives: 
 
     /**
      * Run recheck job [job]: the lab's source checkers over ended job [target]'s stored records, each verdict replacing
-     * the case's earlier one, and a summary in [CaseChecks.RESULT]. Nothing is built and no solver runs.
+     * the case's earlier one, and a summary in [CaseChecks.RESULT]. MiniZinc may use bounded Gecode completion.
      */
     private fun recheck(job: Job, target: Long, dir: Path) {
         CaseChecks.refusal(store.job(target))?.let { refusal ->

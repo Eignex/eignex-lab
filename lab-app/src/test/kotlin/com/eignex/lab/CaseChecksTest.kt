@@ -35,7 +35,7 @@ class CaseChecksTest {
     }
 
     @ParameterizedTest
-    @CsvSource("MINIZINC, true", "LP, true", "LP, false", "WBO, true")
+    @CsvSource("LP, true", "LP, false", "WBO, true")
     fun `formats without a checker retain their native record through ordinary checks and rechecks`(format: String, requested: Boolean) {
         val root = testDir("native-checks")
         try {
@@ -76,6 +76,58 @@ class CaseChecksTest {
             assertEquals(true, outcome.feasible)
             assertEquals(7.0, outcome.objective)
             assertTrue(outcome.proven)
+        } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun `MiniZinc completion receipts survive ordinary checks and rechecks without changing benchmark results`() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getenv("LAB_MINIZINC") != null)
+        val root = testDir("mzn-recheck")
+        try {
+            val store = Store(root.resolve("lab.db"))
+            val model = Files.writeString(root.resolve("model.mzn"), "var 1..4: x; solve maximize x;")
+            val problem = Problem("fixture", "model", format = "MINIZINC", model = model.toString())
+            val spec = ExperimentSpec("saved", bench = BenchSpec("bench.json", sourceValidation = true))
+            val job = store.create("saved", "main", emptyList(), experiment = spec)
+            store.plan(job, listOf(PlannedArm(Arm("saved", emptyMap()), "revision")), listOf(problem),
+                Experiments.cases(1, 1, emptyList()), listOf("must never run" to 1L))
+            val witness = "x = 2; _objective = 2;"
+            val record = buildJsonObject {
+                put("solver", "klause")
+                put("kind", "optimize")
+                put("maximize", true)
+                put("feasible", true)
+                put("proven", false)
+                put("objective", 2)
+                put("elapsedMs", 17)
+                put("timeToBestMs", 5)
+                put("finalWitness", witness)
+                putJsonObject("stats") {
+                    put("finalWitnessLevel", "model")
+                    put("solveTime", "0.012")
+                }
+                putJsonObject("sourceHashes") { put("model", hashFile(model)) }
+            }.toString()
+            store.caseRecord(job, 0, record)
+            store.commandFinished(job, 0, 0)
+            val checks = CaseChecks(store, { Checkers.of(Config(dataDir = root).paths) }) { _, _ -> }
+            val receipt = assertNotNull(LabCheck.parse(coordinatorCheck(store, checks, job, 0)))
+            assertEquals(Policies.MINIZINC, receipt.policy)
+            assertEquals(LabCheck.VALID, receipt.state, receipt.reason)
+            assertEquals(sha256Hex(witness.toByteArray()), receipt.witnessSha256)
+            assertEquals(mapOf("model" to hashFile(model)), receipt.sourceSha256)
+            fun assertTiming() {
+                val projected = store.plans.cases(job).single().record!!.jsonObject
+                assertTrue(projected.getValue("labCheck").jsonObject.getValue("elapsedMs").jsonPrimitive.long > 0)
+                val outcome = assertNotNull(Outcome.of(projected))
+                assertEquals(12L, outcome.solveTimeMs)
+                assertEquals(17L, outcome.elapsedMs)
+                assertEquals(5L, outcome.timeMs)
+                assertFalse(outcome.proven)
+            }
+            assertTiming()
+            assertEquals(mapOf(LabCheck.VALID to 1), checks.recheck(job) { false }.states)
+            assertTiming()
+            assertEquals(record, store.plans.caseRecordText(job, 0))
         } finally { root.toFile().deleteRecursively() }
     }
 

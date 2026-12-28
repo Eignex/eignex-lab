@@ -11,7 +11,19 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 data class MiniZincIdentity(val binary: File, val solver: String, val stats: Map<String, String>) {
+    /** The configured external FlatZinc executable, if this backend is not built in. */
+    internal val backend: File? get() =
+        backendPath(Json.parseToJsonElement(stats.getValue("referenceSolverConfiguration")) as JsonObject)
+            ?.let(ReferenceIdentity::executable)
+
     companion object {
+        private fun backendPath(configuration: JsonObject): String? {
+            val extra = configuration["extraInfo"] as? JsonObject
+            return listOf(extra, configuration).firstNotNullOfOrNull {
+                (it?.get("executable") as? JsonPrimitive)?.takeIf { value -> value.isString }?.content?.takeIf(String::isNotBlank)
+            }
+        }
+
         fun capture(requested: String, timeoutMs: Long): MiniZincIdentity {
             val binary = ReferenceIdentity.executable(System.getenv("LAB_MINIZINC") ?: "minizinc")
             val work = Files.createTempDirectory("minizinc-identity").toFile()
@@ -48,9 +60,7 @@ data class MiniZincIdentity(val binary: File, val solver: String, val stats: Map
                 solverVersion.lowercase() !in setOf("unknown", "null", "unavailable")) {
                 "MiniZinc and selected reference solver must report their versions"
             }
-            val extra = configuration["extraInfo"] as? JsonObject
-            val backend = (extra?.get("executable") as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
-                ?: field("executable").takeIf { it.isNotBlank() }
+            val backend = backendPath(configuration)
             val backendHash = backend?.let { hash(ReferenceIdentity.executable(it)) } ?: compilerHash
             val configHash = sha256Hex(configuration.toString().toByteArray())
             return mapOf(

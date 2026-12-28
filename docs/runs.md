@@ -481,17 +481,18 @@ has no implicit solver executable, build layout, corpus selections or JVM profil
 ## Source checking
 
 Source validation uses the official XCSP3 checker, Dolmen for SMT-LIB models, VeriPB for OPB and WCNF points,
-the MIPLIB solchecker for linear MPS points and the lab's complete DIMACS SAT evaluator. MiniZinc and WBO retain
-native results without a lab point check. Native
-optimization completion counts without an independent assignment receipt; checker rejection and checked
-counterexamples still withdraw claims. Assignment validity and native completion are separate evidence.
+the MIPLIB solchecker for linear MPS points and the lab's complete DIMACS SAT evaluator.
+[MiniZinc checks](source-checking.md#minizinc-completions) use Gecode to complete fixed discrete outputs.
+WBO retains native results without a lab point check. Native optimization completion counts without an independent
+assignment receipt. Checker rejection and checked counterexamples still withdraw claims. Assignment validity and native completion are separate evidence.
 See [Independent source checking](source-checking.md) for qualification and supported checker boundaries.
 When source validation was requested for a format without a registered checker, the job page says which formats
 are unavailable. This is a normal result; requesting validation does not require a checker for every format.
 
 `lab recheck <job>` accounts for every completed saved case. Its `recheck.json` and job page list each outcome,
 including unsupported formats and failures to read or check a retained record. `checked` counts replacement
-receipts, while `states` counts all outcomes; unsupported cases keep any historical receipt. No solver runs.
+receipts, while `states` counts all outcomes. Formats without a checker keep any historical receipt.
+Only MiniZinc may run residual search.
 
 DIMACS SAT points use the independent complete original-coordinate policy documented in
 [Independent source checking](source-checking.md#original-dimacs-sat-points). Ordinary requested checks and

@@ -20,7 +20,7 @@ class DimacsCheckerTest {
     @Test fun `production registry covers DIMACS with its own versioned complete point policy`() {
         val root = testDir("dimacs-registry")
         try {
-            assertEquals(setOf("DIMACS", "XCSP3", "SMTLIB", "OPB", "WCNF", "MPS"), Checkers.of(Config(dataDir = root).paths).formats)
+            assertEquals(setOf("DIMACS", "XCSP3", "SMTLIB", "OPB", "WCNF", "MPS", "MINIZINC"), Checkers.of(Config(dataDir = root).paths).formats)
             assertEquals(Checkers.formats, Checkers.of(Config(dataDir = root).paths).formats)
             assertTrue(Checkers.covers("dimacs"))
             assertFalse(Checkers.covers("LP"))

@@ -31,6 +31,7 @@ tasks.processResources {
 }
 
 tasks.test {
+    inputs.property("labMiniZinc", providers.environmentVariable("LAB_MINIZINC").orElse(""))
     useJUnitPlatform()
     jvmArgs("--enable-native-access=ALL-UNNAMED")
     // Requiring real checkers must rerun tests previously allowed to skip unavailable tools.
