@@ -22,6 +22,7 @@ import com.eignex.lab.util.size
 /** The lab's checkers as this machine provisions them: one adapter per format, the sources from its own corpus. */
 object Checkers {
     private val adapters: Map<String, (DataPaths) -> FormatChecker> = linkedMapOf(
+        "MINIZINC" to { MiniZincChecker() },
         "XCSP3" to { Xcsp3Checker() },
         "SMTLIB" to { paths -> SmtChecker(Dolmen(dir(paths))::binary) },
         "DIMACS" to { DimacsChecker() },
@@ -93,7 +94,7 @@ data class RecheckCaseResult(val index: Int, val state: String, val reason: Stri
 
 /**
  * Runs the lab's source checks: the coordinator's check of each finished case that asked for validation ([check]), and
- * a recheck job's over an ended job's records, solving nothing ([recheck]).
+ * a recheck job's over an ended job's records, without rerunning the benchmark ([recheck]).
  */
 class CaseChecks(
     private val store: Store,
@@ -144,7 +145,7 @@ class CaseChecks(
     /**
      * Account for every completed case of ended job [target], whether or not it asked for validation. Supported
      * claims get replacement receipts; unsupported, skipped and failed attempts retain earlier receipts and get
-     * explicit outcomes in the recheck report. Solves nothing. Stops early when [cancelled].
+     * explicit outcomes in the recheck report. MiniZinc can search for residual completions. Stops early when [cancelled].
      */
     fun recheck(target: Long, cancelled: () -> Boolean): RecheckResult {
         val cases = store.plans.casePlan(target).filter { it.status == Status.DONE }

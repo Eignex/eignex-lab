@@ -214,7 +214,7 @@ private fun analysisSection(job: Job, spec: ExperimentSpec, files: JobDirView): 
             }
             text(": available source checkers check supported solution claims and retain a ")
             text(
-                "fresh verdict, which its case results then show. Nothing was built and no solver ran.",
+                "fresh verdict, which its case results then show. MiniZinc checks may use Gecode to complete fixed outputs.",
             )
             text(" A checker is optional: unsupported formats are reported explicitly. Attempts without a replacement receipt retain earlier verdicts.")
         }

@@ -2,7 +2,7 @@
 
 The lab checks retained assignments against original source bytes through pinned external checkers: the official
 XCSP3 solution checker, Dolmen for single-query SMT-LIB models, VeriPB for OPB and WCNF points and the MIPLIB solchecker for
-linear MPS points. The only lab-owned evaluator is the complete DIMACS SAT assignment check. MiniZinc, LP, AMPL NL,
+linear MPS points. The only lab-owned evaluator is the complete DIMACS SAT assignment check. MiniZinc has a separate completion policy. LP, AMPL NL,
 WBO and incremental (multi-query) SMT-LIB scripts have no lab assignment checker; incremental SMT-LIB runs are
 verdict-compared query-by-query against stored Z3/cvc5 transcripts instead and report witness checking as `unsupported`.
 LP and AMPL NL reference cases also report witness checking as unsupported separately from the solver's native verdict.
@@ -56,6 +56,30 @@ checking or reference search. Its `captures` entries contain `{origin: {job}, ca
 `point`, `contradicted`, `unverified` or `no-counterexample`. Expected states assert observations without
 supplying checking authority. The bounded `capture-zstd-base64` transport is shared with DIMACS replay: compressed
 parameters are limited to 120 KiB and decoded text to 24 MiB.
+
+## MiniZinc completions
+
+`lab-minizinc-gecode-integer-completion-v1` checks whether a solution exists with **every reported model
+output fixed**, including the exact integer objective for optimization. It does not certify the particular
+hidden FlatZinc coordinates that Klause used, prove optimality or validate a native UNSAT claim.
+
+The coordinator runs this check after a requested case finishes or during `lab recheck`. The checker has a
+separate 30-second budget and uses one Gecode thread. Install MiniZinc with its external `org.gecode.gecode`
+backend on the coordinator and set `LAB_MINIZINC` to its executable or put `minizinc` on the service path.
+CI exercises MiniZinc 2.10.1. The receipt identifies both binaries and records the resource limits,
+fixed DZN assignments, objective constraint and residual FlatZinc.
+
+The checker verifies the original model and optional DZN or JSON data against their recorded digests.
+It uses MiniZinc's model interface to require all output names exactly once in a model-level witness.
+It accepts ground integer and Boolean values, arrays and integer sets. Optional outputs, unverified
+external includes, native-only FlatZinc witnesses and floating-point outputs are outside this policy.
+MiniZinc recompiles the instance with the assignments as data and seed 1. For optimization the checker
+adds `int_eq(_objective, claim)` before flattening, then replaces the generated solve item and search
+annotations with `solve satisfy`. It never asks Gecode to find a better solution.
+
+A completion is `valid`. Only a conclusive Gecode UNSAT result for the restricted instance is `invalid`.
+A timeout or inconclusive result leaves the claim undecided. Missing sources or tools, unsupported data
+and incomplete executions cannot withdraw the native claim.
 
 ## OPB and WCNF points
 
@@ -164,7 +188,7 @@ using any child verdict. Receipts bind source/witness hashes, full request text 
 Java executable/classpath and source snapshot hashes, resource limits and completion/cleanup evidence.
 
 `CaseChecks.check` uses this registry when the coordinator checks a finished case that requested source validation. `CaseChecks.recheck`
-uses the same adapter on ended stored cases without solving. Its `recheck.json` counts every completed case and
+uses the same adapters on saved cases without rerunning the benchmark. Its `recheck.json` counts every completed case and
 lists per-case `outcomes`, including `unsupported` formats, `not-run` failures and `skipped` records without a
 Klause solution claim. `checked` counts replacement lab receipts; `states` counts all reported outcomes. Unsupported
 formats and attempts that produce no receipt leave earlier receipts and producer records intact. Historical

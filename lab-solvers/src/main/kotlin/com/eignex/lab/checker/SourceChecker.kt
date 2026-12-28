@@ -37,7 +37,7 @@ data class Verdict(
     val optimumEvidence: ScopedPointEvidence? = null,
 )
 
-/** One assignment or proof checker for a source format. Full solvers must never be used as checkers. */
+/** One source checker. Only MiniZinc may search for a completion of fixed model outputs. */
 interface FormatChecker {
     val format: String
     val policy: String
