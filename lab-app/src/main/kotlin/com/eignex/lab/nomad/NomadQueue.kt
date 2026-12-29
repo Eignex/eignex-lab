@@ -474,6 +474,7 @@ class NomadQueue(
                     }
                 }
                 var admittedSolve = false
+                var deferredCloudSolveToSupplement = false
                 val canSupplement = spec.isBench && buildTarget == null && !recipeSummary.hasBenchReplay &&
                     spec.host != Experiments.LAB_HOST && !Placement.localOnly(spec, current.origin, Placement.cloudSchedule(current.origin, schedules))
                 val rejectedSupplemental by lazy { store.execution.rejectedSupplementalPreparations(job.id) }
@@ -532,6 +533,7 @@ class NomadQueue(
                             (sessions.any { it.executionClass == ExecutionClass.PREPARE && it.desired != Desired.STOP } ||
                                 backend.hasCapacity(target.template, budget) ||
                                 (capacitySettings != null && (remainingRows > (budget.parallel / rowWidth).coerceAtLeast(1) || liveSolves.isEmpty())))) {
+                            deferredCloudSolveToSupplement = true
                             break
                         }
                         val targetPrepSummary = preparationForTarget(target) ?: preparation
@@ -575,7 +577,7 @@ class NomadQueue(
                         source == null || !backend.hasCapacity(source.template, solve.budget)
                     }
                 }
-                if (((!admittedSolve && liveSolvesNow.size < limit) || hasUnplacedWaitingSolve) && canSupplement) {
+                if (((!admittedSolve && liveSolvesNow.size < limit) || hasUnplacedWaitingSolve || deferredCloudSolveToSupplement) && canSupplement) {
                     fun hasPrebuiltPlatform(target: NomadQueueTarget): Boolean = acceptedPreparations.any { prep ->
                         val expectedIter = ExecutionStore.platformPreparation(target.os, target.arch)
                         val matchesTags = prep.caseResources?.let { NodeTags.matches(NodeSelector(require = it.requiredTags), target.capabilities) } != false
@@ -585,7 +587,8 @@ class NomadQueue(
                     }
                     admitSupplementalPreparation(current, spec, recipeSummary, recipeBundles, { fullRecipeLazy.value },
                         { fullPreparation(ExecutionStore.PREPARATION) }, settings, specSolveTargets, ::hasPrebuiltPlatform,
-                        sessions, liveSolvesNow, targets, activeJobs, backlog, boundJobs, ::preparationBudget, ::preparationAvailable)
+                        sessions, liveSolvesNow, targets, activeJobs, backlog, boundJobs, ::preparationBudget, ::preparationAvailable,
+                        allowColdCloudGrowth = deferredCloudSolveToSupplement)
                 }
             } catch (failure: Exception) {
                 if (failure is InterruptedException) throw failure
@@ -810,6 +813,7 @@ class NomadQueue(
         active: List<Job>, backlog: List<Job>, boundJobs: Set<Long>,
         preparationBudget: (NomadQueueTarget, Int, List<BundleDescriptor>) -> ResourceBudget,
         preparationAvailable: (NomadQueueTarget, Boolean, Int, List<BundleDescriptor>) -> Boolean,
+        allowColdCloudGrowth: Boolean = false,
     ) {
         if (sessions.any { it.executionClass == ExecutionClass.PREPARE && it.desired != Desired.STOP }) return
         val rejected = store.execution.rejectedSupplementalPreparations(job.id)
@@ -859,7 +863,7 @@ class NomadQueue(
         }.firstOrNull { candidate ->
             val budget = preparationBudget(candidate, prepMemoryFloor, targetBundles(candidate))
             if (candidate.native && !nativeSolveReady) return@firstOrNull false
-            if (hasProgressingSolve && !candidate.native &&
+            if (hasProgressingSolve && !allowColdCloudGrowth && !candidate.native &&
                 warmBilling(candidate, budget, snapshot, pools, now) !in setOf(WarmBilling.PAID_BLOCK, WarmBilling.STANDARD)) {
                 return@firstOrNull false
             }
@@ -1269,8 +1273,10 @@ class NomadQueue(
             val ready = prebuilt(target)
             val cls = target.template.nodeClass
             val billing = if (target.native) null else warmBilling(target, budgets.getValue(target), snapshot, pools, now)
+            val staticallyUnlaunchable = !target.native && billing == WarmBilling.NONE &&
+                pools[cls]?.let { capacitySettings?.maxNodesFor(it) == 0 } == true
             when {
-                !target.native && billing == WarmBilling.NONE && cls in short -> if (ready) 12 else 13
+                !target.native && billing == WarmBilling.NONE && (cls in short || staticallyUnlaunchable) -> if (ready) 12 else 13
                 ready -> when {
                     target.native -> 0
                     billing == WarmBilling.PAID_BLOCK -> 1

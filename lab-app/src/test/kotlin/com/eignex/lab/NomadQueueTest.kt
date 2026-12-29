@@ -3648,4 +3648,100 @@ class NomadQueueTest {
         assertEquals("hetzner-spot", store.execution.placement(suppPrep.id).nodeClass)
         assertEquals("preparation:linux:amd64", store.execution.placement(suppPrep.id).preparationIteration)
     }
+
+    @Test fun `statically unlaunchable prebuilt pool yields to viable source-building pool without looping`() {
+        val arm = target(NomadPlatform.LINUX, "gcp-arm-spot").copy(tags = setOf("arch:arm64"))
+        val x86 = target(NomadPlatform.LINUX, "hetzner-x86-spot").copy(tags = setOf("arch:x86_64"))
+        val policy = settings.copy(targets = listOf(arm, x86), maxSessionsPerJob = 1, maxVcpusPerJob = 4, localFirstMs = 0)
+        // arm's quota group holds fewer vCPUs than one 8-vCPU node (maxNodesFor == 0, statically unlaunchable), while x86 is launchable.
+        val cap = CapacitySettings(listOf(
+            CapacityPool("arm", "gcp-arm-spot", 8, 32768, 2, setOf("arch:arm64"), hourlyUsd = 0.10, quotaGroup = "zero"),
+            CapacityPool("x86", "hetzner-x86-spot", 8, 32768, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ), quotaGroups = mapOf("zero" to 4))
+        val now = 10_000_000L
+        val sha = "a".repeat(40)
+        // Non-bench profile job (ineligible for supplemental prep) prebuilt on arm, now arm is statically unlaunchable.
+        val spec = ExperimentSpec("unlaunchable-prebuilt-fallback", host = Experiments.AWS_HOST,
+            profile = ProfileMain(main = "com.eignex.Main", classpath = listOf("tools/lib/*")))
+        val id = job(spec)
+        // Initially prepare on arm (using an unrestricted cap), then switch to quotaGroup=0.
+        val initialCap = CapacitySettings(listOf(
+            CapacityPool("arm", "gcp-arm-spot", 8, 32768, 2, setOf("arch:arm64"), hourlyUsd = 0.10),
+            CapacityPool("x86", "hetzner-x86-spot", 8, 32768, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ))
+        val q1 = NomadQueue(config, store, backend, artifacts, policy, { true },
+            nativeAllowed = { false }, capacitySettings = initialCap, clock = Clock { now },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, sha) } to
+                    targets.distinctBy { it.os to it.arch }.map {
+                        input(j.id, it.os, it.arch).copy(build = WorkerBuild(listOf("installDist")))
+                    }
+            })
+        q1.reconcile()
+        val armPrep = store.execution.sessions(id).single()
+        assertEquals("gcp-arm-spot", store.execution.placement(armPrep.id).nodeClass)
+        val (claim, recipe) = preparing(id, armPrep)
+        val armBuilt = recipe.bundles.single { it.os == "linux" && it.arch == "arm64" }.copy(build = null)
+        val problems = listOf(listOf(Experiments.profileProblem(spec)))
+        store.execution.phase(claim.owner, "preparing")
+        val selected = backend.selectPreparation(claim.owner, problems)
+        store.execution.phase(claim.owner, "uploading")
+        backend.commit(claim.owner, IterationResult(emptyList(),
+            artifacts = mapOf("preparation/$sha.zip" to armBuilt.sha256),
+            preparation = PreparationResult(selected, listOf(armBuilt),
+                artifacts = mapOf("preparation/$sha.zip" to armBuilt.sha256))))
+        backend.reconcile()
+
+        // Now arm has maxNodesFor == 0 and no ready nodes: solve must route to viable x86 instead of sticking on arm.
+        val snap = CapacitySnapshot(
+            generatedAt = now, ageMs = 0L,
+            decision = CapacityDecision(mapOf("arm" to 0, "x86" to 0), emptyList(), emptyList(), emptyMap()),
+            nodes = emptyList(), failures = emptyMap(), pools = cap.pools, quotaLimitedPools = setOf("arm"),
+        )
+        val q2 = NomadQueue(config, store, backend, artifacts, policy, { true },
+            nativeAllowed = { false }, capacitySettings = cap, clock = Clock { now }, capacitySnapshot = { snap })
+        q2.reconcile()
+        val solve = store.execution.sessions(id).single { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN }
+        assertEquals("hetzner-x86-spot", store.execution.placement(solve.id).nodeClass)
+    }
+
+    @Test fun `Mac-prepared portable bench job with active native solve triggers cold supplemental cloud prep to fan out`() {
+        val hetzner = target(NomadPlatform.LINUX, "hetzner-spot").copy(tags = setOf("arch:x86_64"))
+        val native = settings.targets.single { it.native }
+        val policy = settings.copy(targets = listOf(native, hetzner), maxSessionsPerJob = 4, maxVcpusPerJob = 16, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(
+            CapacityPool("hetzner", "hetzner-spot", 8, 32768, 2, setOf("arch:x86_64"), hourlyUsd = 0.20),
+        ))
+        val split = config.copy(cores = 4, buildCores = 4)
+        val now = 10_000_000L
+        val sha = "a".repeat(40)
+        val spec = ExperimentSpec("mac-cold-fanout", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
+        val id = job(spec)
+        val q = NomadQueue(split, store, backend, artifacts, policy, { true },
+            nativeAllowed = { true }, capacitySettings = cap, clock = Clock { now },
+            source = { j, targets, _ ->
+                Experiments.arms(j.experiment).map { PlannedArm(it, sha) } to
+                    targets.distinctBy { it.os to it.arch }.map {
+                        input(j.id, it.os, it.arch).copy(build = WorkerBuild(benchManifest = "bench.json"))
+                    }
+            })
+
+        // Prepare on Mac with 12 rows (more than the single 3-case Mac solve session can cover) and no warm cloud nodes.
+        q.reconcile()
+        val macPrep = store.execution.sessions(id).single()
+        assertTrue(store.execution.placement(macPrep.id).native)
+        prepare(id, count = 12, caseMemoryMiB = 512, requiredTags = emptySet(), session = macPrep)
+        backend.reconcile()
+
+        // Reconcile admits the Mac solve session AND triggers a cold supplemental cloud preparation so the autoscaler
+        // sees cloud demand and the job fans out across cloud once prepared.
+        q.reconcile()
+        val nativeSolves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && store.execution.placement(it.id).native }
+        assertEquals(1, nativeSolves.size)
+        val cloudSolves = store.execution.sessions(id).filter { it.executionClass == ExecutionClass.SOLVE && !store.execution.placement(it.id).native }
+        assertTrue(cloudSolves.isEmpty(), "must defer source-building cloud solves in favor of one supplemental preparation")
+        val suppPrep = store.execution.sessions(id).single { it.executionClass == ExecutionClass.PREPARE && it.desired == Desired.RUN }
+        assertEquals("hetzner-spot", store.execution.placement(suppPrep.id).nodeClass)
+        assertEquals("preparation:linux:amd64", store.execution.placement(suppPrep.id).preparationIteration)
+    }
 }

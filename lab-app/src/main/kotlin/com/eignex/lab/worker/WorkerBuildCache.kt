@@ -49,12 +49,12 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
 
     fun prepare(bundle: WorkerBundle, source: Path, budget: ResourceBudget, environment: Map<String, String>,
                 remainingRunMs: () -> Long? = { null }, trace: PreparationTrace = PreparationTrace(), remainingLeaseMs: () -> Long): Path =
-        prepareFrom(bundle, { consume -> consume(source) }, budget, environment, remainingRunMs, trace, remainingLeaseMs)
+        prepareFrom(bundle, { consume -> consume(source) }, budget, environment, remainingRunMs, trace, remainingLeaseMs).first
 
     private fun prepareFrom(bundle: WorkerBundle, source: ((Path) -> Unit) -> Unit, budget: ResourceBudget, environment: Map<String, String>,
                             remainingRunMs: () -> Long?, trace: PreparationTrace, remainingLeaseMs: () -> Long, pinWaitingMs: Long = 0,
                             declaredWorkspace: Boolean = false, distributionStore: GradleDistributionStore? = null,
-                            ownPin: Path? = null): Path {
+                            acquirePin: ((String) -> Pair<Path, ProcessFilePin>)? = null): Pair<Path, Pair<Path, ProcessFilePin>?> {
         fun checkRun() { if (remainingRunMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded() }
         checkRun()
         val build = requireNotNull(bundle.build)
@@ -65,9 +65,18 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
         return buildCacheLocked(root.resolve("$identity.lock"), remainingRunMs, remainingLeaseMs, { waitingMs = it }) {
             require(remainingLeaseMs() > 0) { "build lease expired" }
             checkRun()
-            cachedTree(destination, identity, build, trace, ::checkRun, waitingMs + pinWaitingMs, declaredWorkspace)
-                ?: buildCold(bundle, build, identity, destination, source, budget, environment, remainingRunMs, remainingLeaseMs,
-                    trace, ::checkRun, declaredWorkspace, distributionStore, ownPin)
+            // Acquire the per-consumer reader pin only after holding <identity>.lock so waiters on <identity>.lock
+            // never hold reader pins that buildCold's awaitOtherReadersReleased would deadlock waiting on.
+            val readerPin = acquirePin?.invoke(identity)
+            try {
+                val tree = cachedTree(destination, identity, build, trace, ::checkRun, waitingMs + pinWaitingMs, declaredWorkspace)
+                    ?: buildCold(bundle, build, identity, destination, source, budget, environment, remainingRunMs, remainingLeaseMs,
+                        trace, ::checkRun, declaredWorkspace, distributionStore, readerPin?.first)
+                tree to readerPin
+            } catch (failure: Throwable) {
+                readerPin?.let { (pinPath, pin) -> releaseReaderPin(pinPath, pin) }
+                throw failure
+            }
         }
     }
 
@@ -331,18 +340,15 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
                                        source: ((Path) -> Unit) -> Unit, declaredWorkspace: Boolean = false,
                                        distributionStore: GradleDistributionStore? = null, use: (Path) -> T): T {
         Files.createDirectories(root)
-        val id = identity(bundle)
         return withDependenciesPinned {
-            var waitingMs = 0L
-            val (pinPath, pin) = trace.step("build-cache") {
-                acquireReaderPin(id, remainingRunMs, remainingLeaseMs, onWaited = { waitingMs = it })
+            var acquired = false
+            val (tree, readerPin) = trace.step("build-cache") {
+                prepareFrom(bundle, { consume -> acquired = true; source(consume) }, budget, environment, remainingRunMs, trace,
+                    remainingLeaseMs, declaredWorkspace = declaredWorkspace, distributionStore = distributionStore,
+                    acquirePin = { id -> acquireReaderPin(id, remainingRunMs, remainingLeaseMs) })
             }
+            val (pinPath, pin) = checkNotNull(readerPin)
             try {
-                var acquired = false
-                val tree = trace.step("build-cache") {
-                    prepareFrom(bundle, { consume -> acquired = true; source(consume) }, budget, environment, remainingRunMs, trace,
-                        remainingLeaseMs, waitingMs, declaredWorkspace, distributionStore, ownPin = pinPath)
-                }
                 if (!acquired) trace.cache("input", "bypass", "build-hit")
                 use(tree)
             } finally {

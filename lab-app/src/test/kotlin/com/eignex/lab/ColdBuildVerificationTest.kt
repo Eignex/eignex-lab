@@ -188,4 +188,41 @@ class ColdBuildVerificationTest {
             deleteTree(root)
         }
     }
+
+    @Test fun `concurrent consumers racing on a corrupt cached build recover without deadlocking on reader pins`() {
+        val root = testDir("cold-build-corrupt-race")
+        val buildRoot = root.resolve("builds")
+        val cache = WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val source = source(root)
+            val built = cache.withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                source = { it(source) }, declaredWorkspace = true) { it }
+            // Corrupt a retained file without changing its mtime so verification fails on the next read.
+            val file = built.resolve("runtime/code.jar")
+            val modified = Files.getLastModifiedTime(file)
+            Files.writeString(file, "corrupt")
+            Files.setLastModifiedTime(file, modified)
+
+            val acquisitions = java.util.concurrent.atomic.AtomicInteger(0)
+            val start = java.util.concurrent.CountDownLatch(2)
+            val futures = List(2) {
+                pool.submit {
+                    start.countDown()
+                    assertTrue(start.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")))
+                        .withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                            source = { acquisitions.incrementAndGet(); it(source) }, declaredWorkspace = true) { tree ->
+                            assertEquals("runtime", Files.readString(tree.resolve("runtime/code.jar")))
+                        }
+                }
+            }
+            futures.forEach { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }
+            assertEquals(1, acquisitions.get(), "exactly one consumer should rebuild while the peer waits and reuses it")
+        } finally {
+            pool.shutdownNow()
+            assertTrue(cache.awaitMaintenanceIdle())
+            deleteTree(root)
+        }
+    }
 }
