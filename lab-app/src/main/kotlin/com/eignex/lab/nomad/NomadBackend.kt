@@ -100,10 +100,11 @@ class NomadBackend(
 
     /** Admission is operator-only until source preparation and the canary gates are connected to normal submissions. */
     fun enqueue(jobId: Long, manifest: WorkManifest, template: NomadBatchJob, api: String,
-                expectedPreparationRetry: Long? = null, preparationIteration: String? = null): ExecutionSession = synchronized(admissionLock) {
+                expectedPreparationRetry: Long? = null, preparationIteration: String? = null,
+                preparationAdmissionLimit: Int = template.environment["LAB_WORKER_MAX_CONCURRENT_BUILDS"]?.toIntOrNull() ?: 2): ExecutionSession = synchronized(admissionLock) {
         check(workAllowed())
         if (manifest.preparationTimeoutSec != null && store.execution.session(manifest.session) == null)
-            check(canPrepare(template)) { "waiting for preparation placement" }
+            check(canPrepare(template, preparationAdmissionLimit)) { "waiting for preparation placement" }
         admit(manifest, template)
         require(if (template.platform == NomadPlatform.LINUX) template.command == listOf("worker") else template.command.size == 2 && template.command[1] == "worker")
         if (template.platform == NomadPlatform.MAC) require(Path.of(template.command.first()).isAbsolute && "current" !in Path.of(template.command.first()).map { it.toString() }) { "native workers require a pinned release launcher" }

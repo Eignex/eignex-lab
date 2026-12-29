@@ -137,6 +137,7 @@ internal class IterationExecutor(
                         if (bundle.build == null) stageWorkspace(source) else requireNotNull(buildCache) { "source build cache is not configured" }
                             .withPreparedSource(bundle, manifest.budget, environment(), ::runRemaining, remainingLeaseMs, trace,
                                 source = { consumeSource -> consumeSource(source) },
+                                declaredWorkspace = bundle.build.benchManifest != null,
                                 distributionStore = SharedInputs.environment(publishSignature = inputSignature)?.asDistributionStore(),
                                 use = ::stageWorkspace)
                     }

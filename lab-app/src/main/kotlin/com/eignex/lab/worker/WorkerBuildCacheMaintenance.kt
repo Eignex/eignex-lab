@@ -145,6 +145,7 @@ internal class WorkerBuildCacheMaintenance(private val root: Path, private val m
                     if (!Files.isDirectory(candidate.path, NOFOLLOW_LINKS)) return@maintenanceLock
                     if (attributes(candidate.path).fileKey()?.toString() != candidate.key) return@maintenanceLock
                     if (candidate.usage != null && knownDependencyUsage(candidate.path) != candidate.usage) return@maintenanceLock
+                    if (candidate.lock.fileName.toString().endsWith(".pin") && hasActiveReaderPin(candidate.path.fileName.toString())) return@maintenanceLock
                     val trash = root.resolve(".evict-${java.util.UUID.randomUUID()}")
                     Files.move(candidate.path, trash, ATOMIC_MOVE)
                     if (candidate.path.parent.fileName.toString() == "dependencies") Files.deleteIfExists(usageFile(candidate.path))
@@ -152,11 +153,37 @@ internal class WorkerBuildCacheMaintenance(private val root: Path, private val m
                 }
             }
         }
+        reapStaleReaderPins()
         for (path in garbage.distinct()) {
             checkMaintenanceActive()
             deleteCacheGarbage(path)
         }
         if (garbage.isNotEmpty()) println("worker build cache cleanup: trees=${garbage.size}")
+    }
+
+    /** Caller holds maintenance.lock. True if any live reader holds a per-consumer pin for [identity]; cleans stale unlocked ones. */
+    private fun hasActiveReaderPin(identity: String): Boolean {
+        val pins = root.resolve("pins")
+        if (!Files.isDirectory(pins, NOFOLLOW_LINKS)) return false
+        val prefix = "$identity."
+        var active = false
+        Files.list(pins).use { paths -> paths.forEach { pin ->
+            if (!pin.fileName.toString().startsWith(prefix)) return@forEach
+            val lock = ProcessFilePin.tryLock(pin)
+            if (lock == null) active = true else lock.use { Files.deleteIfExists(pin) }
+        } }
+        return active
+    }
+
+    private fun reapStaleReaderPins() {
+        val pins = root.resolve("pins")
+        if (!Files.isDirectory(pins, NOFOLLOW_LINKS)) return
+        maintenanceLock {
+            if (!Files.isDirectory(pins, NOFOLLOW_LINKS)) return@maintenanceLock
+            Files.list(pins).use { paths -> paths.forEach { pin ->
+                ProcessFilePin.tryLock(pin)?.use { Files.deleteIfExists(pin) }
+            } }
+        }
     }
 
     private fun usageFile(path: Path) = root.resolve("dependency-sizes/${path.fileName}.json")

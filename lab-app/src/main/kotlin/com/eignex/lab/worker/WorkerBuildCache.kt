@@ -53,7 +53,8 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
 
     private fun prepareFrom(bundle: WorkerBundle, source: ((Path) -> Unit) -> Unit, budget: ResourceBudget, environment: Map<String, String>,
                             remainingRunMs: () -> Long?, trace: PreparationTrace, remainingLeaseMs: () -> Long, pinWaitingMs: Long = 0,
-                            declaredWorkspace: Boolean = false, distributionStore: GradleDistributionStore? = null): Path {
+                            declaredWorkspace: Boolean = false, distributionStore: GradleDistributionStore? = null,
+                            ownPin: Path? = null): Path {
         fun checkRun() { if (remainingRunMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded() }
         checkRun()
         val build = requireNotNull(bundle.build)
@@ -66,7 +67,7 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
             checkRun()
             cachedTree(destination, identity, build, trace, ::checkRun, waitingMs + pinWaitingMs, declaredWorkspace)
                 ?: buildCold(bundle, build, identity, destination, source, budget, environment, remainingRunMs, remainingLeaseMs,
-                    trace, ::checkRun, declaredWorkspace, distributionStore)
+                    trace, ::checkRun, declaredWorkspace, distributionStore, ownPin)
         }
     }
 
@@ -93,8 +94,11 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
     private fun buildCold(bundle: WorkerBundle, build: WorkerBuild, identity: String, destination: Path, source: ((Path) -> Unit) -> Unit,
                           budget: ResourceBudget, environment: Map<String, String>, remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long,
                           trace: PreparationTrace, checkRun: () -> Unit, declaredWorkspace: Boolean,
-                          distributionStore: GradleDistributionStore? = null): Path {
-        if (Files.exists(destination, NOFOLLOW_LINKS)) deleteTree(destination)
+                          distributionStore: GradleDistributionStore? = null, ownPin: Path? = null): Path {
+        if (Files.exists(destination, NOFOLLOW_LINKS)) {
+            awaitOtherReadersReleased(identity, ownPin, remainingRunMs, remainingLeaseMs)
+            deleteTree(destination)
+        }
         val storage = WorkerBuildStaging(root)
         val lease = trace.step("cache-cleanup") { storage.create(checkRun) }
         // Create and pin staging before our background sweep can take its discovery lock.
@@ -318,22 +322,90 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
 
     /** Warm verified builds need no source archive at all. Acquire source inputs only during cold checkout,
      * retaining their caller-owned pin throughout consumption instead of returning an unpinned cache path.
-     * [declaredWorkspace] is only for preparation: [use] may read declared planner inputs and copy the declared
-     * workspace. Every other consumer retains complete-tree verification. */
+     * Per-consumer reader pins under `pins/` let concurrent workers verify and copy warm builds in parallel without
+     * serializing on an exclusive entry lock while still preventing eviction.
+     * [declaredWorkspace] is for bench preparation and execution: [use] reads declared workspace/planner inputs.
+     * Profiles retain complete-tree verification. */
     internal fun <T> withPreparedSource(bundle: WorkerBundle, budget: ResourceBudget, environment: Map<String, String>,
                                        remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long, trace: PreparationTrace = PreparationTrace(),
                                        source: ((Path) -> Unit) -> Unit, declaredWorkspace: Boolean = false,
                                        distributionStore: GradleDistributionStore? = null, use: (Path) -> T): T {
         Files.createDirectories(root)
-        return withDependenciesPinned { trace.step("build-cache") {
+        val id = identity(bundle)
+        return withDependenciesPinned {
             var waitingMs = 0L
-            buildCacheLocked(root.resolve("${identity(bundle)}.pin"), remainingRunMs, remainingLeaseMs, { waitingMs = it }) {
+            val (pinPath, pin) = trace.step("build-cache") {
+                acquireReaderPin(id, remainingRunMs, remainingLeaseMs, onWaited = { waitingMs = it })
+            }
+            try {
                 var acquired = false
-                val tree = prepareFrom(bundle, { consume -> acquired = true; source(consume) }, budget, environment, remainingRunMs, trace, remainingLeaseMs, waitingMs, declaredWorkspace, distributionStore)
+                val tree = trace.step("build-cache") {
+                    prepareFrom(bundle, { consume -> acquired = true; source(consume) }, budget, environment, remainingRunMs, trace,
+                        remainingLeaseMs, waitingMs, declaredWorkspace, distributionStore, ownPin = pinPath)
+                }
                 if (!acquired) trace.cache("input", "bypass", "build-hit")
                 use(tree)
+            } finally {
+                releaseReaderPin(pinPath, pin)
             }
-        } }
+        }
+    }
+
+    private fun pinsDir(): Path = root.resolve("pins")
+
+    private fun acquireReaderPin(identity: String, remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long,
+                                 onWaited: (Long) -> Unit = {}, checkActive: () -> Unit = {}): Pair<Path, ProcessFilePin> =
+        ProcessFilePin.withLock(root.resolve("maintenance.lock"), {
+            checkActive()
+            if (remainingRunMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded()
+            if (remainingLeaseMs() <= 0) throw LeaseLost("build lease expired while waiting for cache")
+            if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("cache wait cancelled")
+        }, pollMs = 50, onWaited = onWaited) {
+            val pins = pinsDir()
+            Files.createDirectories(pins)
+            val path = pins.resolve("$identity.${java.util.UUID.randomUUID()}")
+            try { path to checkNotNull(ProcessFilePin.tryLock(path)) }
+            catch (failure: Exception) { Files.deleteIfExists(path); throw failure }
+        }
+
+    private fun releaseReaderPin(path: Path, pin: ProcessFilePin) {
+        try {
+            buildCacheLocked(root.resolve("maintenance.lock"), { null }, { Long.MAX_VALUE }) {
+                try { pin.close() } finally { Files.deleteIfExists(path) }
+            }
+        } catch (_: Throwable) {
+            try { pin.close() } catch (_: Throwable) {}
+        }
+    }
+
+    /** Before replacing an existing invalid build directory, wait for any concurrent reader pins on [identity] to finish. */
+    private fun awaitOtherReadersReleased(identity: String, ownPin: Path?, remainingRunMs: () -> Long?, remainingLeaseMs: () -> Long) {
+        val legacyPin = root.resolve("$identity.pin")
+        val prefix = "$identity."
+        while (true) {
+            if (remainingRunMs()?.let { it <= 0 } == true) throw RunDeadlineExceeded()
+            if (remainingLeaseMs() <= 0) throw LeaseLost("build lease expired while waiting for build readers")
+            if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("build cache wait cancelled")
+            val busy = buildCacheLocked(root.resolve("maintenance.lock"), remainingRunMs, remainingLeaseMs) {
+                if (Files.exists(legacyPin, NOFOLLOW_LINKS)) {
+                    val legacy = ProcessFilePin.tryLock(legacyPin) ?: return@buildCacheLocked true
+                    legacy.close()
+                }
+                val pins = pinsDir()
+                if (!Files.isDirectory(pins, NOFOLLOW_LINKS)) return@buildCacheLocked false
+                Files.list(pins).use { paths ->
+                    paths.filter { it.fileName.toString().startsWith(prefix) && it != ownPin }.toList()
+                }.any { other ->
+                    val lock = ProcessFilePin.tryLock(other)
+                    if (lock == null) true else { lock.use { Files.deleteIfExists(other) }; false }
+                }
+            }
+            if (!busy) return
+            try { sleep(25) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw java.util.concurrent.CancellationException("build cache wait cancelled")
+            }
+        }
     }
 
     /** Preparation keeps its dirty dependency homes pinned through planning, input publication and
@@ -370,16 +442,19 @@ class WorkerBuildCache(private val root: Path, private val supervisor: ProcessSu
             val head = candidate.resolve("tree/.git/HEAD")
             if (!Files.isRegularFile(head, NOFOLLOW_LINKS) || runCatching { Files.readString(head).trim() }.getOrNull() != commit) continue
             val key = candidate.fileName.toString()
-            ProcessFilePin.tryLock(root.resolve("$key.pin"))?.use candidatePin@ {
-                val entry = runCatching { Json.decodeFromString<Entry>(Files.readString(candidate.resolve("manifest.json"))) }.getOrNull() ?: return@candidatePin
-                if (entry.files.size != files.size || entry.files.toSet() != wanted) return@candidatePin
+            val (pinPath, pin) = acquireReaderPin(key, { null }, { Long.MAX_VALUE }, checkActive = checkActive)
+            try {
+                val entry = runCatching { Json.decodeFromString<Entry>(Files.readString(candidate.resolve("manifest.json"))) }.getOrNull() ?: continue
+                if (entry.files.size != files.size || entry.files.toSet() != wanted) continue
                 val sourceReceipt = candidate.resolve("verified.json")
-                if (!TreeVerification().valid(candidate.resolve("tree"), files, sourceReceipt, checkActive, exactExecutables = true)) return@candidatePin
+                if (!TreeVerification().valid(candidate.resolve("tree"), files, sourceReceipt, checkActive, exactExecutables = true)) continue
                 TreeVerification().copy(candidate.resolve("tree"), sourceReceipt, destination, receipt, checkActive) {
                     WorkerTrees.copy(candidate.resolve("tree"), destination, checkActive)
                 }
                 Files.setLastModifiedTime(candidate.resolve("manifest.json"), java.nio.file.attribute.FileTime.fromMillis(now()))
                 return true
+            } finally {
+                releaseReaderPin(pinPath, pin)
             }
         }
         return false

@@ -943,6 +943,42 @@ class PortableWorkerTest {
         assertEquals("prepared", Files.readString(tree.resolve("runtime/program")).trim())
     }
 
+    @Test fun `bench solve reuses preparation declared workspace build cache entry without rebuilding`(): Unit = service { socket ->
+        val java = """package fixture;
+            import java.nio.file.*;
+            public class Bench {
+                public static void main(String[] args) throws Exception {
+                    Files.writeString(Path.of(System.getenv("OUT"), "result.json"), "{\"caseId\":\"reused\"}");
+                }
+            }
+        """.trimIndent()
+        val count = root.resolve("solve-reuse-count")
+        val entry = """{"main":"fixture.Bench","classpath":["build/classes"],"buildTasks":["installDist"],"workspaceInputs":["build/classes"]}"""
+        val (source, bytes) = bundle(mapOf("Bench.java" to java, "bench.json" to entry,
+            "unrelated/source.kt" to "discarded",
+            "gradlew" to "echo built >> '${count}'; mkdir -p build/classes; javac -d build/classes Bench.java"))
+        val recipe = source.copy(build = WorkerBuild(listOf("installDist"), benchManifest = "bench.json"))
+        val buildCache = WorkerBuildCache(root.resolve("solve-reuse-builds"), ProcessSupervisor(socket))
+        val stagedSource = VerifiedCache(root.resolve("solve-reuse-source")).stage(source) { ByteArrayInputStream(bytes) }
+        // Preparation seals the declared workspace entry (workspaceManifest = "bench.json").
+        buildCache.withPreparedSource(recipe, ResourceBudget(1000, 2048), System.getenv(), { null }, { 80_000 },
+            source = { it(stagedSource) }, declaredWorkspace = true) { assertFalse(Files.exists(it.resolve("unrelated"))) }
+        assertEquals(1, Files.readAllLines(count).size)
+
+        // A solve session with the same source build must hit the declared workspace cache instead of deleting and rebuilding it.
+        val spec = ExperimentSpec("reuse-prep-cache", bench = BenchSpec("bench.json"))
+        val case = com.eignex.lab.bench.BenchCase("reused", resources = com.eignex.lab.bench.BenchResources(timeoutSeconds = 30))
+        val manifest = WorkManifest("reuse-prep-cache", "release", spec, Experiments.arms(spec).map { PlannedArm(it, source.commit) },
+            listOf(WorkCase(0, 0, BenchRuns.problem(case), null, 0, 30, case)), listOf(recipe), ResourceBudget(1500, 2048))
+        val directory = root.resolve("solve-reuse-run")
+        val result = IterationExecutor(ProcessSupervisor(socket), VerifiedCache(root.resolve("solve-reuse-cache")),
+            { _, _ -> ByteArrayInputStream(bytes) }, "unused", source.os, source.arch, buildCache = buildCache)
+            .run(manifest, listOf(0), directory, "fixture", 1, remainingLeaseMs = { 80_000 }).cases.single()
+        assertEquals(0, result.exitCode, Files.readString(directory.resolve("0.err")))
+        assertEquals("reused", BenchRuns.result(result.record)!!.caseId)
+        assertEquals(1, Files.readAllLines(count).size, "bench solve must reuse preparation's declared workspace build without compiling again")
+    }
+
     @Test fun `dependency accounting stays excluded throughout cold build sealing`(): Unit = service { socket ->
         val script = "mkdir -p build; echo prepared > build/output"
         val (input, bytes) = bundle(mapOf("gradlew" to script))

@@ -148,4 +148,44 @@ class ColdBuildVerificationTest {
             assertFalse(Files.exists(trash)); assertEquals("kept", Files.readString(tree.resolve("runtime/code")))
         } finally { storage.close(lease); deleteTree(root) }
     }
+
+    @Test fun `concurrent warm build readers run in parallel without serializing while preventing eviction`() {
+        val root = testDir("cold-build-concurrent-readers")
+        val buildRoot = root.resolve("builds")
+        val cache = WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1024)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val source = source(root)
+            val built = cache.withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                source = { it(source) }, declaredWorkspace = true) { it }
+            val bothInside = java.util.concurrent.CountDownLatch(2)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val futures = List(2) {
+                pool.submit {
+                    WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1024)
+                        .withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                            source = { error("warm readers must not reacquire source") }, declaredWorkspace = true) { tree ->
+                            assertEquals(built, tree)
+                            bothInside.countDown()
+                            assertTrue(bothInside.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                                "warm readers must enter use(tree) concurrently instead of serializing on an exclusive pin")
+                            assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                        }
+                }
+            }
+            assertTrue(bothInside.await(5, java.util.concurrent.TimeUnit.SECONDS), "both readers must run concurrently")
+            // Eviction with a 1-byte budget must respect active per-consumer reader pins.
+            WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1).maintain(now() + 120_000)
+            assertTrue(Files.isDirectory(built), "active reader pins must prevent cache eviction")
+            release.countDown()
+            futures.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+            // Once all readers release, maintenance reclaims the entry cleanly.
+            WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1).maintain(now() + 240_000)
+            assertFalse(Files.exists(built), "eviction must reclaim entry once reader pins close")
+        } finally {
+            pool.shutdownNow()
+            assertTrue(cache.awaitMaintenanceIdle())
+            deleteTree(root)
+        }
+    }
 }
