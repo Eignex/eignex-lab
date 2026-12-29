@@ -146,8 +146,14 @@ internal class NomadCoordinator(
     private fun watchVolumes(): VolumeHealth {
         synchronized(threads) { threads += Volumes.watch(config.paths) }
         val missing = Volumes.missing(config.paths)
-        val broken = Volumes.report(config.paths).firstNotNullOfOrNull { it.problem }
+        val broken = Volumes.report(config.paths, includeArchives = false).firstNotNullOfOrNull { it.problem }
         require(missing == null && broken == null) { "coordinator volumes unavailable: ${missing ?: broken}" }
+        for (entry in Volumes.archivePaths(config.paths)) {
+            val mount = VolumeProbes.mountPointOf(Path.of(entry.path), config.paths.volumesRoot)
+            if (mount != null && !VolumeProbes.isMounted(mount)) {
+                System.err.println("archive volume unavailable (hot work unaffected): ${entry.label} volume $mount is not mounted")
+            }
+        }
         // Start even when free space is below minFreeBytes so archivers and heartbeats stay alive to recover disk space;
         // disk.allowsWork() still holds admission, journal writes and capacity collection until free space recovers.
         val health = VolumeHealth(reason = { Volumes.hold(config.paths, config.minFreeBytes) })
@@ -180,13 +186,32 @@ internal class NomadCoordinator(
     /** Ended jobs' artifacts and directories leave the internal SSD for the archive volumes; active jobs stay hot. */
     private fun archiveEndedJobs() {
         val storage = JobStorage(config.paths, store)
+        // Serialize artifact and job-directory archiving so two loops never issue competing bulk writes and full-volume
+        // flushes against the same spinning archive disk.
+        val archiveLock = java.util.concurrent.locks.ReentrantLock()
+        fun withArchiveLock(block: () -> Boolean): Boolean {
+            archiveLock.lockInterruptibly()
+            return try { block() } finally { archiveLock.unlock() }
+        }
         config.artifactArchive?.let { archive ->
             val archiver = ArtifactArchiver(config.dataDir.resolve("nomad/artifacts"), archive, store::ended, artifacts::pending, config.artifactArchiveGraceMs,
                 urgent = { freeBytes(config.dataDir) < config.hotTargetFreeBytes }, storage = storage)
             if (MacRenameSwap.supported) {
                 var nextWaitMs = 300_000L
+                var lastProblem: String? = null
                 loop("nomad-artifact-archive", { Thread.sleep(nextWaitMs) }) {
-                    val archived = Files.isDirectory(archive) && archiver.pass().isNotEmpty()
+                    val archived = withArchiveLock {
+                        val problem = Volumes.archiveProblem(config.paths, "artifact archive", archive, config.minFreeBytes)
+                        if (problem != null) {
+                            if (problem != lastProblem) System.err.println("artifact archive paused: $problem")
+                            lastProblem = problem
+                            false
+                        } else {
+                            if (lastProblem != null) System.err.println("artifact archive resumed")
+                            lastProblem = null
+                            archiver.pass().isNotEmpty()
+                        }
+                    }
                     val urgent = Files.isDirectory(config.dataDir) && freeBytes(config.dataDir) < config.hotTargetFreeBytes
                     nextWaitMs = when { urgent && archived -> 5_000L; urgent -> 60_000L; else -> 300_000L }
                 }
@@ -197,8 +222,20 @@ internal class NomadCoordinator(
             val archiver = JobDirArchiver(config.jobsDir, archive, store::ended, config.artifactArchiveGraceMs,
                 urgent = { freeBytes(config.jobsDir) < config.hotTargetFreeBytes }, storage = storage)
             var nextWaitMs = 300_000L
+            var lastProblem: String? = null
             loop("nomad-job-archive", { Thread.sleep(nextWaitMs) }) {
-                val archived = Files.isDirectory(archive) && Files.isDirectory(config.jobsDir) && archiver.pass().isNotEmpty()
+                val archived = withArchiveLock {
+                    val problem = Volumes.archiveProblem(config.paths, "job archive", archive, config.minFreeBytes)
+                    if (problem != null) {
+                        if (problem != lastProblem) System.err.println("job archive paused: $problem")
+                        lastProblem = problem
+                        false
+                    } else {
+                        if (lastProblem != null) System.err.println("job archive resumed")
+                        lastProblem = null
+                        Files.isDirectory(config.jobsDir) && archiver.pass().isNotEmpty()
+                    }
+                }
                 val urgent = Files.isDirectory(config.jobsDir) && freeBytes(config.jobsDir) < config.hotTargetFreeBytes
                 nextWaitMs = when { urgent && archived -> 5_000L; urgent -> 60_000L; else -> 300_000L }
             }

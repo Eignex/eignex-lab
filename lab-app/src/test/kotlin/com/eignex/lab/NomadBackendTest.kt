@@ -2777,6 +2777,9 @@ class NomadBackendTest {
         val blockedTransfer = client.get("/worker/v1/sessions/session/inputs/${"a".repeat(64)}") { credentials() }
         assertEquals(HttpStatusCode.ServiceUnavailable, blockedTransfer.status)
         assertEquals("true", blockedTransfer.headers[STORAGE_HELD_HEADER])
+        val blockedRegister = client.post("/worker/v1/sessions/session/register") { credentials(); setBody(Json.encodeToString(WorkerRegistration("release"))) }
+        assertEquals(HttpStatusCode.ServiceUnavailable, blockedRegister.status)
+        assertEquals("true", blockedRegister.headers[STORAGE_HELD_HEADER])
         store.requestCancel(session.jobId)
         assertEquals(HttpStatusCode.Conflict, client.post("/worker/v1/sessions/session/renew") { credentials(); setBody(Json.encodeToString(claim.owner)) }.status)
     }
