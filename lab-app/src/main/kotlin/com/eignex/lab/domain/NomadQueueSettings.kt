@@ -6,7 +6,7 @@ import kotlinx.serialization.Serializable
 import com.eignex.lab.domain.NomadBatchJob
 import com.eignex.lab.domain.NomadPlatform
 
-internal const val MIN_SOLVE_CPU_MILLIS = 1500
+internal const val MIN_SOLVE_CPU_MILLIS = 1000
 internal const val DEFAULT_MAX_SESSION_VCPUS = 4
 private const val MIN_PREPARATION_CPU_MILLIS = 3000
 // Release linking can exhaust an 8 GiB worker even when Gradle serializes compilation.
@@ -16,14 +16,13 @@ internal const val CLOUD_SOURCE_BUILD_MEMORY_MIB = 8192
 
 /**
  * CPU reservation in mCPU for a solve session running [cases] concurrent cases of [caseCpus] CPUs each:
- * one single-CPU case reserves [MIN_SOLVE_CPU_MILLIS] (0.5 vCPU worker overhead); one multi-CPU case reserves its
- * own CPUs; multiple concurrent cases reserve `cases × caseCpus + 1` vCPUs so the worker JVM and helpers share one core.
+ * `cases × caseCpus` vCPUs, with no extra worker-overhead core reserved so sessions pack tightly without stranding
+ * spare cores on cloud or native nodes.
  */
 internal fun sessionCpuMillis(cases: Int, caseCpus: Int): Int {
     val count = cases.coerceAtLeast(1)
     val perCase = caseCpus.coerceAtLeast(1)
-    return if (count == 1) maxOf(MIN_SOLVE_CPU_MILLIS, Math.multiplyExact(perCase, 1000))
-    else Math.multiplyExact(Math.addExact(Math.multiplyExact(count, perCase), 1), 1000)
+    return Math.multiplyExact(Math.multiplyExact(count, perCase), 1000)
 }
 
 /** Whether [task] invokes Kotlin/Native LLVM linking. */
@@ -59,10 +58,10 @@ data class NomadQueueSettings(
     val preparationBudget: ResourceBudget = ResourceBudget(MIN_PREPARATION_CPU_MILLIS, 6144), val preparationTimeoutSec: Long = 3600,
     val caseMemoryMiB: Int = 4096, val sessionMemoryMiB: Int = 512, val maxSessionsPerJob: Int = 64,
     /** Infrastructure policy, independent of frozen experiment inputs and per-worker parallelism. [maxVcpusPerJob] caps
-     *  the vCPUs of all of a job's solve sessions together, subject to the minimum for one case and its worker.
-     *  [maxSessionVcpus] caps each auto-packed solve session (default 4: 3 single-CPU cases per session, amortizing
-     *  worker overhead while leaving room beside 3-vCPU builds on 8-vCPU nodes); wide cases and simultaneous rows
-     *  override it upward automatically to fit one row.
+     *  the vCPUs of all of a job's solve sessions together, subject to the minimum for one case.
+     *  [maxSessionVcpus] caps each auto-packed solve session (default 4: 4 single-CPU cases per session, tiling 8-vCPU
+     *  nodes cleanly while leaving room beside 3-vCPU builds); wide cases and simultaneous rows override it upward
+     *  automatically to fit one row.
      *  Preparation has a separate floor and can grow into idle cloud capacity ([idlePreparationBudget]). */
     val maxVcpusPerJob: Int = 16, val maxSessionVcpus: Int = DEFAULT_MAX_SESSION_VCPUS,
     val perHostParallel: Int? = null, val maxConcurrentBuildsPerNode: Int = 2,
@@ -135,9 +134,9 @@ data class NomadQueueSettings(
     /**
      * What a solve session of [job] reserves on [target]: the coordinator auto-packs concurrent cases up to
      * [maxSessionVcpus] (or the minimum for one row when [minCases] / [caseCpus] needs more), within [target]'s budget,
-     * [cpuCeiling], [memoryCeiling] and [maxCases]. Multi-case sessions reserve `cases × caseCpus + 1` vCPUs; single-case
-     * sessions reserve `max(1.5 vCPUs, caseCpus)` so worker overhead stays bounded without wasting a whole core on one
-     * case. When [minCases] > 1 (`simultaneousArms`), granted slots are rounded down to whole multiples of [minCases].
+     * [cpuCeiling], [memoryCeiling] and [maxCases]. Sessions reserve `cases × caseCpus` vCPUs with no separate worker
+     * overhead core so they tile nodes cleanly and shrink down to `caseCpus` (1 vCPU for a single-CPU case) for gaps.
+     * When [minCases] > 1 (`simultaneousArms`), granted slots are rounded down to whole multiples of [minCases].
      * [minMemoryMiB] raises the session's memory floor (for example when it must run a source build, [solveBuildMemoryMiB])
      * independently of how many solve slots remain. Null when fewer than [minCases] cases fit or [minMemoryMiB] does not
      * fit within the target and [memoryCeiling].
@@ -171,7 +170,7 @@ data class NomadQueueSettings(
         val sessionCapMillis = maxOf(Math.multiplyExact(maxSessionVcpus, 1000), minCpuMillis)
         val availableCpu = minOf(maximum.cpuMillis, cpuCeiling, sessionCapMillis)
         if (availableCpu < minCpuMillis) return null
-        val maxByCpu = maxOf(1, ((availableCpu / 1000) - 1) / perCase)
+        val maxByCpu = (availableCpu / 1000) / perCase
         val maxByMemory = (availableMemory - sessionMemoryMiB) / memory
         val rawCases = minOf(maxByCpu, maxCases, maxByMemory)
         val cases = (rawCases / row) * row

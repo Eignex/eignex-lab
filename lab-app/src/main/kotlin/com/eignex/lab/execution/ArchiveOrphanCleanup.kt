@@ -3,6 +3,7 @@ package com.eignex.lab.execution
 import com.eignex.lab.domain.DataPaths
 import com.eignex.lab.store.JobStorage
 import com.eignex.lab.util.MS_PER_DAY
+import com.eignex.lab.util.VolumeProbes
 
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -43,6 +44,7 @@ class ArchiveOrphanCleanup(
             paths.jobsArchive,
         )
         for (root in roots) {
+            if (VolumeProbes.mountPointOf(root, paths.volumesRoot)?.let(VolumeProbes::isMounted) == false) continue
             if (!Files.isDirectory(root)) continue
             runCatching {
                 Files.newDirectoryStream(root).use { stream ->

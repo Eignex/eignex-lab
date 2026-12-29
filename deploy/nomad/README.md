@@ -706,11 +706,12 @@ immutable and retain frozen retry recipes. Reconciliation delivers cancellation 
 state is considered disposable; historical job results and provenance are never runtime-pruning candidates.
 
 The coordinator sizes each solve session automatically from the case's CPUs (`resources.cpus` / `processors`),
-`simultaneousArms`, and the queue's `maxSessionVcpus` (default `4` vCPUs). A single 1-CPU case reserves 1,500 mCPU
-(0.5 vCPU for the worker), a single multi-CPU case reserves `caseCpus × 1,000` mCPU, and multi-case sessions reserve
-`cases × caseCpus + 1` vCPUs so worker overhead is amortized across concurrent cases (for example 4,000 mCPU for 3
-1-CPU cases, leaving room beside a 3-vCPU build on an 8-vCPU cloud node and filling the 4 performance cores on an M4
-Mac in one worker JVM). For `simultaneousArms`, the minimum for one full row (`rowWidth × caseCpus + 1` vCPUs)
+`simultaneousArms`, and the queue's `maxSessionVcpus` (default `4` vCPUs). Solve sessions reserve
+`cases × caseCpus × 1,000` mCPU with no extra worker-overhead core (for example 4,000 mCPU for 4
+1-CPU cases, tiling 8-vCPU cloud nodes cleanly and filling the 4 performance cores on an M4
+Mac in one worker JVM, while shrinking down to a single case—1,000 mCPU for a 1-CPU case—to fit
+remaining slots or warm cloud node CPU/memory gaps). For `simultaneousArms`, the minimum for one full row
+(`rowWidth × caseCpus` vCPUs)
 overrides `maxSessionVcpus` upward and granted slots are rounded to whole multiples of `rowWidth`. Recording modes
 (`measuresCli`) keep one case per session. Every full reservation counts toward `maxVcpusPerJob`.
 The scheduler skips smaller targets and waits if the remaining budget is too small. Native reservations
@@ -731,8 +732,7 @@ once so large requests remain runnable. Workers affected by a sharing-policy cha
 before retiring.
 
 A session holds only as many cases as its target's memory fits at each case's planned `resources.memoryMiB` (or
-`caseMemoryMiB` without a bench plan), and reserves only their CPUs
-and worker overhead. The coordinator logs at startup each cloud target whose memory holds fewer cases than a session
+`caseMemoryMiB` without a bench plan), and reserves only their CPUs. The coordinator logs at startup each cloud target whose memory holds fewer cases than a session
 as wide as the target runs at `caseMemoryMiB`, with what its pool could hold: give such a target its pool's memory, or a pool with at
 least `caseMemoryMiB` per vCPU, or the rest of each of its nodes idles.
 

@@ -236,9 +236,7 @@ internal class NativePriority(
                                         minCases = minCases, minMemoryMiB = buildMemoryMiB) != null
                                 }
                             } else {
-                                val minSessionCpu = if (minCases > 1)
-                                    maxOf(minCaseCpu, Math.addExact(Math.multiplyExact(minCases.toLong(), caseCpus.toLong()), 1L) * 1000L)
-                                else minCaseCpu
+                                val minSessionCpu = Math.multiplyExact(Math.multiplyExact(minCases.toLong(), caseCpus.toLong()), 1000L)
                                 val caseMemMiB = caseResources?.memoryMiB
                                     ?: (defaultCaseMemoryMiB ?: recipe?.caseMemoryMiB)?.toLong()
                                 val sessionMemMiB = (defaultSessionMemoryMiB ?: recipe?.sessionMemoryMiB)?.toLong()

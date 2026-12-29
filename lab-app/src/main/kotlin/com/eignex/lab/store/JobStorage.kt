@@ -81,14 +81,24 @@ class JobStorage(private val paths: DataPaths, private val store: Store) {
         val job = store.jobsByIds(listOf(id)).singleOrNull() ?: return@locked false
         if (job.backend != Backend.NOMAD || job.status !in setOf(Status.FAILED, Status.CANCELLED)) return@locked false
         checkVolume(VolumeProbes.JOB_FILES, paths.jobsDir)
-        paths.jobsArchive?.let { checkVolume("job archive", it) }
-        paths.artifactArchive?.let { checkVolume("artifact archive", it) }
+        val hotJobDir = paths.jobsDir.resolve("$id")
+        val retiredJobDir = paths.jobsDir.resolve(".archived-$id")
+        val needsJobsArchive = paths.jobsArchive != null &&
+            (!Files.isDirectory(hotJobDir, NOFOLLOW_LINKS) || Files.isDirectory(retiredJobDir, NOFOLLOW_LINKS))
+        val artifacts = paths.dataDir.resolve("nomad/artifacts")
+        val blobs = artifacts.resolve("$id")
+        val retiredBlobs = artifacts.resolve(".archive-link-$id")
+        val needsArtifactArchive = paths.artifactArchive != null &&
+            (Files.isSymbolicLink(blobs) || Files.isDirectory(retiredBlobs, NOFOLLOW_LINKS))
+        if (needsJobsArchive) checkVolume("job archive", checkNotNull(paths.jobsArchive), archive = true)
+        if (needsArtifactArchive) checkVolume("artifact archive", checkNotNull(paths.artifactArchive), archive = true)
         // An admitted job already has a frozen recipe. Only resolve a new host before first admission.
         val host = if (placement != null && !job.planned && !store.executionRead { store.execution.started(it, id) })
             placement(job) else null
         val hot = Files.createDirectories(paths.jobsDir)
         val directory = hot.resolve("$id")
-        paths.jobsArchive?.let { archive ->
+        if (needsJobsArchive) {
+            val archive = checkNotNull(paths.jobsArchive)
             JobDirArchiver(hot, archive, store::ended).finishRetirement(id)
             val source = archive.resolve("$id")
             if (!Files.exists(directory, NOFOLLOW_LINKS) && Files.isDirectory(source, NOFOLLOW_LINKS)) {
@@ -97,9 +107,8 @@ class JobStorage(private val paths: DataPaths, private val store: Store) {
                 deleteTree(source)
             }
         }
-        val artifacts = paths.dataDir.resolve("nomad/artifacts")
-        val blobs = artifacts.resolve("$id")
-        paths.artifactArchive?.let { archive ->
+        if (needsArtifactArchive) {
+            val archive = checkNotNull(paths.artifactArchive)
             ArtifactArchiver(artifacts, archive, store::ended, { false }).finishRetirement(id)
         }
         if (Files.isSymbolicLink(blobs)) restore(blobs.toRealPath(), blobs)
@@ -112,8 +121,8 @@ class JobStorage(private val paths: DataPaths, private val store: Store) {
         store.retry(id, host)
     }
 
-    private fun checkVolume(label: String, directory: Path) {
-        VolumeProbes.problem(label, directory, paths.volumesRoot, paths.volumeAccess)?.let { throw IOException(it) }
+    private fun checkVolume(label: String, directory: Path, archive: Boolean = false) {
+        VolumeProbes.problem(label, directory, paths.volumesRoot, paths.volumeAccess, archive = archive)?.let { throw IOException(it) }
     }
 
     private fun restore(source: Path, destination: Path) {

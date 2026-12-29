@@ -68,7 +68,7 @@ object Estimates {
         var total = 0
         while (remaining >= minSessionMillis) {
             val available = minOf(remaining, sessionCapMillis)
-            val cases = if (singleCaseSession) 1 else maxOf(1, ((available / 1000) - 1) / caseCores)
+            val cases = if (singleCaseSession) 1 else ((available / 1000) / caseCores).coerceAtLeast(1)
             val cpu = sessionCpuMillis(cases, caseCores)
             if (cpu > available) break
             total += cases

@@ -65,9 +65,9 @@ of values for experiments with several configurations.
 
 Experiments declare only per-case CPUs (through the bench plan's `resources.cpus` or a reference arm's `processors`)
 and optionally `"simultaneousArms": true`; there is no user-specified `sessionVcpus` knob. The coordinator sizes each
-solve session automatically, packing concurrent cases up to `maxSessionVcpus` (default `4` vCPUs, which runs three
-1-CPU cases per session with 1 vCPU of worker overhead, and shrinks down to `1.5` vCPUs for a single 1-CPU case or a
-smaller remaining gap). A session claims whole rows until they fill its case slots.
+solve session automatically, packing concurrent cases up to `maxSessionVcpus` (default `4` vCPUs, which runs four
+1-CPU cases per session with no separate worker-overhead core, and shrinks down to a single case—`1` vCPU for a 1-CPU
+case—for smaller remaining slots or warm node gaps). A session claims whole rows until they fill its case slots.
 While rows wait, the lab fans out across additional sessions—on free local cores and across cloud nodes—until the job's
 solve sessions together reach the queue's `maxVcpusPerJob` (and `LAB_MAX_PARALLEL` cases combined on the local machine).
 Recording modes (`resources`, `jfr`, `compilation`, `compilation+log`) keep one case per session.
@@ -76,9 +76,9 @@ capacity on a running node up to its share per compiler slot, leaving capacity f
 
 By default (`simultaneousArms` false), arms of a paired row run sequentially in one slot on the same worker attempt.
 For paired timing comparisons, set `"simultaneousArms": true`. The coordinator automatically sizes each session to hold
-at least one whole row (`arms × case CPUs + 1` vCPUs, rounded to whole multiples of the row width, overriding
-`maxSessionVcpus` upward when a single row needs more—for example `5` vCPUs for four 1-CPU arms, which runs on a cloud
-node when wider than the Mac's four performance cores). Automatic placement admits a solve session only when its
+at least one whole row (`arms × case CPUs` vCPUs, rounded to whole multiples of the row width, overriding
+`maxSessionVcpus` upward when a single row needs more—for example `6` vCPUs for six 1-CPU arms, which runs on a cloud
+node when wider than the Mac's performance cores). Automatic placement admits a solve session only when its
 granted CPU and memory hold a whole row, and otherwise waits for such a grant instead of starting narrower. A worker
 never starts a row its free slots cannot hold, so every arm of a row starts at once. A job whose simultaneous row
 cannot fit any configured worker's CPU, memory or per-host limit is refused at admission.

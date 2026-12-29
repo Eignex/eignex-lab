@@ -195,8 +195,8 @@ class SubmissionOptionsTest {
         assertContains(retired.bodyAsText(), "sessionVcpus")
         assertTrue(store.active().isEmpty())
 
-        // Too many simultaneous arms for any configured worker (6 arms need 7 vCPUs > 6-vCPU cloud worker).
-        val tooWide = submit(arms = (1..6).map { "a$it" })
+        // Too many simultaneous arms for any configured worker (7 arms need 7 vCPUs > 6-vCPU cloud worker).
+        val tooWide = submit(arms = (1..7).map { "a$it" })
         assertEquals(HttpStatusCode.BadRequest, tooWide.status)
         assertContains(tooWide.bodyAsText(), "requires 7 vCPUs")
         assertTrue(store.active().isEmpty())

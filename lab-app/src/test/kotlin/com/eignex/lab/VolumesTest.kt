@@ -265,6 +265,43 @@ class VolumesTest {
         assertNull(Volumes.hold(lab.config.paths, lab.config.minFreeBytes))
     }
 
+    @Test
+    fun `a blocked archive volume never holds hot work, while still appearing in report and archiveProblem`() {
+        val gate = CountDownLatch(1)
+        val base = testDir("archive-blocked")
+        val archive = Files.createDirectories(base.resolve("archive/jobs"))
+        val access = VolumeAccess(TIMEOUT_MS, VolumeAccess.FRESH_MS, JAVA, archiveTimeoutMs = TIMEOUT_MS, archiveFreshMs = VolumeAccess.FRESH_MS) { label, dir ->
+            if (dir == archive) gate.await()
+            VolumeProbes.probe(label, dir)
+        }
+        val config = Config(
+            dataDir = base.resolve("data"),
+            jobsDir = base.resolve("hot-jobs"),
+            corpusDir = base.resolve("corpus"),
+            jobsArchive = archive,
+            auth = Auth.Disabled,
+            minFreeBytes = 0,
+            volumeAccess = access,
+        )
+
+        // Hot work is unaffected and never even waits on the blocked archive probe.
+        val started = System.nanoTime()
+        assertNull(Volumes.hold(config.paths, config.minFreeBytes))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue(elapsedMs < TIMEOUT_MS, "hold waited $elapsedMs ms on archive")
+
+        // The full report and archiveProblem still diagnose the blocked archive.
+        val problem = Volumes.archiveProblem(config.paths, "job archive", archive, config.minFreeBytes)
+        assertNotNull(problem)
+        assertTrue(problem.contains("cannot access job archive directory $archive"), problem)
+        val reported = Volumes.report(config.paths).single { it.paths.any { p -> p.name == "LAB_JOBS_ARCHIVE" } }
+        assertEquals(problem, reported.problem)
+        assertNull(reported.freeBytes)
+
+        gate.countDown()
+        assertTrue(eventually { Volumes.archiveProblem(config.paths, "job archive", archive, config.minFreeBytes) == null })
+    }
+
     private companion object {
         const val JAVA = "/Library/Java/JavaVirtualMachines/test.jdk/Contents/Home/bin/java"
         const val TIMEOUT_MS = 300L

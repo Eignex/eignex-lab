@@ -462,7 +462,11 @@ class NomadQueue(
                 }
                 leaveShortage(current, targets, sessions, settings, backlog, boundJobs) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }?.let { sessions = it }
                 leaveQuotaLimited(current, targets, sessions, settings, backlog, boundJobs, { buildMemory(it) == 0 }) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }?.let { sessions = it }
-                moveToWarmCloud(current, targets, sessions, settings, { buildMemory(it) == 0 }) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }?.let { sessions = it }
+                val moveMaxCases = perHostParallel?.let { minOf(pending * rowWidth, it) } ?: (pending * rowWidth)
+                moveToWarmCloud(current, targets, sessions, settings, { buildMemory(it) == 0 }) { target, nodes, cpuCeiling, cloudSolves ->
+                    bestWarmCloudBudget(settings, target, current, preparationForTarget(target)?.caseResources ?: preparedResources,
+                        nodes, moveMaxCases, cpuCeiling, rowWidth, buildMemory(target), cloudSolves)
+                }?.let { sessions = it }
                 val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
                 var keptCpu = 0
                 var keptWorkers = 0
@@ -479,7 +483,6 @@ class NomadQueue(
                     spec.host != Experiments.LAB_HOST && !Placement.localOnly(spec, current.origin, Placement.cloudSchedule(current.origin, schedules))
                 val rejectedSupplemental by lazy { store.execution.rejectedSupplementalPreparations(job.id) }
                 if (active.size < limit) {
-                    val ordered = orderedForSolve(targets, { buildMemory(it) == 0 }) { checkNotNull(solveBudget(it, current, buildMemory(it), minCases = rowWidth)) }
                     fun solving(enforcement: CpuEnforcement) = sessions.filter { session -> session.executionClass == ExecutionClass.SOLVE &&
                         session.desired != Desired.STOP && store.execution.placement(session.id).enforcement == enforcement }
                     fun cloudSessions() = solving(CpuEnforcement.HARD_QUOTA)
@@ -504,22 +507,39 @@ class NomadQueue(
                         val reserved = store.execution.nativeReservation(nativeCpu(ExecutionClass.SOLVE))
                         val nativeSessions = solving(CpuEnforcement.ADVISORY_NATIVE)
                         val jobNativeParallel = nativeSessions.sumOf { it.budget.parallel }
-                        val ceilings = ordered.filter { it.native }.associateWith { nativeCeiling(job.id, it) }
+                        val ceilings = targets.filter { it.native }.associateWith { nativeCeiling(job.id, it) }
+                        val cloudSolves = cloudSessions()
                         val cloudMaxCases = perHostParallel?.let { minOf(remainingSlots, it) } ?: remainingSlots
-                        fun fitting(target: NomadQueueTarget): ResourceBudget? = if (!target.native)
-                            settings.solveBudgetForResources(target, current, preparationForTarget(target)?.caseResources ?: preparedResources,
-                                maxCases = cloudMaxCases, cpuCeiling = remainingCpu, minCases = rowWidth, minMemoryMiB = buildMemory(target))
-                        else
-                            ceilings[target]?.let { fittingNative(target, it, remainingCpu, reserved.first, reserved.second, jobNativeParallel, remainingSlots) }
-                        val available = ordered.mapNotNull { target -> fitting(target)?.takeIf { it.cpuMillis <= remainingCpu }?.let { target to it } }
-                            .filter { (target, _) ->
-                                // A per-host cap needs the previous cloud placement bound before deciding which hosts still have
-                                // parallel slots. Without one, the job's sessions place together, bounded by its CPU limit.
-                                if (!target.native) this.settings.perHostParallel == null || cloudSessions().none { it.node == null }
-                                else ceilings[target] != null
+                        val shrunkCloud = HashSet<String>()
+                        fun fitting(target: NomadQueueTarget): ResourceBudget? {
+                            if (target.native) {
+                                return ceilings[target]?.let { fittingNative(target, it, remainingCpu, reserved.first, reserved.second, jobNativeParallel, remainingSlots) }
                             }
-                        val (target, budget) = available.firstOrNull { (target, budget) ->
-                            if (!target.native) cloudMayRun(target, current, budget, settings, backlog, boundJobs, targets.any { it.native }) else {
+                            val resources = preparationForTarget(target)?.caseResources ?: preparedResources
+                            val minMem = buildMemory(target)
+                            val full = settings.solveBudgetForResources(target, current, resources,
+                                maxCases = cloudMaxCases, cpuCeiling = remainingCpu, minCases = rowWidth, minMemoryMiB = minMem)
+                                ?: return null
+                            val fullTemplate = target.template.copy(excludedNodes = target.template.excludedNodes + cloudExcludedNodes(target, full, cloudSolves))
+                            if (backend.hasCapacity(fullTemplate, full)) return full
+                            val warm = bestWarmCloudBudget(settings, target, current, resources, backend.idle(target.template),
+                                cloudMaxCases, remainingCpu, rowWidth, minMem, cloudSolves)
+                            if (warm != null && warm != full) shrunkCloud += target.template.nodeClass
+                            return warm ?: full
+                        }
+                        val fitted = targets.mapNotNull { target ->
+                            // A per-host cap needs the previous cloud placement bound before deciding which hosts still have
+                            // parallel slots. Without one, the job's sessions place together, bounded by its CPU limit.
+                            if (!target.native && this.settings.perHostParallel != null && cloudSolves.any { it.node == null }) return@mapNotNull null
+                            if (target.native && ceilings[target] == null) return@mapNotNull null
+                            fitting(target)?.takeIf { it.cpuMillis <= remainingCpu }?.let { target to it }
+                        }.toMap()
+                        val ordered = orderedForSolve(fitted.keys.toList(), { buildMemory(it) == 0 },
+                            shrunk = { !it.native && it.template.nodeClass in shrunkCloud },
+                            excludedNodes = { cloudExcludedNodes(it, fitted.getValue(it), cloudSolves) }) { fitted.getValue(it) }
+                        val (target, budget) = ordered.map { it to fitted.getValue(it) }.firstOrNull { (target, budget) ->
+                            if (!target.native) cloudMayRun(target, current, budget, settings, backlog, boundJobs, targets.any { it.native },
+                                excludedNodes = cloudExcludedNodes(target, budget, cloudSolves)) else {
                                 reserved.first + budget.cpuMillis <= checkNotNull(ceilings[target]) &&
                                     reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                             }
@@ -531,7 +551,7 @@ class NomadQueue(
                             fitsPreparation(settings, target) &&
                             ExecutionStore.platformPreparation(target.os, target.arch) !in rejectedSupplemental &&
                             (sessions.any { it.executionClass == ExecutionClass.PREPARE && it.desired != Desired.STOP } ||
-                                backend.hasCapacity(target.template, budget) ||
+                                backend.hasCapacity(target.template.copy(excludedNodes = target.template.excludedNodes + cloudExcludedNodes(target, budget, cloudSolves)), budget) ||
                                 (capacitySettings != null && (remainingRows > (budget.parallel / rowWidth).coerceAtLeast(1) || liveSolves.isEmpty())))) {
                             deferredCloudSolveToSupplement = true
                             break
@@ -552,10 +572,7 @@ class NomadQueue(
                             inputCorpus = targetPrep.corpus, sharedInputs = targetPrep.sharedInputs,
                             sharedSourceInputs = if (needsSourceInputs) targetPrep.sharedSourceInputs else emptyList(),
                             sourceInputs = if (needsSourceInputs) targetPrep.sourceInputs else null)
-                        val excluded = if (target.native || this.settings.perHostParallel == null) emptySet() else cloudSessions().filter { it.node != null }
-                            .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
-                                hosted.sumOf { it.budget.parallel.toLong() } + budget.parallel > this.settings.perHostParallel
-                            }.keys
+                        val excluded = cloudExcludedNodes(target, budget, cloudSolves)
                         backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target, ExecutionClass.SOLVE),
                             nativeBuildsApart = target.native && config.buildCores > 0, excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
                             settings.workerApi)
@@ -908,10 +925,13 @@ class NomadQueue(
     private fun cloudMayRun(target: NomadQueueTarget, job: Job, budget: ResourceBudget,
                             settings: NomadQueueSettings = this.settings,
                             active: List<Job> = emptyList(), boundJobs: Set<Long> = emptySet(),
-                            localCandidate: Boolean = false): Boolean {
+                            localCandidate: Boolean = false,
+                            excludedNodes: Set<String> = emptySet()): Boolean {
         if (target.native) return true
         if (!cloudPriorityAllows(settings, job.id, target.template.nodeClass)) return false
-        if (backend.hasCapacity(target.template, budget)) return true
+        val template = if (excludedNodes.isEmpty()) target.template
+            else target.template.copy(excludedNodes = target.template.excludedNodes + excludedNodes)
+        if (backend.hasCapacity(template, budget)) return true
         val pool = capacitySettings?.pools?.singleOrNull { it.nodeClass == target.template.nodeClass }
         if (pool == null && capacitySettings != null) return false
         val eligible = pool == null || job.priority >= pool.minPriority || !Placement.localEligible(job.experiment, config.localNodeTags)
@@ -1066,39 +1086,89 @@ class NomadQueue(
         return store.execution.sessions(job.id)
     }
 
+    private fun cloudExcludedNodes(target: NomadQueueTarget, budget: ResourceBudget, cloudSolves: List<ExecutionSession>): Set<String> =
+        if (target.native || this.settings.perHostParallel == null) emptySet()
+        else cloudSolves.filter { it.node != null }
+            .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
+                hosted.sumOf { it.budget.parallel.toLong() } + budget.parallel > this.settings.perHostParallel
+            }.keys
+
     /**
-     * Solves of [job] still waiting on a cloud pool with no free room move to another compatible cloud target that
-     * already has ready capacity and allows [job]'s priority, at most once per [WARM_CLOUD_COOLDOWN_MS].
+     * Largest solve budget for [job] on cloud [target] that fits inside one of [nodes]'s free `(cpuMillis, memoryMiB)`
+     * pairs (and passes [NomadBackend.hasCapacity] after [cloudExcludedNodes]), or null if no warm node fits.
      */
-    private fun moveToWarmCloud(job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
-                                settings: NomadQueueSettings, prebuilt: (NomadQueueTarget) -> Boolean = { true },
-                                budget: (NomadQueueTarget) -> ResourceBudget): List<ExecutionSession>? {
+    private fun bestWarmCloudBudget(
+        settings: NomadQueueSettings, target: NomadQueueTarget, job: Job,
+        resources: com.eignex.lab.bench.BenchResources?, nodes: List<Pair<Long, Long>>,
+        maxCases: Int, cpuCeiling: Int, rowWidth: Int, minMemoryMiB: Int,
+        cloudSolves: List<ExecutionSession>,
+    ): ResourceBudget? = nodes.asSequence().mapNotNull { (freeCpu, freeMem) ->
+        val cpuCap = minOf(cpuCeiling.toLong(), freeCpu).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        val memCap = freeMem.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        settings.solveBudgetForResources(target, job, resources, maxCases = maxCases,
+            cpuCeiling = cpuCap, memoryCeiling = memCap, minCases = rowWidth, minMemoryMiB = minMemoryMiB)
+    }.filter { cand ->
+        cand.cpuMillis <= cpuCeiling &&
+            backend.hasCapacity(target.template.copy(excludedNodes = target.template.excludedNodes + cloudExcludedNodes(target, cand, cloudSolves)), cand)
+    }.maxWithOrNull(compareBy<ResourceBudget> { it.parallel }.thenBy { it.cpuMillis })
+
+    /**
+     * Solves of [job] still waiting unplaced on a cloud pool with no free room for their budget move to a compatible
+     * cloud target (including a smaller warm gap on the same or another pool) that already has ready capacity and
+     * allows [job]'s priority, at most once per [WARM_CLOUD_COOLDOWN_MS]. Never downgrades a prebuilt solve onto a
+     * source-building pool.
+     */
+    private fun moveToWarmCloud(
+        job: Job, targets: List<NomadQueueTarget>, sessions: List<ExecutionSession>,
+        settings: NomadQueueSettings, prebuilt: (NomadQueueTarget) -> Boolean = { true },
+        warmBudget: (NomadQueueTarget, List<Pair<Long, Long>>, Int, List<ExecutionSession>) -> ResourceBudget?,
+    ): List<ExecutionSession>? {
+        val waitingSolves = sessions.filter {
+            it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN &&
+                it.allocation == null && it.node == null && !backend.isPlacedOnReadyNode(it.nomadJobId)
+        }
+        if (waitingSolves.isEmpty()) return null
         val cloudSolves = sessions.filter {
             it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP &&
                 store.execution.placement(it.id).enforcement == CpuEnforcement.HARD_QUOTA
         }
-        val warm = targets.filter { target ->
-            if (target.native || !cloudPriorityAllows(settings, job.id, target.template.nodeClass)) return@filter false
-            val targetBudget = budget(target)
+        val eligibleTargets = targets.filter { !it.native && cloudPriorityAllows(settings, job.id, it.template.nodeClass) }
+        if (eligibleTargets.isEmpty()) return null
+        val idleByClass = eligibleTargets.associate { target ->
             val excluded = if (this.settings.perHostParallel == null) emptySet() else cloudSolves.filter { it.node != null }
                 .groupBy { checkNotNull(it.node) }.filterValues { hosted ->
-                    hosted.sumOf { it.budget.parallel.toLong() } + targetBudget.parallel > this.settings.perHostParallel
+                    hosted.sumOf { it.budget.parallel.toLong() } >= this.settings.perHostParallel
                 }.keys
-            backend.hasCapacity(target.template.copy(excludedNodes = target.template.excludedNodes + excluded), targetBudget)
+            target.template.nodeClass to backend.idle(target.template.copy(excludedNodes = target.template.excludedNodes + excluded)).toMutableList()
         }
-        if (warm.isEmpty()) return null
-        val warmClasses = warm.mapTo(hashSetOf()) { it.template.nodeClass }
-        val waitingSolves = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired == Desired.RUN && it.allocation == null }
-        val moves = waitingSolves.mapNotNull { waiting ->
+        val moves = mutableListOf<String>()
+        for (waiting in waitingSolves) {
             val placement = store.execution.placement(waiting.id)
-            if (placement.native || placement.nodeClass in warmClasses) return@mapNotNull null
+            if (placement.native) continue
             val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass }
-            // Never downgrade a prebuilt waiting solve to a warm pool of another architecture that would recompile from source.
-            if (source != null && prebuilt(source) && warm.none(prebuilt)) return@mapNotNull null
+            val sourcePrebuilt = source != null && prebuilt(source)
             val sourceExcluded = (placement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
-            waiting.id.takeUnless {
-                source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), waiting.budget)
+            if (source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + sourceExcluded), waiting.budget)) {
+                continue
             }
+            val candidate = eligibleTargets
+                // Never downgrade a prebuilt waiting solve to a warm pool of another architecture that would recompile from source.
+                .filter { !sourcePrebuilt || prebuilt(it) }
+                .sortedWith(compareBy<NomadQueueTarget> { !prebuilt(it) }.thenBy { it.template.nodeClass == placement.nodeClass })
+                .firstNotNullOfOrNull { target ->
+                    val nodes = idleByClass[target.template.nodeClass].orEmpty()
+                    val fit = warmBudget(target, nodes, waiting.budget.cpuMillis, cloudSolves) ?: return@firstNotNullOfOrNull null
+                    val bestIndex = nodes.withIndex()
+                        .filter { (_, cap) -> cap.first >= fit.cpuMillis && cap.second >= fit.memoryMiB }
+                        .minByOrNull { (_, cap) -> cap.first - fit.cpuMillis }
+                        ?.index ?: return@firstNotNullOfOrNull null
+                    Triple(target.template.nodeClass, bestIndex, fit)
+                } ?: continue
+            val (cls, idx, fit) = candidate
+            val nodes = idleByClass.getValue(cls)
+            val (freeCpu, freeMem) = nodes[idx]
+            nodes[idx] = (freeCpu - fit.cpuMillis).coerceAtLeast(0L) to (freeMem - fit.memoryMiB).coerceAtLeast(0L)
+            moves += waiting.id
         }
         if (moves.isEmpty() || !store.execution.moveUnallocatedSolves(job.id, moves, WARM_CLOUD_ALTERNATIVE, WARM_CLOUD_COOLDOWN_MS, clock.now())) return null
         invalidatePrioritySnapshot()
@@ -1261,8 +1331,12 @@ class NomadQueue(
      * near-rollover hourly nodes, cold pools with quota headroom, and quota-limited pools; within each tier pick lowest
      * cost per case.
      */
-    private fun orderedForSolve(targets: List<NomadQueueTarget>, prebuilt: (NomadQueueTarget) -> Boolean,
-                                budget: (NomadQueueTarget) -> ResourceBudget): List<NomadQueueTarget> {
+    private fun orderedForSolve(
+        targets: List<NomadQueueTarget>, prebuilt: (NomadQueueTarget) -> Boolean,
+        shrunk: (NomadQueueTarget) -> Boolean = { false },
+        excludedNodes: (NomadQueueTarget) -> Set<String> = { emptySet() },
+        budget: (NomadQueueTarget) -> ResourceBudget,
+    ): List<NomadQueueTarget> {
         val short = shortClasses()
         val quotaLimited = quotaLimitedClasses()
         val snapshot = freshSnapshot()
@@ -1272,7 +1346,7 @@ class NomadQueue(
         return targets.sortedWith(compareBy<NomadQueueTarget> { target ->
             val ready = prebuilt(target)
             val cls = target.template.nodeClass
-            val billing = if (target.native) null else warmBilling(target, budgets.getValue(target), snapshot, pools, now)
+            val billing = if (target.native) null else warmBilling(target, budgets.getValue(target), snapshot, pools, now, excludedNodes(target))
             val staticallyUnlaunchable = !target.native && billing == WarmBilling.NONE &&
                 pools[cls]?.let { capacitySettings?.maxNodesFor(it) == 0 } == true
             when {
@@ -1294,7 +1368,8 @@ class NomadQueue(
                     else -> 11
                 }
             }
-        }.thenBy(nullsLast<Double>()) { pools[it.template.nodeClass]?.hourlyCostPerCase(budgets.getValue(it)) }
+        }.thenBy { shrunk(it) }
+            .thenBy(nullsLast<Double>()) { pools[it.template.nodeClass]?.hourlyCostPerCase(budgets.getValue(it)) }
             .thenByDescending { it.template.cpuCapacity.logicalCpus }.thenByDescending { it.template.budget.memoryMiB }.thenBy { it.template.nodeClass })
     }
 
