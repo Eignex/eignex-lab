@@ -42,7 +42,10 @@ internal class NomadCpuPlacement(private val nomad: NomadControl, private val na
     fun idle(template: NomadBatchJob): List<Pair<Long, Long>> =
         currentNodes().filter { it.nodeClass == template.nodeClass && it.capacity.logicalCpus == template.cpuCapacity.logicalCpus &&
             it.id !in template.excludedNodes }.map { node ->
-            (node.freeCpu.coerceAtLeast(0) * node.capacity.logicalCpus * 1000 / node.capacity.usableMHz) to node.freeMemory.coerceAtLeast(0)
+            val maxCpuMillis = node.capacity.logicalCpus * 1000L
+            val freeCpuMillis = if (node.freeCpu <= 0L) 0L else
+                (((node.freeCpu + 1L) * maxCpuMillis - 1L) / node.capacity.usableMHz).coerceAtMost(maxCpuMillis)
+            freeCpuMillis to node.freeMemory.coerceAtLeast(0)
         }
 
     /**

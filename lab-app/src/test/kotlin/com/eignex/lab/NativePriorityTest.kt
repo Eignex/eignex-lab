@@ -140,15 +140,15 @@ class NativePriorityTest {
         val cases = Experiments.cases(3, arms.size, spec.seeds)
         store.plan(high, arms, problems, cases, List(cases.size) { "true" to 5L })
         store.setup(high, "a".repeat(40))
-        val budget = ResourceBudget(3000, 2048, 2)
+        val budget = ResourceBudget(2000, 2048, 2)
         val payload = NomadBatchJob("fixture", NomadPlatform.MAC, "native", NomadCpuCapacity(28000, 8), budget,
             listOf("/release/bin/eignex-lab", "worker"), nativeCapacity = ResourceBudget(8000, 16384)).render().toString()
         store.execution.createSession("sim-1", high, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
-        val priority = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 8, maxSessionsPerJob = 4)
-        assertFalse(priority.allows(low, tags), "5 vCPUs remain under maxVcpusPerJob=8, enough for another 3-vCPU two-arm session")
+        val priority = NativePriority(store, nativeMaxParallel = 6, maxVcpusPerJob = 5, maxSessionsPerJob = 4)
+        assertFalse(priority.allows(low, tags), "3 vCPUs remain under maxVcpusPerJob=5, enough for another 2-vCPU two-arm session")
 
         store.execution.createSession("sim-2", high, ExecutionClass.SOLVE, "release", budget, ExecutionStore.token(), payload)
-        assertTrue(priority.allows(low, tags), "only 2 vCPUs remain under maxVcpusPerJob=8, too small for a complete two-arm row")
+        assertTrue(priority.allows(low, tags), "only 1 vCPU remains under maxVcpusPerJob=5, too small for a complete two-arm row")
     }
 
     @Test fun `submitted bench job uses accepted plan case CPUs when checking remaining native CPU headroom`() {

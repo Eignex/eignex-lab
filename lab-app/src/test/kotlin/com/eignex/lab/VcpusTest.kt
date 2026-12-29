@@ -40,23 +40,24 @@ class VcpusTest {
 
     @Test fun `recording modes stay at one case per session while ordinary jobs auto-pack up to maxSessionVcpus`() {
         val recording = spec.copy(measurement = Measurement.RESOURCES)
-        assertEquals(ResourceBudget(1500, 1536, 1), settings.solveBudget(wide, job(recording)))
-        // Default maxSessionVcpus = 4 packs 3 single-CPU cases in 4,000 mCPU.
-        assertEquals(ResourceBudget(4000, 512 + 3 * 1024, 3), settings.solveBudget(wide, job()))
+        assertEquals(ResourceBudget(1000, 1536, 1), settings.solveBudget(wide, job(recording)))
+        // Default maxSessionVcpus = 4 packs 4 single-CPU cases in 4,000 mCPU.
+        assertEquals(ResourceBudget(4000, 512 + 4 * 1024, 4), settings.solveBudget(wide, job()))
     }
 
-    @Test fun `sessionCpuMillis reserves half a core overhead for one 1-CPU case and one core for multi-case sessions`() {
-        assertEquals(1500, sessionCpuMillis(1, 1))
+    @Test fun `sessionCpuMillis reserves exact case CPUs without extra worker overhead`() {
+        assertEquals(1000, sessionCpuMillis(1, 1))
         assertEquals(2000, sessionCpuMillis(1, 2))
         assertEquals(4000, sessionCpuMillis(1, 4))
-        assertEquals(3000, sessionCpuMillis(2, 1))
-        assertEquals(4000, sessionCpuMillis(3, 1))
-        assertEquals(8000, sessionCpuMillis(7, 1))
-        assertEquals(9000, sessionCpuMillis(2, 4))
+        assertEquals(2000, sessionCpuMillis(2, 1))
+        assertEquals(3000, sessionCpuMillis(3, 1))
+        assertEquals(4000, sessionCpuMillis(4, 1))
+        assertEquals(8000, sessionCpuMillis(8, 1))
+        assertEquals(8000, sessionCpuMillis(2, 4))
     }
 
-    @Test fun `a session runs all but one of its vcpus as cases, divided by a case's cpus`() {
-        assertEquals(listOf(1, 1, 3, 15), listOf(1, 2, 4, 16).map { Experiments.caseConcurrency(it, 1) })
+    @Test fun `a session runs all of its vcpus as cases, divided by a case's cpus`() {
+        assertEquals(listOf(1, 2, 4, 16), listOf(1, 2, 4, 16).map { Experiments.caseConcurrency(it, 1) })
         assertEquals(listOf(1, 1, 3, 7), listOf(1, 4, 13, 30).map { Experiments.caseConcurrency(it, 4) })
     }
 
@@ -66,50 +67,52 @@ class VcpusTest {
             NomadQueueSettings("release", "http://localhost:8091", listOf(target), caseMemoryMiB = 1024, sessionMemoryMiB = 512,
                 maxSessionVcpus = maxSessionVcpus)
                 .solveBudget(target, job(), maxCases = maxCases, cpuCeiling = cpuCeiling, memoryCeiling = memoryCeiling)
-        // Default maxSessionVcpus = 4 packs 3 cases into 4,000 mCPU.
-        assertEquals(ResourceBudget(4000, 512 + 3 * 1024, 3), budget())
-        // Remaining 2,500 mCPU fits 1 case and reserves 1,500 mCPU (never wasting 2,000 mCPU on a single case).
-        assertEquals(ResourceBudget(1500, 1536, 1), budget(cpuCeiling = 2500))
+        // Default maxSessionVcpus = 4 packs 4 cases into 4,000 mCPU.
+        assertEquals(ResourceBudget(4000, 512 + 4 * 1024, 4), budget())
+        // Remaining 2,500 mCPU fits 2 cases and reserves 2,000 mCPU.
+        assertEquals(ResourceBudget(2000, 512 + 2 * 1024, 2), budget(cpuCeiling = 2500))
         // Shrinking to remaining pending cases avoids over-reserving CPU.
-        assertEquals(ResourceBudget(3000, 512 + 2 * 1024, 2), budget(maxCases = 2))
-        assertEquals(ResourceBudget(1500, 1536, 1), budget(maxCases = 1))
+        assertEquals(ResourceBudget(2000, 512 + 2 * 1024, 2), budget(maxCases = 2))
+        assertEquals(ResourceBudget(1000, 1536, 1), budget(maxCases = 1))
         // Higher operator maxSessionVcpus packs wider sessions within target CPU and memory.
-        assertEquals(ResourceBudget(16000, 512 + 15 * 1024, 15), budget(maxSessionVcpus = 16))
-        assertEquals(ResourceBudget(8000, 512 + 7 * 1024, 7), budget(maxSessionVcpus = 16, target = target(8000, 65536)))
-        assertEquals(ResourceBudget(5000, 512 + 4 * 1024, 4), budget(maxSessionVcpus = 16, target = target(16000, 512 + 4 * 1024)))
-        assertEquals(ResourceBudget(7000, 512 + 6 * 1024, 6), budget(maxSessionVcpus = 16, maxCases = 6))
-        assertEquals(ResourceBudget(4000, 512 + 3 * 1024, 3), budget(maxSessionVcpus = 16, cpuCeiling = 4000))
-        assertEquals(ResourceBudget(3000, 512 + 2 * 1024, 2), budget(memoryCeiling = 512 + 2 * 1024))
+        assertEquals(ResourceBudget(16000, 512 + 16 * 1024, 16), budget(maxSessionVcpus = 16))
+        assertEquals(ResourceBudget(8000, 512 + 8 * 1024, 8), budget(maxSessionVcpus = 16, target = target(8000, 65536)))
+        assertEquals(ResourceBudget(4000, 512 + 4 * 1024, 4), budget(maxSessionVcpus = 16, target = target(16000, 512 + 4 * 1024)))
+        assertEquals(ResourceBudget(6000, 512 + 6 * 1024, 6), budget(maxSessionVcpus = 16, maxCases = 6))
+        assertEquals(ResourceBudget(4000, 512 + 4 * 1024, 4), budget(maxSessionVcpus = 16, cpuCeiling = 4000))
+        assertEquals(ResourceBudget(2000, 512 + 2 * 1024, 2), budget(memoryCeiling = 512 + 2 * 1024))
         assertNull(budget(memoryCeiling = 512 + 1024 - 1))
         // A case wider than maxSessionVcpus overrides it upward; one wider than the target cannot run there.
         val wideCase = spec.copy(base = mapOf("processors" to "4"))
         val plan = com.eignex.lab.bench.BenchPlan(listOf(com.eignex.lab.bench.BenchCase("c", resources = com.eignex.lab.bench.BenchResources(4, 1024, 10))))
         assertEquals(ResourceBudget(4000, 1536, 1), settings.solveBudget(wide, job(wideCase), plan))
-        assertEquals(ResourceBudget(4000, 1536, 1), settings.copy(maxSessionVcpus = 8).solveBudget(wide, job(wideCase), plan))
-        assertEquals(ResourceBudget(13000, 512 + 3 * 1024, 3), settings.copy(maxSessionVcpus = 16).solveBudget(wide, job(wideCase), plan))
+        assertEquals(ResourceBudget(8000, 512 + 2 * 1024, 2), settings.copy(maxSessionVcpus = 8).solveBudget(wide, job(wideCase), plan))
+        assertEquals(ResourceBudget(16000, 512 + 4 * 1024, 4), settings.copy(maxSessionVcpus = 16).solveBudget(wide, job(wideCase), plan))
         assertNull(settings.solveBudget(target(3000, 65536), job(wideCase), plan))
     }
 
-    @Test fun `one CPU sessions reserve half a core for the worker even under contention`() {
-        assertNull(settings.solveBudget(target(1499, 4096), job()))
-        assertNull(settings.solveBudget(wide, job(), cpuCeiling = 1499))
-        assertNull(settings.solveBudget(wide, job(), cpuCeiling = 1000))
-        assertEquals(ResourceBudget(1500, 1536), settings.solveBudget(target(1500, 4096), job()))
-        assertEquals(ResourceBudget(1500, 4096), settings.solveBudget(wide, job(), cpuCeiling = 1500, minMemoryMiB = 4096))
-        assertEquals(ResourceBudget(3000, 512 + 2 * 1024, 2), settings.solveBudget(wide, job(), minCases = 2))
+    @Test fun `one CPU sessions fit into a single free vCPU without extra overhead`() {
+        assertNull(settings.solveBudget(target(999, 4096), job()))
+        assertNull(settings.solveBudget(wide, job(), cpuCeiling = 999))
+        assertEquals(ResourceBudget(1000, 1536), settings.solveBudget(target(1000, 4096), job()))
+        assertEquals(ResourceBudget(1000, 1536), settings.solveBudget(wide, job(), cpuCeiling = 1000))
+        assertEquals(ResourceBudget(1000, 4096), settings.solveBudget(wide, job(), cpuCeiling = 1000, minMemoryMiB = 4096))
+        assertEquals(ResourceBudget(4000, 512 + 4 * 1024, 4), settings.solveBudget(wide, job(), minCases = 2))
     }
 
     @Test fun `simultaneous arms override maxSessionVcpus for a whole row, round to row multiples, and refuse narrower grants`() {
         val four = settings.copy(caseMemoryMiB = 4096)
-        // Four CPU1 arms need 5 vCPUs (overriding default maxSessionVcpus = 4).
-        assertEquals(ResourceBudget(5000, 512 + 4 * 4096, 4), four.solveBudget(wide, job(), minCases = 4))
-        // Two CPU1 arms under maxSessionVcpus = 4 round down from 3 slots to 2 (whole row), reserving 3,000 mCPU.
-        assertEquals(ResourceBudget(3000, 512 + 2 * 4096, 2), four.solveBudget(wide, job(), minCases = 2))
-        // Under maxSessionVcpus = 6, two CPU1 arms fit 2 simultaneous rows (4 slots, 5,000 mCPU).
-        assertEquals(ResourceBudget(5000, 512 + 4 * 4096, 4), four.copy(maxSessionVcpus = 6).solveBudget(wide, job(), minCases = 2))
+        // Five CPU1 arms need 5 vCPUs (overriding default maxSessionVcpus = 4).
+        assertEquals(ResourceBudget(5000, 512 + 5 * 4096, 5), four.solveBudget(wide, job(), minCases = 5))
+        // Four CPU1 arms fit within default maxSessionVcpus = 4 (4,000 mCPU).
+        assertEquals(ResourceBudget(4000, 512 + 4 * 4096, 4), four.solveBudget(wide, job(), minCases = 4))
+        // Two CPU1 arms under maxSessionVcpus = 4 pack 2 simultaneous rows (4 slots, 4,000 mCPU).
+        assertEquals(ResourceBudget(4000, 512 + 4 * 4096, 4), four.solveBudget(wide, job(), minCases = 2))
+        // Under maxSessionVcpus = 6, two CPU1 arms fit 3 simultaneous rows (6 slots, 6,000 mCPU).
+        assertEquals(ResourceBudget(6000, 512 + 6 * 4096, 6), four.copy(maxSessionVcpus = 6).solveBudget(wide, job(), minCases = 2))
         // Narrower CPU, memory, or case cap returns null rather than splitting a row.
-        assertNull(four.solveBudget(wide, job(), cpuCeiling = 4000, minCases = 4))
-        assertEquals(1, four.solveBudget(wide, job(), cpuCeiling = 2000)?.parallel)
+        assertNull(four.solveBudget(wide, job(), cpuCeiling = 3000, minCases = 4))
+        assertEquals(2, four.solveBudget(wide, job(), cpuCeiling = 2000)?.parallel)
         assertNull(four.solveBudget(wide, job(), memoryCeiling = 512 + 3 * 4096, minCases = 4))
         assertNull(four.solveBudget(wide, job(), maxCases = 3, minCases = 4))
     }
@@ -156,7 +159,7 @@ class VcpusTest {
         assertEquals(ResourceBudget(3000, 6144, 1), example.preparationBudget)
         val cloud = example.targets.single { !it.native }
         assertEquals(ResourceBudget(3000, 6144), example.preparationBudget(cloud))
-        assertEquals(ResourceBudget(4000, 512 + 3 * 4096, 3), example.solveBudget(cloud, job()))
+        assertEquals(ResourceBudget(4000, 512 + 4 * 4096, 4), example.solveBudget(cloud, job()))
     }
 
     @Test fun `Kotlin Native link builds enforce a 16 GiB preparation memory floor across scaling and idle growth`() {
