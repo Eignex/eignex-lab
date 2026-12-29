@@ -44,6 +44,38 @@ class ColdStagingTest {
         } finally { deleteTree(root) }
     }
 
+    @Test fun `shared process pins allow concurrent readers across processes while blocking exclusive locks`() {
+        val root = testDir("shared-process-pin")
+        try {
+            val file = root.resolve("entry.pin")
+            val alias = Files.createSymbolicLink(root.resolve("alias"), root).resolve("entry.pin")
+            val first = checkNotNull(ProcessFilePin.trySharedLock(file))
+            val second = checkNotNull(ProcessFilePin.trySharedLock(alias))
+            try {
+                assertNull(ProcessFilePin.tryLock(file), "exclusive lock must fail while shared readers hold the pin")
+                assertNull(ProcessFilePin.tryLock(alias))
+                assertProcessPin(file, held = true)
+                val sharedProbe = ProcessBuilder(LockFixture.command("probe-shared", file.toString())).redirectErrorStream(true).start()
+                assertTrue(sharedProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(0, sharedProbe.exitValue(), "another process must be able to take a shared lock concurrently")
+                first.close()
+                // Closing the first in-process reader must keep the OS shared lock alive until the last reader closes.
+                assertNull(ProcessFilePin.tryLock(file))
+                assertProcessPin(file, held = true)
+            } finally {
+                first.close()
+                second.close()
+            }
+            assertProcessPin(file, held = false)
+            ProcessFilePin.tryLock(file)!!.use {
+                assertNull(ProcessFilePin.trySharedLock(file))
+                val sharedProbe = ProcessBuilder(LockFixture.command("probe-shared", file.toString())).redirectErrorStream(true).start()
+                assertTrue(sharedProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(LockFixture.HELD, sharedProbe.exitValue(), "exclusive lock must block cross-process shared locks")
+            }
+        } finally { deleteTree(root) }
+    }
+
     @Test fun `input maintenance preserves process pins visible to other allocations`() {
         val root = testDir("input-process-pin")
         try {

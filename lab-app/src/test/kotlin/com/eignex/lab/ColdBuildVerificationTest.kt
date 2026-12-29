@@ -148,4 +148,93 @@ class ColdBuildVerificationTest {
             assertFalse(Files.exists(trash)); assertEquals("kept", Files.readString(tree.resolve("runtime/code")))
         } finally { storage.close(lease); deleteTree(root) }
     }
+
+    @Test fun `concurrent warm build readers run in parallel without serializing while preventing eviction`() {
+        val root = testDir("cold-build-concurrent-readers")
+        val buildRoot = root.resolve("builds")
+        val cache = WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1024)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val source = source(root)
+            val built = cache.withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                source = { it(source) }, declaredWorkspace = true) { it }
+            val bothInside = java.util.concurrent.CountDownLatch(2)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val futures = List(2) {
+                pool.submit {
+                    WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1024)
+                        .withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                            source = { error("warm readers must not reacquire source") }, declaredWorkspace = true) { tree ->
+                            assertEquals(built, tree)
+                            bothInside.countDown()
+                            assertTrue(bothInside.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                                "warm readers must enter use(tree) concurrently instead of serializing on an exclusive pin")
+                            assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                        }
+                }
+            }
+            assertTrue(bothInside.await(5, java.util.concurrent.TimeUnit.SECONDS), "both readers must run concurrently")
+            // An older worker's maintenance sweep checks only an exclusive lock on <identity>.pin from another process.
+            val legacyPin = buildRoot.resolve("${built.parent.fileName}.pin")
+            assertNull(ProcessFilePin.tryLock(legacyPin), "in-process exclusive lock on <identity>.pin must fail while readers are active")
+            val exclusiveProbe = ProcessBuilder(LockFixture.command("probe", legacyPin.toString())).redirectErrorStream(true).start()
+            assertTrue(exclusiveProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(LockFixture.HELD, exclusiveProbe.exitValue(), "cross-process exclusive lock (older worker sweep) must see active readers")
+            val sharedProbe = ProcessBuilder(LockFixture.command("probe-shared", legacyPin.toString())).redirectErrorStream(true).start()
+            assertTrue(sharedProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(0, sharedProbe.exitValue(), "another worker process must be able to take a shared reader lock concurrently")
+            // Eviction with a 1-byte budget must respect active shared reader locks.
+            WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1).maintain(now() + 120_000)
+            assertTrue(Files.isDirectory(built), "active reader pins must prevent cache eviction")
+            release.countDown()
+            futures.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+            val releasedProbe = ProcessBuilder(LockFixture.command("probe", legacyPin.toString())).redirectErrorStream(true).start()
+            assertTrue(releasedProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(0, releasedProbe.exitValue(), "exclusive lock must succeed once all readers release")
+            // Once all readers release, maintenance reclaims the entry cleanly.
+            WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1).maintain(now() + 240_000)
+            assertFalse(Files.exists(built), "eviction must reclaim entry once reader pins close")
+        } finally {
+            pool.shutdownNow()
+            assertTrue(cache.awaitMaintenanceIdle())
+            deleteTree(root)
+        }
+    }
+
+    @Test fun `concurrent consumers racing on a corrupt cached build recover without deadlocking on reader pins`() {
+        val root = testDir("cold-build-corrupt-race")
+        val buildRoot = root.resolve("builds")
+        val cache = WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val source = source(root)
+            val built = cache.withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                source = { it(source) }, declaredWorkspace = true) { it }
+            // Corrupt a retained file without changing its mtime so verification fails on the next read.
+            val file = built.resolve("runtime/code.jar")
+            val modified = Files.getLastModifiedTime(file)
+            Files.writeString(file, "corrupt")
+            Files.setLastModifiedTime(file, modified)
+
+            val acquisitions = java.util.concurrent.atomic.AtomicInteger(0)
+            val start = java.util.concurrent.CountDownLatch(2)
+            val futures = List(2) {
+                pool.submit {
+                    start.countDown()
+                    assertTrue(start.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")))
+                        .withPreparedSource(bundle(), ResourceBudget(1000, 512), emptyMap(), { null }, { 10_000 },
+                            source = { acquisitions.incrementAndGet(); it(source) }, declaredWorkspace = true) { tree ->
+                            assertEquals("runtime", Files.readString(tree.resolve("runtime/code.jar")))
+                        }
+                }
+            }
+            futures.forEach { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }
+            assertEquals(1, acquisitions.get(), "exactly one consumer should rebuild while the peer waits and reuses it")
+        } finally {
+            pool.shutdownNow()
+            assertTrue(cache.awaitMaintenanceIdle())
+            deleteTree(root)
+        }
+    }
 }
