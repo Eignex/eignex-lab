@@ -174,11 +174,23 @@ class ColdBuildVerificationTest {
                 }
             }
             assertTrue(bothInside.await(5, java.util.concurrent.TimeUnit.SECONDS), "both readers must run concurrently")
-            // Eviction with a 1-byte budget must respect active per-consumer reader pins.
+            // An older worker's maintenance sweep checks only an exclusive lock on <identity>.pin from another process.
+            val legacyPin = buildRoot.resolve("${built.parent.fileName}.pin")
+            assertNull(ProcessFilePin.tryLock(legacyPin), "in-process exclusive lock on <identity>.pin must fail while readers are active")
+            val exclusiveProbe = ProcessBuilder(LockFixture.command("probe", legacyPin.toString())).redirectErrorStream(true).start()
+            assertTrue(exclusiveProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(LockFixture.HELD, exclusiveProbe.exitValue(), "cross-process exclusive lock (older worker sweep) must see active readers")
+            val sharedProbe = ProcessBuilder(LockFixture.command("probe-shared", legacyPin.toString())).redirectErrorStream(true).start()
+            assertTrue(sharedProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(0, sharedProbe.exitValue(), "another worker process must be able to take a shared reader lock concurrently")
+            // Eviction with a 1-byte budget must respect active shared reader locks.
             WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1).maintain(now() + 120_000)
             assertTrue(Files.isDirectory(built), "active reader pins must prevent cache eviction")
             release.countDown()
             futures.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+            val releasedProbe = ProcessBuilder(LockFixture.command("probe", legacyPin.toString())).redirectErrorStream(true).start()
+            assertTrue(releasedProbe.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(0, releasedProbe.exitValue(), "exclusive lock must succeed once all readers release")
             // Once all readers release, maintenance reclaims the entry cleanly.
             WorkerBuildCache(buildRoot, ProcessSupervisor(root.resolve("unused")), maxBytes = 1).maintain(now() + 240_000)
             assertFalse(Files.exists(built), "eviction must reclaim entry once reader pins close")
