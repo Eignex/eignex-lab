@@ -64,4 +64,15 @@ class NomadCoordinatorTest {
             assertTrue(Files.isRegularFile(lowDisk.dataDir.resolve("nomad/coordinator-heartbeats.json")))
         }
     }
+
+    @Test fun `the coordinator still boots when an archive volume is unmounted`() {
+        val nomad = RecordingNomad()
+        val volumes = root.resolve("volumes")
+        val unmountedArchive = config.copy(volumesRoot = volumes, jobsArchive = volumes.resolve("Ros/jobs"))
+        val coordinator = NomadCoordinator(settings, unmountedArchive) { nomad }
+        coordinator.use {
+            assertTrue(it.started.any { t -> t.name == "nomad-job-archive" && t.isAlive })
+            assertFalse(Files.exists(volumes))
+        }
+    }
 }

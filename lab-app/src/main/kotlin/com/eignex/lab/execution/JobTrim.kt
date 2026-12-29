@@ -48,11 +48,16 @@ class JobTrim(
     /** How long after its end a job is trimmed whatever the free space: `LAB_TRIM_AGE_DAYS`. */
     private val maxAgeMs: Long = MAX_AGE_MS,
     private val storage: JobStorage? = null,
+    /** Pace deletions when trimming on a spinning archive volume so concurrent readers and probes stay responsive. */
+    private val gentle: Boolean = false,
+    private val volumesRoot: Path = Path.of("/Volumes"),
+    private val mounted: (Path) -> Boolean = VolumeProbes::isMounted,
     /** The trim's own log: the runner's output. */
     private val report: (String) -> Unit = ::println,
 ) {
     /** Trim what is due now; returns the bytes freed. */
     fun run(): Long {
+        if (VolumeProbes.mountPointOf(jobsDir, volumesRoot)?.let(mounted) == false) return 0
         if (!Files.isDirectory(jobsDir)) return 0
         val now = clock()
         val skipped = sortedSetOf<Long>()
@@ -101,13 +106,36 @@ class JobTrim(
         val dir = jobDir(id)
         val files = removable(dir)
         val bytes = files.sumOf { size(it) }
-        files.forEach { Files.deleteIfExists(it) }
+        var deleted = 0
+        var batchStart = System.nanoTime()
+        fun pace() {
+            if (!gentle || ++deleted < GENTLE_BATCH_SIZE) return
+            val elapsedMs = (System.nanoTime() - batchStart) / 1_000_000L
+            val sleepMs = minOf(500L, maxOf(GENTLE_PAUSE_MS, elapsedMs))
+            if (sleepMs > 0) Thread.sleep(sleepMs)
+            deleted = 0
+            batchStart = System.nanoTime()
+        }
+        val jobStart = System.nanoTime()
+        for (file in files) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            Files.deleteIfExists(file)
+            pace()
+        }
         // Directories the removed files leave empty go too, deepest first.
         Files.walk(dir).use { paths -> paths.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && it != dir }.toList() }
             .sortedByDescending { it.nameCount }
-            .forEach { runCatching { Files.delete(it) } }
+            .forEach {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                runCatching { Files.delete(it) }
+                pace()
+            }
         Files.writeString(dir.resolve(MARKER), "${clock()} $bytes\n")
         log(id, "trimmed to its logs and records because $why: ${bytes / BYTES_PER_MB} MB freed")
+        if (gentle && !Thread.currentThread().isInterrupted) {
+            val jobElapsedMs = (System.nanoTime() - jobStart) / 1_000_000L
+            Thread.sleep(minOf(500L, maxOf(100L, jobElapsedMs)))
+        }
         return bytes
     }
 
@@ -131,6 +159,8 @@ class JobTrim(
         const val DEFAULT_CRITICAL_FREE_BYTES = Defaults.MIN_FREE_GB * BYTES_PER_GB
         /** How long a download's hold lasts, unless renewed: both its default and the longest one may ask for. */
         const val HOLD_MS = 2 * 3_600_000L
+        private const val GENTLE_BATCH_SIZE = 15
+        private const val GENTLE_PAUSE_MS = 30L
 
         /**
          * Whether a trim keeps [relative], a path inside a job directory. A profiled case's compilation report and its

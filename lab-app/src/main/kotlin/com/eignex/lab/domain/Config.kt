@@ -262,7 +262,7 @@ data class DataPaths(
     fun createJobDir(id: Long): Path {
         VolumeProbes.ensure(VolumeProbes.JOB_FILES, jobsDir, volumesRoot, volumeAccess)
         val directory = jobDir(id)
-        jobsArchive?.takeIf { directory.startsWith(it) }?.let { VolumeProbes.ensure(VolumeProbes.JOB_FILES, it, volumesRoot, volumeAccess) }
+        jobsArchive?.takeIf { directory.startsWith(it) }?.let { VolumeProbes.ensure("job archive", it, volumesRoot, volumeAccess, archive = true) }
         return Files.createDirectories(directory)
     }
 }

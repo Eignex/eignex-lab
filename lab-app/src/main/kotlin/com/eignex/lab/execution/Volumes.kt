@@ -51,25 +51,58 @@ object Volumes {
     /** The label a hold names [Config.corpusDir] by. */
     const val CORPUS = VolumeProbes.CORPUS
 
-    /** The lab's directories, each with its setting and the label a hold names it by. */
-    fun paths(paths: DataPaths): List<VolumePath> = buildList {
-        add(VolumePath("LAB_DATA", "data", paths.dataDir.toString()))
-        add(VolumePath("LAB_JOBS", JOB_FILES, paths.jobsDir.toString()))
-        add(VolumePath("LAB_CORPUS", CORPUS, paths.corpusDir.toString()))
+    private val ARCHIVE_NAMES = setOf("LAB_JOBS_ARCHIVE", "LAB_ARTIFACT_ARCHIVE")
+
+    /** Whether [entry] is a cold archive directory for ended jobs rather than a hot working directory. */
+    fun isArchive(entry: VolumePath): Boolean = entry.name in ARCHIVE_NAMES
+
+    /** The hot directories active jobs read and write: data, hot job files, and corpus. */
+    fun hotPaths(paths: DataPaths): List<VolumePath> = listOf(
+        VolumePath("LAB_DATA", "data", paths.dataDir.toString()),
+        VolumePath("LAB_JOBS", JOB_FILES, paths.jobsDir.toString()),
+        VolumePath("LAB_CORPUS", CORPUS, paths.corpusDir.toString()),
+    )
+
+    /** The configured cold archive directories for ended jobs, if any. */
+    fun archivePaths(paths: DataPaths): List<VolumePath> = buildList {
         paths.jobsArchive?.let { add(VolumePath("LAB_JOBS_ARCHIVE", "job archive", it.toString())) }
         paths.artifactArchive?.let { add(VolumePath("LAB_ARTIFACT_ARCHIVE", "artifact archive", it.toString())) }
     }
 
+    /** All of the lab's configured directories (hot and archive), each with its setting and label. */
+    fun paths(paths: DataPaths): List<VolumePath> = hotPaths(paths) + archivePaths(paths)
+
     /** Why the job files cannot be used now ([problem]), or null when they can. */
     fun jobFiles(paths: DataPaths, mounted: (Path) -> Boolean = ::isMounted): String? =
-        problem(JOB_FILES, paths.jobsDir, paths.volumesRoot, paths.volumeAccess, mounted)
+        problem(JOB_FILES, paths.jobsDir, paths.volumesRoot, paths.volumeAccess, mounted = mounted)
 
-    /** Why a configured job, corpus or archive directory cannot be used now, or null when all can. */
+    /** Why a hot job or corpus directory cannot be used now, or null when all can. Archive volumes do not hold hot work. */
     fun missing(paths: DataPaths, mounted: (Path) -> Boolean = ::isMounted): String? {
-        if (!paths.volumeAccess.watching) probeAll(paths, mounted)
-        return paths(paths).filterNot { it.name == "LAB_DATA" }.firstNotNullOfOrNull {
-            problem(it.label, Path.of(it.path), paths.volumesRoot, paths.volumeAccess, mounted)
+        if (!paths.volumeAccess.watching) probeAll(paths, includeArchives = false, mounted = mounted)
+        return hotPaths(paths).filterNot { it.name == "LAB_DATA" }.firstNotNullOfOrNull {
+            problem(it.label, Path.of(it.path), paths.volumesRoot, paths.volumeAccess, mounted = mounted)
         }
+    }
+
+    /**
+     * Why archive directory [dir] cannot receive ended jobs now, or null when it is mounted, answers its probe, exists
+     * as a directory, and has at least [minFreeBytes] free.
+     */
+    fun archiveProblem(
+        paths: DataPaths,
+        label: String,
+        dir: Path,
+        minFreeBytes: Long,
+        space: (Path) -> VolumeSpace = ::space,
+        mounted: (Path) -> Boolean = ::isMounted,
+    ): String? {
+        problem(label, dir, paths.volumesRoot, paths.volumeAccess, archive = true, mounted = mounted)?.let { return it }
+        if (!Files.isDirectory(dir)) return "$label directory $dir does not exist"
+        val measured = runCatching { space(dir) }.getOrElse { return "$label directory $dir is not readable: ${it.message}" }
+        if (measured.freeBytes < minFreeBytes) {
+            return "${size(measured.freeBytes)} free on ${measured.mount} ($label), under the ${size(minFreeBytes)} it keeps"
+        }
+        return null
     }
 
     /**
@@ -79,17 +112,20 @@ object Volumes {
      */
     fun watch(paths: DataPaths, everyMs: Long = VolumeAccess.FRESH_MS / 2): Thread {
         paths.volumeAccess.watching = true
-        return periodic("volume-probes", everyMs) { probeAll(paths, ::isMounted) }
+        return periodic("volume-probes", everyMs) { probeAll(paths, mounted = ::isMounted) }
     }
 
     /**
      * Start probing each of the lab's directories whose volume is mounted ([VolumeAccess.start]), so that directories
      * on a blocked volume wait out their timeouts side by side rather than one after another.
      */
-    fun probeAll(paths: DataPaths, mounted: (Path) -> Boolean = ::isMounted) {
-        for (entry in paths(paths)) {
+    fun probeAll(paths: DataPaths, includeArchives: Boolean = true, mounted: (Path) -> Boolean = ::isMounted) {
+        val entries = if (includeArchives) paths(paths) else hotPaths(paths)
+        for (entry in entries) {
             val dir = Path.of(entry.path)
-            if (mountPointOf(dir, paths.volumesRoot)?.let(mounted) != false) paths.volumeAccess.start(entry.label, dir)
+            if (mountPointOf(dir, paths.volumesRoot)?.let(mounted) != false) {
+                paths.volumeAccess.start(entry.label, dir, archive = isArchive(entry))
+            }
         }
     }
 
@@ -111,13 +147,15 @@ object Volumes {
     fun report(
         paths: DataPaths,
         space: (Path) -> VolumeSpace = ::space,
+        includeArchives: Boolean = true,
         mounted: (Path) -> Boolean = ::isMounted,
     ): List<VolumeReport> {
-        if (!paths.volumeAccess.watching) probeAll(paths, mounted)
+        if (!paths.volumeAccess.watching) probeAll(paths, includeArchives = includeArchives, mounted = mounted)
+        val entries = if (includeArchives) paths(paths) else hotPaths(paths)
         val volumes = LinkedHashMap<String, VolumeReport>()
-        for (entry in paths(paths)) {
+        for (entry in entries) {
             val dir = Path.of(entry.path)
-            val problem = problem(entry.label, dir, paths.volumesRoot, paths.volumeAccess, mounted)
+            val problem = problem(entry.label, dir, paths.volumesRoot, paths.volumeAccess, archive = isArchive(entry), mounted = mounted)
             val measured = if (problem == null) runCatching { space(dir) } else null
             val found = measured?.getOrNull()
             val failure = problem ?: measured?.exceptionOrNull()?.let { "not readable: ${it.message}" }
@@ -127,24 +165,25 @@ object Volumes {
                 found?.mount ?: dir.toString()
             }
             val prior = volumes[key]
-            val entries = prior?.paths.orEmpty() + entry
+            val groupEntries = prior?.paths.orEmpty() + entry
             volumes[key] = if (failure != null) {
-                VolumeReport(key, null, null, entries, prior?.problem ?: failure)
+                VolumeReport(key, null, null, groupEntries, prior?.problem ?: failure)
             } else {
-                prior?.copy(paths = entries) ?: checkNotNull(found).let { VolumeReport(it.mount, it.freeBytes, it.totalBytes, entries) }
+                prior?.copy(paths = groupEntries) ?: checkNotNull(found).let { VolumeReport(it.mount, it.freeBytes, it.totalBytes, groupEntries) }
             }
         }
         return volumes.values.toList()
     }
 
     /**
-     * Why the runner holds its queue now, or null when it may start a job: the job files' or the corpus's volume is
-     * missing or cannot be used ([missing]), the data directory cannot be used, or a volume the lab writes to has less
-     * than [Config.minFreeBytes] free, named with the lab's directories on it.
+     * Why the runner or coordinator holds its queue now, or null when it may start a job: a hot volume the lab writes
+     * active work to (`LAB_DATA`, `LAB_JOBS`, `LAB_CORPUS`) is missing, does not answer, or has less than
+     * [minFreeBytes] free. Archive volumes for ended jobs are reported in [report] and checked by the archivers, never
+     * holding active work.
      */
     fun hold(paths: DataPaths, minFreeBytes: Long, space: (Path) -> VolumeSpace = ::space, mounted: (Path) -> Boolean = ::isMounted): String? {
         missing(paths, mounted)?.let { return it }
-        for (volume in report(paths, space, mounted)) {
+        for (volume in report(paths, space, includeArchives = false, mounted = mounted)) {
             volume.problem?.let { return it }
             val free = volume.freeBytes ?: continue
             if (free < minFreeBytes) {

@@ -198,4 +198,22 @@ class JobTrimTest {
         assertEquals(JobTrim.DEFAULT_CRITICAL_FREE_BYTES, Config(dataDir = testDir("lab"), auth = Auth.Disabled).trimCriticalFreeBytes)
         assertEquals(JobTrim.DEFAULT_GRACE_MS, Config(dataDir = testDir("lab"), auth = Auth.Disabled).trimGraceMs)
     }
+
+    @Test
+    fun `gentle trim removes files and skips an unmounted archive volume`() {
+        val jobs = testDir("gentle-jobs")
+        val old = job(jobs, 1, 500)
+        val now = 30 * day
+        assertEquals(1500L, JobTrim(jobs, { listOf(1L to now - 8 * day) }, { Long.MAX_VALUE }, { _, _ -> }, { now }, gentle = true).run())
+        assertTrue(Files.exists(old.resolve(JobTrim.MARKER)))
+        assertFalse(Files.exists(old.resolve("0.out")))
+
+        val volumes = testDir("volumes")
+        val unmounted = Files.createDirectories(volumes.resolve("Ros/jobs"))
+        val untouched = job(unmounted, 2, 500)
+        assertEquals(0L, JobTrim(unmounted, { listOf(2L to now - 8 * day) }, { Long.MAX_VALUE }, { _, _ -> }, { now },
+            gentle = true, volumesRoot = volumes, mounted = { false }).run())
+        assertFalse(Files.exists(untouched.resolve(JobTrim.MARKER)))
+        assertTrue(Files.exists(untouched.resolve("0.out")))
+    }
 }

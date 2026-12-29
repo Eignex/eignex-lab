@@ -17,14 +17,37 @@ class RetentionRetryTest {
 
     @AfterTest fun cleanup() { root.toFile().deleteRecursively() }
 
-    @Test fun `an unmounted archive holds admission`() {
+    @Test fun `an unmounted archive does not hold hot admission, stays reported, and pauses archiving`() {
         val volumes = root.resolve("volumes")
         val paths = config.paths.copy(volumesRoot = volumes, corpusDir = root.resolve("corpus"))
-        for (configured in listOf(paths.copy(jobsArchive = volumes.resolve("Ros/jobs")),
-            paths.copy(artifactArchive = volumes.resolve("Ros/artifacts")))) {
-            val hold = Volumes.hold(configured, 1, { VolumeSpace("/", 100, 200) }, mounted = { false })
-            assertContains(assertNotNull(hold), "Ros is not mounted")
+        for ((label, configured) in listOf(
+            "job archive" to paths.copy(jobsArchive = volumes.resolve("Ros/jobs")),
+            "artifact archive" to paths.copy(artifactArchive = volumes.resolve("Ros/artifacts")),
+        )) {
+            assertNull(Volumes.hold(configured, 1, { VolumeSpace("/", 100, 200) }, mounted = { false }))
+            val reported = Volumes.report(configured, { VolumeSpace("/", 100, 200) }, mounted = { false })
+                .single { it.mount.endsWith("/Ros") }
+            assertContains(assertNotNull(reported.problem), "Ros is not mounted")
+            val archiveDir = configured.jobsArchive ?: configured.artifactArchive!!
+            val archiveProblem = Volumes.archiveProblem(configured, label, archiveDir, 1, { VolumeSpace("/", 100, 200) }, mounted = { false })
+            assertContains(assertNotNull(archiveProblem), "Ros is not mounted")
         }
+        assertFalse(Files.exists(volumes))
+    }
+
+    @Test fun `retry of a hot job succeeds even when archive volumes are unmounted`() {
+        val volumes = root.resolve("volumes")
+        val archived = config.copy(
+            volumesRoot = volumes,
+            jobsArchive = volumes.resolve("Ros/jobs"),
+            artifactArchive = volumes.resolve("Ros/artifacts"),
+        )
+        val hotDir = archived.createJobDir(id)
+        Files.writeString(hotDir.resolve("job.log"), "hot\n")
+        assertEquals(CancelOutcome.CANCELLED, store.requestCancel(id))
+        val service = JobService(archived, store, PlacementPolicy(archived.workers, store.schedules::all))
+        assertIs<Action.Done>(runBlocking { service.retry(id) })
+        assertEquals(Status.QUEUED, store.jobStatus(id))
         assertFalse(Files.exists(volumes))
     }
 

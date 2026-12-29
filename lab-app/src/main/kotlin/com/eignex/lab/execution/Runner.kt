@@ -58,7 +58,8 @@ class Runner(
         JobTrim(trimmed, store::ended, { freeBytes(trimmed) }, ::log,
             held = { store.holds.active().mapTo(HashSet()) { it.job } }, graceMs = config.trimGraceMs,
             criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
-            maxAgeMs = config.trimAgeMs, storage = storage).start()
+            maxAgeMs = config.trimAgeMs, storage = storage, gentle = config.jobsArchive != null,
+            volumesRoot = config.volumesRoot).start()
         if (config.jobRetentionMs > 0) JobRetention(store::ended, config.jobRetentionMs,
             held = { store.holds.active().mapTo(HashSet()) { it.job } },
             forget = { id -> storage.delete(id, respectHolds = true, log = ::println) }).start()

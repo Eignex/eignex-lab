@@ -141,7 +141,9 @@ fun Application.workerApi(
             post("/register") {
                 withContext(CoordinatorIo.register) {
                     // Its credentials are checked as the session is bound to them; a registration is a release name, no more.
-                    val c = call.credentials(); val body = Json.decodeFromString<WorkerRegistration>(call.bodyText(REGISTRATION_BYTES))
+                    val c = call.credentials()
+                    requireWritableStorage()
+                    val body = Json.decodeFromString<WorkerRegistration>(call.bodyText(REGISTRATION_BYTES))
                     val manifest = backend.register(c.session, c.token, c.allocation, c.identity, body.release)
                     // Cloud workers then encode their result requests, which leave the provider as metered egress. The native
                     // worker's never leave the machine and stay raw, sparing the CPU its benchmarks measure on.
