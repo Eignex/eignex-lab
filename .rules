@@ -21,9 +21,10 @@ Repository map: [README](README.md). Operations: [deploy/SETUP.md](deploy/SETUP.
 
 - Experiments specify only per-case CPUs (`cpus` / `processors`) and optionally `"simultaneousArms": true`; the
   coordinator sizes solve sessions automatically (packing concurrent cases up to `maxSessionVcpus`, default 4 vCPUs,
-  or `arms × CPUs per case + 1` for simultaneous arms, and shrinking to `1.5` vCPUs for single-case slots/gaps) and
-  fans out across local and cloud workers up to `maxVcpusPerJob`. Preparation reserves at least 3 vCPUs independently
-  of solve width. Paired arms run sequentially on the same worker unless `"simultaneousArms": true` is set.
+  or `arms × CPUs per case` for simultaneous arms, and shrinking down to a single case for remaining slots or warm node
+  gaps) and fans out across local and cloud workers up to `maxVcpusPerJob`. Preparation reserves at least 3 vCPUs
+  independently of solve width. Paired arms run sequentially on the same worker unless `"simultaneousArms": true` is
+  set.
 - A bench's `plan` (and `describe`) makes no network requests and finishes in seconds. It selects from committed
   metadata — set files and committed corpus indexes — and declares corpus inputs by sha256; the lab fetches each
   case's bytes by hash at execution. Fix a slow or fetching planner in the consuming repository, not with lab

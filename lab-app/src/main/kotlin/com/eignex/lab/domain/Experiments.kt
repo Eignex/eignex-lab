@@ -50,10 +50,9 @@ object Experiments {
         return hash(text)
     }
 
-    /** Cases a worker session of [vcpus] vCPUs runs at once, each holding [caseCpus]: all but one vCPU, which the
-     *  worker JVM and its helpers keep, divided between them; always at least one. */
+    /** Cases a worker session of [vcpus] vCPUs runs at once, each holding [caseCpus]; always at least one. */
     fun caseConcurrency(vcpus: Int, caseCpus: Int): Int =
-        ((vcpus - 1).coerceAtLeast(1) / caseCpus.coerceAtLeast(1)).coerceAtLeast(1)
+        (vcpus.coerceAtLeast(1) / caseCpus.coerceAtLeast(1)).coerceAtLeast(1)
 
     /** The CPUs [spec]'s largest arm asks of a case, before a bench plan states its own; one for a spec without arms. */
     fun caseCpus(spec: ExperimentSpec): Int = arms(spec).maxOfOrNull { it.cores } ?: 1

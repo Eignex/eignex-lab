@@ -73,12 +73,12 @@ class EstimatesTest {
         assertEquals(40 * 10 / 4.0 / 60.0, localHours(cores = 16), 1e-9)
         // A case larger than the local machine still runs, one at a time.
         assertEquals(40 * 10 / 60.0, localHours(cores = 2), 1e-9)
-        // Single-CPU cases auto-pack to 3 per 4-vCPU session (6 on 8 cores, 3 on 4 cores, 1 on 2 cores).
-        assertEquals(40 * 10 / 6.0 / 60.0, localHours(cores = 8, experiment = spec), 1e-9)
-        assertEquals(40 * 10 / 3.0 / 60.0, localHours(cores = 4, experiment = spec), 1e-9)
-        assertEquals(40 * 10 / 60.0, localHours(cores = 2, experiment = spec), 1e-9)
-        // Recording modes pack one case per 1.5-vCPU session (2 on 4 cores).
-        assertEquals(40 * 10 / 2.0 / 60.0, localHours(cores = 4, experiment = spec.copy(measurement = Measurement.RESOURCES)), 1e-9)
+        // Single-CPU cases auto-pack to 4 per 4-vCPU session (8 on 8 cores, 4 on 4 cores, 2 on 2 cores).
+        assertEquals(40 * 10 / 8.0 / 60.0, localHours(cores = 8, experiment = spec), 1e-9)
+        assertEquals(40 * 10 / 4.0 / 60.0, localHours(cores = 4, experiment = spec), 1e-9)
+        assertEquals(40 * 10 / 2.0 / 60.0, localHours(cores = 2, experiment = spec), 1e-9)
+        // Recording modes pack one case per 1-vCPU session (4 on 4 cores).
+        assertEquals(40 * 10 / 4.0 / 60.0, localHours(cores = 4, experiment = spec.copy(measurement = Measurement.RESOURCES)), 1e-9)
         // Core-hours count every core a case holds.
         assertEquals(40 * 10 * 4 / 60.0, Estimates.estimate(job(Status.QUEUED, CommandCounts(40, 0, 0, 0), portfolio),
             { CaseHistory(7, 40, 600_000.0) }, 8)!!.coreHours, 1e-9)
@@ -89,9 +89,9 @@ class EstimatesTest {
         val timed = job(Status.DONE, CommandCounts(100, 100, 0, 0, timed = 100, timedMs = 100 * 90_000)).copy(id = 3)
         assertEquals(CaseHistory(3, 100, 90_000.0), Estimates.history(timed, 8))
 
-        // 4 h of running at six cases at once (two 4-vCPU sessions on 8 cores) over 960 single-CPU cases: 90 s a case.
+        // 4 h of running at eight cases at once (two 4-vCPU sessions on 8 cores) over 960 single-CPU cases: 120 s a case.
         val untimed = job(Status.DONE, CommandCounts(960, 960, 0, 0), spec).copy(id = 4, runMs = 4 * 3_600_000L)
-        assertEquals(CaseHistory(4, 960, 90_000.0), Estimates.history(untimed, 8))
+        assertEquals(CaseHistory(4, 960, 120_000.0), Estimates.history(untimed, 8))
         assertNull(Estimates.history(job(Status.DONE, CommandCounts(0, 0, 0, 0)), 8))
     }
 

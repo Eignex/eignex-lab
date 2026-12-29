@@ -50,7 +50,7 @@ internal fun requirePairedRowFits(config: Config, policy: NomadQueueSettings, ta
     fun requiredMemory(target: NomadQueueTarget) = maxOf(neededMemory, minMemoryMiB(target).toLong())
     val memoryFits = compatible.filter { it.template.budget.memoryMiB >= requiredMemory(it) }
     val parallelFits = memoryFits.filter { parallelLimit(it) >= rowWidth }
-    val neededVcpus = rowWidth.toLong() * caseCpus + 1
+    val neededVcpus = rowWidth.toLong() * caseCpus
     val compatibleWorker = "Use a compatible worker that fits the whole row, or submit a fresh recipe whose output and runtime match such a worker."
     val reason = when {
         compatible.isEmpty() -> "no configured worker matches $placement. $compatibleWorker"
