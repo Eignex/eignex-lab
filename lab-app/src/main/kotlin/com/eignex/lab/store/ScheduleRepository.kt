@@ -11,10 +11,16 @@ import kotlinx.serialization.json.jsonObject
 
 /** Schedules (`schedules`): experiments queued again whenever their ref moves ([Schedules]). */
 class ScheduleRepository internal constructor(db: Database, lock: Any) : Repository(db, lock) {
-    /** Set how many of [jobId]'s commands may run at once; false when there is no such job. */
-    fun create(name: String, ref: String, experiment: ExperimentSpec, intervalSec: Long): Long = synchronized(lock) {
+    /** Create a schedule with optional fan-out [shards]. */
+    fun create(
+        name: String,
+        ref: String,
+        experiment: ExperimentSpec,
+        intervalSec: Long,
+        shards: List<ScheduleShard> = emptyList(),
+    ): Long = synchronized(lock) {
         connection.prepareStatement(
-            "INSERT INTO schedules (name, ref, session_vcpus, priority, interval_sec, experiment) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO schedules (name, ref, session_vcpus, priority, interval_sec, experiment, shards) VALUES (?, ?, ?, ?, ?, ?, ?)",
             java.sql.Statement.RETURN_GENERATED_KEYS,
         ).use {
             it.setString(1, name)
@@ -23,6 +29,7 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
             it.setInt(4, experiment.priority)
             it.setLong(5, intervalSec)
             it.setString(6, Json.encodeToString(experiment))
+            it.setString(7, Json.encodeToString(shards))
             it.executeUpdate()
             it.generatedKeys.use { keys -> keys.next(); keys.getLong(1) }
         }
@@ -35,11 +42,13 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
                     if (!rows.next()) return@generateSequence null
                     // Priority is the experiment's own; the columns copy it for older readers.
                     val experiment = storedExperiment(rows.getString("experiment"))
+                    val shardsText = rows.getString("shards")
+                    val shards = if (shardsText.isNullOrBlank()) emptyList() else Json.decodeFromString<List<ScheduleShard>>(shardsText)
                     Schedule(
                         rows.getLong("id"), rows.getString("name"), rows.getString("ref"), experiment,
                         experiment.priority,
                         rows.getLong("interval_sec"), rows.getString("last_sha"), rows.longOrNull("last_job"),
-                        rows.longOrNull("checked_at"), rows.getInt("launch") == 1,
+                        rows.longOrNull("checked_at"), rows.getInt("launch") == 1, shards,
                     )
                 }.toList()
             }
@@ -72,7 +81,9 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
                 Triple(it.getLong(1), it.getString(2), it.getString(3))
             }
             for ((job, before, text) in jobs) {
-                val after = if (before.startsWith("$series@")) replacement + before.removePrefix(series) else before
+                val after = if (before.startsWith("$series@") || (suffix.isEmpty() && before.startsWith("$series/"))) {
+                    replacement + before.removePrefix(series)
+                } else before
                 val experiment = text?.let { Json.parseToJsonElement(it).jsonObject }
                 update("UPDATE jobs SET name = ?, series = ?, experiment = ? WHERE id = ?", after, replacement,
                     experiment?.let { JsonObject(it + ("name" to JsonPrimitive(after))).toString() }, job)
@@ -95,25 +106,32 @@ class ScheduleRepository internal constructor(db: Database, lock: Any) : Reposit
         intervalSec: Long?,
         nextCheckAt: Long? = null,
         name: String? = null,
+        shards: List<ScheduleShard>? = null,
     ): Boolean = synchronized(lock) {
         if (name != null) validateScheduleName(name)
         transaction {
             if (name != null && !renameLocked(id, name)) return@transaction false
-            val old = all().firstOrNull { it.id == id }?.experiment
+            val existing = all().firstOrNull { it.id == id } ?: return@transaction false
+            val effectiveExperiment = (experiment ?: existing.experiment).let { if (name == null) it else it.copy(name = name) }
+            val effectiveShards = shards ?: existing.shards
+            val effectiveInterval = intervalSec ?: existing.intervalSec
             val found = update("UPDATE schedules SET interval_sec = COALESCE(?, interval_sec) WHERE id = ?", intervalSec, id) == 1
-            if (found && experiment != null) {
-                val effective = if (name == null) experiment else experiment.copy(name = name)
+            if (found && (experiment != null || shards != null)) {
                 // Compared as the schedule runs them ([ValidationRequest.scheduled]), so saving the validation request a
                 // schedule already gets queues no extra run.
-                val changed = old == null ||
-                    Experiments.fingerprint(ValidationRequest.scheduled(old)) != Experiments.fingerprint(ValidationRequest.scheduled(effective))
+                val changed = Experiments.fingerprint(ValidationRequest.scheduled(existing.experiment), existing.shards) !=
+                    Experiments.fingerprint(ValidationRequest.scheduled(effectiveExperiment), effectiveShards)
                 update(
-                    "UPDATE schedules SET experiment = ?, session_vcpus = ?, priority = ?" + (if (changed) ", last_sha = NULL" else "") + " WHERE id = ?",
-                    Json.encodeToString(effective), 0, effective.priority, id,
+                    "UPDATE schedules SET experiment = ?, shards = ?, session_vcpus = ?, priority = ?" +
+                        (if (changed) ", last_sha = NULL" else "") + " WHERE id = ?",
+                    Json.encodeToString(effectiveExperiment), Json.encodeToString(effectiveShards), 0,
+                    effectiveExperiment.priority, id,
                 )
             }
             // A schedule is due one interval after its last check, so its next check sets the last one back by an interval.
-            if (found && nextCheckAt != null) update("UPDATE schedules SET checked_at = ? - interval_sec * 1000 WHERE id = ?", nextCheckAt, id)
+            if (found && nextCheckAt != null && effectiveInterval > 0) {
+                update("UPDATE schedules SET checked_at = ? - interval_sec * 1000 WHERE id = ?", nextCheckAt, id)
+            }
             found
         }
     }

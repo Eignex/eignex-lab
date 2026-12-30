@@ -86,8 +86,9 @@ object Confirm {
     }
 
     private fun qualifiedFlips(before: List<CaseResult>, after: List<CaseResult>, candidate: Boolean): Flips {
-        val problems = (before + after).associateBy(ComparisonControls::problem)
-        val both = before.map(ComparisonControls::problem).toSet().intersect(after.map(ComparisonControls::problem).toSet())
+        val beforeByKey = before.groupBy(ComparisonControls::problem)
+        val afterByKey = after.groupBy(ComparisonControls::problem)
+        val both = beforeByKey.keys.intersect(afterByKey.keys)
             .sortedWith(compareBy({ it.first }, { it.second }))
         val lost = mutableListOf<Problem>()
         val gained = mutableListOf<Problem>()
@@ -96,8 +97,8 @@ object Confirm {
         val objectiveLost = mutableListOf<Problem>()
         val objectiveGained = mutableListOf<Problem>()
         for (key in both) {
-            val left = before.filter { ComparisonControls.problem(it) == key }
-            val right = after.filter { ComparisonControls.problem(it) == key }
+            val left = beforeByKey.getValue(key)
+            val right = afterByKey.getValue(key)
             val all = left + right
             // A contradicted proof is evidence of disagreement, never evidence of an improvement/loss.
             if (contradictory(all)) continue
@@ -142,7 +143,7 @@ object Confirm {
                     if (cmp < 0) og++
                 }
             }
-            val problem = problems.getValue(key).problem
+            val problem = right.last().problem
             if (fl > keys.size / 2) lost += problem
             if (fg > keys.size / 2) gained += problem
             if (pl > keys.size / 2) proofLost += problem

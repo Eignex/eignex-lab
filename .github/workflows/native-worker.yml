@@ -84,7 +84,7 @@ jobs:
           cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
       - name: Validate service installation
-        run: bash deploy/tests/test_install.sh && bash deploy/tests/test_install_proxy.sh && bash deploy/tests/test_lab_corpus_index.sh && bash deploy/tests/test_lab_publish.sh && bash deploy/tests/test_lab_fetch.sh && bash deploy/tests/test_lab_session_vcpus.sh && bash deploy/tests/test_lab_wait.sh
+        run: bash deploy/tests/test_install.sh && bash deploy/tests/test_install_proxy.sh && bash deploy/tests/test_lab_corpus_index.sh && bash deploy/tests/test_lab_publish.sh && bash deploy/tests/test_lab_fetch.sh && bash deploy/tests/test_lab_session_vcpus.sh && bash deploy/tests/test_lab_schedules.sh && bash deploy/tests/test_lab_wait.sh
       - name: Verify host maintenance
         run: bash deploy/tests/test_host_maintenance.sh && bash deploy/tests/test_worker_rollout.sh && bash deploy/tests/test_lab_watchdog.sh
       # Also on Linux in nomad-infrastructure; here for macOS's own awk, sort and shasum.

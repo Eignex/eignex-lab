@@ -176,11 +176,11 @@ class PlacementTest {
     @Test
     fun `a reschedule that changes only the host is saved without queueing an extra run`() {
         val store = Store(testDir("lab").resolve("lab.db"))
-        val local = committed("klause-reference.json").copy(host = Experiments.LAB_HOST)
-        val id = store.schedules.create("klause-reference", "main", local, 86400)
+        val local = committed("klause-regression.json").copy(host = Experiments.LAB_HOST)
+        val id = store.schedules.create("klause-regression", "main", local, 86400)
         store.schedules.ran(id, "abc", 1)
 
-        store.schedules.update(id, committed("klause-reference.json"), intervalSec = null)
+        store.schedules.update(id, committed("klause-regression.json"), intervalSec = null)
 
         val schedule = store.schedules.all().single()
         assertEquals("abc", schedule.lastSha)

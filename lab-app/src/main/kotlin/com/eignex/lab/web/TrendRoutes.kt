@@ -42,7 +42,7 @@ internal fun trendView(store: Store, cache: TrendCache, requested: String?, allR
     // By default only the runs of the schedule's current experiment, and only those are read: a run of an
     // earlier one measured something else, and plotted alongside reads as a regression.
     // One line whether or not a run was source-checked ([Experiments.trendFingerprint]); each run says which.
-    val current = schedules.firstOrNull { it.name == name }?.let { Experiments.trendFingerprint(it.experiment) }
+    val current = schedules.firstOrNull { it.name == name }?.let { Experiments.trendFingerprint(it.experiment, it.shards) }
     val all = allRequested || current == null
     val computing = ArrayList<Long>()
     val pointless = ArrayList<Long>()
@@ -53,7 +53,7 @@ internal fun trendView(store: Store, cache: TrendCache, requested: String?, allR
     val latest = runs.lastOrNull { it.experiment == current && it.finished }?.spec
         ?: runs.lastOrNull { it.experiment == current }?.spec
     val shown = if (all) runs else runs.filter { it.spec == latest }
-    val total = if (all) runs.size else name?.let { Trend.scheduled(TrendData.of(store), it).size } ?: 0
+    val total = if (all) runs.size else name?.let { Trend.scheduledGroups(TrendData.of(store), it).size } ?: 0
     return TrendView(name, schedules.map { it.name }, shown, maxOf(0, total - shown.size - computing.size - pointless.size), all,
         computing.size)
 }

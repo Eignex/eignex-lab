@@ -199,6 +199,35 @@ object Stats {
 
     private fun key(case: CaseResult) = case.seed to case.repeat
 
+    /** PAR-2 time in seconds for [outcome], with the same [MIN_TIME_MS] floor as [of]. */
+    internal fun par2Sec(outcome: Outcome): Double = par2(outcome) / MS_PER_S
+
+    /** Mean estimate with its 95% interval for [values]; uses exact bootstrap up to [BOOTSTRAP_MAX] and normal CI above. */
+    internal fun estimateMean(values: DoubleArray): Estimate {
+        val n = values.size
+        if (n == 0) return Estimate(0.0, 0.0, 0.0)
+        if (n <= BOOTSTRAP_MAX) {
+            val samples = resample(n, Random(SEED), RESAMPLES)
+            val drawn = DoubleArray(samples.size) { index ->
+                var sum = 0.0
+                for (value in samples[index]) sum += values[value]
+                sum / n
+            }
+            drawn.sort()
+            return Estimate(values.sum() / n, quantile(drawn, LOW), quantile(drawn, HIGH))
+        }
+        val mean = values.sum() / n
+        if (n == 1) return Estimate(mean, mean, mean)
+        var sumSq = 0.0
+        for (v in values) {
+            val d = v - mean
+            sumSq += d * d
+        }
+        val se = sqrt(sumSq / (n - 1).toDouble() / n.toDouble())
+        val margin = Z_95 * se
+        return Estimate(mean, mean - margin, mean + margin)
+    }
+
     /** PAR-2 time, at least [MIN_TIME_MS]: a proof made in presolve reports 0 s (or an unsolved record may omit
      *  `budgetMs`), and a ratio involving 0 would poison log ratios with NaN/Infinity. */
     private fun par2(outcome: Outcome): Double =
@@ -218,6 +247,8 @@ object Stats {
     }
 
     private const val RESAMPLES = 1000
+    private const val BOOTSTRAP_MAX = 10_000
+    private const val Z_95 = 1.959963984540054
     private const val SEED = 1L
     private const val LOW = 0.025
     private const val HIGH = 0.975

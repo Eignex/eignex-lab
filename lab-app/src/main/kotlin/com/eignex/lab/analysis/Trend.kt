@@ -97,7 +97,29 @@ data class TrendRun(
     val unverifiedOptima: Int = 0,
     /** Generic benchmark results, independent of solver feasibility and proof claims. */
     val benchmark: BenchmarkTrend? = null,
+    /** Total shard jobs in a fan-out run; 0 for single-job runs. */
+    val shards: Int = 0,
+    /** Terminal shard jobs in a fan-out run; 0 for single-job runs. */
+    val shardsDone: Int = 0,
+    /** Distinct shard job ids with reference disagreements in a fan-out run, for direct drill-down. */
+    val disagreementJobs: List<Long> = emptyList(),
 )
+
+/** One logical scheduled run: either a single job or all shards launched together under one [Job.scheduleRun]. */
+data class TrendGroup(val anchor: Job, val jobs: List<Job>) {
+    val sharded: Boolean get() = anchor.scheduleRun != null
+    val runId: Long get() = anchor.scheduleRun ?: anchor.id
+    val finished: Boolean get() = jobs.all { it.status.isTerminal }
+    val shardsDone: Int get() = jobs.count { it.status.isTerminal }
+    val status: Status get() = when {
+        jobs.any { it.status == Status.RUNNING } -> Status.RUNNING
+        jobs.any { it.status == Status.QUEUED } -> Status.QUEUED
+        jobs.all { it.status == Status.DONE } -> Status.DONE
+        else -> Status.FAILED
+    }
+    val finishedAt: Long? get() = if (finished) jobs.mapNotNull { it.finishedAt }.maxOrNull() else null
+    val at: Long get() = finishedAt ?: jobs.minOf { it.createdAt }
+}
 
 /**
  * What the trend reads of the lab: a schedule's runs, a run's arms and cases, and the reference rows and features its
@@ -167,30 +189,51 @@ object Trend {
         experiment: String? = null,
     ): List<TrendRun> {
         // Filtered by experiment before any case is read: a run's experiment is its spec's alone.
-        val jobs = scheduled(data, name, experiment)
+        val groups = scheduledGroups(data, name, experiment)
         val confirmations = confirmations(data, name)
         val stamp = cache?.sync(data)
         // Compare only matching runtime/control series even when the chart joins the same experiment and problem set.
-        val previous = HashMap<String, Long>()
+        val previous = HashMap<String, TrendGroup>()
         val ownCases = HashMap<Long, List<CaseResult>>()
         fun own(job: Long): List<CaseResult> = ownCases.getOrPut(job) {
             val label = data.arms(job).firstOrNull()?.arm?.label
             data.scoringCases(job).filter { it.arm == label }
         }
         var stale = false
-        val runs = jobs.mapNotNull { job ->
-            val finished = job.status.isTerminal
+        val runs = groups.mapNotNull { group ->
+            val job = group.anchor
+            val runId = group.runId
+            val finished = group.finished
             // A stale point is still served, and refreshed off the request (see [TrendCache]); a refresh recomputes it.
             // A running one's point too, for [TrendCache.LIVE_MS]: its cases finish one by one. The confirmation of a
             // run is part of its point, so one that ends later makes the point another version.
-            val confirmation = confirmations[Confirm.name(name, job.sha ?: job.ref, job.id)]
-            val version = TrendCache.version(job, data.caseRevision(job.id), confirmation,
-                confirmation?.takeIf { it.status == Status.DONE }?.let { data.caseRevision(it.id) } ?: 0)
-            val cached = cache?.lookup(job.id, version, stamp, live = !finished)?.takeIf { it.fresh || !refreshing }
+            val confirmation = if (group.sharded) null else confirmations[Confirm.name(name, job.sha ?: job.ref, job.id)]
+            val version = if (group.sharded) {
+                TrendCache.groupVersion(group) { data.caseRevision(it) }
+            } else {
+                TrendCache.version(job, data.caseRevision(job.id), confirmation,
+                    confirmation?.takeIf { it.status == Status.DONE }?.let { data.caseRevision(it.id) } ?: 0)
+            }
+            val cached = cache?.lookup(runId, version, stamp, live = !finished, sharded = group.sharded)
+                ?.takeIf { it.fresh || !refreshing }
             if (cached?.fresh == false) stale = true
             // Known to have no point: neither shown nor counted as being computed.
             if (cached != null && cached.run == null) return@mapNotNull null
-            val point = cached?.run ?: run {
+            val point = cached?.run ?: if (group.sharded) {
+                val built = runGroup(group, data)
+                if (built == null) {
+                    cache?.put(runId, version, stamp, null, emptySet())
+                    return@mapNotNull null
+                }
+                val (trend, trackedKeys) = built
+                val baselineGroup = previous[comparisonKey(trend)]?.takeIf { group.status == Status.DONE }
+                val flips = baselineGroup?.let { groupFlips(it, group, data) }
+                trend.copy(
+                    lost = flips?.lost, gained = flips?.gained, flipP = flips?.flipP,
+                    proofLost = flips?.proofLost, proofGained = flips?.proofGained,
+                    objectiveLost = flips?.objectiveLost, objectiveGained = flips?.objectiveGained,
+                ).also { cache?.put(runId, version, stamp, it, trackedKeys) }
+            } else {
                 val arms = data.arms(job.id)
                 val cases = data.scoringCases(job.id)
                 ownCases[job.id] = cases.filter { it.arm == arms.firstOrNull()?.arm?.label }
@@ -200,7 +243,8 @@ object Trend {
                     cache?.put(job.id, version, stamp, null, emptySet())
                     return@mapNotNull null
                 }
-                val baselineJob = previous[comparisonKey(trend)]?.takeIf { job.status == Status.DONE || trend.benchmark != null && job.status == Status.FAILED }
+                val baselineJob = previous[comparisonKey(trend)]?.anchor?.id
+                    ?.takeIf { job.status == Status.DONE || trend.benchmark != null && job.status == Status.FAILED }
                 val flips = baselineJob?.let { Confirm.flips(own(it), own(job.id), candidate = true) }
                 val confirmationCases = confirmation?.takeIf { it.status == Status.DONE || trend.benchmark != null }
                     ?.let { data.scoringCases(it.id) }.orEmpty()
@@ -220,7 +264,9 @@ object Trend {
                         transitions = flips?.let { BenchmarkTrends.transitions(it, confirmed, confirmation?.status, confirmationCases) }.orEmpty()))
                     .also { cache?.put(job.id, version, stamp, it, keys.toSet()) }
             }
-            if (job.status == Status.DONE || point.benchmark != null && job.status == Status.FAILED) previous[comparisonKey(point)] = job.id
+            if (group.status == Status.DONE || point.benchmark != null && group.status == Status.FAILED) {
+                previous[comparisonKey(point)] = group
+            }
             point
         }
         if (stale && cache != null) {
@@ -244,27 +290,30 @@ object Trend {
         missing: MutableList<Long>? = null,
         pointless: MutableList<Long>? = null,
     ): List<TrendRun> {
-        val jobs = scheduled(data, name, experiment)
+        val groups = scheduledGroups(data, name, experiment)
         val confirmations = confirmations(data, name)
-        val points = cache.stored(jobs.map { it.id })
+        val points = cache.stored(groups.map { it.runId })
         var stale = false
-        val runs = jobs.mapNotNull { job ->
-            val point = points[job.id]
+        val runs = groups.mapNotNull { group ->
+            val job = group.anchor
+            val runId = group.runId
+            val point = points[runId]
             if (point == null) {
-                missing?.add(job.id)
+                missing?.add(runId)
                 stale = true
                 return@mapNotNull null
             }
-            val expired = cache.expired(job, point, confirmations[Confirm.name(name, job.sha ?: job.ref, job.id)])
+            val confirmation = if (group.sharded) null else confirmations[Confirm.name(name, job.sha ?: job.ref, job.id)]
+            val expired = cache.expired(group, point, confirmation)
             if (expired) stale = true
             // An old empty point may become a benchmark point after an upgrade. Active jobs may also have no
             // planned cases yet. Keep the page polling both instead of treating them as permanently pointless.
-            if (point.run == null && (expired || job.status.isActive)) {
-                missing?.add(job.id)
+            if (point.run == null && (expired || !group.finished)) {
+                missing?.add(runId)
                 return@mapNotNull null
             }
             point.run ?: run {
-                pointless?.add(job.id)
+                pointless?.add(runId)
                 null
             }
         }
@@ -288,17 +337,228 @@ object Trend {
     fun warm(data: TrendData, cache: TrendCache) {
         val schedules = data.schedules()
         for (schedule in schedules) {
-            val experiment = Experiments.trendFingerprint(schedule.experiment)
+            val experiment = Experiments.trendFingerprint(schedule.experiment, schedule.shards)
             cache.refreshLater("${schedule.name}/$experiment") { runs(data, schedule.name, cache, experiment = experiment) }
         }
         for (schedule in schedules) cache.refreshLater("${schedule.name}/") { runs(data, schedule.name, cache) }
     }
 
+    /** Every logical run a schedule named [name] queued and did not cancel, oldest first, grouping fan-out shards. */
+    fun scheduledGroups(data: TrendData, name: String, experiment: String? = null): List<TrendGroup> {
+        val raw = data.runs(name, MAX_SCHEDULED_JOBS)
+            .filter { it.origin == JobOrigin.Scheduled(name) && it.status != Status.CANCELLED }
+        val grouped = raw.groupBy { it.scheduleRun ?: it.id }.values
+            .map { jobs ->
+                val sorted = jobs.sortedBy { it.id }
+                TrendGroup(sorted.first(), sorted)
+            }
+            .filter { group -> experiment == null || Experiments.groupTrendFingerprint(group.jobs) == experiment }
+            .sortedBy { it.anchor.id }
+        return if (grouped.size <= MAX_RUNS) grouped else grouped.takeLast(MAX_RUNS)
+    }
+
     /** Every run a schedule named [name] queued and did not cancel, oldest first, none of them read. */
-    fun scheduled(data: TrendData, name: String, experiment: String? = null): List<Job> = data.runs(name, MAX_RUNS)
-        .filter { it.origin == JobOrigin.Scheduled(name) && it.status != Status.CANCELLED }
-        .filter { job -> experiment == null || job.experiment.let(Experiments::trendFingerprint) == experiment }
-        .sortedBy { it.id }
+    fun scheduled(data: TrendData, name: String, experiment: String? = null): List<Job> =
+        scheduledGroups(data, name, experiment).map { it.anchor }
+
+    private data class GroupFlipCounts(
+        val lost: Int,
+        val gained: Int,
+        val flipP: Double,
+        val proofLost: Int,
+        val proofGained: Int,
+        val objectiveLost: Int,
+        val objectiveGained: Int,
+    )
+
+    /** Compare two sharded runs shard-by-shard without holding both full runs in memory at once. */
+    private fun groupFlips(before: TrendGroup, after: TrendGroup, data: TrendData): GroupFlipCounts? {
+        val beforeByFingerprint = before.jobs.groupBy { Experiments.trendFingerprint(it.experiment) }
+        val afterByFingerprint = after.jobs.groupBy { Experiments.trendFingerprint(it.experiment) }
+        if (beforeByFingerprint.keys != afterByFingerprint.keys) return null
+        if (beforeByFingerprint.values.any { it.size != 1 } || afterByFingerprint.values.any { it.size != 1 }) return null
+        var lost = 0; var gained = 0
+        var proofLost = 0; var proofGained = 0
+        var objectiveLost = 0; var objectiveGained = 0
+        for ((fp, afterList) in afterByFingerprint) {
+            val prevShard = beforeByFingerprint.getValue(fp).single()
+            val currShard = afterList.single()
+            val prevLabel = data.arms(prevShard.id).firstOrNull()?.arm?.label ?: continue
+            val currLabel = data.arms(currShard.id).firstOrNull()?.arm?.label ?: continue
+            val prevCases = data.scoringCases(prevShard.id).filter { it.arm == prevLabel }
+            val currCases = data.scoringCases(currShard.id).filter { it.arm == currLabel }
+            val flips = Confirm.flips(prevCases, currCases, candidate = true)
+            lost += flips.lost.size
+            gained += flips.gained.size
+            proofLost += flips.proofLost.size
+            proofGained += flips.proofGained.size
+            objectiveLost += flips.objectiveLost.size
+            objectiveGained += flips.objectiveGained.size
+        }
+        return GroupFlipCounts(lost, gained, Confirm.signTest(lost, gained), proofLost, proofGained, objectiveLost, objectiveGained)
+    }
+
+    private class DoubleBuffer(initialCapacity: Int = 256) {
+        private var data = DoubleArray(initialCapacity)
+        var size: Int = 0
+            private set
+
+        fun add(value: Double) {
+            if (size == data.size) data = data.copyOf(data.size * 2)
+            data[size++] = value
+        }
+
+        fun toArray(): DoubleArray = data.copyOf(size)
+    }
+
+    private class ShareAccumulator {
+        var count: Int = 0
+        var solvedSum: Double = 0.0
+        var provenSum: Double = 0.0
+
+        fun add(solved: Double, proven: Double) {
+            count++
+            solvedSum += solved
+            provenSum += proven
+        }
+
+        fun toSuiteShare(): SuiteShare = SuiteShare(count, solvedSum / count, provenSum / count)
+    }
+
+    /** Stream each shard of a fan-out [group] into one unified [TrendRun], bounding peak memory to one shard. */
+    internal fun runGroup(group: TrendGroup, data: TrendData): Pair<TrendRun, Set<ProblemKey>>? {
+        val solvedRates = DoubleBuffer()
+        val par2Values = DoubleBuffer()
+        var provenSum = 0.0
+        var totalCases = 0
+        var unsupported = 0
+        var errors = 0
+        var disagreements = 0
+        var worse = 0
+        var checkedPoints = 0
+        var nativeProofClaims = 0
+        var contradictedOptima = 0
+        var unverifiedOptima = 0
+        val suiteAcc = HashMap<String, ShareAccumulator>()
+        val themeAcc = HashMap<String, ShareAccumulator>()
+        val disagreementsBySuite = HashMap<String, Int>()
+        val disagreementsByTheme = HashMap<String, Int>()
+        val disagreementDetails = ArrayList<TrendDisagreement>()
+        val disagreementJobs = ArrayList<Long>()
+        val problemNames = HashSet<String>()
+        val controlSeries = HashSet<String>()
+        val trackedKeys = HashSet<ProblemKey>()
+        var trackKeys = true
+
+        for (shard in group.jobs) {
+            val arms = data.arms(shard.id)
+            val label = arms.firstOrNull()?.arm?.label ?: continue
+            val raw = data.scoringCases(shard.id).filter { it.arm == label }
+            if (raw.isEmpty()) continue
+            val own = OptimumClaims.local(raw.map { case ->
+                if ((case.record as? kotlinx.serialization.json.JsonObject)?.get("comparisonControls") == null) case
+                else case.copy(problem = case.problem.copy(problem = ComparisonControls.problem(case).second, benchCase = null))
+            })
+            val outcomes = own.mapNotNull { case -> Outcome.of(case.record)?.let { case.problem to it } }
+                .groupBy({ it.first }, { it.second })
+            if (outcomes.isEmpty()) continue
+
+            for (case in raw) problemNames += "${case.problem.suite}/${case.problem.problem}"
+            val keys = own.map { it.problem.referenceKey }
+            if (trackKeys) {
+                trackedKeys.addAll(keys)
+                if (trackedKeys.size > MAX_TRACKED_PROBLEMS) {
+                    trackedKeys.clear()
+                    trackKeys = false
+                }
+            }
+            val refs = data.references(keys, References.sources(own))
+            val feats = data.features(keys.distinct())
+            val summary = Compare.compare(listOf(label), own).arms.single()
+            val comparison = References.compare(listOf(label), own, refs)
+
+            val declared = raw.mapNotNull { ProblemFeatures.from(it.problem) }.associateBy { ProblemKey(it.collection, it.problem) }
+            val themesOf = outcomes.keys.associate { p ->
+                val key = p.referenceKey
+                key to feats[key]?.themes.orEmpty().ifEmpty { declared[key]?.themes.orEmpty() }.ifEmpty { listOf("unclassified") }
+            }
+
+            for ((problem, runs) in outcomes) {
+                val solved = runs.map { if (it.rank > 0) 1.0 else 0.0 }.average()
+                val decided = runs.map { if (it.decided) 1.0 else 0.0 }.average()
+                val par2 = runs.map { Stats.par2Sec(it) }.average()
+                solvedRates.add(solved)
+                par2Values.add(par2)
+                provenSum += decided
+                val suiteName = problem.suite.ifEmpty { "(none)" }
+                suiteAcc.getOrPut(suiteName) { ShareAccumulator() }.add(solved, decided)
+                for (theme in themesOf.getValue(problem.referenceKey)) {
+                    themeAcc.getOrPut(theme) { ShareAccumulator() }.add(solved, decided)
+                }
+            }
+
+            totalCases += own.size
+            unsupported += summary.unsupported
+            errors += summary.errors
+            checkedPoints += summary.witnesses[WitnessCheck.ACCEPTED] ?: 0
+            nativeProofClaims += summary.nativeProofClaims
+            contradictedOptima += summary.contradictedOptima
+            unverifiedOptima += summary.unverifiedOptima
+            worse += comparison.shortfalls.size
+            if (comparison.disagreements.isNotEmpty()) {
+                disagreementJobs += shard.id
+                disagreements += comparison.disagreements.size
+                for (d in comparison.disagreements) {
+                    val suiteName = d.problem.suite.ifEmpty { "(none)" }
+                    disagreementsBySuite[suiteName] = (disagreementsBySuite[suiteName] ?: 0) + 1
+                    val key = d.problem.referenceKey
+                    val dThemes = themesOf[key].orEmpty()
+                    for (t in dThemes) disagreementsByTheme[t] = (disagreementsByTheme[t] ?: 0) + 1
+                    if (disagreementDetails.size < MAX_DISAGREEMENT_DETAILS) {
+                        disagreementDetails += TrendDisagreement(key.collection, key.problem, d.reason, dThemes)
+                    }
+                }
+            }
+            for (c in own) controlSeries += ComparisonControls.series(c)
+        }
+
+        val totalProblems = solvedRates.size
+        if (totalProblems == 0) return null
+        val groupExperiment = Experiments.groupTrendFingerprint(group.jobs)
+        val anchor = group.anchor
+        val run = TrendRun(
+            job = group.runId,
+            sha = anchor.sha ?: anchor.ref,
+            spec = Experiments.trendFingerprintOfNames(groupExperiment, problemNames),
+            experiment = groupExperiment,
+            sourceChecked = group.jobs.all { ValidationRequest.requested(it.experiment) == true },
+            at = group.at,
+            finished = group.finished,
+            cases = totalCases,
+            problems = totalProblems,
+            solved = Stats.estimateMean(solvedRates.toArray()),
+            proven = provenSum / totalProblems,
+            unsupported = unsupported,
+            errors = errors,
+            disagreements = disagreements,
+            disagreementsBySuite = disagreementsBySuite.toSortedMap(),
+            disagreementsByTheme = disagreementsByTheme.toSortedMap(),
+            disagreementDetails = disagreementDetails,
+            worse = worse,
+            par2 = Stats.estimateMean(par2Values.toArray()),
+            suites = suiteAcc.mapValues { (_, acc) -> acc.toSuiteShare() }.toSortedMap(),
+            themes = themeAcc.mapValues { (_, acc) -> acc.toSuiteShare() }.toSortedMap(),
+            comparisonSeries = controlSeries.sorted(),
+            checkedPoints = checkedPoints,
+            nativeProofClaims = nativeProofClaims,
+            contradictedOptima = contradictedOptima,
+            unverifiedOptima = unverifiedOptima,
+            shards = group.jobs.size,
+            shardsDone = group.shardsDone,
+            disagreementJobs = disagreementJobs,
+        )
+        return run to trackedKeys
+    }
 
     fun run(
         job: Job,
@@ -388,6 +648,8 @@ object Trend {
     }
 
     private const val MAX_RUNS = 500
+    private const val MAX_SCHEDULED_JOBS = 5000
+    private const val MAX_TRACKED_PROBLEMS = 10_000
     internal const val MAX_DISAGREEMENT_DETAILS = 10
 }
 
@@ -450,10 +712,10 @@ class TrendCache(
      * [job]'s point as cached for this [version] of the job ([TrendCache.version]), none for another: fresh unless the
      * rows of one of its problems changed after it was computed ([stamp]) and it is older than [maxReferenceLagMs].
      */
-    fun lookup(job: Long, version: String, stamp: Long?, live: Boolean = false): Cached? {
+    fun lookup(job: Long, version: String, stamp: Long?, live: Boolean = false, sharded: Boolean = false): Cached? {
         val entry = points.load(listOf(job))[job]?.takeIf { it.version == version } ?: return null
         val age = clock() - entry.at
-        if (live) return Cached(entry.run, age <= LIVE_MS)
+        if (live) return Cached(entry.run, age <= if (sharded) MULTI_SHARD_LIVE_MS else LIVE_MS)
         val moved = entry.stamp != stamp && (everyPointBefore?.let { before -> entry.stamp == null || entry.stamp < before } == true ||
             entry.problems.any { problem -> changed[problem]?.let { at -> entry.stamp == null || at > entry.stamp } == true })
         return Cached(entry.run, (!moved || age <= maxReferenceLagMs) && age <= maxAgeMs)
@@ -478,6 +740,18 @@ class TrendCache(
         return parts.getOrNull(0) != job.status.toString() || parts.getOrNull(1) != job.finishedAt.toString() || pointFormat(job) !in parts ||
             parts.filter { it.startsWith(CONFIRMATION) } != listOfNotNull(confirmation?.let(::confirmationPart)) ||
             age > if (job.status.isTerminal) maxAgeMs else LIVE_MS
+    }
+
+    /** Group-aware variant of [expired]: treats a sharded fan-out launch as one logical run. */
+    fun expired(group: TrendGroup, point: TrendPoints.Point, confirmation: Job?): Boolean {
+        if (!group.sharded) return expired(group.anchor, point, confirmation)
+        val parts = point.version.split('/')
+        val age = clock() - point.at
+        return parts.getOrNull(0) != group.status.toString() ||
+            parts.getOrNull(1) != group.finishedAt.toString() ||
+            parts.getOrNull(2) != GROUP_POINT_FORMAT ||
+            parts.getOrNull(3) != group.jobs.size.toString() ||
+            age > if (group.finished) maxAgeMs else MULTI_SHARD_LIVE_MS
     }
 
     /** Run [refresh] of [key] on the background thread, unless a refresh of it is already waiting or running. */
@@ -509,7 +783,16 @@ class TrendCache(
             "${job.status}/${job.finishedAt}/${pointFormat(job)}" + (if (revision == 0L) "" else "/checks-$revision") +
                 (confirmation?.let { "/" + confirmationPart(it) + if (confirmationRevision == 0L) "" else "/confirmed-checks-$confirmationRevision" } ?: "")
 
+        /** Version key for a sharded fan-out run, capturing every shard's finish state and check revision. */
+        fun groupVersion(group: TrendGroup, caseRevision: (Long) -> Long): String {
+            val digest = ExecutionStore.digest(group.jobs.joinToString("\n") {
+                "${it.id}:${it.status}:${it.finishedAt}:${caseRevision(it.id)}"
+            })
+            return "${group.status}/${group.finishedAt}/$GROUP_POINT_FORMAT/${group.jobs.size}/$digest"
+        }
+
         private const val CONFIRMATION = "confirmation-"
+        private const val GROUP_POINT_FORMAT = "format-11-group"
         /** Recompute disagreement counts without unresolved reference conflicts. */
         private fun pointFormat(job: Job): String = if (job.experiment.isBench) "format-11" else "format-8"
         private fun confirmationPart(confirmation: Job) = "$CONFIRMATION${confirmation.id}-${confirmation.status}-${confirmation.finishedAt}"
@@ -518,6 +801,8 @@ class TrendCache(
         private const val DEFAULT_MAX_AGE_MS = 6 * 60 * 60_000L
         /** How long a running job's point is served before it is recomputed. */
         const val LIVE_MS = 20_000L
+        /** How long an in-progress multi-shard run's aggregated point is served before recomputing across shards. */
+        const val MULTI_SHARD_LIVE_MS = 60_000L
     }
 }
 

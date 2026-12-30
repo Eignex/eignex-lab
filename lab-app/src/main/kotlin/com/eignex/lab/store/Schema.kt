@@ -304,6 +304,20 @@ internal object Schema {
                 value TEXT NOT NULL
             )""")
         } },
+        // 35: support sharded fan-out schedules (`schedules.shards`) and group their shard jobs under one logical run
+        // (`jobs.schedule_run`), so manual or periodic full-corpus runs execute as bounded shards while appearing as
+        // one run in the regression view.
+        { db -> db.createStatement().use { s ->
+            if ("shards" !in s.columns("schedules")) {
+                s.execute("ALTER TABLE schedules ADD COLUMN shards TEXT NOT NULL DEFAULT '[]'")
+            }
+            if ("schedule_run" !in s.columns("jobs")) {
+                s.execute("ALTER TABLE jobs ADD COLUMN schedule_run INTEGER")
+            }
+            s.execute("""CREATE INDEX IF NOT EXISTS jobs_schedule_run
+                ON jobs (series, schedule_run)
+                WHERE schedule_run IS NOT NULL""")
+        } },
     )
 
     /** The number of steps: the `user_version` of a database [migrate] has brought up to date. */

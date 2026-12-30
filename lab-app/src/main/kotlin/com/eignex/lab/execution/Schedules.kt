@@ -26,7 +26,7 @@ internal class Schedules(
     private fun mirror(repository: String) = Repositories.mirror(paths, repository)
 
     fun enqueue() {
-        fun regular(s: Schedule) = s.checkedAt?.let { now() - it >= s.intervalSec * 1000 } ?: true
+        fun regular(s: Schedule) = s.intervalSec > 0 && (s.checkedAt?.let { now() - it >= s.intervalSec * 1000 } ?: true)
         val dueList = store.schedules.all().filter { it.launchRequested || regular(it) }
         if (dueList.isEmpty()) return
 
@@ -45,7 +45,7 @@ internal class Schedules(
             }
             // A launch asked for while the last run is still going waits for it rather than queueing a second; it stays
             // requested, so it queues on the first poll after that run ends.
-            if (due.lastJob?.let(store::jobStatus)?.isActive == true) {
+            if (store.hasActiveRun(due)) {
                 if (checking) store.schedules.moveCheck(due, now())
                 continue
             }
@@ -104,21 +104,29 @@ internal class Schedules(
                 if (checking) store.schedules.moveCheck(schedule, now())
                 continue
             }
-            val name = "${schedule.name}@${sha.take(9)}"
-            // Every scheduled solver run asks for source validation ([ValidationRequest.scheduled]), whatever spec the
-            // schedule was saved with.
-            val experiment = ValidationRequest.scheduled(schedule.experiment)
-            val run = experiment.copy(name = name, base = experiment.base + ("ref" to sha),
-                configs = experiment.configs.map { it - "ref" }, grid = experiment.grid - "ref")
-            // A schedule's runs stay on the local machine ([Placement.localOnly]) unless its spec opts in to the cloud
-            // ([Placement.cloudOptIn]): its host says only whether it opted in, and the run is placed by the rules.
             val origin = JobOrigin.Scheduled(schedule.name)
-            val spec = run.copy(host = Placement.host(run, origin, workers, listOf(schedule)))
+            // Every scheduled solver run asks for source validation ([ValidationRequest.scheduled]), whatever spec the
+            // schedule was saved with. A schedule's runs stay on the local machine ([Placement.localOnly]) unless its
+            // spec opts in to the cloud ([Placement.cloudOptIn]).
+            fun prepareSpec(base: ExperimentSpec, name: String): ExperimentSpec {
+                val experiment = ValidationRequest.scheduled(base)
+                val run = experiment.copy(name = name, base = experiment.base + ("ref" to sha),
+                    configs = experiment.configs.map { it - "ref" }, grid = experiment.grid - "ref")
+                return run.copy(host = Placement.host(run, origin, workers, listOf(schedule)))
+            }
+            val specs = if (!schedule.sharded) {
+                listOf(prepareSpec(schedule.experiment, "${schedule.name}@${sha.take(9)}"))
+            } else {
+                schedule.shards.map { shard ->
+                    prepareSpec(Experiments.shard(schedule.experiment, shard), "${schedule.name}/${shard.label}@${sha.take(9)}")
+                }
+            }
             val id = store.createScheduled(
-                schedule, sha, spec,
+                schedule, sha, specs,
                 checkedAt = if (checking) now() else null,
             ) ?: continue
-            println("schedule ${schedule.name}: queued job $id for ${sha.take(9)}")
+            val detail = if (specs.size > 1) " (${specs.size} shards, anchor $id)" else " (job $id)"
+            println("schedule ${schedule.name}: queued$detail for ${sha.take(9)}")
         }
     }
 

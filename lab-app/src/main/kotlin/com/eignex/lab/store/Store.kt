@@ -58,16 +58,31 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         priority: Int = 0,
         experiment: ExperimentSpec,
         origin: JobOrigin = JobOrigin.of(name),
+        scheduleRun: Long? = null,
     ): Long = transaction {
         val columns = JobColumns.of(experiment)
         val id = connection.sqlInsert(
             "INSERT INTO jobs (name, ref, status, created_at, session_vcpus, priority, experiment, backend, host, analysis, bench, measurement, " +
-                "origin, series) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "origin, series, schedule_run) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             name, ref, Status.QUEUED.name, now(), 1, priority, Json.encodeToString(experiment), "nomad",
-            columns.host, if (columns.analysis) 1 else 0, if (columns.bench) 1 else 0, columns.measurement, origin.kind, origin.series,
+            columns.host, if (columns.analysis) 1 else 0, if (columns.bench) 1 else 0, columns.measurement, origin.kind, origin.series, scheduleRun,
         )
         plans.insertCommands(id, commands.map { (cmd, timeout) -> CaseCommand(cmd, timeout) })
         id
+    }
+
+    /** Whether [schedule]'s latest run (either a single job or any shard of a fan-out run) is still active. */
+    fun hasActiveRun(schedule: Schedule): Boolean = reading {
+        val lastJob = schedule.lastJob ?: return@reading false
+        rows(
+            "SELECT 1 FROM jobs WHERE (id = ? OR schedule_run = ?) AND status IN (?, ?) LIMIT 1",
+            lastJob, lastJob, Status.QUEUED.name, Status.RUNNING.name,
+        ) { true }.isNotEmpty()
+    }
+
+    /** Every shard job belonging to fan-out run [scheduleRun], oldest first, with [Job.counts] when [withCommands] is false. */
+    fun jobsInRun(scheduleRun: Long, withCommands: Boolean = false): List<Job> = reading {
+        jobsWhere("schedule_run = ? ORDER BY id", scheduleRun, withCommands = withCommands)
     }
 
     /** A fetch can outlive a schedule edit, deletion, or another launch. Queue only the run still due,
@@ -78,14 +93,36 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         sha: String,
         spec: ExperimentSpec,
         checkedAt: Long? = null,
+    ): Long? = createScheduled(schedule, sha, listOf(spec), checkedAt)
+
+    /** Queue one or more shard jobs for [schedule] atomically; when [schedule] is sharded, all shards share the first
+     *  shard's job id as [Job.scheduleRun]. Returns the anchor job id, or null if the schedule moved or is still active. */
+    internal fun createScheduled(
+        schedule: Schedule,
+        sha: String,
+        specs: List<ExperimentSpec>,
+        checkedAt: Long? = null,
     ): Long? = transaction {
+        require(specs.isNotEmpty()) { "scheduled launch requires at least one experiment spec" }
         val current = schedules.all().singleOrNull { it.id == schedule.id } ?: return@transaction null
         if (current != schedule) return@transaction null
-        if (current.lastJob?.let(::jobStatus)?.isActive == true) return@transaction null
-        val id = create(spec.name, sha, emptyList(), spec.priority, spec, JobOrigin.Scheduled(current.name))
-        schedules.ran(current.id, sha, id)
+        if (hasActiveRun(current)) return@transaction null
+        val origin = JobOrigin.Scheduled(current.name)
+        val anchorId = if (!current.sharded) {
+            val spec = specs.single()
+            create(spec.name, sha, emptyList(), spec.priority, spec, origin)
+        } else {
+            val first = specs.first()
+            val anchor = create(first.name, sha, emptyList(), first.priority, first, origin)
+            update("UPDATE jobs SET schedule_run = ? WHERE id = ?", anchor, anchor)
+            for (spec in specs.drop(1)) {
+                create(spec.name, sha, emptyList(), spec.priority, spec, origin, scheduleRun = anchor)
+            }
+            anchor
+        }
+        schedules.ran(current.id, sha, anchorId)
         if (checkedAt != null) schedules.checked(current.id, checkedAt)
-        id
+        anchorId
     }
 
     /** Publish a verified preparation as one plan, including its setup marker, under the cancellation lock. */
@@ -411,6 +448,7 @@ class Store(file: Path, busyTimeoutMs: Long = Database.BUSY_TIMEOUT_MS) {
         local = rows.getInt("local") == 1,
         backend = Backend.of(rows.getString("backend")),
         origin = JobOrigin.stored(rows.getString("origin"), rows.getString("series") ?: rows.getString("name")),
+        scheduleRun = rows.longOrNull("schedule_run"),
     )
 
     val execution = ExecutionStore(this)

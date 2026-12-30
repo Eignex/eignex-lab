@@ -30,10 +30,14 @@ class ScheduleService internal constructor(
         val spec = Json.decodeFromJsonElement(ScheduleSpec.serializer(), scheduleInput(input))
         require(spec.name.isNotBlank() && spec.ref.isNotBlank() && !spec.ref.startsWith("-")) { "name and ref are required" }
         Experiments.requirePlainName(spec.name)
-        require(spec.intervalSec >= MIN_SCHEDULE_SEC) { "intervalSec must be at least $MIN_SCHEDULE_SEC" }
-        validate(spec.experiment)
+        require(spec.intervalSec == 0L || spec.intervalSec >= MIN_SCHEDULE_SEC) {
+            "intervalSec must be 0 (manual) or at least $MIN_SCHEDULE_SEC"
+        }
+        validate(spec.experiment, spec.shards)
         experiments.requireRef(spec.ref, Repositories.source(spec.experiment.repository), trust(spec.experiment.repository))
-        return withContext(Dispatchers.IO) { store.schedules.create(spec.name, spec.ref, spec.experiment, spec.intervalSec) }
+        return withContext(Dispatchers.IO) {
+            store.schedules.create(spec.name, spec.ref, spec.experiment, spec.intervalSec, spec.shards)
+        }
     }
 
     /** Change schedule [id] as [input] says ([ScheduleUpdate]) atomically in one transaction. */
@@ -43,23 +47,43 @@ class ScheduleService internal constructor(
             require(it.isNotBlank()) { "name is required" }
             Experiments.requirePlainName(it)
         }
-        require(spec.intervalSec == null || spec.intervalSec >= MIN_SCHEDULE_SEC) { "intervalSec must be at least $MIN_SCHEDULE_SEC" }
+        require(spec.intervalSec == null || spec.intervalSec == 0L || spec.intervalSec >= MIN_SCHEDULE_SEC) {
+            "intervalSec must be 0 (manual) or at least $MIN_SCHEDULE_SEC"
+        }
         require(spec.nextCheckInSec == null || spec.nextCheckInSec >= 0) { "nextCheckInSec must not be negative" }
-        spec.experiment?.let(::validate)
+        val existing = store.schedules.all().firstOrNull { it.id == id } ?: return Action.Missing("no such schedule")
+        val effectiveInterval = spec.intervalSec ?: existing.intervalSec
+        require(spec.nextCheckInSec == null || effectiveInterval > 0) {
+            "nextCheckInSec cannot be set on a manual schedule"
+        }
+        val effectiveExperiment = spec.experiment ?: existing.experiment
+        val effectiveShards = spec.shards ?: existing.shards
+        if (spec.experiment != null || spec.shards != null) validate(effectiveExperiment, effectiveShards)
         val nextCheckAt = spec.nextCheckInSec?.let { System.currentTimeMillis() + it * 1000 }
-        return if (store.schedules.update(id, spec.experiment, spec.intervalSec, nextCheckAt, spec.name)) Action.Done("updated")
-        else Action.Missing("no such schedule")
+        return if (store.schedules.update(id, spec.experiment, spec.intervalSec, nextCheckAt, spec.name, spec.shards)) {
+            Action.Done("updated")
+        } else Action.Missing("no such schedule")
     }
 
     /** The runner's schedule thread finds it due within seconds; a push hook or relay can call this instead of waiting. */
-    fun checkNow(id: Long): Action = if (store.schedules.checkNow(id)) Action.Accepted("checking") else Action.Missing("no such schedule")
+    fun checkNow(id: Long): Action {
+        val schedule = store.schedules.all().firstOrNull { it.id == id } ?: return Action.Missing("no such schedule")
+        if (schedule.manual) return Action.Refused("manual schedule has no automatic check; use launch instead")
+        return if (store.schedules.checkNow(id)) Action.Accepted("checking") else Action.Missing("no such schedule")
+    }
 
     /** A run now, even at a commit the schedule already ran: what a rerun of an unmoved branch needs. */
     fun launchNow(id: Long): Action = if (store.schedules.launchNow(id)) Action.Accepted("launching") else Action.Missing("no such schedule")
 
     fun delete(id: Long): Action = if (store.schedules.delete(id)) Action.Done("deleted") else Action.Missing("no such schedule")
 
-    private fun validate(experiment: ExperimentSpec) {
+    private fun validate(experiment: ExperimentSpec, shards: List<ScheduleShard>) {
+        validateExperiment(experiment)
+        Experiments.validateShards(experiment, shards)
+        for (shard in shards) validateExperiment(Experiments.shard(experiment, shard))
+    }
+
+    private fun validateExperiment(experiment: ExperimentSpec) {
         requireDescription(experiment)
         val local = NodeTags.matches(experiment.nodeTags, config.localNodeTags)
         val pinned = !Placement.cloudOptIn(experiment) || Placement.localOnly(experiment, JobOrigin.Submitted(experiment.name))
