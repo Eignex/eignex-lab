@@ -368,4 +368,28 @@ test_resolver_answers_must_be_one_ipv4_address() {
   done
 }
 
+test_hot_paths_on_archive_volume_and_fsevents_checks() {
+  root="$(mktemp -d)"
+  root="$(cd "$root" && pwd -P)"
+  mkdir -p "$root/ssd/data/nomad/check-sources" "$root/ssd/jobs" "$root/hdd/jobs" "$root/hdd/artifacts" "$root/hdd/check-inputs"
+  ln -s "$root/hdd/check-inputs" "$root/ssd/data/nomad/check-inputs"
+  volume_of() {
+    local real
+    real="$(cd "$1" && pwd -P)"
+    case "$real" in "$root"/hdd*) echo "$root/hdd" ;; *) echo "$root/ssd" ;; esac
+  }
+  equal "$(printf '%s\t%s' "$root/ssd/data/nomad/check-inputs" "$root/hdd")" \
+    "$(hot_paths_on_archive_volumes "$root/ssd/data" "$root/ssd/jobs" "$root/hdd/jobs" "$root/hdd/artifacts")" \
+    "detects hot check-inputs symlinked onto archive volume"
+  rm "$root/ssd/data/nomad/check-inputs"
+  mkdir -p "$root/ssd/data/nomad/check-inputs"
+  equal "" "$(hot_paths_on_archive_volumes "$root/ssd/data" "$root/ssd/jobs" "$root/hdd/jobs" "$root/hdd/artifacts")" \
+    "clean when hot paths remain on ssd"
+  equal "$root/hdd" "$(fsevents_logged_archive_volumes "$root/ssd/data" "$root/hdd/jobs" "$root/hdd/artifacts")" \
+    "reports archive volume missing .fseventsd/no_log once"
+  mkdir -p "$root/hdd/.fseventsd" && : > "$root/hdd/.fseventsd/no_log"
+  equal "" "$(fsevents_logged_archive_volumes "$root/ssd/data" "$root/hdd/jobs" "$root/hdd/artifacts")" \
+    "clean once .fseventsd/no_log exists"
+}
+
 run_tests "$@"

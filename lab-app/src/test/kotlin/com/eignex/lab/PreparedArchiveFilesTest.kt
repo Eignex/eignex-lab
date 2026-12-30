@@ -47,7 +47,7 @@ class PreparedArchiveFilesTest {
         assertTrue(reader.entries(job).isEmpty())
         assertFalse(Files.exists(metadata.parent.resolve("export-data")))
         val exported = assertNotNull(reader.resolve(job, listOf("preparation", "${bundle.commit}.zip")))
-        assertEquals(hashFile(exported.file), exported.sha256)
+        assertEquals(hashFile(assertNotNull(exported.file)), exported.sha256)
         assertNotEquals(bundle.sha256, exported.sha256)
         assertTrue(store.holds.active().isEmpty())
         Files.writeString(config.jobDir(job).resolve(JobFileNames.TRIMMED), "trimmed")
@@ -134,7 +134,7 @@ class PreparedArchiveFilesTest {
         repeat(3) {
             val archive = assertNotNull(reader.resolve(lab.job, lab.names[0].split('/')))
             assertEquals(file, archive.file); assertEquals(lab.hashes[0], archive.sha256)
-            assertEquals(lab.contents[0], Files.readString(archive.file))
+            assertEquals(lab.contents[0], Files.readString(assertNotNull(archive.file)))
         }
         assertEquals(1, hashes)
         assertNotNull(freshReader().resolve(lab.job, lab.names[0].split('/')))

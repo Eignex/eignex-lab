@@ -45,8 +45,8 @@ class JobDirArchiver(
             .filter { (job, _) -> (Files.isDirectory(hot.resolve(job.toString()), NOFOLLOW_LINKS) ||
                 Files.isDirectory(hot.resolve(".archived-$job"), NOFOLLOW_LINKS)) }
         val archived = mutableListOf<Long>()
-        for ((job, finished) in candidates.take(limit)) {
-            if (Thread.currentThread().isInterrupted) break
+        for ((job, finished) in candidates) {
+            if (archived.size >= limit || Thread.currentThread().isInterrupted) break
             try {
                 fun move() { archiveJob(job); archived += job }
                 if (storage == null) move() else storage.ifEnded(job, finished, ::move)

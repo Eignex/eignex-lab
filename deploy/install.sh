@@ -244,6 +244,11 @@ $volume
       fi
       ;;
   esac
+  # Keep FSEvents from writing per-file history logs on external archive volumes, where churning job trees can
+  # accumulate tens of thousands of .fseventsd files and cause fseventsd to leak memory and thrash the spinning disk.
+  if [ "$volume" != / ] && [ "$volume" != /System/Volumes/Data ] && [ -d "$volume" ] && [ ! -e "$volume/.fseventsd/no_log" ]; then
+    mkdir -p "$volume/.fseventsd" && : > "$volume/.fseventsd/no_log"
+  fi
 done
 SPOTLIGHT_GUARD
   spotlight_dirs=(/)
@@ -282,18 +287,26 @@ SPOTLIGHT_GUARD
     [[ -n "$volume" && "$seen" != *$'\n'"$volume"$'\n'* ]] || continue
     seen+="$volume"$'\n'
     state="$(mdutil -s "$volume" 2>/dev/null | awk 'NR > 1 && NF { sub(/^[ \t]+/, ""); print; exit }')" || state=""
-    [[ "$state" == "Indexing enabled"* ]] || continue
-    if [[ "$volume" == / ]]; then
-      if sudo mdutil -i off "$volume" >/dev/null; then
+    if [[ "$state" == "Indexing enabled"* ]]; then
+      if [[ "$volume" == / ]]; then
+        if sudo mdutil -i off "$volume" >/dev/null; then
+          echo "turned Spotlight indexing off on $volume"
+        else
+          echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume'" >&2
+        fi
+      elif sudo mdutil -i off "$volume" >/dev/null && sudo mdutil -X "$volume" >/dev/null &&
+        sudo mdutil -i off "$volume" >/dev/null && sudo mdutil -d "$volume" >/dev/null; then
         echo "turned Spotlight indexing off on $volume"
       else
-        echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume'" >&2
+        echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume' && sudo mdutil -X '$volume' && sudo mdutil -i off '$volume' && sudo mdutil -d '$volume'" >&2
       fi
-    elif sudo mdutil -i off "$volume" >/dev/null && sudo mdutil -X "$volume" >/dev/null &&
-      sudo mdutil -i off "$volume" >/dev/null && sudo mdutil -d "$volume" >/dev/null; then
-      echo "turned Spotlight indexing off on $volume"
-    else
-      echo "warning: cannot turn Spotlight indexing off on $volume; run: sudo mdutil -i off '$volume' && sudo mdutil -X '$volume' && sudo mdutil -i off '$volume' && sudo mdutil -d '$volume'" >&2
+    fi
+    if [[ "$volume" != / && "$volume" != /System/Volumes/Data && -d "$volume" && ! -e "$volume/.fseventsd/no_log" ]]; then
+      if sudo mkdir -p "$volume/.fseventsd" && sudo touch "$volume/.fseventsd/no_log"; then
+        echo "disabled FSEvents logging on $volume"
+      else
+        echo "warning: cannot disable FSEvents logging on $volume; run: sudo mkdir -p '$volume/.fseventsd' && sudo touch '$volume/.fseventsd/no_log'" >&2
+      fi
     fi
   done
   ;;

@@ -406,6 +406,18 @@ class ResultJournal(private val root: Path, private val external: ArtifactStore,
         }
     }
     override fun readFile(job: Long, sha: String): Path = file(job, sha)
+    override fun blob(job: Long, sha: String): ArtifactBlob {
+        check(job, sha)
+        while (true) {
+            val batch = synchronized(monitor) {
+                check(!closed) { "result journal closed" }
+                index[job to sha]?.also {
+                    if (!it.durable) { syncDirectory(root); it.durable = true }
+                }
+            } ?: return external.blob(job, sha)
+            if (!drain(batch)) Thread.sleep(10)
+        }
+    }
 
     /** One bounded internal quantum, independent of external drain threads. No replacement borrows cap space. */
     internal fun compactOne(): Boolean {

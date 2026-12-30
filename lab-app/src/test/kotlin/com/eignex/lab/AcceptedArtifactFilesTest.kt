@@ -216,7 +216,7 @@ class AcceptedArtifactFilesTest {
         for (name in lab.names + lab.names.reversed()) {
             val artifact = assertNotNull(reader.resolve(lab.job, name.split('/')))
             assertEquals(lab.accepted[name], artifact.sha256)
-            assertEquals(artifact.sha256, hashFile(artifact.file))
+            assertEquals(artifact.sha256, hashFile(assertNotNull(artifact.file)))
         }
         assertNull(reader.resolve(lab.job, listOf("zzzz")))
         assertEquals(lab.names.toSet(), reader.entries(lab.job, jobFiles(lab.root)).filter { it.sha256 != null }.map { it.path }.toSet())
@@ -285,5 +285,44 @@ class AcceptedArtifactFilesTest {
         assertFailsWith<IllegalArgumentException> { reader.resolve(lab.job, listOf("..", "secret")) }
         assertFailsWith<IllegalArgumentException> { reader.resolve(lab.job, listOf("cases\\secret")) }
         assertNull(reader.resolve(lab.job, listOf("nomad", "prepared-trees", "private.json")))
+    }
+
+    @Test fun `packed archived job artifacts remain listable, fetchable, tail-readable and archive-downloadable`() = testApplication {
+        val lab = Lab(initialCommit = false)
+        val archiveName = "preparation/accepted.zip"
+        val archiveBody = "packed zip bytes"
+        val archiveSha = ExecutionStore.digest(archiveBody)
+        lab.blobs.put(lab.job, archiveSha, archiveBody.length.toLong(), 0, archiveBody.byteInputStream())
+        lab.commitAccepted(lab.accepted + (archiveName to archiveSha))
+        lab.store.finish(lab.job, Status.DONE)
+        val archiveRoot = Files.createDirectories(testDir("packed-archive-http"))
+        val hotArtifacts = lab.config.dataDir.resolve("nomad/artifacts")
+        val archiver = ArtifactArchiver(hotArtifacts, archiveRoot, lab.store::ended, { false }, graceMs = 0,
+            swap = { first, second ->
+                val parked = first.resolveSibling(".swap-${first.fileName}")
+                Files.move(first, parked); Files.move(second, first); Files.move(parked, second)
+            }, flush = {})
+        assertEquals(listOf(lab.job), archiver.pass())
+        assertTrue(Files.isRegularFile(archiveRoot.resolve("${lab.job}/${ArtifactPack.TAR_NAME}")))
+        assertTrue(Files.isRegularFile(archiveRoot.resolve("${lab.job}/${ArtifactPack.INDEX_NAME}")))
+        assertFalse(Files.exists(archiveRoot.resolve("${lab.job}/${lab.hashes[0]}")))
+        application { api(lab.services) }
+        val files = Json.decodeFromString<List<FileEntry>>(client.get("/jobs/${lab.job}/files").bodyAsText())
+        for (index in lab.names.indices) {
+            val entry = files.single { it.path == lab.names[index] }
+            assertEquals(lab.hashes[index], entry.sha256)
+            assertEquals(lab.contents[index].length.toLong(), entry.bytes)
+            val response = client.get("/jobs/${lab.job}/files/${lab.names[index]}")
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(lab.contents[index], response.bodyAsText())
+            assertEquals("\"${lab.hashes[index]}\"", response.headers[HttpHeaders.ETag])
+        }
+        val tail = client.get("/jobs/${lab.job}/files/${lab.names[0]}?tail=5")
+        assertEquals(HttpStatusCode.OK, tail.status)
+        assertEquals("bytes", tail.bodyAsText())
+        val zipResp = client.get("/jobs/${lab.job}/files/$archiveName")
+        assertEquals(HttpStatusCode.OK, zipResp.status)
+        assertEquals(archiveBody, zipResp.bodyAsText())
+        assertEquals("\"$archiveSha\"", zipResp.headers[HttpHeaders.ETag])
     }
 }

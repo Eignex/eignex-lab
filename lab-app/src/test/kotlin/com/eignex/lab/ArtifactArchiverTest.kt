@@ -12,8 +12,9 @@ class ArtifactArchiverTest {
     private val root = testDir("archiver")
     private val hot = Files.createDirectories(root.resolve("hot"))
     private val archive = Files.createDirectories(root.resolve("archive"))
-    private val sha = "a".repeat(64)
-    private val other = "b".repeat(64)
+    private val sha = ExecutionStore.digest("result")
+    private val other = ExecutionStore.digest("new")
+    private val lateSha = ExecutionStore.digest("late")
     private val logs = mutableListOf<String>()
 
     /** Portable stand-in for renamex_np(RENAME_SWAP): the test only needs its end state. */
@@ -39,15 +40,53 @@ class ArtifactArchiverTest {
         assertTrue(Files.isSymbolicLink(hot.resolve("7")))
     }
 
-    @Test fun `an ended job moves to the archive and its hot path becomes a link`() {
-        job(7, sha to "result", "$sha.lock" to "")
+    @Test fun `an ended job packs blobs into one tar archive and its hot path becomes a link`() {
+        job(7, sha to "result", other to "new", "$sha.lock" to "")
         assertEquals(listOf(7L), archiver(listOf(7L to 0L)).pass())
         val path = hot.resolve("7")
         assertTrue(Files.isSymbolicLink(path))
         assertEquals(archive.resolve("7"), Files.readSymbolicLink(path))
-        assertEquals("result", Files.readString(path.resolve(sha)), "readers resolve through the link")
+        assertTrue(Files.isRegularFile(archive.resolve("7/${ArtifactPack.TAR_NAME}")), "blobs are packed into one sequential tar")
+        assertTrue(Files.isRegularFile(archive.resolve("7/${ArtifactPack.INDEX_NAME}")), "pack index is published")
+        assertFalse(Files.exists(archive.resolve("7/$sha")), "packed blobs are not duplicated as loose files")
+        assertFalse(Files.exists(archive.resolve("7/$other")))
         assertFalse(Files.exists(archive.resolve("7/$sha.lock")), "lock files are recreated on demand, not archived")
         assertFalse(Files.exists(hot.resolve(".archive-link-7"), NOFOLLOW_LINKS), "the former hot directory is removed")
+
+        val store = LocalArtifactStore(hot)
+        assertTrue(store.contains(7, sha))
+        assertTrue(store.contains(7, other))
+        assertEquals(6L, store.size(7, sha))
+        assertEquals(3L, store.size(7, other))
+        assertEquals(mapOf(sha to 6L, other to 3L), store.sizes(7, setOf(sha, other)))
+        assertEquals(6L, store.offset(7, sha))
+        assertEquals("result", store.open(7, sha, verify = true).use { String(it.readAllBytes()) })
+        assertEquals("new", store.open(7, other, verify = true).use { String(it.readAllBytes()) })
+        assertEquals("ult", store.blob(7, sha).readTail(3))
+        store.verify(7, sha)
+        // Retrying an identical put against a packed blob is idempotent and does not write a loose copy.
+        assertEquals(6L, store.put(7, sha, 6L, 0L, "result".byteInputStream()))
+        assertFalse(Files.exists(archive.resolve("7/$sha")))
+        // Verify archive.tar is valid standard USTAR readable by system tar.
+        val tarList = ProcessBuilder("tar", "-tf", archive.resolve("7/${ArtifactPack.TAR_NAME}").toString())
+            .redirectErrorStream(true).start()
+        val entries = tarList.inputStream.bufferedReader().readLines().filter { it.isNotBlank() }.sorted()
+        assertEquals(0, tarList.waitFor(), "tar -tf output: $entries")
+        assertEquals(listOf(sha, other).sorted(), entries)
+    }
+
+    @Test fun `corrupted bytes in a packed tar archive fail verification`() {
+        job(12, sha to "result")
+        assertEquals(listOf(12L), archiver(listOf(12L to 0L)).pass())
+        val tar = archive.resolve("12/${ArtifactPack.TAR_NAME}")
+        val raw = Files.readAllBytes(tar)
+        // Flip the first payload byte right after the 512-byte USTAR header.
+        raw[512] = (raw[512].toInt() xor 0xFF).toByte()
+        Files.write(tar, raw)
+        val store = LocalArtifactStore(hot)
+        assertFailsWith<IllegalStateException> { store.verify(12, sha) }
+        assertFailsWith<IllegalStateException> { store.open(12, sha, verify = true) }
+        assertFailsWith<IllegalStateException> { store.blob(12, sha) }
     }
 
     @Test fun `recent, pending, linked and nested jobs stay on the hot store`() {
@@ -60,39 +99,55 @@ class ArtifactArchiverTest {
         assertTrue(logs.any { "job 4 kept" in it })
     }
 
+    @Test fun `a failing older job does not block archiving a later job when limit is 1`() {
+        job(4, sha to "result")
+        Files.createDirectories(hot.resolve("4/nested"))
+        job(8, other to "new")
+        assertEquals(listOf(8L), archiver(listOf(4L to 0L, 8L to 1L)).pass(limit = 1))
+        assertTrue(Files.isDirectory(hot.resolve("4"), NOFOLLOW_LINKS))
+        assertTrue(Files.isSymbolicLink(hot.resolve("8")))
+    }
+
     @Test fun `an existing archive copy is completed rather than replaced`() {
-        job(9, sha to "complete", other to "new")
-        Files.createDirectories(archive.resolve("9")); Files.writeString(archive.resolve("9/$sha"), "complete")
+        val completeSha = ExecutionStore.digest("complete")
+        job(9, completeSha to "complete", other to "new")
+        Files.createDirectories(archive.resolve("9")); Files.writeString(archive.resolve("9/$completeSha"), "complete")
         assertEquals(listOf(9L), archiver(listOf(9L to 0L)).pass())
-        assertEquals("new", Files.readString(archive.resolve("9/$other")))
+        val store = LocalArtifactStore(hot)
+        assertEquals("complete", store.open(9, completeSha, verify = true).use { String(it.readAllBytes()) })
+        assertEquals("new", store.open(9, other, verify = true).use { String(it.readAllBytes()) })
+        assertEquals(mapOf(completeSha to 8L, other to 3L), store.sizes(9, setOf(completeSha, other)))
     }
 
     @Test fun `files written during the copy are carried over before the hot directory is removed`() {
-        job(5, sha to "first")
-        val late: (Path, Path) -> Unit = { first, second -> Files.writeString(first.resolve(other), "late"); swap(first, second) }
+        job(5, sha to "result")
+        val late: (Path, Path) -> Unit = { first, second -> Files.writeString(first.resolve(lateSha), "late"); swap(first, second) }
         assertEquals(listOf(5L), archiver(listOf(5L to 0L), swap = late).pass())
-        assertEquals("late", Files.readString(archive.resolve("5/$other")))
+        assertEquals("late", Files.readString(archive.resolve("5/$lateSha")))
+        val store = LocalArtifactStore(hot)
+        assertEquals("result", store.open(5, sha, verify = true).use { String(it.readAllBytes()) })
+        assertEquals("late", store.open(5, lateSha, verify = true).use { String(it.readAllBytes()) })
     }
 
     @Test fun `a failed post-swap flush is retried before deleting the original blobs`() {
-        job(5, sha to "first")
+        job(5, sha to "result")
         var flushes = 0
         val archiver = ArtifactArchiver(hot, archive, { listOf(5L to 0L) }, { false },
-            swap = { first, second -> Files.writeString(first.resolve(other), "late"); swap(first, second) },
+            swap = { first, second -> Files.writeString(first.resolve(lateSha), "late"); swap(first, second) },
             flush = { if (++flushes == 2) error("volume unavailable") })
         assertTrue(archiver.pass().isEmpty())
         assertTrue(Files.isDirectory(hot.resolve(".archive-link-5")))
         assertEquals(listOf(5L), archiver.pass())
         assertEquals(3, flushes)
-        assertEquals("late", Files.readString(hot.resolve("5/$other")))
+        assertEquals("late", Files.readString(hot.resolve("5/$lateSha")))
         assertFalse(Files.exists(hot.resolve(".archive-link-5")))
     }
 
     @Test fun `a failed exchange keeps the hot directory`() {
-        job(6, sha to "x")
+        job(6, sha to "result")
         assertEquals(emptyList(), archiver(listOf(6L to 0L), swap = { _, _ -> throw java.io.IOException("unsupported") }).pass())
         assertTrue(Files.isDirectory(hot.resolve("6"), NOFOLLOW_LINKS))
-        assertEquals("x", Files.readString(hot.resolve("6/$sha")))
+        assertEquals("result", Files.readString(hot.resolve("6/$sha")))
     }
 
     @Test fun `the native rename swap exchanges a directory and a symlink`() {

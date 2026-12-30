@@ -115,6 +115,27 @@ EOF
     "$(cat "$root/mdutil.calls")" "mdutil order persists disabled state after -X"
 }
 
+test_spotlight_guard_disables_fsevents_logging_on_external_archive_volume() {
+  setup
+  mkdir -p "$root/bin" "$root/archive-vol/jobs"
+  cat > "$root/bin/df" <<EOF
+#!/bin/sh
+printf 'Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk7s1 1 1 1 1%% %s\n' "$root/archive-vol"
+EOF
+  cat > "$root/bin/mdutil" <<EOF
+#!/bin/sh
+if [ "\$1" = "-s" ]; then
+  printf '%s:\n\tIndexing and searching disabled.\n' "\$2"
+fi
+EOF
+  chmod 755 "$root/bin/df" "$root/bin/mdutil"
+  local guard
+  guard="$(awk "/<<'SPOTLIGHT_GUARD'/ { on=1; next } on { if (/^SPOTLIGHT_GUARD\$/) exit; print }" "$deploy/install.sh")"
+  PATH="$root/bin:/usr/bin:/bin" /bin/sh -c "$guard" spotlight-off "$root/archive-vol/jobs"
+  equal 0 "$?" "guard exits cleanly"
+  check "creates .fseventsd/no_log on external archive volume" test -f "$root/archive-vol/.fseventsd/no_log"
+}
+
 test_default_data_is_exported_to_host_check_and_services() { install no; }
 
 test_explicit_data_is_preserved_without_duplicate_environment() { install yes; }
