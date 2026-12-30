@@ -62,8 +62,9 @@
 #   lab priority <id> <n>                                    reorder a queued job; a running one yields to a higher one
 #   lab pause <id> | lab resume <id>                         hold or resume a job
 #   lab wait <id>...                                         wait for each job to end; report any prepared admission hold
-#   lab schedule <name> <ref> <experiment.json> <interval-sec>   rerun the experiment on every new commit of <ref>
-#   lab reschedule <id> <experiment.json|-> [interval-sec|-] [next-in-hours]
+#   lab schedule <name> <ref> <experiment.json> <interval-sec|manual>
+#                                                            rerun on every new commit of <ref>, or manual (0) for launch-only
+#   lab reschedule <id> <experiment.json|-> [interval-sec|manual|-] [next-in-hours]
 #                                                            change a schedule's experiment, interval or next check
 #   lab schedules | lab unschedule <id>
 #   lab trend [name]                                        scheduled sweep history as JSON for issue triage
@@ -374,20 +375,24 @@ wait)
     done
   done ;;
 schedule)
-  jq -n --arg name "$1" --arg ref "$2" --argjson interval "$4" --slurpfile experiment "$3" \
+  interval="$4"; [[ "$interval" == manual ]] && interval=0
+  jq -n --arg name "$1" --arg ref "$2" --argjson interval "$interval" --slurpfile experiment "$3" \
     '{name: $name, ref: $ref, intervalSec: $interval, experiment: $experiment[0]}' |
     curl -sS --fail-with-body -H 'Content-Type: application/json' --data-binary @- "$url/schedules"; echo ;;
 reschedule)
   # `-` for the experiment or the interval keeps it; next-in-hours sets when the schedule is next checked.
   experiment=null; [[ "${2:--}" != - ]] && experiment=$(cat "$2")
-  interval="${3:--}"; [[ "$interval" == - ]] && interval=null
+  interval="${3:--}"; [[ "$interval" == - ]] && interval=null; [[ "$interval" == manual ]] && interval=0
   next=null; [[ -n "${4:-}" && "$4" != - ]] && next=$(awk -v h="$4" 'BEGIN { printf "%d", h * 3600 }')
   jq -n --argjson interval "$interval" --argjson experiment "$experiment" --argjson next "$next" \
     '{intervalSec: $interval, experiment: $experiment, nextCheckInSec: $next}' |
     curl -sS --fail-with-body -H 'Content-Type: application/json' --data-binary @- "$url/schedules/$1"; echo ;;
 schedules)
   if [[ "${1:-}" == --json ]]; then curl -fsS "$url/schedules"
-  else curl -fsS "$url/schedules" | jq -r '.[] | [.id, .name, .ref, "every \(.intervalSec)s", "p\(.priority)",
+  else curl -fsS "$url/schedules" | jq -r '.[] | [.id, .name, .ref,
+      (if .intervalSec == 0 then "manual" else "every \(.intervalSec)s" end),
+      "p\(.priority)",
+      (if (.shards // [] | length) > 0 then "\(.shards | length) shards" else "-" end),
       "last \(.lastSha // "-" | .[0:9]) job \(.lastJob // "-")"] | @tsv'; fi ;;
 check) curl -sS --fail-with-body -X POST "$url/schedules/$1/check"; echo ;;
 launch) curl -sS --fail-with-body -X POST "$url/schedules/$1/launch"; echo ;;

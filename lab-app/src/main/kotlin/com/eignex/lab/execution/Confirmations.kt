@@ -13,6 +13,7 @@ internal class Confirmations(private val local: LocalNode, private val paths: Da
     fun queue(job: Job) {
         val spec = job.experiment
         val series = (job.origin as? JobOrigin.Scheduled)?.schedule ?: return
+        if (job.scheduleRun != null) return
         if (!spec.isBench || Experiments.arms(spec).any { it.values["backend"] == REFERENCE_BACKEND }) return
         val schedule = store.schedules.all().singleOrNull { it.name == series } ?: return
         val currentCases = firstArmCases(job.id)

@@ -37,9 +37,11 @@ internal fun indexPage(
     nativeUpdatePending: Boolean = java.nio.file.Files.exists(status.paths.nativeYield),
     /** Live solve concurrency of each active Nomad job ([ExecutionStore.parallelism]). */
     parallelism: Map<Long, JobParallelism> = emptyMap(),
+    /** Fan-out schedule run anchor id when viewing all shards of one run (`/?run=<id>`). */
+    run: Long? = null,
 ): Html =
     page("eignex lab", live = true, script = PageScripts.queue) {
-        val front = before == null && name == null
+        val front = before == null && name == null && run == null
         header {
             h1 { text("Queue") }
             div {
@@ -124,7 +126,7 @@ internal fun indexPage(
                             attributes["id"] = "schedule-count"
                             attributes["data-live"] = ""
 
-                            emit("${schedules.size} recurring schedules")
+                            emit("${schedules.size} schedules")
                         }
                     }
                     div {
@@ -144,18 +146,41 @@ internal fun indexPage(
             h2 {
                 attributes["id"] = "history-heading"
                 emit(
-                    if (name == null) buildHtml { text("History") }
-                    else
-                        buildHtml {
-                            text("Runs of ")
-                            emit(name)
-                            text(" ")
-                            small {
-                                a(href = "/") {
-                                    text("all jobs")
+                    when {
+                        run != null -> {
+                            val series = history.firstOrNull()?.origin?.series
+                            val doneShards = history.count { it.status.isTerminal }
+                            buildHtml {
+                                text("Run #$run")
+                                if (series != null) {
+                                    text(" of ")
+                                    emit(series)
+                                }
+                                text(" ")
+                                small {
+                                    text("$doneShards/${history.size} shards finished")
+                                    if (series != null) {
+                                        text(" · ")
+                                        a(href = "/trend${query("name" to series)}") { text("regression") }
+                                    }
+                                    text(" · ")
+                                    a(href = "/") { text("all jobs") }
                                 }
                             }
-                        },
+                        }
+                        name != null ->
+                            buildHtml {
+                                text("Runs of ")
+                                emit(name)
+                                text(" ")
+                                small {
+                                    a(href = "/") {
+                                        text("all jobs")
+                                    }
+                                }
+                            }
+                        else -> buildHtml { text("History") }
+                    },
                 )
             }
             div(classes = "tools history-tools") {
@@ -224,7 +249,7 @@ internal fun indexPage(
                         }
                         text(" ")
                     }
-                    if (history.size == limit)
+                    if (run == null && history.size == limit)
                         a(
                             href =
                                 "/${(query(
@@ -675,6 +700,12 @@ private fun schedulesTable(schedules: List<Schedule>): Html = buildHtml {
                                     text("trend")
                                 }
                             }
+                            if (schedule.sharded) {
+                                text(" ")
+                                small(classes = "muted") {
+                                    text("${schedule.shards.size} shards")
+                                }
+                            }
                             if (schedule.priority != 0) {
                                 br {}
                                 small {
@@ -691,7 +722,7 @@ private fun schedulesTable(schedules: List<Schedule>): Html = buildHtml {
                             }
                         }
                         td { code { emit(schedule.ref) } }
-                        td { emit(span(schedule.intervalSec)) }
+                        td { emit(if (schedule.manual) "manual" else span(schedule.intervalSec)) }
                         val arms =
                             runCatching { Experiments.arms(schedule.experiment).size }
                                 .getOrNull()
@@ -701,7 +732,8 @@ private fun schedulesTable(schedules: List<Schedule>): Html = buildHtml {
                         }
                         td {
                             if (schedule.lastJob != null) {
-                                a(href = "/jobs/${schedule.lastJob}") {
+                                val lastHref = if (schedule.sharded) "/${query("run" to schedule.lastJob.toString())}" else "/jobs/${schedule.lastJob}"
+                                a(href = lastHref) {
                                     emit(schedule.lastJob)
                                 }
                                 text(" ")
@@ -714,10 +746,14 @@ private fun schedulesTable(schedules: List<Schedule>): Html = buildHtml {
                         }
                         td { emit(ago(schedule.checkedAt)) }
                         td {
-                            val next =
-                                schedule.checkedAt?.let { it + schedule.intervalSec * 1000 - now() }
-                                    ?: 0
-                            emit(if (next <= 0) "due" else "in ${span(next / 1000)}")
+                            if (schedule.manual) {
+                                span(classes = "muted") { text("manual") }
+                            } else {
+                                val next =
+                                    schedule.checkedAt?.let { it + schedule.intervalSec * 1000 - now() }
+                                        ?: 0
+                                emit(if (next <= 0) "due" else "in ${span(next / 1000)}")
+                            }
                         }
                         td {
                             if (blocked != null) {

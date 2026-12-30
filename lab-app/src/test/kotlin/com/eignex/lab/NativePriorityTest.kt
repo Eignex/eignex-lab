@@ -306,10 +306,10 @@ class NativePriorityTest {
 
     @Test fun `unplaceable 4-CPU scheduled run does not deadlock backfill beside a running peer local-only job`() {
         val autoWaiter = job("auto-waiter", value = 1, host = Experiments.AUTO_HOST)
-        val btSpec = ExperimentSpec("klause-reference-bt@abc", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST)
-        val bt = store.create("klause-reference-bt@abc", "main", emptyList(), priority = 1, experiment = btSpec)
-        val parSpec = ExperimentSpec("klause-reference-parallel@abc", bench = BenchSpec("bench.json"), host = Experiments.LAB_HOST)
-        val par = store.create("klause-reference-parallel@abc", "main", emptyList(), priority = 1, experiment = parSpec)
+        val btSpec = ExperimentSpec("klause-regression-bt@abc", problems = listOf(mapOf("suite" to "s")), host = Experiments.LAB_HOST)
+        val bt = store.create("klause-regression-bt@abc", "main", emptyList(), priority = 1, experiment = btSpec)
+        val parSpec = ExperimentSpec("klause-regression-parallel@abc", bench = BenchSpec("bench.json"), host = Experiments.LAB_HOST)
+        val par = store.create("klause-regression-parallel@abc", "main", emptyList(), priority = 1, experiment = parSpec)
         val sha = "a".repeat(40)
         val btArms = Experiments.arms(btSpec).map { PlannedArm(it, sha) }
         store.plan(bt, btArms, listOf(Problem("s", "p1")), Experiments.cases(1, btArms.size, btSpec.seeds), listOf("true" to 5L))

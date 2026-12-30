@@ -543,7 +543,12 @@ See the [bench adapter contract](../lab-bench/README.md#scheduled-regressions) f
 
 `deploy/lab schedules --json` lists saved recipes. `deploy/lab reschedule <id> <experiment.json>` updates one
 while preserving its ID and job history. `deploy/lab rename-schedule <id> <name>` also preserves cadence and
-the last revision. The [Klause sweep recipe](../deploy/schedules/klause-sweep.json) selects the repository's
+the last revision. Pass `manual` (or `intervalSec: 0`) to create a launch-only schedule that never polls on a
+timer and runs only on `deploy/lab launch <id>` or the UI **launch now** button. A schedule may also specify
+`shards` (a list of `{label, parameters}` bench parameter overrides, either at the schedule level or inside the
+recipe JSON): each launch fans out into one bounded job per shard sharing a common `scheduleRun` anchor ID,
+while the **Regression** view aggregates all shards into one logical run and links to `/?run=<anchorId>` to
+inspect the shards together. The [Klause sweep recipe](../deploy/schedules/klause-sweep.json) selects the repository's
 `sweep-v2` roster and runs on the native Mac.
 
 ## Corpus catalog metadata

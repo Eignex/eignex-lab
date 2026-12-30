@@ -73,6 +73,45 @@ object Experiments {
     fun trendFingerprint(spec: ExperimentSpec, problems: Collection<Problem>): String =
         sweepFingerprint(ValidationRequest.unrequested(spec), problems)
 
+    /** Merge [shard]'s bench parameters onto [spec], returning the shard's concrete experiment. */
+    fun shard(spec: ExperimentSpec, shard: ScheduleShard): ExperimentSpec {
+        val work = spec.work as? Work.Bench
+            ?: throw IllegalArgumentException("sharded schedules require a bench experiment")
+        val merged = work.spec.copy(
+            request = work.spec.request.copy(parameters = work.spec.request.parameters + shard.parameters),
+        )
+        return spec.withWork(Work.Bench(merged))
+    }
+
+    /** Check that [shards] are well-formed for [spec] (unique labels, bounded count, bench work). */
+    fun validateShards(spec: ExperimentSpec, shards: List<ScheduleShard>) {
+        if (shards.isEmpty()) return
+        require(spec.isBench) { "sharded schedules require a bench experiment" }
+        require(shards.size <= MAX_SCHEDULE_SHARDS) { "a schedule may define at most $MAX_SCHEDULE_SHARDS shards" }
+        require(shards.map { it.label }.distinct().size == shards.size) { "schedule shard labels must be unique" }
+    }
+
+    /** Fingerprint of a schedule's experiment and optional [shards], matching [fingerprint] when [shards] is empty. */
+    fun fingerprint(spec: ExperimentSpec, shards: List<ScheduleShard>): String =
+        if (shards.isEmpty()) fingerprint(spec)
+        else hash("shards\n" + shards.map { "${it.label}=${fingerprint(shard(spec, it))}" }.sorted().joinToString("\n"))
+
+    /** Trend line fingerprint of a schedule's experiment and optional [shards]. */
+    fun trendFingerprint(spec: ExperimentSpec, shards: List<ScheduleShard>): String =
+        if (shards.isEmpty()) trendFingerprint(spec)
+        else hash("shards\n" + shards.map { trendFingerprint(shard(spec, it)) }.sorted().joinToString("\n"))
+
+    /** Trend line fingerprint of a scheduled run group's jobs, matching [trendFingerprint] of its schedule. */
+    fun groupTrendFingerprint(jobs: List<Job>): String =
+        if (jobs.size == 1 && jobs.single().scheduleRun == null) trendFingerprint(jobs.single().experiment)
+        else hash("shards\n" + jobs.map { trendFingerprint(it.experiment) }.sorted().joinToString("\n"))
+
+    /** Trend spec fingerprint combining [experimentFingerprint] with sorted `suite/problem` names. */
+    fun trendFingerprintOfNames(experimentFingerprint: String, problemNames: Collection<String>): String =
+        hash(experimentFingerprint + "\n" + problemNames.sorted().joinToString("\n"))
+
+    const val MAX_SCHEDULE_SHARDS = 256
+
     private fun hash(text: String): String =
         sha256Hex(text).take(2 * FINGERPRINT_BYTES)
 

@@ -159,7 +159,11 @@
     hit.addEventListener('click', function (evt) {
       const run = runs[nearest(evt)];
       if (opts.onSelect) opts.onSelect(run);
-      else location.href = '/jobs/' + run.job + (opts.flagged && opts.flagged(run) ? '#disagreements' : '');
+      else if (run.shards > 0) {
+        const flagged = opts.flagged && opts.flagged(run);
+        const dJobs = run.disagreementJobs || [];
+        location.href = (flagged && dJobs.length === 1) ? ('/jobs/' + dJobs[0] + '#disagreements') : ('/?run=' + run.job);
+      } else location.href = '/jobs/' + run.job + (opts.flagged && opts.flagged(run) ? '#disagreements' : '');
     });
     hit.style.cursor = 'pointer';
   }
@@ -171,7 +175,7 @@
     const rows = [
       ['commit', r.sha.slice(0, 9)],
       ['when', when(r.at)],
-      ['job', '#' + r.job],
+      ['job', r.shards > 0 ? ('#' + r.job + ' (' + r.shards + ' shards)') : ('#' + r.job)],
       ['solved', (r.solved.value * r.problems).toFixed(1) + ' of ' + r.problems + ' (' + pct(r.solved.value) + ')'],
       ['fully decided', (r.proven * r.problems).toFixed(1) + ' (' + pct(r.proven) + ')'],
       ['PAR-2', r.par2.value.toFixed(2) + ' s'],

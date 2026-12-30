@@ -27,12 +27,13 @@ internal fun Route.statusRoutes(services: ApiServices) {
     get("/") {
         val before = call.parameters["before"]?.let { it.toLongOrNull() ?: throw ApiError.Invalid("before must be a number") }
         val name = call.parameters["name"]?.takeIf { it.isNotBlank() }
+        val run = call.parameters["run"]?.let { it.toLongOrNull() ?: throw ApiError.Invalid("run must be a number") }
         val started = System.nanoTime()
         val page = io {
-            val view = services.pageQueries.index(before, name)
-            val histories = if (before == null && name == null) view.active.associate { it.id to services.estimates.lookup(it) } else emptyMap()
+            val view = services.pageQueries.index(before, name, run)
+            val histories = if (before == null && name == null && run == null) view.active.associate { it.id to services.estimates.lookup(it) } else emptyMap()
             indexPage(config.status, services.host, view.active, view.schedules, view.history, PAGE_SIZE, view.before, view.name,
-                { histories[it.id] }, view.hosts, view.nodes, view.free, view.held, view.nativeUpdatePending, view.parallelism)
+                { histories[it.id] }, view.hosts, view.nodes, view.free, view.held, view.nativeUpdatePending, view.parallelism, view.run)
         }
         call.response.header("Server-Timing", "render;dur=${(System.nanoTime() - started) / 1_000_000.0}")
         call.respondHtml(page)

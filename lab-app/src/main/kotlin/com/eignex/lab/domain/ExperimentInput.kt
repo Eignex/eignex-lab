@@ -71,14 +71,19 @@ internal fun scheduleInput(body: JsonObject): JsonObject {
     val experiment = body["experiment"] ?: return body
     if (experiment == JsonNull) return body
     require(experiment is JsonObject) { "experiment must be an object" }
-    val canonical = experimentInput(experiment)
+    val hoistedShards = if ("shards" !in body && "shards" in experiment && experiment["shards"] != JsonNull) {
+        experiment["shards"]
+    } else null
+    val cleanedExperiment = if ("shards" in experiment) JsonObject(experiment - "shards") else experiment
+    val canonical = experimentInput(cleanedExperiment)
     val selector = canonical["nodeTags"]?.let { Json.decodeFromJsonElement(NodeSelector.serializer(), it) }
     val local = "local" in selector?.require.orEmpty() || "cloud" in selector?.exclude.orEmpty()
     // Preserve the existing local-schedule recipe and fingerprint when converting its public location tag.
     val retained = if (local) selector?.copy(require = selector.require - "local", exclude = selector.exclude - "cloud") else selector
     val fields = (canonical - "nodeTags") + if (NodeTags.labels(retained).isEmpty()) emptyMap() else
         mapOf("nodeTags" to Json.encodeToJsonElement(NodeSelector.serializer(), checkNotNull(retained)))
-    return JsonObject(body + ("experiment" to JsonObject(fields +
+    val extras = if (hoistedShards != null) mapOf("shards" to hoistedShards) else emptyMap()
+    return JsonObject(body + extras + ("experiment" to JsonObject(fields +
         ("host" to JsonPrimitive((if (local) HostPlacement.LOCAL else HostPlacement.AUTO).stored)))))
 }
 

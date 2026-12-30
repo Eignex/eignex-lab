@@ -288,9 +288,17 @@ internal fun trendPage(
                         for (run in runs.asReversed()) {
                             val commit = commitLink(repoUrl, run.sha)
                             tr {
+                                val runHref = if (run.shards > 0) "/${query("run" to run.job.toString())}" else "/jobs/${run.job}"
                                 td {
-                                    a(href = "/jobs/${run.job}") {
+                                    a(href = runHref) {
                                         emit(run.job)
+                                    }
+                                    if (run.shards > 0) {
+                                        text(" ")
+                                        small(classes = "muted") {
+                                            if (run.finished) text("${run.shards} shards")
+                                            else text("${run.shardsDone}/${run.shards} shards")
+                                        }
                                     }
                                     emit(
                                         if (run.finished) ""
@@ -338,10 +346,15 @@ internal fun trendPage(
                                     emit(run.errors)
                                 }
                                 td(classes = "num") {
+                                    val disagreementHref = when {
+                                        run.shards > 0 && run.disagreementJobs.size == 1 -> "/jobs/${run.disagreementJobs.single()}#disagreements"
+                                        run.shards > 0 -> "/${query("run" to run.job.toString())}"
+                                        else -> "/jobs/${run.job}#disagreements"
+                                    }
                                     emit(
                                         if (run.disagreements > 0)
                                             buildHtml {
-                                                a(classes = "FAILED", href = "/jobs/${run.job}#disagreements") {
+                                                a(classes = "FAILED", href = disagreementHref) {
                                                     disagreementTitle(run)?.let { title = it }
                                                     emit(run.disagreements)
                                                 }
@@ -351,7 +364,8 @@ internal fun trendPage(
                                 }
                                 td(classes = "num") {
                                     if (run.worse > 0) {
-                                        a(classes = "plain", href = "/jobs/${run.job}#worse-objectives") {
+                                        val worseHref = if (run.shards > 0) "/${query("run" to run.job.toString())}" else "/jobs/${run.job}#worse-objectives"
+                                        a(classes = "plain", href = worseHref) {
                                             emit(run.worse)
                                         }
                                     } else {
@@ -394,11 +408,19 @@ internal fun FlowContent.inProgressBanner(runs: List<TrendRun>) {
         emit(
             active.joinHtml(buildHtml { text(", ") }) { run ->
                 buildHtml {
-                    a(href = "/jobs/${run.job}") {
+                    val href = if (run.shards > 0) "/${query("run" to run.job.toString())}" else "/jobs/${run.job}"
+                    a(href = href) {
                         text("#${run.job}")
                     }
                     text(" (")
                     code { emit(run.sha.take(7)) }
+                    if (run.shards > 0) {
+                        text(" · ")
+                        emit(run.shardsDone)
+                        text("/")
+                        emit(run.shards)
+                        text(" shards")
+                    }
                     text(" · ")
                     val benchmark = run.benchmark
                     if (benchmark != null) {

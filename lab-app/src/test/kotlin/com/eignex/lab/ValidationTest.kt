@@ -64,8 +64,8 @@ class ValidationTest {
 
     private fun committed(file: String) = ExperimentSpec(file.removeSuffix(".json"), bench = BenchSpec("bench.json", sourceValidation = true))
 
-    private val scheduled = listOf("status-sweep.json", "klause-reference.json", "klause-reference-ls.json",
-        "klause-reference-bt.json", "klause-reference-parallel.json")
+    private val scheduled = listOf("status-sweep.json", "klause-regression.json", "klause-regression-ls.json",
+        "klause-regression-bt.json", "klause-regression-parallel.json")
 
     @Test
     fun `a scheduled run asks for validation over a config or grid that turned it off, and other jobs are left alone`() {

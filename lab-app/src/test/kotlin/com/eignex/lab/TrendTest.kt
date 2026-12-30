@@ -21,7 +21,7 @@ import kotlinx.serialization.json.*
 class TrendTest {
     @Test
     fun `sweep and reference charts retain one problem set across harness changes without comparing incompatible controls`() {
-        for (name in listOf("status-sweep", "klause-reference", "klause-reference-ls", "klause-reference-bt", "klause-reference-parallel")) {
+        for (name in listOf("status-sweep", "klause-regression", "klause-regression-ls", "klause-regression-bt", "klause-regression-parallel")) {
             val store = Store(testDir("trend-series").resolve("lab.db"))
             val spec = ExperimentSpec(name, listOf(mapOf("suite" to "a")))
             store.schedules.create(name, "main", spec, 3600)

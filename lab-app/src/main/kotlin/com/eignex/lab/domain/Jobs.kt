@@ -83,6 +83,8 @@ data class Job(
     val backend: Backend = Backend.NOMAD,
     /** Why the job exists ([JobOrigin]); a job built without one, in a test, reads it from its [name]. */
     val origin: JobOrigin = JobOrigin.of(name),
+    /** Anchor job id shared by all shards of one fan-out schedule launch; null for single-job runs. */
+    val scheduleRun: Long? = null,
 ) {
     init { require(counts == null || commands.isEmpty()) { "a job carries its commands or their counts, not both" } }
 
@@ -176,9 +178,33 @@ data class CaseFile(val path: String, val bytes: Long, val sha256: String) {
     }
 }
 
+/** One shard of a fan-out schedule: its [label] and bench request [parameters] merged onto the schedule's base spec. */
+@Serializable
+data class ScheduleShard(
+    val label: String,
+    val parameters: Map<String, String>,
+) {
+    init {
+        require(label.matches(SHARD_LABEL)) {
+            "shard label must be 1 to 64 letters, digits, '.', '_' or '-': '$label'"
+        }
+        require(parameters.isNotEmpty()) { "shard '$label' must set at least one bench parameter" }
+        require(parameters.keys.all { it.isNotBlank() && it.none(Char::isISOControl) } &&
+            parameters.values.all { it.none(Char::isISOControl) }) {
+            "shard '$label' parameters must not contain control characters"
+        }
+    }
+
+    companion object {
+        private val SHARD_LABEL = Regex("[A-Za-z0-9._-]{1,64}")
+    }
+}
+
 /**
  * An experiment queued again whenever [ref] moves: the runner checks it at most every [intervalSec], and queues a run
  * with every arm at the commit the ref resolves to when that commit is not [lastSha] and the previous run has ended.
+ * An [intervalSec] of `0` marks a manual schedule that runs only when explicitly launched. When [shards] is non-empty,
+ * each launch fans out into one job per shard sharing a common [Job.scheduleRun] anchor id.
  */
 @Serializable
 data class Schedule(
@@ -194,7 +220,15 @@ data class Schedule(
     val checkedAt: Long? = null,
     /** A run was asked for now: the next check queues one at the ref's commit even if that commit already ran. */
     val launchRequested: Boolean = false,
-)
+    /** Optional fan-out shards; when non-empty, each launch queues one job per shard grouped as one logical run. */
+    val shards: List<ScheduleShard> = emptyList(),
+) {
+    /** Manual schedules never poll automatically and run only when explicitly launched. */
+    val manual: Boolean get() = intervalSec == 0L
+
+    /** Fan-out schedules launch one job per shard and aggregate them as one run in the regression view. */
+    val sharded: Boolean get() = shards.isNotEmpty()
+}
 
 /**
  * A download's hold on job [job]'s files: until it lapses at [expiresAt], [JobTrim] leaves the job alone, however
