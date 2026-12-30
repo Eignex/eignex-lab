@@ -11,7 +11,6 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.*
-import java.nio.file.attribute.BasicFileAttributes
 
 /** Either a loose regular file on disk or a verified slice inside an archived tar pack. */
 sealed interface ArtifactBlob {
@@ -107,12 +106,12 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
     private val packIndexes = object : LinkedHashMap<Long, CachedPack>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, CachedPack>): Boolean = size > 64
     }
-    private val verifiedPacked = object : LinkedHashMap<PackedProof, Boolean>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PackedProof, Boolean>): Boolean = size > 4096
+    private val verifiedPacked = object : LinkedHashMap<PackedKey, TreeVerification.FileMetadata>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PackedKey, TreeVerification.FileMetadata>): Boolean = size > 4096
     }
 
-    private data class CachedPack(val fileKey: Any?, val size: Long, val mtime: Long, val loaded: ArtifactPack.Loaded)
-    private data class PackedProof(val fileKey: Any?, val tarSize: Long, val tarMtime: Long, val offset: Long, val bytes: Long, val sha: String)
+    private data class CachedPack(val indexMeta: TreeVerification.FileMetadata, val tarMeta: TreeVerification.FileMetadata, val loaded: ArtifactPack.Loaded)
+    private data class PackedKey(val tar: Path, val offset: Long, val bytes: Long, val sha: String)
 
     internal constructor(root: Path, verification: ArtifactFileVerification) : this(root) { this.verification = verification }
     private fun directory(job: Long): Path { require(job > 0); return root.resolve(job.toString()) }
@@ -121,15 +120,21 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
     private fun loadPack(job: Long): ArtifactPack.Loaded? {
         val dir = directory(job)
         val indexPath = dir.resolve(ArtifactPack.INDEX_NAME)
-        val attrs = try { Files.readAttributes(indexPath, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }
-            catch (_: Exception) { return null }
-        if (!attrs.isRegularFile) return null
-        val key = attrs.fileKey(); val size = attrs.size(); val mtime = attrs.lastModifiedTime().toMillis()
-        synchronized(packIndexes) {
-            packIndexes[job]?.takeIf { it.fileKey == key && it.size == size && it.mtime == mtime }?.let { return it.loaded }
+        val tarPath = dir.resolve(ArtifactPack.TAR_NAME)
+        if (!Files.isRegularFile(indexPath, NOFOLLOW_LINKS) || !Files.isRegularFile(tarPath, NOFOLLOW_LINKS)) return null
+        val indexMeta = verification.capture(indexPath)
+        val tarMeta = verification.capture(tarPath)
+        if (indexMeta != null && tarMeta != null) {
+            synchronized(packIndexes) {
+                packIndexes[job]?.takeIf { it.indexMeta == indexMeta && it.tarMeta == tarMeta }?.let { return it.loaded }
+            }
         }
         val loaded = ArtifactPack.load(dir) ?: return null
-        synchronized(packIndexes) { packIndexes[job] = CachedPack(key, size, mtime, loaded) }
+        val afterIndex = verification.capture(indexPath)
+        val afterTar = verification.capture(tarPath)
+        if (indexMeta != null && tarMeta != null && afterIndex == indexMeta && afterTar == tarMeta) {
+            synchronized(packIndexes) { packIndexes[job] = CachedPack(indexMeta, tarMeta, loaded) }
+        }
         return loaded
     }
 
@@ -141,11 +146,18 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
     }
 
     private fun verifyPacked(tar: Path, entry: ArtifactPack.Entry, sha: String) {
-        val attrs = Files.readAttributes(tar, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-        val proof = PackedProof(attrs.fileKey(), attrs.size(), attrs.lastModifiedTime().toMillis(), entry.offset, entry.bytes, sha)
-        synchronized(verifiedPacked) { if (verifiedPacked[proof] == true) return }
+        val before = verification.capture(tar)
+        if (before == null) {
+            ArtifactPack.verify(tar, entry, sha)
+            return
+        }
+        val key = PackedKey(tar.toAbsolutePath().normalize(), entry.offset, entry.bytes, sha)
+        if (synchronized(verifiedPacked) { verifiedPacked[key] == before }) return
+        synchronized(verifiedPacked) { verifiedPacked.remove(key) }
         ArtifactPack.verify(tar, entry, sha)
-        synchronized(verifiedPacked) { verifiedPacked[proof] = true }
+        val after = verification.capture(tar)
+        require(after == null || before == after) { "artifact changed during verification" }
+        if (after == before) synchronized(verifiedPacked) { verifiedPacked[key] = before }
     }
 
     override fun readFile(job: Long, sha: String): Path = path(job, sha).also { require(Files.isRegularFile(it, NOFOLLOW_LINKS)) }

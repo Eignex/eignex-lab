@@ -89,6 +89,39 @@ class ArtifactArchiverTest {
         assertFailsWith<IllegalStateException> { store.blob(12, sha) }
     }
 
+    @Test fun `same-size tar mutation with restored mtime invalidates cached packed checksum proof`() {
+        job(13, sha to "result")
+        assertEquals(listOf(13L), archiver(listOf(13L to 0L)).pass())
+        val store = LocalArtifactStore(hot)
+        // Warm the packed proof cache first.
+        store.verify(13, sha)
+        val tar = archive.resolve("13/${ArtifactPack.TAR_NAME}")
+        val mtime = Files.getLastModifiedTime(tar)
+        val raw = Files.readAllBytes(tar)
+        raw[512] = (raw[512].toInt() xor 0xFF).toByte()
+        Files.write(tar, raw)
+        Files.setLastModifiedTime(tar, mtime)
+        assertFailsWith<IllegalStateException> { store.verify(13, sha) }
+        assertFailsWith<IllegalStateException> { store.open(13, sha, verify = true) }
+        assertFailsWith<IllegalStateException> { store.blob(13, sha) }
+    }
+
+    @Test fun `unreliable metadata disables packed proof caching and re-verifies every read`() {
+        job(14, sha to "result")
+        assertEquals(listOf(14L), archiver(listOf(14L to 0L)).pass())
+        val store = LocalArtifactStore(hot, ArtifactFileVerification(observe = { null }))
+        store.verify(14, sha)
+        val tar = archive.resolve("14/${ArtifactPack.TAR_NAME}")
+        val mtime = Files.getLastModifiedTime(tar)
+        val raw = Files.readAllBytes(tar)
+        raw[512] = (raw[512].toInt() xor 0xFF).toByte()
+        Files.write(tar, raw)
+        Files.setLastModifiedTime(tar, mtime)
+        assertFailsWith<IllegalStateException> { store.verify(14, sha) }
+        assertFailsWith<IllegalStateException> { store.open(14, sha, verify = true) }
+        assertFailsWith<IllegalStateException> { store.blob(14, sha) }
+    }
+
     @Test fun `recent, pending, linked and nested jobs stay on the hot store`() {
         job(1, sha to "x"); job(2, sha to "x"); job(4, sha to "x")
         Files.createDirectories(hot.resolve("4/nested"))
