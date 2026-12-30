@@ -209,7 +209,8 @@ object References {
         solver in UNCHECKED_SOLVERS && version.isEmpty() ||
             solver == "cp-sat" && (collection.startsWith("xcsp3-") || version.contains("xcsp3-")) &&
             !xcspIdentity.matches(version) ||
-            solver == "z3" && !z3Trusted(version)
+            solver == "z3" && !z3Trusted(version) ||
+            solver == "scip" && version.contains("|scip-opb-") && !version.endsWith("|${ScipReference.OPB_VERSION}")
 
     /** Whether [incoming] takes the place of the same solver's [stored] row: a current row always over a stale one and
      *  never the other way, then a row bound to other source files, since the problem's name now means those (an
