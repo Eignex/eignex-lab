@@ -443,6 +443,21 @@ turn it off and drop its index: $spotlight_cmd")}"
     done <<< "$(indexed_volumes "$data" "${LAB_JOBS:-}" "${LAB_CORPUS:-}" "${LAB_JOBS_ARCHIVE:-}" \
       "${LAB_ARTIFACT_ARCHIVE:-}")"
   fi
+  # Hot per-file write paths must stay on the internal SSD; symlinking one (such as nomad/check-inputs) onto a spinning
+  # archive volume stalls preparation planning and triggers watchdog restart loops (2026-12-30).
+  local bad_pair bad_path bad_vol
+  while IFS= read -r bad_pair; do
+    [[ -n "$bad_pair" ]] || continue
+    bad_path="${bad_pair%%	*}"
+    bad_vol="${bad_pair#*	}"
+    errors+=",{\"hotPath\":$(json_string "$bad_path"),\"archiveVolume\":$(json_string "$bad_vol"),\"error\":$(json_string "hot lab path $bad_path resolves onto archive volume $bad_vol; move it back to the internal SSD")}"
+  done <<< "$(hot_paths_on_archive_volumes "$data" "${LAB_JOBS:-}" "${LAB_JOBS_ARCHIVE:-}" "${LAB_ARTIFACT_ARCHIVE:-}")"
+  if [[ "$(uname -s)" == Darwin ]]; then
+    while IFS= read -r volume; do
+      [[ -n "$volume" ]] || continue
+      errors+=",{\"fsevents\":$(json_string "$volume"),\"error\":$(json_string "FSEvents logging is enabled on archive volume $volume; disable it: sudo mkdir -p '$volume/.fseventsd' && sudo touch '$volume/.fseventsd/no_log'")}"
+    done <<< "$(fsevents_logged_archive_volumes "$data" "${LAB_JOBS_ARCHIVE:-}" "${LAB_ARTIFACT_ARCHIVE:-}")"
+  fi
   report="{\"at\":$now,\"homes\":[${homes_report#,}],\"errors\":[${errors#,}]"
   [[ -z "$logs_report" ]] || report+=",\"logs\":$logs_report"
   [[ -z "$address_report" ]] || report+=",\"publicAddress\":$address_report"
@@ -476,6 +491,47 @@ indexed_volumes() {
     [[ -n "$volume" && "$seen" != *$'\n'"$volume"$'\n'* ]] || continue
     seen+="$volume"$'\n'
     [[ "$(spotlight_state "$volume")" != "Indexing enabled"* ]] || printf '%s\n' "$volume"
+  done
+}
+
+# hot_paths_on_archive_volumes <data> <jobs> <jobs_archive> <artifact_archive>:
+# emits "<hot_path>\t<archive_volume>" for any hot per-file write path that resolves onto a separate archive volume.
+hot_paths_on_archive_volumes() {
+  local data="$1" jobs="$2" jobs_archive="$3" artifact_archive="$4"
+  local data_vol archive_vols=$'\n' dir vol hot
+  [[ -d "$data" ]] || return 0
+  data_vol="$(volume_of "$data")"
+  [[ -n "$data_vol" ]] || return 0
+  for dir in "$jobs_archive" "$artifact_archive"; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    vol="$(volume_of "$dir")"
+    if [[ -n "$vol" && "$vol" != "$data_vol" && "$archive_vols" != *$'\n'"$vol"$'\n'* ]]; then
+      archive_vols+="$vol"$'\n'
+    fi
+  done
+  [[ "$archive_vols" != $'\n' ]] || return 0
+  for hot in "$data/nomad/check-inputs" "$data/nomad/check-sources" "$data/nomad/artifacts" "$jobs"; do
+    [[ -n "$hot" && -d "$hot" ]] || continue
+    vol="$(volume_of "$hot")"
+    if [[ -n "$vol" && "$archive_vols" == *$'\n'"$vol"$'\n'* ]]; then
+      printf '%s\t%s\n' "$hot" "$vol"
+    fi
+  done
+}
+
+# fsevents_logged_archive_volumes <data> <archive_dir>...:
+# emits each separate archive volume missing .fseventsd/no_log, once per line.
+fsevents_logged_archive_volumes() {
+  local data="$1"; shift
+  local data_vol="" dir vol seen=$'\n'
+  [[ -d "$data" ]] && data_vol="$(volume_of "$data")"
+  for dir in "$@"; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    vol="$(volume_of "$dir")"
+    [[ -n "$vol" && "$vol" != / && "$vol" != /System/Volumes/Data && "$vol" != "$data_vol" ]] || continue
+    [[ "$seen" != *$'\n'"$vol"$'\n'* ]] || continue
+    seen+="$vol"$'\n'
+    [[ -e "$vol/.fseventsd/no_log" ]] || printf '%s\n' "$vol"
   done
 }
 

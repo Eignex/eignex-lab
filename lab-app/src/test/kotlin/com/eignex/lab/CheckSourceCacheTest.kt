@@ -50,4 +50,16 @@ class CheckSourceCacheTest {
         assertFalse(select("klause/build/libs/klause.jar"))
         assertNull(checkedSourcePaths(listOf(Problem("bench", "q", model = "lab-corpus/q.mzn"))))
     }
+
+    @Test fun `staging reclaims orphaned temporary directories left behind by an interrupted extraction`() {
+        val (input, bytes) = bundle('c', mapOf("models/p.mzn" to "model"))
+        val cache = VerifiedCache(root)
+        val key = inputCacheKey(input)
+        val orphan = Files.createDirectories(root.resolve("$key-crashed123/tree"))
+        Files.writeString(orphan.resolve("partial.dzn"), "leftover")
+
+        val staged = cache.stage(input) { ByteArrayInputStream(bytes) }
+        assertEquals("model", Files.readString(staged.resolve("models/p.mzn")))
+        assertFalse(Files.exists(root.resolve("$key-crashed123")), "orphaned staging dir should be reclaimed under key lock")
+    }
 }

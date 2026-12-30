@@ -70,6 +70,11 @@ class VerifiedCache(private val root: Path, private val maxBytes: Long = 32L * 1
             }
             Files.deleteIfExists(receipt)
             if (Files.exists(destination, NOFOLLOW_LINKS)) deleteTree(destination)
+            // Reclaim orphaned staging trees left behind if a previous holder was killed while holding this key's lock.
+            Files.list(root).use { paths ->
+                paths.filter { it.fileName.toString().startsWith("$key-") && Files.isDirectory(it, NOFOLLOW_LINKS) }
+                    .toList().forEach(::deleteTree)
+            }
             val staging = Files.createTempDirectory(root, "$key-")
             val tree = staging.resolve("tree")
             try {

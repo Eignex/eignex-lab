@@ -1,5 +1,6 @@
 package com.eignex.lab.store
 
+import com.eignex.lab.domain.SHA256
 import com.eignex.lab.util.*
 
 import java.nio.file.Files
@@ -38,8 +39,8 @@ class ArtifactArchiver(
             .filter { (job, _) -> (Files.isDirectory(hot.resolve(job.toString()), NOFOLLOW_LINKS) ||
                 Files.isDirectory(hot.resolve(".archive-link-$job"), NOFOLLOW_LINKS)) && !pending(job) }
         val archived = mutableListOf<Long>()
-        for ((job, finished) in candidates.take(limit)) {
-            if (Thread.currentThread().isInterrupted) break
+        for ((job, finished) in candidates) {
+            if (archived.size >= limit || Thread.currentThread().isInterrupted) break
             try {
                 fun move() { archiveJob(job); archived += job }
                 if (storage == null) move() else storage.ifEnded(job, finished, ::move)
@@ -60,7 +61,7 @@ class ArtifactArchiver(
         Files.list(source).use { entries -> check(entries.noneMatch { Files.isDirectory(it, NOFOLLOW_LINKS) }) { "nested directory in job store" } }
         val target = archive.resolve(job.toString())
         Files.createDirectories(target)
-        copyMissing(source, target)
+        archiveMissing(source, target, allowPack = true)
         flush(target)
         // Exchange the directory with a link to the archive copy in one step, then retire the old directory.
         Files.deleteIfExists(retired)
@@ -77,25 +78,43 @@ class ArtifactArchiver(
         if (!Files.isDirectory(retired, NOFOLLOW_LINKS)) return
         val target = archive.resolve(job.toString())
         check(Files.isDirectory(target, NOFOLLOW_LINKS)) { "archive copy missing for $job" }
-        if (copyMissing(retired, target) > 0 || recovering) flush(target)
+        if (archiveMissing(retired, target, allowPack = false) > 0 || recovering) flush(target)
         deleteTree(retired, ignoreMissing = true)
         log("job $job archived to $target")
     }
 
-    /** Copies complete files absent from [target] (or of a different size); lock files are recreated on demand. */
-    private fun copyMissing(source: Path, target: Path): Int {
-        var copied = 0
+    /**
+     * Copies complete blobs absent from [target] (or of a different size); lock and partial files are recreated on
+     * demand. When [allowPack] is true and [target] has no pack yet, all missing SHA-256 blobs are streamed
+     * sequentially into one POSIX tar (`archive.tar` + `archive.index.json`) to avoid thousands of small random writes
+     * on a spinning archive disk. Late post-cutover carry-overs copy as individual loose files beside the pack.
+     */
+    private fun archiveMissing(source: Path, target: Path, allowPack: Boolean): Int {
+        val existingPack = runCatching { ArtifactPack.load(target) }.getOrNull()
+        val missing = mutableListOf<Path>()
         Files.list(source).use { entries ->
             for (entry in entries.sorted().toList()) {
                 val name = entry.fileName.toString()
                 if (name.endsWith(".lock") || name.endsWith(".partial") || name.startsWith(".") || !Files.isRegularFile(entry, NOFOLLOW_LINKS)) continue
+                val size = Files.size(entry)
+                if (existingPack?.index?.entries?.get(name)?.bytes == size) continue
                 val destination = target.resolve(name)
-                if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.size(destination) == Files.size(entry)) continue
-                val temporary = target.resolve(".archiving-$name")
-                Files.copy(entry, temporary, REPLACE_EXISTING, COPY_ATTRIBUTES)
-                Files.move(temporary, destination, ATOMIC_MOVE, REPLACE_EXISTING)
-                copied++
+                if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.size(destination) == size) continue
+                missing.add(entry)
             }
+        }
+        if (missing.isEmpty()) return 0
+        if (allowPack && existingPack == null && missing.all { SHA256.matches(it.fileName.toString()) }) {
+            return ArtifactPack.write(target, missing)
+        }
+        var copied = 0
+        for (entry in missing) {
+            val name = entry.fileName.toString()
+            val destination = target.resolve(name)
+            val temporary = target.resolve(".archiving-$name")
+            Files.copy(entry, temporary, REPLACE_EXISTING, COPY_ATTRIBUTES)
+            Files.move(temporary, destination, ATOMIC_MOVE, REPLACE_EXISTING)
+            copied++
         }
         return copied
     }

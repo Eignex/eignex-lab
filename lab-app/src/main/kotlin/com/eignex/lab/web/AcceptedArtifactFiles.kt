@@ -16,7 +16,9 @@ import java.util.Locale
  */
 internal class AcceptedArtifactFiles(private val config: Config, private val store: Store, private val artifacts: ArtifactStore,
                                      private val maxNames: Int = MAX_NAMES, private val regional: ArtifactStore? = null) {
-    data class Artifact(val file: Path, val sha256: String)
+    data class Artifact(val blob: ArtifactBlob, val sha256: String) {
+        val file: Path? get() = (blob as? ArtifactBlob.Loose)?.file
+    }
     internal data class Output(val sha: String, val trimmed: Boolean)
     private data class Entry(val version: Int, val names: Map<String, Output>, val complete: Boolean,
                              val from: String = "", val through: String? = null) {
@@ -125,21 +127,22 @@ internal class AcceptedArtifactFiles(private val config: Config, private val sto
         val sha = output.sha
         if (!visible(name, sha, trimmed || output.trimmed)) throw ApiError.NotFound("no such file")
         if (archive(name)) return null // Regional archives and native exports have their own resolver.
-        val file = try { artifacts.file(job, sha) } catch (_: Exception) {
+        val blob = try { artifacts.blob(job, sha) } catch (_: Exception) {
             // A result may still be draining from the durable journal, or its older CAS may have been collected.
             // A projection is usable only if it contains exactly the accepted bytes, never a folded sibling's bytes.
             projected?.takeIf { runCatching { hashFile(it) == sha }.getOrDefault(false) }
+                ?.let { ArtifactBlob.Loose(it, Files.size(it)) }
                 ?: fetchRegional(job, sha)
                 ?: throw ApiError.Unavailable("accepted artifact unavailable")
         }
-        return Artifact(file, sha)
+        return Artifact(blob, sha)
     }
 
     /** An accepted output held only in the regional result store, copied here and checked by its hash on this first read. */
-    private fun fetchRegional(job: Long, sha: String): Path? {
+    private fun fetchRegional(job: Long, sha: String): ArtifactBlob? {
         val store = regional ?: return null
         if (sha !in this.store.execution.acceptedRegionalBlobs(job)) return null
-        return try { store.file(job, sha) } catch (failure: Exception) {
+        return try { store.blob(job, sha) } catch (failure: Exception) {
             System.err.println("job $job regional result $sha unavailable: ${failure.javaClass.simpleName}: ${failure.message}")
             throw ApiError.Unavailable("accepted artifact is kept in the regional result store and could not be fetched from it; the store may have expired it")
         }

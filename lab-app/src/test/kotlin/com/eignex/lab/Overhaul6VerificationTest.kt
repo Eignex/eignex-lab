@@ -220,7 +220,7 @@ class Overhaul6VerificationTest {
             val hotArt = Files.createDirectories(root.resolve("hot-art"))
             val archArt = Files.createDirectories(root.resolve("arch-art"))
             val jobDir = Files.createDirectories(hotArt.resolve("42"))
-            val sha = "c".repeat(64)
+            val sha = ExecutionStore.digest("complete")
             Files.writeString(jobDir.resolve(sha), "complete")
             Files.writeString(jobDir.resolve("$sha.partial"), "half-written")
             Files.writeString(jobDir.resolve(".archiving-tmp"), "temp")
@@ -231,7 +231,9 @@ class Overhaul6VerificationTest {
             }
             val archiver = ArtifactArchiver(hotArt, archArt, { listOf(42L to 0L) }, { false }, graceMs = 0, swap = ::swap, flush = {}, clock = { 10_000L })
             assertEquals(listOf(42L), archiver.pass())
-            assertTrue(Files.exists(archArt.resolve("42/$sha")))
+            val pack = assertNotNull(ArtifactPack.load(archArt.resolve("42")))
+            assertEquals(setOf(sha), pack.index.entries.keys)
+            assertEquals("complete", LocalArtifactStore(hotArt).open(42L, sha, verify = true).use { String(it.readAllBytes()) })
             assertFalse(Files.exists(archArt.resolve("42/$sha.partial")), "in-progress .partial blob must not be archived")
             assertFalse(Files.exists(archArt.resolve("42/.archiving-tmp")), "hidden temp file must not be archived")
 

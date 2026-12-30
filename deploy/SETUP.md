@@ -70,9 +70,11 @@ data only, never a path running jobs write:
 - `LAB_JOBS_ARCHIVE` moves ended job directories there. Set it in the coordinator environment and native worker
   templates too, so native snapshots, logs and results follow archived jobs, including jobs that reuse an
   ended job and retries of an archived one.
-- `LAB_ARTIFACT_ARCHIVE` makes `ArtifactArchiver` move each ended job's bundle directory from
-  `$LAB_DATA/nomad/artifacts` there `LAB_ARTIFACT_ARCHIVE_GRACE_MIN` (default 60) minutes after the job ends,
-  leaving a symlink. Never move the whole artifacts directory behind a symlink instead. Keep all historical bundles.
+- `LAB_ARTIFACT_ARCHIVE` makes `ArtifactArchiver` pack each ended job's blob directory from
+  `$LAB_DATA/nomad/artifacts` into a single sequential POSIX tar (`archive.tar` + `archive.index.json`) on the archive
+  volume `LAB_ARTIFACT_ARCHIVE_GRACE_MIN` (default 60) minutes after the job ends, leaving a symlink. Never move the
+  whole artifacts directory or `$LAB_DATA/nomad/check-inputs` behind a symlink onto the archive volume instead. Keep all
+  historical bundles.
 
 An archive volume must pass the same mount, disk access and free-space checks as `LAB_JOBS`; while it fails,
 admission holds pause new work but existing worker lease and progress updates continue. On macOS it must mount at
@@ -124,8 +126,9 @@ Installation also turns Spotlight indexing off on every volume the lab writes to
 then runs `mdutil -i off` and `mdutil -d` again so the disabled `VolumeConfiguration.plist` persists across reboots
 (`mdutil -X` removes `.Spotlight-V100`, which otherwise lets macOS re-enable indexing on reboot). It also installs a
 root launchd daemon (`com.eignex.lab.spotlight-off`, run at boot and hourly) to re-enforce the same setting if an OS
-update turns indexing back on, and the maintenance job reports a `spotlight` error naming any lab volume it still sees
-indexed.
+update turns indexing back on, disables FSEvents logging (`.fseventsd/no_log`) on external archive volumes, and the
+maintenance job reports `spotlight`, `fsevents`, and `hotPath` errors if a volume is indexed, logging FSEvents, or if a
+hot working path resolves onto an archive volume.
 
 ## Native and cloud execution with Nomad
 

@@ -11,7 +11,9 @@ import java.nio.file.Path
 internal class PreparedArchiveFiles(private val config: Config, private val store: Store, private val artifacts: ArtifactStore,
                                    private val nativeTrees: () -> NativePreparedTrees? = { NativePreparedTrees.environment() },
                                    private val verification: ArtifactFileVerification = ArtifactFileVerification()) {
-    data class Archive(val file: Path, val sha256: String)
+    data class Archive(val blob: ArtifactBlob, val sha256: String) {
+        val file: Path? get() = (blob as? ArtifactBlob.Loose)?.file
+    }
 
     private fun trimmedDirectory(job: Long) = Files.exists(config.jobDir(job).resolve(JobFileNames.TRIMMED))
 
@@ -63,13 +65,14 @@ internal class PreparedArchiveFiles(private val config: Config, private val stor
             val hold = store.holds.take(job, JobTrim.HOLD_MS)
             try { return available {
                 val (file, digest) = requireNotNull(nativeTrees()).archiveIdentity(snapshot)
-                Archive(file, digest)
+                Archive(ArtifactBlob.Loose(file, Files.size(file)), digest)
             } } finally { store.holds.release(job, hold.id) }
         }
-        val file = available {
-            projected?.also { verification.verify(it, sha) } ?: artifacts.file(job, sha)
+        val blob = available {
+            projected?.also { verification.verify(it, sha) }?.let { ArtifactBlob.Loose(it, Files.size(it)) }
+                ?: artifacts.blob(job, sha)
         }
-        return Archive(file, sha)
+        return Archive(blob, sha)
     }
 
     private fun <T> available(read: () -> T): T = try { read() } catch (failure: Exception) {

@@ -4,17 +4,53 @@ import com.eignex.lab.domain.*
 import com.eignex.lab.util.*
 
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.*
+
+/** Either a loose regular file on disk or a verified slice inside an archived tar pack. */
+sealed interface ArtifactBlob {
+    val size: Long
+    fun open(): InputStream
+    fun readTail(maxBytes: Long): String
+
+    data class Loose(val file: Path, override val size: Long) : ArtifactBlob {
+        override fun open(): InputStream = Files.newInputStream(file)
+        override fun readTail(maxBytes: Long): String = readFileTail(file, maxBytes)
+    }
+
+    class Packed internal constructor(private val tar: Path, private val entry: ArtifactPack.Entry) : ArtifactBlob {
+        override val size: Long get() = entry.bytes
+        override fun open(): InputStream = ArtifactPack.open(tar, entry)
+        override fun readTail(maxBytes: Long): String = ArtifactPack.readTail(tar, entry, maxBytes)
+    }
+}
+
+private fun readFileTail(file: Path, maxBytes: Long): String = RandomAccessFile(file.toFile(), "r").use { raf ->
+    val end = raf.length()
+    val start = maxOf(0L, end - maxBytes.coerceAtLeast(0L))
+    raf.seek(start)
+    val buffer = ByteArray((end - start).toInt())
+    var read = 0
+    while (read < buffer.size) {
+        val count = raf.read(buffer, read, buffer.size - read)
+        if (count < 0) break
+        read += count
+    }
+    String(buffer, 0, read)
+}
 
 interface ArtifactStore {
     fun put(job: Long, sha: String, bytes: Long, offset: Long, input: InputStream): Long
     fun offset(job: Long, sha: String): Long
     fun file(job: Long, sha: String): Path
     fun readFile(job: Long, sha: String): Path = file(job, sha)
+    fun blob(job: Long, sha: String): ArtifactBlob = file(job, sha).let { ArtifactBlob.Loose(it, Files.size(it)) }
+    fun contains(job: Long, sha: String): Boolean = runCatching { size(job, sha) }.isSuccess
     fun open(job: Long, sha: String, verify: Boolean = true): InputStream = Files.newInputStream(if (verify) file(job, sha) else readFile(job, sha))
     fun size(job: Long, sha: String): Long = Files.size(readFile(job, sha))
     /** Best-effort listing metadata, never a payload verification or admission authority. */
@@ -67,26 +103,129 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
     private val publishingJob = ThreadLocal<Long>()
     private val publishingProofs = ThreadLocal<LinkedHashMap<Pair<Path, String>, TreeVerification.FileMetadata>>()
     private var verification = ArtifactFileVerification()
+    private val packIndexes = object : LinkedHashMap<Long, CachedPack>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, CachedPack>): Boolean = size > 64
+    }
+    private val verifiedPacked = object : LinkedHashMap<PackedKey, TreeVerification.FileMetadata>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PackedKey, TreeVerification.FileMetadata>): Boolean = size > 4096
+    }
+
+    private data class CachedPack(val indexMeta: TreeVerification.FileMetadata, val tarMeta: TreeVerification.FileMetadata, val loaded: ArtifactPack.Loaded)
+    private data class PackedKey(val tar: Path, val offset: Long, val bytes: Long, val sha: String)
+
     internal constructor(root: Path, verification: ArtifactFileVerification) : this(root) { this.verification = verification }
     private fun directory(job: Long): Path { require(job > 0); return root.resolve(job.toString()) }
     private fun path(job: Long, sha: String): Path { require(SHA256.matches(sha)); return directory(job).resolve(sha) }
-    override fun readFile(job: Long, sha: String): Path = path(job, sha).also { require(Files.isRegularFile(it, java.nio.file.LinkOption.NOFOLLOW_LINKS)) }
+
+    private fun loadPack(job: Long): ArtifactPack.Loaded? {
+        val dir = directory(job)
+        val indexPath = dir.resolve(ArtifactPack.INDEX_NAME)
+        val tarPath = dir.resolve(ArtifactPack.TAR_NAME)
+        if (!Files.isRegularFile(indexPath, NOFOLLOW_LINKS) || !Files.isRegularFile(tarPath, NOFOLLOW_LINKS)) return null
+        val indexMeta = verification.capture(indexPath)
+        val tarMeta = verification.capture(tarPath)
+        if (indexMeta != null && tarMeta != null) {
+            synchronized(packIndexes) {
+                packIndexes[job]?.takeIf { it.indexMeta == indexMeta && it.tarMeta == tarMeta }?.let { return it.loaded }
+            }
+        }
+        val loaded = ArtifactPack.load(dir) ?: return null
+        val afterIndex = verification.capture(indexPath)
+        val afterTar = verification.capture(tarPath)
+        if (indexMeta != null && tarMeta != null && afterIndex == indexMeta && afterTar == tarMeta) {
+            synchronized(packIndexes) { packIndexes[job] = CachedPack(indexMeta, tarMeta, loaded) }
+        }
+        return loaded
+    }
+
+    private fun packedEntry(job: Long, sha: String): Pair<Path, ArtifactPack.Entry>? {
+        require(SHA256.matches(sha))
+        val loaded = loadPack(job) ?: return null
+        val entry = loaded.index.entries[sha] ?: return null
+        return loaded.tar to entry
+    }
+
+    private fun verifyPacked(tar: Path, entry: ArtifactPack.Entry, sha: String) {
+        val before = verification.capture(tar)
+        if (before == null) {
+            ArtifactPack.verify(tar, entry, sha)
+            return
+        }
+        val key = PackedKey(tar.toAbsolutePath().normalize(), entry.offset, entry.bytes, sha)
+        if (synchronized(verifiedPacked) { verifiedPacked[key] == before }) return
+        synchronized(verifiedPacked) { verifiedPacked.remove(key) }
+        ArtifactPack.verify(tar, entry, sha)
+        val after = verification.capture(tar)
+        require(after == null || before == after) { "artifact changed during verification" }
+        if (after == before) synchronized(verifiedPacked) { verifiedPacked[key] = before }
+    }
+
+    override fun readFile(job: Long, sha: String): Path = path(job, sha).also { require(Files.isRegularFile(it, NOFOLLOW_LINKS)) }
     override fun file(job: Long, sha: String): Path = readFile(job, sha).also {
         verification.verify(it, sha)
+    }
+    override fun contains(job: Long, sha: String): Boolean {
+        val loose = path(job, sha)
+        if (Files.isRegularFile(loose, NOFOLLOW_LINKS)) return true
+        return packedEntry(job, sha) != null
+    }
+    override fun size(job: Long, sha: String): Long {
+        val loose = path(job, sha)
+        if (Files.isRegularFile(loose, NOFOLLOW_LINKS)) return Files.size(loose)
+        return requireNotNull(packedEntry(job, sha)) { "artifact missing: $job/$sha" }.second.bytes
+    }
+    override fun open(job: Long, sha: String, verify: Boolean): InputStream {
+        val loose = path(job, sha)
+        if (Files.isRegularFile(loose, NOFOLLOW_LINKS)) return Files.newInputStream(if (verify) file(job, sha) else loose)
+        val (tar, entry) = requireNotNull(packedEntry(job, sha)) { "artifact missing: $job/$sha" }
+        if (verify) verifyPacked(tar, entry, sha)
+        return ArtifactPack.open(tar, entry)
+    }
+    override fun verify(job: Long, sha: String) {
+        val loose = path(job, sha)
+        if (Files.isRegularFile(loose, NOFOLLOW_LINKS)) { file(job, sha); return }
+        val (tar, entry) = requireNotNull(packedEntry(job, sha)) { "artifact missing: $job/$sha" }
+        verifyPacked(tar, entry, sha)
+    }
+    override fun blob(job: Long, sha: String): ArtifactBlob {
+        val loose = path(job, sha)
+        if (Files.isRegularFile(loose, NOFOLLOW_LINKS)) {
+            val verified = file(job, sha)
+            return ArtifactBlob.Loose(verified, Files.size(verified))
+        }
+        val (tar, entry) = requireNotNull(packedEntry(job, sha)) { "artifact missing: $job/$sha" }
+        verifyPacked(tar, entry, sha)
+        return ArtifactBlob.Packed(tar, entry)
     }
     override fun sizes(job: Long, hashes: Set<String>): Map<String, Long> = sizes(job, hashes, MacDirectoryEntries::read)
 
     internal fun sizes(job: Long, hashes: Set<String>, entries: (Path, () -> Unit) -> List<MacDirectoryEntries.Entry>?): Map<String, Long> {
         if (hashes.isEmpty()) return emptyMap()
+        val found = HashMap<String, Long>(hashes.size)
         val bulk = entries(directory(job)) { if (Thread.currentThread().isInterrupted) throw InterruptedException() }
-            ?: return hashes.mapNotNull { sha ->
+        if (bulk != null) {
+            for (entry in bulk) if (entry.regular && entry.name in hashes) found[entry.name] = entry.bytes
+        } else {
+            for (sha in hashes) {
                 if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                runCatching { sha to Files.size(readFile(job, sha)) }.getOrNull()
-            }.toMap()
-        return bulk.asSequence().filter { it.regular && it.name in hashes }.associate { it.name to it.bytes }
+                val loose = path(job, sha)
+                if (Files.isRegularFile(loose, NOFOLLOW_LINKS)) runCatching { Files.size(loose) }.getOrNull()?.let { found[sha] = it }
+            }
+        }
+        if (found.size < hashes.size) {
+            val pack = runCatching { loadPack(job) }.getOrNull()?.index?.entries
+            if (pack != null) {
+                for (sha in hashes) if (sha !in found) pack[sha]?.let { found[sha] = it.bytes }
+            }
+        }
+        return found
     }
     override fun offset(job: Long, sha: String): Long = path(job, sha).let { full ->
-        if (Files.isRegularFile(full)) Files.size(full) else full.resolveSibling("$sha.partial").let { if (Files.exists(it)) Files.size(it) else 0 }
+        when {
+            Files.isRegularFile(full) -> Files.size(full)
+            else -> packedEntry(job, sha)?.second?.bytes
+                ?: full.resolveSibling("$sha.partial").let { if (Files.exists(it)) Files.size(it) else 0 }
+        }
     }
     override fun publishBatch(job: Long, publish: () -> Unit) {
         if (!MacVolumeSync.supported) { publish(); return }
@@ -193,6 +332,11 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
                     require(Files.size(file(job, sha)) == bytes)
                     // A concurrent batch can expose complete bytes before its final barrier.
                     if (force) flushPublished(full)
+                    return bytes
+                }
+                packedEntry(job, sha)?.let { (tar, entry) ->
+                    require(entry.bytes == bytes) { "packed artifact size mismatch" }
+                    verifyPacked(tar, entry, sha)
                     return bytes
                 }
                 val partial = full.resolveSibling("$sha.partial")

@@ -17,6 +17,7 @@ import io.ktor.http.withCharset
 import io.ktor.server.http.content.LocalFileContent
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondFile
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.response.header
 import io.ktor.server.routing.Route
@@ -61,18 +62,27 @@ internal fun Route.fileRoutes(services: ApiServices) {
         val segments = call.parameters.getAll("path").orEmpty()
         val archive = io { services.preparedArchives.resolve(id, segments) }
         val accepted = if (archive == null) io { services.acceptedFiles.resolve(id, segments) } else null
-        val file = (archive?.file ?: accepted?.file)?.toFile() ?: io { (jobFile(config.jobDir(id), segments) ?: WorkerLogs.resolve(store, config.jobDir(id), id, segments))?.toFile() }
-            ?: throw ApiError.NotFound("no such file")
+        val blob = archive?.blob ?: accepted?.blob
+        val diskFile = if (blob == null) io { (jobFile(config.jobDir(id), segments) ?: WorkerLogs.resolve(store, config.jobDir(id), id, segments))?.toFile() }
+            ?: throw ApiError.NotFound("no such file") else null
         if (tail == null) (archive?.sha256 ?: accepted?.sha256)?.let { call.response.header(HttpHeaders.ETag, "\"$it\"") }
         val extension = segments.last().substringAfterLast('.', "")
-        when {
-            tail != null -> call.respondText(io { tail(file, tail) }, ContentType.Text.Plain)
-            archive != null -> call.respond(LocalFileContent(file, ContentType("application", "zip")))
+        val contentType = when {
+            archive != null -> ContentType("application", "zip")
             // Logs and command output open in the browser instead of downloading.
-            extension in TEXT_FILES -> call.respond(LocalFileContent(file, ContentType.Text.Plain.withCharset(Charsets.UTF_8)))
-            accepted != null -> call.respond(LocalFileContent(file, java.net.URLConnection.getFileNameMap().getContentTypeFor(segments.last())
-                ?.let { ContentType.parse(it) } ?: ContentType.Application.OctetStream))
-            else -> call.respondFile(file)
+            extension in TEXT_FILES -> ContentType.Text.Plain.withCharset(Charsets.UTF_8)
+            accepted != null -> java.net.URLConnection.getFileNameMap().getContentTypeFor(segments.last())
+                ?.let { ContentType.parse(it) } ?: ContentType.Application.OctetStream
+            else -> null
+        }
+        when {
+            tail != null -> call.respondText(io { blob?.readTail(tail) ?: tail(diskFile!!, tail) }, ContentType.Text.Plain)
+            blob is ArtifactBlob.Loose -> call.respond(LocalFileContent(blob.file.toFile(), contentType!!))
+            blob != null -> call.respondOutputStream(contentType!!) {
+                io { blob.open().use { input -> input.copyTo(this) } }
+            }
+            contentType != null -> call.respond(LocalFileContent(diskFile!!, contentType))
+            else -> call.respondFile(diskFile!!)
         }
     }
 }
