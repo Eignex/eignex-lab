@@ -161,10 +161,14 @@ class NewReferenceAdaptersTest {
         val opb = File(dir, "m.opb").apply { writeText("min: +3 x1 +2 x2 ;\n+1 x1 +1 x2 >= 1 ;\n") }
         val res = ScipReference.runOpb(Instance("m", Format.OPB, opb), Budget(5_000), binary = fake.path)
         assertEquals(true, res.feasible)
-        assertTrue(res.proven)
+        assertFalse(res.proven)
         assertEquals(2.0, res.objective)
+        assertEquals("2", res.exactObjective)
         assertEquals("false", res.stats["maximize"])
-        assertTrue(res.stats["referenceVersion"].orEmpty().endsWith("|scip-opb-native-report-1"))
+        assertEquals("valid", res.stats["validation"])
+        assertEquals("opb-bigint", res.stats["validationMethod"])
+        assertNull(res.stats["dualBound"])
+        assertTrue(res.stats["referenceVersion"].orEmpty().endsWith("|${ScipReference.OPB_VERSION}"))
     }
 
     @Test

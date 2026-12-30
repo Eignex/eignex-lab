@@ -63,4 +63,51 @@ class ScipReferenceTest {
         kotlin.test.assertTrue(result.stats["referenceVersion"].orEmpty().startsWith("SCIP version 10.1.0 [precision: 8 byte]|sha256="))
         kotlin.test.assertTrue(result.stats["referenceVersion"].orEmpty().endsWith("|${ScipReference.OPTIONS}|${MpsReference.VERSION}"))
     }
+
+    @Test
+    fun `runOpb drops SCIP infeasibility proofs and rejects false SAT solutions in BigInteger`() {
+        val dir = com.eignex.lab.testDir("scip-opb-checks").toFile()
+        val fakeFalseSat = java.io.File(dir, "scip-false-sat").apply {
+            writeText(
+                """#!/bin/sh
+                |if [ "${'$'}1" = "--version" ]; then echo "SCIP version 10.1.0"; exit 0; fi
+                |printf 'SCIP Status        : problem is solved [optimal solution found]\n'
+                |printf 'Primal Bound       : +0.00000000000000e+00 (1 solutions)\n'
+                |printf 'Dual Bound         : +0.00000000000000e+00\nGap                : 0.00 %%\n'
+                |printf 'objective value: 0\nx1 1 (obj:0)\nx2 0.999999999 (obj:0)\n'
+                |""".trimMargin(),
+            )
+            setExecutable(true)
+        }
+        val fakeUnsat = java.io.File(dir, "scip-unsat").apply {
+            writeText(
+                """#!/bin/sh
+                |if [ "${'$'}1" = "--version" ]; then echo "SCIP version 10.1.0"; exit 0; fi
+                |printf 'SCIP Status        : problem is solved [infeasible]\n'
+                |printf 'no solution available\n'
+                |""".trimMargin(),
+            )
+            setExecutable(true)
+        }
+        val opb = java.io.File(dir, "bigint.opb").apply {
+            writeText("* #variable= 2 #constraint= 1 intsize= 31\n+1073741824 x1 -1073741824 x2 = 1 ;\n")
+        }
+
+        val rejected = ScipReference.runOpb(Instance("bigint", Format.OPB, opb), Budget(5_000), binary = fakeFalseSat.path)
+        assertEquals(null, rejected.feasible)
+        assertEquals(false, rejected.proven)
+        assertEquals(null, rejected.objective)
+        assertEquals(null, rejected.exactObjective)
+        assertEquals(null, rejected.stats["dualBound"])
+        assertEquals("invalid", rejected.stats["validation"])
+        assertEquals("opb-bigint", rejected.stats["validationMethod"])
+
+        val droppedUnsat = ScipReference.runOpb(Instance("bigint", Format.OPB, opb), Budget(5_000), binary = fakeUnsat.path)
+        assertEquals(null, droppedUnsat.feasible)
+        assertEquals(false, droppedUnsat.proven)
+        assertEquals(null, droppedUnsat.objective)
+        assertEquals(null, droppedUnsat.stats["dualBound"])
+        assertEquals(null, droppedUnsat.stats["validation"])
+        kotlin.test.assertTrue(droppedUnsat.stats["proof"].orEmpty().contains("dropped"))
+    }
 }

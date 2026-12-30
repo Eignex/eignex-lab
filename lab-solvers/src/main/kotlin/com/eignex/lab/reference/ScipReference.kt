@@ -27,6 +27,9 @@ object ScipReference {
     /** SCIP's tolerances and gap limit, its defaults: recorded with every row and part of its cache identity. */
     internal const val OPTIONS = "numerics/feastol=1e-06,numerics/epsilon=1e-09,limits/gap=0"
 
+    /** Policy tag for SCIP OPB rows: floating-point proofs are dropped and solutions verified in exact BigInteger. */
+    const val OPB_VERSION = "scip-opb-bigint-checked-v1"
+
     /** The image a result came from, by id, so a rebuilt SCIP never replays an older build's results. */
     private val image: String by lazy { ReferenceIdentity.image(IMAGE, DOCKER_INSPECT_WAIT_MS).executable }
 
@@ -79,7 +82,13 @@ object ScipReference {
             version, OPTIONS, extraStats + reported)
     }
 
-    /** Solve an OPB instance with native `scip` (or the [IMAGE] container fallback). */
+    /**
+     * Solve an OPB instance with native `scip` (or the [IMAGE] container fallback).
+     *
+     * Floating-point SCIP proofs (optimality, infeasibility and dual bounds) are never trusted on exact integer
+     * OPB models and are always dropped; any reported solution is verified against the OPB model in exact
+     * [java.math.BigInteger] arithmetic before recording `feasible = true`.
+     */
     fun runOpb(instance: Instance, budget: Budget, binary: String? = null): ReferenceResult {
         require(instance.format == Format.OPB) { "SCIP OPB solves OPB, not ${instance.format}" }
         val started = System.nanoTime()
@@ -103,7 +112,7 @@ object ScipReference {
                     "-c", "quit",
                 )
                 val (out, elapsed) = NativeReference.exec(cmd, remaining)
-                NativeRun(out, elapsed, cmd, "${identity.stats.getValue("referenceVersion")}|$OPTIONS|scip-opb-native-report-1", identity.stats)
+                NativeRun(out, elapsed, cmd, "${identity.stats.getValue("referenceVersion")}|$OPTIONS|$OPB_VERSION", identity.stats)
             } finally {
                 stageDir.deleteRecursively()
             }
@@ -120,13 +129,77 @@ object ScipReference {
                 "-c", "quit",
             ), interactive = true)
             val run = docker.exec(cmd, name, budget.timeoutMillis) { it.write(text) }
-            NativeRun(run.stdout, run.elapsedMs, cmd, "$IMAGE@$image|$OPTIONS|scip-opb-native-report-1", emptyMap())
+            NativeRun(run.stdout, run.elapsedMs, cmd, "$IMAGE@$image|$OPTIONS|$OPB_VERSION", emptyMap())
         }
-        val claim = parseClaim(stdout)
+        val claim = parseClaim(stdout, uniqueNames = true)
         val reported = lines(stdout).lastOrNull { it.startsWith("SCIP Status") }
             ?.let { mapOf("solverStatus" to it.substringAfter(':').trim()) }.orEmpty()
-        return MpsReference.result(claim, maximize = false, elapsedMs, stdout, cmd.joinToString(" "),
-            version, OPTIONS, extraStats + reported)
+        val verification = if (claim.status != MpsReference.Status.INFEASIBLE && claim.assignment != null) {
+            OpbVerifier.verify(instance.model, claim.assignment)
+        } else {
+            null
+        }
+        return opbResult(claim, verification, elapsedMs, stdout, cmd.joinToString(" "), version, extraStats + reported)
+    }
+
+    private fun opbResult(
+        claim: MpsReference.Claim,
+        verification: OpbVerifier.Result?,
+        elapsedMs: Long,
+        stdout: String,
+        command: String,
+        version: String,
+        reported: Map<String, String>,
+    ): ReferenceResult {
+        val valid = verification as? OpbVerifier.Result.Valid
+        val feasible = if (valid != null) true else null
+        val exactObj = valid?.exactObjective
+        val maximize = valid?.maximize ?: false
+        val stats = buildMap {
+            putAll(reported)
+            put("solveTime", (elapsedMs / 1000.0).toString())
+            put("maximize", maximize.toString())
+            put("referenceVersion", version)
+            put("options", OPTIONS)
+            put("claimedStatus", claim.status.name.lowercase())
+            claim.primal?.let { put("claimedPrimal", it.toString()) }
+            if (claim.status == MpsReference.Status.OPTIMAL || claim.status == MpsReference.Status.INFEASIBLE) {
+                put("proof", "dropped: floating-point SCIP proofs are not trusted on OPB")
+            }
+            when (verification) {
+                is OpbVerifier.Result.Valid -> {
+                    put("validation", "valid")
+                    put("validationMethod", "opb-bigint")
+                }
+                is OpbVerifier.Result.Invalid -> {
+                    put("validation", "invalid")
+                    put("validationMethod", "opb-bigint")
+                    put("validationReason", verification.reason.take(300))
+                }
+                is OpbVerifier.Result.Unparseable -> {
+                    put("validation", "unchecked")
+                    put("validationMethod", "opb-bigint")
+                    put("validationReason", verification.reason.take(300))
+                }
+                null -> Unit
+            }
+        }
+        val verifiedAssignment = valid?.let {
+            if (it.trueVariables.isEmpty()) "" else it.trueVariables.joinToString("\n", postfix = "\n") { name -> "$name 1" }
+        }
+        return ReferenceResult(
+            feasible = feasible,
+            objective = exactObj?.toDouble()?.takeIf(Double::isFinite),
+            exactObjective = exactObj?.toString(),
+            proven = false,
+            elapsedMs = elapsedMs,
+            timeToBestMs = elapsedMs.takeIf { feasible == true },
+            timeToFirstFeasibleMs = elapsedMs.takeIf { feasible == true },
+            stats = stats,
+            rawOutput = stdout,
+            command = command,
+            assignment = verifiedAssignment,
+        )
     }
 
     internal fun resolveNative(override: String? = null): java.io.File? {
@@ -157,10 +230,11 @@ object ScipReference {
             null
         } else {
             val values = lines.drop(start + 1).map { SOLUTION_LINE.matchEntire(it) }.takeWhile { it != null }.filterNotNull()
-            values.associate { match ->
+            val parsed = values.mapNotNull { match ->
                 val (name, value) = match.destructured
-                name to value.toDouble()
-            }.takeIf { !uniqueNames || it.size == values.size }
+                value.toDoubleOrNull()?.let { name to it }
+            }
+            parsed.toMap().takeIf { parsed.size == values.size && (!uniqueNames || it.size == values.size) }
         }
         return MpsReference.Claim(
             status = when {

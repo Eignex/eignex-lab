@@ -10,6 +10,7 @@ import com.eignex.lab.worker.*
 import com.eignex.lab.nomad.*
 import com.eignex.lab.web.*
 import com.eignex.lab.cli.*
+import com.eignex.lab.reference.*
 
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -349,6 +350,42 @@ class ReferencesTest {
         assertEquals(1, reopened.references.put(listOf(legacyKey to refreshed), "z3-5.5.0"))
         assertEquals(0, reopened.references.put(listOf(legacyKey to legacy), "z3-5.1.0"))
         assertEquals(refreshed, reopened.references.matching(listOf(legacyKey), "z3")[legacyKey])
+    }
+
+    @Test
+    fun `legacy unchecked SCIP OPB rows arrive stale and are retired while checked OPB and MPS rows remain current`() {
+        val file = testDir("lab").resolve("lab.db")
+        val store = Store(file)
+        val sha = "a".repeat(64)
+        val legacyOpbKey = ProblemKey("pb-comp-2024", "devriendt/false-sat")
+        val checkedOpbKey = ProblemKey("pb-comp-2024", "verified-sat")
+        val mpsKey = ProblemKey("miplib2017", "air05")
+        val legacyOpb = Reference("scip", false, 0.0, true, true, 40, 60_000,
+            version = "SCIP version 10.1.0|sha256=$sha|numerics/feastol=1e-06|scip-opb-native-report-1",
+            validation = "unchecked")
+        val checkedOpb = Reference("scip", false, 2.0, true, false, 50, 60_000,
+            version = "SCIP version 10.1.0|sha256=$sha|numerics/feastol=1e-06|${ScipReference.OPB_VERSION}",
+            validation = "valid")
+        val mpsRow = Reference("scip", false, 10.0, true, true, 60, 60_000,
+            version = "SCIP version 10.1.0|sha256=$sha|numerics/feastol=1e-06|${MpsReference.VERSION}",
+            validation = "unchecked")
+        store.references.put(listOf(legacyOpbKey to legacyOpb, checkedOpbKey to checkedOpb, mpsKey to mpsRow), "seed")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:$file").use { connection ->
+            connection.createStatement().use { it.execute("UPDATE reference_rows SET stale = 0") }
+        }
+
+        val reopened = Store(file)
+        assertEquals(1, reopened.references.retireStale())
+        assertEquals(0, reopened.references.retireStale())
+
+        assertEquals(legacyOpb.copy(stale = true), reopened.references.rows(legacyOpbKey.collection, legacyOpbKey.problem).single())
+        assertEquals(setOf(checkedOpbKey, mpsKey), reopened.references.matching(listOf(legacyOpbKey, checkedOpbKey, mpsKey)).keys)
+
+        // A verified undecided/feasible OPB row replaces the retired false-SAT proof, and the legacy row cannot overwrite it.
+        val replacement = checkedOpb.copy(feasible = null, objective = null, validation = "invalid")
+        assertEquals(1, reopened.references.put(listOf(legacyOpbKey to replacement), "scip-checked"))
+        assertEquals(0, reopened.references.put(listOf(legacyOpbKey to legacyOpb), "scip-legacy"))
+        assertEquals(replacement, reopened.references.matching(listOf(legacyOpbKey), "scip")[legacyOpbKey])
     }
 
     @Test
