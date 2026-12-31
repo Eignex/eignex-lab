@@ -108,10 +108,14 @@ class Runner(
                     now = now,
                     pauseMs = 20L,
                     idle = { !stopping },
-                    beforeArtifactPrune = { id ->
-                        if (id in deferredStage2) false
-                        else storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) }.also { ok ->
-                            if (!ok) deferredStage2 += id
+                    aroundArtifactPrune = { id, prune ->
+                        if (id in deferredStage2) 0
+                        else storage.withLock(id) {
+                            if (archiveTrimmer.prepareForArtifactPrune(id)) prune()
+                            else {
+                                deferredStage2 += id
+                                0
+                            }
                         }
                     },
                 )

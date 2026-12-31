@@ -265,7 +265,10 @@ internal class NomadCoordinator(
                 val accepted = store.execution.acceptedArtifacts(job)
                 if (accepted.isEmpty()) return emptySet()
                 val work = store.jobHeader(job)?.experiment?.work
-                val candidates = accepted.filterKeys { !NomadBackend.shouldProject(work, it) }
+                val candidates = accepted.filterKeys { name ->
+                    !NomadBackend.shouldProject(work, name) &&
+                        runCatching { !JobTrim.keeps(safeRelative(name)) }.getOrDefault(true)
+                }
                 if (candidates.isEmpty()) return emptySet()
                 val distinctHashes = candidates.values.toSet()
                 val present = artifacts.sizes(job, distinctHashes).keys

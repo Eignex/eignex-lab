@@ -302,14 +302,13 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
         rowBatch: Int = 500,
         pauseMs: Long = 0L,
         idle: () -> Boolean = { true },
-        beforeArtifactPrune: (Long) -> Boolean = { true },
+        aroundArtifactPrune: (Long, () -> Int) -> Int = { _, prune -> prune() },
     ): Int {
         if (!idle()) return 0
-        var chosenStage2: Long? = null
         if (artifactsBefore != null) {
             var afterFinished = Long.MIN_VALUE
             var afterId = Long.MIN_VALUE
-            while (chosenStage2 == null && idle()) {
+            while (idle()) {
                 val batch = store.executionRead { db ->
                     val replayProtected = db.replayProtectedJobIds()
                     val excludeReplay = if (replayProtected.isEmpty()) "" else " AND j.id NOT IN (${replayProtected.joinToString(",") { "?" }})"
@@ -332,37 +331,36 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
                 if (batch.isEmpty()) break
                 for ((jobId, finishedAt) in batch) {
                     if (!idle()) return 0
-                    if (beforeArtifactPrune(jobId)) {
-                        chosenStage2 = jobId
-                        break
+                    val pruned = aroundArtifactPrune(jobId) {
+                        pruneTarget(PruneTarget(jobId, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false), now, rowBatch, pauseMs, idle)
                     }
+                    if (pruned > 0) return pruned
                     afterFinished = finishedAt
                     afterId = jobId
                 }
             }
         }
-        val candidate = if (chosenStage2 != null) {
-            PruneTarget(chosenStage2, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false)
-        } else {
-            store.executionRead { db ->
-                val replayProtected = db.replayProtectedJobIds()
-                val stage1 = db.sqlRows(
-                    """SELECT j.id FROM jobs j
-                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
-                          AND j.results_pruned = 0
-                          AND j.finished_at < ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM iteration_attempts a
-                              WHERE a.job_id = j.id AND a.state = 'committed'
-                                AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
-                          )
-                        ORDER BY j.finished_at ASC LIMIT 1""",
-                    doneBefore,
-                ) { it.getLong(1) }.firstOrNull()
-                stage1?.let { PruneTarget(it, stage = PRUNE_STAGE_METADATA, replayProtected = it in replayProtected) }
-            }
+        val stage1 = store.executionRead { db ->
+            val replayProtected = db.replayProtectedJobIds()
+            val id = db.sqlRows(
+                """SELECT j.id FROM jobs j
+                    WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
+                      AND j.results_pruned = 0
+                      AND j.finished_at < ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM iteration_attempts a
+                          WHERE a.job_id = j.id AND a.state = 'committed'
+                            AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
+                      )
+                    ORDER BY j.finished_at ASC LIMIT 1""",
+                doneBefore,
+            ) { it.getLong(1) }.firstOrNull()
+            id?.let { PruneTarget(it, stage = PRUNE_STAGE_METADATA, replayProtected = it in replayProtected) }
         } ?: return 0
+        return pruneTarget(stage1, now, rowBatch, pauseMs, idle)
+    }
 
+    private fun pruneTarget(candidate: PruneTarget, now: Long, rowBatch: Int, pauseMs: Long, idle: () -> Boolean): Int {
         var cursor = 0L
         val keepArtifacts = candidate.stage < PRUNE_STAGE_ARTIFACTS
         while (true) {

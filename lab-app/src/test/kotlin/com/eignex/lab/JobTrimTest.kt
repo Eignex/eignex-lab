@@ -412,7 +412,7 @@ class JobTrimTest {
             doneBefore = now - day,
             artifactsBefore = now - 90 * day,
             now = now,
-            beforeArtifactPrune = { id -> storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) } },
+            aroundArtifactPrune = { id, prune -> storage.withLock(id) { if (archiveTrimmer.prepareForArtifactPrune(id)) prune() else 0 } },
         )
         assertEquals(1, deferred, "stage-1 metadata pruning still runs while stage-2 defers for unmounted archive")
         assertTrue(store.execution.acceptedArtifacts(prunedFirstId).isNotEmpty(), "artifact mappings stay intact until archive is mounted")
@@ -422,7 +422,7 @@ class JobTrimTest {
             doneBefore = now - day,
             artifactsBefore = now - 90 * day,
             now = now,
-            beforeArtifactPrune = { id -> storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) } },
+            aroundArtifactPrune = { id, prune -> storage.withLock(id) { if (archiveTrimmer.prepareForArtifactPrune(id)) prune() else 0 } },
         )
         assertEquals(1, stage2)
         assertTrue(store.execution.acceptedArtifacts(prunedFirstId).isEmpty(), "stage-2 dropped DB mappings")
@@ -448,8 +448,8 @@ class JobTrimTest {
             doneBefore = now - day,
             artifactsBefore = now - 90 * day,
             now = now,
-            beforeArtifactPrune = { id ->
-                if (id == blockedId) false else storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) }
+            aroundArtifactPrune = { id, prune ->
+                if (id == blockedId) 0 else storage.withLock(id) { if (archiveTrimmer.prepareForArtifactPrune(id)) prune() else 0 }
             },
         )
         assertEquals(1, skipped)
