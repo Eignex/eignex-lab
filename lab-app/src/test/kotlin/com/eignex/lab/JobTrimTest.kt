@@ -216,4 +216,33 @@ class JobTrimTest {
         assertFalse(Files.exists(untouched.resolve(JobTrim.MARKER)))
         assertTrue(Files.exists(untouched.resolve("0.out")))
     }
+
+    @Test
+    fun `replay-protected jobs are never trimmed until protection clears`() {
+        val jobs = testDir("protected-jobs")
+        val replaySource = job(jobs, 1, 5000)
+        Files.createDirectories(replaySource.resolve("nomad/prepared-trees/abc/tree"))
+        Files.writeString(replaySource.resolve("nomad/prepared-trees/abc/tree/app.jar"), "jar")
+        val other = job(jobs, 2, 1000)
+        val now = 30 * day
+        var replayProtected = setOf(1L)
+        val reports = mutableListOf<String>()
+        val trim = JobTrim(
+            jobs, { listOf(1L to now - 8 * day, 2L to now - 60_000L) }, { BYTES_PER_GB }, { _, _ -> }, { now },
+            replayProtected = { replayProtected }, graceMs = 6 * 3_600_000L, criticalFreeBytes = 5 * BYTES_PER_GB,
+            report = { reports += it },
+        )
+
+        trim.run()
+
+        assertFalse(Files.exists(replaySource.resolve(JobTrim.MARKER)))
+        assertTrue(Files.exists(replaySource.resolve("nomad/prepared-trees/abc/tree/app.jar")))
+        assertTrue(Files.exists(other.resolve(JobTrim.MARKER)))
+        assertEquals(listOf("job trim: skipped replay-protected job 1: needed for replay"), reports)
+
+        replayProtected = emptySet()
+        trim.run()
+        assertTrue(Files.exists(replaySource.resolve(JobTrim.MARKER)))
+        assertFalse(Files.exists(replaySource.resolve("nomad/prepared-trees/abc/tree/app.jar")))
+    }
 }

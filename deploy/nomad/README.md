@@ -229,11 +229,10 @@ Cloud solve workers (a regional `LAB_SHARED_INPUT_URL` and no loopback signer) k
 `result-blobs/<sha256>` instead: the session signs one checksum-bound conditional PUT while the attempt holds its lease,
 and the commit carries only the hash and size (`regionalBlobs`). Acceptance asks the store for each object's checksum
 metadata and size and never trusts the declaration; an unreachable store is retryable, a missing or different object
-(or a coordinator without the route) answers 422 and the worker sends every output to the coordinator instead. The
-coordinator copies such an output only when it first reads it, normally the result projection, verifying its SHA-256
-into the artifact store. File listings show regional outputs with their declared size without asking the store; one the
-store's lifecycle has expired is noted in the job's events at projection and reads as unavailable. Native workers
-are unchanged.
+(or a coordinator without the route) answers 422 and the worker sends every output to the coordinator instead. The coordinator copies such an output only when it first reads it — lazily on download for ordinary benchmark outputs,
+or during result projection for profile captures — verifying its SHA-256 into the artifact store. File listings show
+regional outputs with their declared size without asking the store; one the store's lifecycle has expired is noted in
+the job's events when projected and reads as unavailable. Native workers are unchanged.
 
 Workers retry connection failures and transient 429/500/502/503/504 responses for up to sixty seconds, bounded by their
 remaining monotonic claim lease and whole-run allowance. Fencing, cancellation and run expiry stop immediately. This
@@ -241,8 +240,10 @@ allows a short coordinator restart without discarding completed work. Private wo
 and records its inode/ctime receipt in the same pass. Warm reuse prunes generated files during that verification walk;
 changed sealed files still force a fresh private copy. Repository manifests own build outputs; workers retain the complete approved inventory for every repository. `worker staging timing` separates inputs, workspace, setup,
 sealing and the executing-phase notification so cold compilation is distinguishable from filesystem overhead.
-Input downloads use bounded ranges and resume without rerunning captured cases. Accepted artifacts are projected into
-existing job paths before completion and source checks are recorded durably. A coordinator restart replays ingestion
+Input downloads use bounded ranges and resume without rerunning captured cases. Accepted artifacts remain in the
+artifact store (and pack into one sequential `archive.tar` on archive) without creating loose duplicate copies in
+`jobs/<id>/`, except per-case `.termination` markers, `Work.Profile` captures and `Work.Script` outputs; source checks
+are recorded durably. A coordinator restart replays ingestion
 and pending checks rather than resetting claims. Worker or allocation loss fences the old credentials and reruns only
 unfinished iterations on another compatible node. Repeated infrastructure losses never exhaust an experiment or
 discard accepted preparation/results. Recovery uses fresh sessions under the same concurrency, CPU/memory and capacity

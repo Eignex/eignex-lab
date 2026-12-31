@@ -193,10 +193,10 @@ internal class NomadCoordinator(
             archiveLock.lockInterruptibly()
             return try { block() } finally { archiveLock.unlock() }
         }
-        fun archiveStep(label: String, archive: Path, lastProblem: () -> String?, setProblem: (String?) -> Unit, oneJob: () -> Boolean): Boolean {
-            var archivedAny = false
-            repeat(8) {
-                if (Thread.currentThread().isInterrupted) return archivedAny
+        fun archiveStep(label: String, archive: Path, batch: Int, lastProblem: () -> String?, setProblem: (String?) -> Unit, oneJob: () -> Boolean): Int {
+            var archivedCount = 0
+            repeat(batch) {
+                if (Thread.currentThread().isInterrupted) return archivedCount
                 val moved = withArchiveLock {
                     val problem = Volumes.archiveProblem(config.paths, label, archive, config.minFreeBytes)
                     if (problem != null) {
@@ -209,10 +209,17 @@ internal class NomadCoordinator(
                         oneJob()
                     }
                 }
-                if (!moved) return archivedAny
-                archivedAny = true
+                if (!moved) return archivedCount
+                archivedCount++
             }
-            return archivedAny
+            return archivedCount
+        }
+        fun nextArchiveDelay(urgent: Boolean, archived: Int, batch: Int): Long = when {
+            urgent && archived >= batch -> 1_000L
+            urgent && archived > 0 -> 15_000L
+            urgent -> 60_000L
+            archived >= batch -> 5_000L
+            else -> 300_000L
         }
         config.artifactArchive?.let { archive ->
             val archiver = ArtifactArchiver(config.dataDir.resolve("nomad/artifacts"), archive, store::ended, artifacts::pending, config.artifactArchiveGraceMs,
@@ -221,26 +228,64 @@ internal class NomadCoordinator(
                 var nextWaitMs = 300_000L
                 var lastProblem: String? = null
                 loop("nomad-artifact-archive", { Thread.sleep(nextWaitMs) }) {
-                    val archived = archiveStep("artifact archive", archive, { lastProblem }, { lastProblem = it }) {
+                    val urgentBefore = Files.isDirectory(config.dataDir) && freeBytes(config.dataDir) < config.hotTargetFreeBytes
+                    val batch = if (urgentBefore) 16 else 8
+                    val archived = archiveStep("artifact archive", archive, batch, { lastProblem }, { lastProblem = it }) {
                         archiver.pass(limit = 1).isNotEmpty()
                     }
                     val urgent = Files.isDirectory(config.dataDir) && freeBytes(config.dataDir) < config.hotTargetFreeBytes
-                    nextWaitMs = when { urgent && archived -> 5_000L; urgent -> 60_000L; else -> 300_000L }
+                    nextWaitMs = nextArchiveDelay(urgent, archived, batch)
                 }
             } else System.err.println("artifact archive: atomic rename swap unsupported on this host; archiving off")
         }
         config.jobsArchive?.let { archive ->
+            // Short-lived cache for candidate filtering; skipPreparedTrees rechecks live DB state under the job lock.
+            var protectedAt = 0L
+            var protectedSnapshot = emptySet<Long>()
+            fun protectedForFilter(): Set<Long> {
+                val at = now()
+                if (at - protectedAt >= 5_000L) {
+                    protectedSnapshot = store.holds.active().mapTo(HashSet()) { it.job } +
+                        store.executionMaintenance.replayProtectedJobIds()
+                    protectedAt = at
+                }
+                return protectedSnapshot
+            }
+            fun activeHolds(): Set<Long> = store.holds.active().mapTo(HashSet()) { it.job }
+            fun hasHotPreparedTrees(job: Long): Boolean =
+                Files.isDirectory(config.jobsDir.resolve("$job/${JobFileNames.PREPARED_TREES}"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            // Keep replay-protected or held DONE jobs' native prepared-trees on SSD (zero-byte APFS clones of
+            // worker-cache/builds) rather than copying thousands of files onto the spinning archive volume. Once no
+            // longer protected, omit prepared-trees when archiving so they never touch the spinning disk.
+            fun deferHotPrepared(job: Long): Boolean =
+                hasHotPreparedTrees(job) && job in protectedForFilter() && store.jobStatus(job) == Status.DONE
+            fun skipPreparedTrees(job: Long): Boolean =
+                store.jobStatus(job) == Status.DONE && job !in activeHolds() && job !in store.executionMaintenance.replayProtectedJobIds()
+            fun redundantJobFiles(job: Long): Set<String> {
+                val accepted = store.execution.acceptedArtifacts(job)
+                if (accepted.isEmpty()) return emptySet()
+                val work = store.jobHeader(job)?.experiment?.work
+                val candidates = accepted.filterKeys { !NomadBackend.shouldProject(work, it) }
+                if (candidates.isEmpty()) return emptySet()
+                val distinctHashes = candidates.values.toSet()
+                val present = artifacts.sizes(job, distinctHashes).keys
+                val regional = if (present.size < distinctHashes.size) store.execution.acceptedRegionalBlobs(job).keys else emptySet()
+                return candidates.filterValues { it in present || it in regional }.keys
+            }
             // The same grace as artifacts.
             val archiver = JobDirArchiver(config.jobsDir, archive, store::ended, config.artifactArchiveGraceMs,
-                urgent = { freeBytes(config.jobsDir) < config.hotTargetFreeBytes }, storage = storage)
+                urgent = { freeBytes(config.jobsDir) < config.hotTargetFreeBytes }, storage = storage,
+                defer = ::deferHotPrepared, skipPreparedTrees = ::skipPreparedTrees, redundantFiles = ::redundantJobFiles)
             var nextWaitMs = 300_000L
             var lastProblem: String? = null
             loop("nomad-job-archive", { Thread.sleep(nextWaitMs) }) {
-                val archived = archiveStep("job archive", archive, { lastProblem }, { lastProblem = it }) {
+                val urgentBefore = Files.isDirectory(config.jobsDir) && freeBytes(config.jobsDir) < config.hotTargetFreeBytes
+                val batch = if (urgentBefore) 16 else 8
+                val archived = archiveStep("job archive", archive, batch, { lastProblem }, { lastProblem = it }) {
                     Files.isDirectory(config.jobsDir) && archiver.pass(limit = 1).isNotEmpty()
                 }
                 val urgent = Files.isDirectory(config.jobsDir) && freeBytes(config.jobsDir) < config.hotTargetFreeBytes
-                nextWaitMs = when { urgent && archived -> 5_000L; urgent -> 60_000L; else -> 300_000L }
+                nextWaitMs = nextArchiveDelay(urgent, archived, batch)
             }
         }
     }

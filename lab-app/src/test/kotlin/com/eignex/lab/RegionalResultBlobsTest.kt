@@ -50,6 +50,35 @@ class RegionalResultBlobsTest {
         } finally { root.toFile().deleteRecursively() }
     }
 
+    @Test fun `result journal contains and sizes check pending and local blobs without regional network calls`() {
+        val root = testDir("journal-local-metadata")
+        try {
+            val failingBuilds = object : BuildArchives {
+                override fun size(sha: String): Long? = error("sizes/contains must not query remote build archives")
+                override fun put(source: Path, sha: String) = error("unexpected put")
+                override fun get(sha: String, destination: Path) = error("unexpected get")
+            }
+            val results = Blobs()
+            val pendingBytes = "in-journal".toByteArray(); val pendingSha = sha256Hex(pendingBytes)
+            val localBytes = "already-local".toByteArray(); val localSha = sha256Hex(localBytes)
+            val remoteBytes = "remote-only".toByteArray(); val remoteSha = sha256Hex(remoteBytes)
+            results.objects[remoteSha] = remoteBytes
+            val local = LocalArtifactStore(root.resolve("artifacts"))
+            local.put(7, localSha, localBytes.size.toLong(), 0, localBytes.inputStream())
+            ResultJournal(root.resolve("journal"), RegionalArtifactStore(local, failingBuilds, root.resolve("fetches"), results), start = false).use { store ->
+                store.putAll(7, mapOf(pendingSha to pendingBytes))
+                assertTrue(store.contains(7, pendingSha))
+                assertTrue(store.contains(7, localSha))
+                assertFalse(store.contains(7, remoteSha))
+                assertEquals(
+                    mapOf(pendingSha to pendingBytes.size.toLong(), localSha to localBytes.size.toLong()),
+                    store.sizes(7, setOf(pendingSha, localSha, remoteSha)),
+                )
+                assertEquals(emptyList(), results.gets)
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `a coordinator without a regional result store refuses regional results`() {
         val root = testDir("regional-none")
         try {

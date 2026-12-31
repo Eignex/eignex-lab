@@ -114,4 +114,82 @@ class JobDirArchiverTest {
         assertEquals("new", Files.readString(paths.jobDir(7).resolve("late")))
         assertFalse(Files.exists(hot.resolve(".archived-7")))
     }
+
+    @Test fun `redundant accepted artifacts and unneeded prepared trees are omitted without leaving empty shells`() {
+        val dir = job(
+            10,
+            "job.log" to "log",
+            "0.termination" to "1 timeout\n",
+            "0.out" to "duplicate stdout",
+            "cases/0/out/cli.stdout" to "duplicate case output",
+            "nomad/prepared-trees/abc/tree/app.jar" to "jar bytes",
+            "nomad/prepared-trees/abc/tree/gradle.lock" to "consumer lock",
+        )
+        Files.createDirectories(dir.resolve("empty-kept"))
+        val skip = JobDirArchiver(
+            hot, archive, { listOf(10L to 0L) }, graceMs = 0, flush = {},
+            skipPreparedTrees = { true },
+            redundantFiles = { setOf("0.out", "cases/0/out/cli.stdout") },
+        )
+        assertEquals(listOf(10L), skip.pass())
+        val archived = paths.jobDir(10)
+        assertEquals(archive.resolve("10"), archived)
+        assertFalse(Files.exists(hot.resolve("10")))
+        assertEquals("log", Files.readString(archived.resolve("job.log")))
+        assertEquals("1 timeout\n", Files.readString(archived.resolve("0.termination")))
+        assertTrue(Files.isDirectory(archived.resolve("empty-kept")), "genuinely empty directories are preserved")
+        assertFalse(Files.exists(archived.resolve("0.out")))
+        assertFalse(Files.exists(archived.resolve("cases")), "directories emptied solely by skipping redundant files are not created")
+        assertFalse(Files.exists(archived.resolve("nomad")), "skipped prepared-trees does not leave an empty nomad shell")
+
+        // When prepared-trees is still needed (skipPreparedTrees = false), sealed tree files including consumer locks are kept.
+        job(11, "job.log" to "log", "nomad/prepared-trees/abc/tree/gradle.lock" to "consumer lock")
+        val keep = JobDirArchiver(hot, archive, { listOf(11L to 0L) }, graceMs = 0, flush = {}, skipPreparedTrees = { false })
+        assertEquals(listOf(11L), keep.pass())
+        assertEquals("consumer lock", Files.readString(archive.resolve("11/nomad/prepared-trees/abc/tree/gradle.lock")))
+    }
+
+    @Test fun `deferred jobs stay hot until defer clears and urgent archiving moves largest first`() {
+        job(1, "job.log" to "small")
+        job(2, "job.log" to "x".repeat(64 * 1024))
+        var deferred = setOf(2L)
+        val archiver = JobDirArchiver(
+            hot, archive, { listOf(1L to 100L, 2L to 200L) }, graceMs = 0,
+            urgent = { true }, flush = {}, defer = { it in deferred },
+        )
+        // Job 2 is larger but deferred, so only job 1 moves.
+        assertEquals(listOf(1L), archiver.pass(limit = 1))
+        assertEquals(archive.resolve("1"), paths.jobDir(1))
+        assertEquals(hot.resolve("2"), paths.jobDir(2))
+        assertEquals(emptyList(), archiver.pass(limit = 1))
+
+        // Once defer clears, job 2 moves ahead of smaller older job 3 under urgent pressure.
+        job(3, "job.log" to "tiny")
+        deferred = emptySet()
+        val urgentAgain = JobDirArchiver(
+            hot, archive, { listOf(3L to 50L, 2L to 200L) }, graceMs = 0,
+            urgent = { true }, flush = {}, defer = { it in deferred },
+        )
+        assertEquals(listOf(2L), urgentAgain.pass(limit = 1))
+        assertEquals(archive.resolve("2"), paths.jobDir(2))
+        assertEquals(hot.resolve("3"), paths.jobDir(3))
+    }
+
+    @Test fun `a source traversal failure aborts archiving and keeps the hot directory intact`() {
+        val dir = job(12, "job.log" to "log", "blocked/secret.txt" to "keep")
+        val blocked = dir.resolve("blocked")
+        val original = Files.getPosixFilePermissions(blocked)
+        Files.setPosixFilePermissions(blocked, emptySet())
+        // Root (UID 0 in some containers) bypasses mode 000; skip only if unreadable check cannot be enforced.
+        val unreadable = try { Files.list(blocked).use { it.toList() }; false } catch (_: Exception) { true }
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(unreadable, "filesystem allows reading mode-000 directory")
+            assertEquals(emptyList(), archiver(listOf(12L to 0L)).pass())
+            assertTrue(Files.isDirectory(hot.resolve("12")), "hot directory stays intact on traversal error")
+            assertFalse(Files.exists(hot.resolve(".archived-12")), "cutover must not occur after traversal error")
+            assertTrue(logs.any { "job 12 kept on the hot volume" in it }, logs.joinToString())
+        } finally {
+            Files.setPosixFilePermissions(blocked, original)
+        }
+    }
 }

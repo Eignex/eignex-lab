@@ -67,9 +67,11 @@ Corpora use `~/.cache/eignex-lab/corpus` (`LAB_CORPUS`). Keep `LAB_DATA`, `LAB_J
 are hot data that running jobs write and read file by file. A spinning external volume is an archive of ended jobs'
 data only, never a path running jobs write:
 
-- `LAB_JOBS_ARCHIVE` moves ended job directories there. Set it in the coordinator environment and native worker
-  templates too, so native snapshots, logs and results follow archived jobs, including jobs that reuse an
-  ended job and retries of an archived one.
+- `LAB_JOBS_ARCHIVE` moves ended job directories (logs, checker links, terminations, and profile/script outputs)
+  there, omitting redundant copies of accepted artifacts that already live in `LAB_ARTIFACT_ARCHIVE`'s `archive.tar`
+  and omitting unheld, non-replay-protected `DONE` jobs' `nomad/prepared-trees`. Set it in the coordinator environment
+  and native worker templates too, so native snapshots, logs and results follow archived jobs, including jobs that
+  reuse an ended job and retries of an archived one.
 - `LAB_ARTIFACT_ARCHIVE` makes `ArtifactArchiver` pack each ended job's blob directory from
   `$LAB_DATA/nomad/artifacts` into a single sequential POSIX tar (`archive.tar` + `archive.index.json`) on the archive
   volume `LAB_ARTIFACT_ARCHIVE_GRACE_MIN` (default 60) minutes after the job ends, leaving a symlink. Never move the

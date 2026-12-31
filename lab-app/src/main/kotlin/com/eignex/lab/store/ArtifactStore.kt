@@ -61,6 +61,12 @@ interface ArtifactStore {
         catch (_: Exception) { null }
     }.toMap()
     fun verify(job: Long, sha: String) { open(job, sha).use { } }
+    /**
+     * Best-effort copy-on-write clone of an already-verified local loose blob to [destination] (which must not exist).
+     * Returns true only when the bytes were cloned directly on the same filesystem without blocking on journal drain or
+     * network fetches; callers fall back to streaming from [open].
+     */
+    fun cloneVerified(job: Long, sha: String, destination: Path): Boolean = false
     /** Optional reuse of immutable, checksum-verified preparation archives across jobs. */
     fun reuse(job: Long, sha: String): Long? = null
     fun remember(job: Long, sha: String) { }
@@ -186,6 +192,12 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
         if (Files.isRegularFile(loose, NOFOLLOW_LINKS)) { file(job, sha); return }
         val (tar, entry) = requireNotNull(packedEntry(job, sha)) { "artifact missing: $job/$sha" }
         verifyPacked(tar, entry, sha)
+    }
+    override fun cloneVerified(job: Long, sha: String, destination: Path): Boolean {
+        val loose = path(job, sha)
+        if (!Files.isRegularFile(loose, NOFOLLOW_LINKS)) return false
+        val verified = file(job, sha)
+        return runCatching { MacClones.copy(verified, destination) {} }.getOrDefault(false)
     }
     override fun blob(job: Long, sha: String): ArtifactBlob {
         val loose = path(job, sha)

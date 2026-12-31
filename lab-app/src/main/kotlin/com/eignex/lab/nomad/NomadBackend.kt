@@ -668,31 +668,70 @@ class NomadBackend(
     }
 
     private fun project(job: Long, iteration: String, result: IterationResult) {
-        val directory = jobDirectory(job).toAbsolutePath().normalize(); Files.createDirectories(directory)
-        for ((name, sha) in result.artifacts) {
+        val work = store.jobHeader(job)?.experiment?.work
+        val needed = result.artifacts.entries.mapNotNull { (name, sha) ->
             // A build archive kept in the regional store stays there: copying it here is what it avoids.
-            if (name.startsWith("preparation/") && name.endsWith(".zip") && artifacts.regional(job, sha)) continue
+            if (name.startsWith("preparation/") && name.endsWith(".zip") && artifacts.regional(job, sha)) return@mapNotNull null
             val projectedName = ExecutionStore.preparationArtifactName(iteration, name)
+            if (!shouldProject(work, projectedName)) return@mapNotNull null
+            Triple(name, projectedName, sha)
+        }
+        if (needed.isEmpty()) return
+        val directory = jobDirectory(job).toAbsolutePath().normalize(); Files.createDirectories(directory)
+        for ((name, projectedName, sha) in needed) {
             val target = directory.resolve(safeRelative(projectedName)); Files.createDirectories(target.parent)
             // Directory symlinks are never supplied by workers and cannot redirect ingestion.
             var parent = target.parent
             while (parent != directory) { require(!Files.isSymbolicLink(parent)); parent = parent.parent }
             if (Files.isRegularFile(target) && !Files.isSymbolicLink(target) && hashFile(target) == sha) continue
-            // A regional output is first read here: the job directory is what analyses, checks and file reads use. One the
-            // store's lifecycle already expired stays listed but unavailable, rather than holding the job's ingestion.
+            // A regional output is fetched here only when projection actually needs a physical copy (such as profile
+            // captures). One the store's lifecycle already expired stays listed but unavailable, rather than holding
+            // the job's ingestion.
             val regional = result.regionalBlobs[sha]
             if (regional != null && artifacts.offset(job, sha) != regional &&
                 (try { artifacts.regionalResult(sha) } catch (_: RegionalResultRefused) { null }) != regional) {
                 store.execution.note(job, null, "regional-result-unavailable:$name:$sha")
                 continue
             }
-            val staging = Files.createTempFile(target.parent, ".ingest-", ".tmp")
-            try { artifacts.open(job, sha).use { Files.copy(it, staging, REPLACE_EXISTING) }; Files.move(staging, target, ATOMIC_MOVE, REPLACE_EXISTING) }
-            finally { Files.deleteIfExists(staging) }
+            val staging = target.parent.resolve(".ingest-${UUID.randomUUID()}.tmp")
+            try {
+                if (!artifacts.cloneVerified(job, sha, staging)) {
+                    artifacts.open(job, sha).use { Files.copy(it, staging, REPLACE_EXISTING) }
+                }
+                Files.move(staging, target, ATOMIC_MOVE, REPLACE_EXISTING)
+            } finally { Files.deleteIfExists(staging) }
         }
     }
 
     companion object {
+        private val SCRIPT_PROJECTED = setOf("0.exit", "0.out", "0.err")
+
+        /**
+         * Whether accepted artifact [projectedName] still needs a physical copy inside `jobs/<job>/`.
+         *
+         * Ordinary benchmark and recipe outputs live once in the artifact store (and in one sequential `archive.tar`
+         * once archived) and are listed and served directly from there by [com.eignex.lab.web.AcceptedArtifactFiles];
+         * large cloud outputs stay in the regional result store until first read. Only files that other host components
+         * still read directly from the job directory are projected: per-case `.termination` markers, `Work.Profile`
+         * captures (for compilation-report analyses), and `Work.Script` single-case outputs.
+         */
+        internal fun shouldProject(work: Work?, projectedName: String): Boolean {
+            if (projectedName.endsWith(".termination") && '/' !in projectedName) return true
+            return when (work) {
+                is Work.Profile -> projectedName == "0.exit" ||
+                    projectedName.startsWith("cases/0/out/") ||
+                    isProfileCapture(projectedName)
+                is Work.Script -> projectedName in SCRIPT_PROJECTED || projectedName.startsWith("cases/0/out/")
+                else -> isProfileCapture(projectedName)
+            }
+        }
+
+        private fun isProfileCapture(path: String): Boolean {
+            val parts = path.split('/')
+            return parts.size >= 4 && parts[0] == "cases" && parts[1].isNotEmpty() && parts[1].all(Char::isDigit) &&
+                parts[2].startsWith("profile-")
+        }
+
         /** How often projection scans every job rather than only active and recently ended ones. */
         internal const val FULL_PROJECTION_SCAN_MS = 3_600_000L
         /** Soft per-pass time budget on non-critical observation/checking so intent delivery stays responsive. */

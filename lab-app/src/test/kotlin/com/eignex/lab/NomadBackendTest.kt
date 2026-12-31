@@ -703,7 +703,8 @@ class NomadBackendTest {
             assertEquals(1, journal.status().batches); assertEquals(1, store.execution.accepted(id).size)
             durableBackend.reconcile()
             assertEquals(Status.DONE, store.job(id)!!.status)
-            assertEquals(sha, hashFile(root.resolve("jobs/$id/0.out")))
+            assertFalse(Files.exists(root.resolve("jobs/$id/0.out")), "ordinary command outputs stay single-copy in the artifact store")
+            assertEquals(sha, journal.open(id, sha).use { sha256Hex(it.readAllBytes()) })
             assertFailsWith<IllegalArgumentException> { artifacts.file(id, sha) }
             assertTrue(journal.drainOne()); assertEquals(sha, hashFile(artifacts.file(id, sha)))
         } finally { journal.close() }
@@ -721,7 +722,8 @@ class NomadBackendTest {
         val journal = ResultJournal(directory, offline, start = false)
         val durableBackend = NomadBackend(store, control, journal, { root.resolve("jobs/$it") })
         val bytes = "journaled capture".toByteArray(); val sha = ExecutionStore.digest(String(bytes))
-        val body = WorkerInlineCommit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) }, mapOf("0.out" to sha)),
+        val body = WorkerInlineCommit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) },
+            mapOf("cases/0/profile-x/capture.jfr" to sha)),
             mapOf(sha to Base64.getEncoder().encodeToString(bytes)))
         application { workerApi(store, durableBackend, journal) { true } }
         try {
@@ -736,7 +738,7 @@ class NomadBackendTest {
         ResultJournal(directory, artifacts, start = false).use { recovered ->
             val freshStore = Store(root.resolve("lab.db"))
             NomadBackend(freshStore, control, recovered, { root.resolve("jobs/$it") }).reconcile()
-            assertEquals(String(bytes), Files.readString(root.resolve("jobs/$id/0.out")))
+            assertEquals(String(bytes), Files.readString(root.resolve("jobs/$id/cases/0/profile-x/capture.jfr")))
             assertEquals(Status.DONE, freshStore.job(id)!!.status)
             assertTrue(recovered.drainOne()); assertEquals(0, recovered.status().batches)
             assertEquals(String(bytes), Files.readString(artifacts.file(id, sha)))
@@ -812,7 +814,8 @@ class NomadBackendTest {
         assertEquals(1, store.execution.accepted(id).size)
         assertEquals(HttpStatusCode.Conflict, send(body.copy(result = result.copy(cases = result.cases.map { it.copy(exitCode = 1) }))).status)
         backend().reconcile()
-        assertEquals(String(bytes), Files.readString(root.resolve("jobs/$id/0.out")))
+        assertFalse(Files.exists(root.resolve("jobs/$id/0.out")), "ordinary command outputs stay single-copy in the artifact store")
+        assertEquals(mapOf("0.out" to hash), store.execution.acceptedArtifacts(id))
         assertEquals(Status.DONE, store.job(id)!!.status)
     }
 
@@ -912,7 +915,8 @@ class NomadBackendTest {
         application { workerApi(store, regionalBackend, regional) { true } }
         val capture = "an expiring capture".toByteArray(); val sha = sha256Hex(capture)
         results.objects[sha] = capture
-        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) }, mapOf("0.err" to sha), regionalBlobs = mapOf(sha to capture.size.toLong()))
+        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) },
+            mapOf("cases/0/profile-x/cli.jfr" to sha), regionalBlobs = mapOf(sha to capture.size.toLong()))
         val response = client.post("/worker/v1/sessions/${session.id}/commit") {
             credentials()
             setBody(Json.encodeToString(WorkerCommit(claim.owner, result)))
@@ -920,9 +924,44 @@ class NomadBackendTest {
         assertEquals(HttpStatusCode.NoContent, response.status)
         results.objects.clear()
         regionalBackend.reconcile()
-        assertFalse(Files.exists(root.resolve("jobs/$id/0.err")))
-        assertTrue(store.execution.events(id).any { it.detail == "regional-result-unavailable:0.err:$sha" })
+        assertFalse(Files.exists(root.resolve("jobs/$id/cases/0/profile-x/cli.jfr")))
+        assertTrue(store.execution.events(id).any { it.detail == "regional-result-unavailable:cases/0/profile-x/cli.jfr:$sha" })
         assertEquals(Status.DONE, store.job(id)!!.status)
+    }
+
+    @Test fun `ordinary bench outputs and non-profile regional blobs stay lazy without duplicating into jobs`() = testApplication {
+        val spec = ExperimentSpec("bench-single-copy", bench = BenchSpec("bench.json"), host = HostPlacement.AUTO)
+        val id = setup(1, spec); register()
+        val claim = store.execution.claim(session.id, token, "allocation")!!
+        store.execution.phase(claim.owner, "uploading")
+        val results = RegionalBlobs()
+        val regional = RegionalArtifactStore(artifacts, RegionalBlobs(), root.resolve("fetches"), results)
+        val regionalBackend = NomadBackend(store, control, regional, { root.resolve("jobs/$it") })
+        application { workerApi(store, regionalBackend, regional) { true } }
+        val bigStdout = ByteArray(64 * 1024) { (it % 11).toByte() }; val bigSha = sha256Hex(bigStdout)
+        val smallOut = "small out".toByteArray(); val smallSha = sha256Hex(smallOut)
+        val term = "1 timeout\n".toByteArray(); val termSha = sha256Hex(term)
+        results.objects[bigSha] = bigStdout
+        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, 1, 2) },
+            mapOf("cases/0/out/cli.stdout" to bigSha, "0.out" to smallSha, "0.termination" to termSha),
+            regionalBlobs = mapOf(bigSha to bigStdout.size.toLong()))
+        val body = WorkerInlineCommit(claim.owner, result, mapOf(
+            smallSha to Base64.getEncoder().encodeToString(smallOut),
+            termSha to Base64.getEncoder().encodeToString(term),
+        ))
+        val response = client.post("/worker/v1/sessions/${session.id}/commit-inline") {
+            credentials()
+            setBody(Json.encodeToString(body))
+        }
+        assertEquals(HttpStatusCode.NoContent, response.status)
+        regionalBackend.reconcile()
+        assertEquals(Status.DONE, store.job(id)!!.status)
+        assertEquals(emptyList(), results.gets, "non-profile regional blobs are not eagerly downloaded at projection time")
+        assertFalse(Files.exists(root.resolve("jobs/$id/cases/0/out/cli.stdout")))
+        assertFalse(Files.exists(root.resolve("jobs/$id/0.out")))
+        assertEquals("1 timeout\n", Files.readString(root.resolve("jobs/$id/0.termination")), "termination markers still project")
+        assertTrue(artifacts.contains(id, smallSha))
+        assertEquals(mapOf(bigSha to bigStdout.size.toLong()), store.execution.acceptedRegionalBlobs(id))
     }
 
     @Test fun `solves sign only their own result uploads and a refusing signer is not an outage`() = testApplication {
@@ -1252,17 +1291,18 @@ class NomadBackendTest {
         val bytes = "accepted result".toByteArray(); val sha = ExecutionStore.digest(String(bytes))
         artifacts.put(id, sha, bytes.size.toLong(), 0, ByteArrayInputStream(bytes))
         store.execution.phase(claim.owner, "uploading")
-        backend().commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now()-1, now(), "{}") }, mapOf("0.out" to sha)))
+        backend().commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now()-1, now(), "{}") },
+            mapOf("cases/0/profile-x/capture.jfr" to sha)))
         val delayed = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") }, projectResult = { _, _, _ -> false })
         delayed.reconcile()
         assertTrue(store.execution.ingested(id).isEmpty())
         assertEquals(Status.RUNNING, store.job(id)!!.status)
-        assertFalse(Files.exists(root.resolve("jobs/$id/0.out")))
+        assertFalse(Files.exists(root.resolve("jobs/$id/cases/0/profile-x/capture.jfr")))
         // Even pre-existing case checks cannot complete a job whose accepted files are still pending.
         claim.indices.forEach { store.execution.checkComplete(id, it, "valid") }
         assertFalse(store.execution.finishIfComplete(id))
         backend(Store(file)).reconcile()
-        assertEquals(String(bytes), Files.readString(root.resolve("jobs/$id/0.out")))
+        assertEquals(String(bytes), Files.readString(root.resolve("jobs/$id/cases/0/profile-x/capture.jfr")))
         assertEquals(Status.DONE, store.job(id)!!.status)
     }
 
@@ -2248,7 +2288,9 @@ class NomadBackendTest {
         assertEquals(1, store.execution.sessions(id).size)
         assertTrue(store.execution.sessions(id).all { it.desired == Desired.STOP })
         assertEquals(preparation, store.execution.accepted(id).single().second.preparation)
-        assertEquals("prepared source", Files.readString(root.resolve("jobs/$id/preparation/${prepared.commit}.zip")))
+        assertEquals("prepared source", Files.readString(artifacts.file(id, sha)))
+        assertFalse(Files.exists(root.resolve("jobs/$id/preparation/${prepared.commit}.zip")), "preparation archives stay single-copy in the artifact store")
+        assertEquals(outputs, store.execution.acceptedArtifacts(id))
         val problems = selected.flatten()
         val cases = Experiments.cases(problems.size, manifest.arms.size, manifest.experiment.seeds)
         store.plan(id, manifest.arms, problems, cases, cases.map { "true" to 5L })
@@ -2575,10 +2617,11 @@ class NomadBackendTest {
         val bytes = "capture flushed during grace".toByteArray(); val hash = ExecutionStore.digest(String(bytes))
         artifacts.put(id, hash, bytes.size.toLong(), 0, ByteArrayInputStream(bytes))
         store.execution.phase(claim.owner, "uploading")
-        backend().commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 124, now()-1, now()) }, mapOf("cases/0/profile.jfr" to hash), runTimedOut = true))
+        backend().commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 124, now()-1, now()) },
+            mapOf("cases/0/out/profile.jfr" to hash), runTimedOut = true))
         backend(Store(file)).reconcile()
         assertEquals(Status.FAILED, store.job(id)!!.status)
-        assertEquals(String(bytes), Files.readString(root.resolve("jobs/$id/cases/0/profile.jfr")))
+        assertEquals(String(bytes), Files.readString(root.resolve("jobs/$id/cases/0/out/profile.jfr")))
         assertTrue(store.execution.sessions(id).all { it.desired == Desired.STOP })
         assertEquals(0, store.execution.failureCount(id))
     }
@@ -2680,11 +2723,14 @@ class NomadBackendTest {
         assertFailsWith<IllegalArgumentException> { artifacts.file(id, sha) }
         artifacts.put(id, sha, bytes.size.toLong(), 3, ByteArrayInputStream(bytes.drop(3).toByteArray()))
         store.execution.phase(claim.owner, "uploading")
-        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now()-1, now(), "{}") }, mapOf("0.out" to sha))
+        val result = IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now()-1, now(), "{}") },
+            mapOf("cases/0/profile-x/capture.jfr" to sha, "0.out" to sha))
         assertTrue(backend().commit(claim.owner, result)); assertTrue(backend().commit(claim.owner, result))
+        assertFalse(Files.exists(root.resolve("jobs/$id/cases/0/profile-x/capture.jfr")))
         assertFalse(Files.exists(root.resolve("jobs/$id/0.out")))
         backend(Store(file)).reconcile()
-        assertEquals("case log", Files.readString(root.resolve("jobs/$id/0.out")))
+        assertEquals("case log", Files.readString(root.resolve("jobs/$id/cases/0/profile-x/capture.jfr")))
+        assertFalse(Files.exists(root.resolve("jobs/$id/0.out")))
         assertEquals(Status.DONE, store.job(id)!!.status)
     }
 
@@ -2737,12 +2783,14 @@ class NomadBackendTest {
         val bytes = "accepted before cancel".toByteArray(); val hash = ExecutionStore.digest(String(bytes))
         artifacts.put(id, hash, bytes.size.toLong(), 0, ByteArrayInputStream(bytes))
         store.execution.phase(claim.owner, "uploading")
-        backend().commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now()-1, now(), "{}") }, mapOf("0.out" to hash)))
+        backend().commit(claim.owner, IterationResult(claim.indices.map { ExecutionCaseResult(it, 0, now()-1, now(), "{}") },
+            mapOf("cases/0/profile-x/capture.jfr" to hash, "0.out" to hash)))
         store.requestCancel(id)
         assertEquals(listOf(id), store.execution.pendingProjectionJobs())
         backend().reconcile()
         assertEquals(Status.CANCELLED, store.job(id)!!.status)
-        assertEquals("accepted before cancel", Files.readString(root.resolve("jobs/$id/0.out")))
+        assertEquals("accepted before cancel", Files.readString(root.resolve("jobs/$id/cases/0/profile-x/capture.jfr")))
+        assertFalse(Files.exists(root.resolve("jobs/$id/0.out")))
         assertTrue(store.execution.pendingProjectionJobs().isEmpty())
     }
 

@@ -39,7 +39,8 @@ internal class JobDirView(
 
         /** Only the files the requested view displays; [NONE] while the jobs volume does not answer ([Volumes.jobFiles]). */
         fun read(paths: DataPaths, job: Job, showCommands: Boolean = true, failedOnly: Boolean = false,
-                 entries: (Path, () -> Unit) -> List<MacDirectoryEntries.ListingEntry>? = MacDirectoryEntries::readListing): JobDirView {
+                 entries: (Path, () -> Unit) -> List<MacDirectoryEntries.ListingEntry>? = MacDirectoryEntries::readListing,
+                 acceptedOutputs: (List<Int>) -> Map<String, Long> = { emptyMap() }): JobDirView {
             if (Volumes.jobFiles(paths) != null) return NONE
             val dir = paths.jobDir(job.id).toFile()
             val work = job.experiment.work
@@ -61,13 +62,15 @@ internal class JobDirView(
                 return entry.regular || !entry.directory && dir.resolve(name).isFile
             }
             fun bytes(name: String): Long = listed?.get(name)?.takeIf { it.regular }?.bytes ?: dir.resolve(name).length()
+            val diskOutputs = indices.flatMap { listOf("$it.out", "$it.err") }
+                .filter(::isFile).associateWith(::bytes)
+            val logicalOutputs = if (indices.isEmpty()) emptyMap() else acceptedOutputs(indices)
             return JobDirView(
                 logs = listOf("setup.log", "job.log").filter(::isFile).toSet(),
                 exit = if (singleCase) dir.resolve("0.exit").takeIf { it.isFile }?.readText()?.trim() else null,
                 terminations = terminationIndices.filter { isFile("$it.termination") }
                     .associateWith { Termination.read(dir.toPath(), it) }.filterValues { it.isNotEmpty() },
-                outputs = indices.flatMap { listOf("$it.out", "$it.err") }
-                    .filter(::isFile).associateWith(::bytes),
+                outputs = diskOutputs + logicalOutputs,
                 produced = if (singleCase) dir.resolve("cases/0/out").walkTopDown().filter { it.isFile }.map { it.relativeTo(dir).path }.sorted().toList() else emptyList(),
                 recheck = if (analyze?.kind == AnalyzeSpec.CHECK) dir.resolve(CaseChecks.RESULT).takeIf { it.isFile }
                     ?.let { runCatching { lenientJson.decodeFromString(RecheckResult.serializer(), it.readText()) }.getOrNull() } else null,

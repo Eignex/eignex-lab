@@ -40,6 +40,24 @@ class ArtifactArchiverTest {
         assertTrue(Files.isSymbolicLink(hot.resolve("7")))
     }
 
+    @Test fun `urgent archiving moves the largest hot job first while normal archiving moves the oldest first`() {
+        val smallBody = "tiny"
+        val bigBody = "x".repeat(64 * 1024)
+        val smallSha = ExecutionStore.digest(smallBody)
+        val bigSha = ExecutionStore.digest(bigBody)
+        job(1, smallSha to smallBody)
+        job(2, bigSha to bigBody)
+        assertEquals(listOf(2L), archiver(listOf(1L to 100L, 2L to 200L), urgent = true).pass(limit = 1))
+        assertTrue(Files.isSymbolicLink(hot.resolve("2")))
+        assertTrue(Files.isDirectory(hot.resolve("1"), NOFOLLOW_LINKS))
+
+        job(3, smallSha to smallBody)
+        job(4, bigSha to bigBody)
+        assertEquals(listOf(1L), archiver(listOf(1L to 100L, 3L to 300L, 4L to 400L), urgent = false).pass(limit = 1))
+        assertTrue(Files.isSymbolicLink(hot.resolve("1")))
+        assertTrue(Files.isDirectory(hot.resolve("4"), NOFOLLOW_LINKS))
+    }
+
     @Test fun `an ended job packs blobs into one tar archive and its hot path becomes a link`() {
         job(7, sha to "result", other to "new", "$sha.lock" to "")
         assertEquals(listOf(7L), archiver(listOf(7L to 0L)).pass())

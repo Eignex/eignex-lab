@@ -181,8 +181,12 @@ class BenchAdapterIntegrationTest {
         if (scenario.sourceValidation) assertTrue(stored.all { it.record!!.jsonObject["labCheck"]?.jsonObject?.get("state")?.jsonPrimitive?.content == "valid" })
         assertTrue(stored.filter { result -> arms.single { it.arm.label == result.arm }.arm.values["backend"] != REFERENCE_BACKEND }
             .all { BenchRuns.result(it.record?.toString())?.status == BenchStatus.SUCCESS })
+        val acceptedArtifacts = store.execution.acceptedArtifacts(job)
         for (case in stored) BenchRuns.result(case.record?.toString())?.artifacts.orEmpty().forEach { artifact ->
-            assertTrue(Files.isRegularFile(root.resolve("jobs/$job/cases/${case.index}/out/${artifact.path}")))
+            val name = "cases/${case.index}/out/${artifact.path}"
+            val sha = assertNotNull(acceptedArtifacts[name], "missing accepted artifact $name")
+            assertTrue(artifacts.contains(job, sha), "missing artifact blob $sha for $name")
+            assertFalse(Files.exists(root.resolve("jobs/$job/$name")), "bench artifact should not duplicate loosely in jobs/")
         }
         val originalJob = job
         val frozen = plan.cases.take(1)
