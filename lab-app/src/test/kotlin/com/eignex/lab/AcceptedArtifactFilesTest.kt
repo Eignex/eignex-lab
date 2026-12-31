@@ -392,4 +392,49 @@ class AcceptedArtifactFilesTest {
         assertEquals(HttpStatusCode.OK, tail.status)
         assertEquals(logBody.takeLast(25), tail.bodyAsText())
     }
+
+    @Test fun `trimmed DONE job with deleted artifact archive still lists and serves preserved records`() = testApplication {
+        val lab = Lab(initialCommit = false)
+        // Remove pre-populated loose files under cases/ so artifacts live only in archive.tar prior to trim.
+        deleteTree(lab.root.resolve("cases"), ignoreMissing = true)
+        val rawBody = "raw solver stdout\n".repeat(200)
+        val recordBody = """{"caseId":"p0","status":"SUCCESS"}"""
+        val rawSha = ExecutionStore.digest(rawBody)
+        val recordSha = ExecutionStore.digest(recordBody)
+        lab.blobs.put(lab.job, rawSha, rawBody.length.toLong(), 0, rawBody.byteInputStream())
+        lab.blobs.put(lab.job, recordSha, recordBody.length.toLong(), 0, recordBody.byteInputStream())
+        lab.commitAccepted(mapOf("cases/0/out/solver.out" to rawSha, "cases/0/record.json" to recordSha))
+        lab.store.finish(lab.job, Status.DONE)
+
+        val archiveRoot = Files.createDirectories(testDir("trimmed-pack-http"))
+        val hotArtifacts = lab.config.dataDir.resolve("nomad/artifacts")
+        val archiver = ArtifactArchiver(hotArtifacts, archiveRoot, lab.store::ended, { false }, graceMs = 0,
+            swap = { first, second ->
+                val parked = first.resolveSibling(".swap-${first.fileName}")
+                Files.move(first, parked); Files.move(second, first); Files.move(parked, second)
+            }, flush = {})
+        assertEquals(listOf(lab.job), archiver.pass())
+
+        val configWithArchive = lab.config.copy(artifactArchive = archiveRoot)
+        val trimmer = JobArtifactTrimmer(configWithArchive.paths, lab.store, lab.blobs, includeArchiveBytes = true)
+        JobTrim(configWithArchive.jobsDir, lab.store::ended, { Long.MAX_VALUE }, { _, _ -> }, maxAgeMs = 0,
+            storage = JobStorage(configWithArchive.paths, lab.store), artifacts = trimmer).run()
+        assertFalse(Files.exists(hotArtifacts.resolve("${lab.job}"), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(archiveRoot.resolve("${lab.job}")))
+
+        val services = ApiServices(configWithArchive, lab.store, HostReport("Test/Arm64", 4, "java"), lab.blobs)
+        application { api(services) }
+
+        val files = Json.decodeFromString<List<FileEntry>>(client.get("/jobs/${lab.job}/files").bodyAsText())
+        val recordEntry = files.single { it.path == "cases/0/record.json" }
+        assertEquals(recordBody.length.toLong(), recordEntry.bytes)
+        assertEquals(recordSha, recordEntry.sha256)
+        assertFalse(files.any { it.path == "cases/0/out/solver.out" })
+
+        val recordResp = client.get("/jobs/${lab.job}/files/cases/0/record.json")
+        assertEquals(HttpStatusCode.OK, recordResp.status)
+        assertEquals(recordBody, recordResp.bodyAsText())
+        assertEquals("\"$recordSha\"", recordResp.headers[HttpHeaders.ETag])
+        assertEquals(HttpStatusCode.NotFound, client.get("/jobs/${lab.job}/files/cases/0/out/solver.out").status)
+    }
 }

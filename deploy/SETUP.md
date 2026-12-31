@@ -75,7 +75,10 @@ data only, never a path running jobs write:
 - `LAB_ARTIFACT_ARCHIVE` makes `ArtifactArchiver` pack each ended job's blob directory from
   `$LAB_DATA/nomad/artifacts` into a single sequential POSIX tar (`archive.tar` + `archive.index.json`, with
   per-entry gzip for compressible blobs so O(1) indexed random access stays intact) on the archive
-  volume `LAB_ARTIFACT_ARCHIVE_GRACE_MIN` (default 60) minutes after the job ends, leaving a symlink. Never move the
+  volume `LAB_ARTIFACT_ARCHIVE_GRACE_MIN` (default 60) minutes after the job ends, leaving a symlink. When `JobTrim`
+  trims a `DONE` job after `LAB_TRIM_AGE_DAYS` (or under archive disk pressure), it preserves any kept record/exit
+  files into the job directory and removes the job's artifact directory/tarball too (keeping retryable
+  `FAILED`/`CANCELLED` jobs' preparation inputs intact). Never move the
   whole artifacts directory or `$LAB_DATA/nomad/check-inputs` behind a symlink onto the archive volume instead. Keep all
   historical bundles.
 

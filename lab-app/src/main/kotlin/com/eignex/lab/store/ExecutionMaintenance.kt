@@ -302,47 +302,65 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
         rowBatch: Int = 500,
         pauseMs: Long = 0L,
         idle: () -> Boolean = { true },
+        aroundArtifactPrune: (Long, () -> Int) -> Int = { _, prune -> prune() },
     ): Int {
         if (!idle()) return 0
-        val candidate = store.executionRead { db ->
-            val replayProtected = db.replayProtectedJobIds()
-            val stage2 = if (artifactsBefore != null) {
-                val excludeReplay = if (replayProtected.isEmpty()) "" else " AND j.id NOT IN (${replayProtected.joinToString(",") { "?" }})"
-                val args = (listOf<Any>(artifactsBefore, now) + replayProtected).toTypedArray()
-                db.sqlRows(
-                    """SELECT j.id FROM jobs j
-                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
-                          AND j.finished_at < ?
-                          AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.job_id = j.id AND h.expires_at > ?)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM iteration_attempts a
-                              WHERE a.job_id = j.id AND a.state = 'committed'
-                                AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
-                          )$excludeReplay
-                        ORDER BY j.finished_at ASC LIMIT 1""",
-                    *args,
-                ) { it.getLong(1) }.firstOrNull()
-            } else null
-            if (stage2 != null) {
-                PruneTarget(stage2, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false)
-            } else {
-                val stage1 = db.sqlRows(
-                    """SELECT j.id FROM jobs j
-                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
-                          AND j.results_pruned = 0
-                          AND j.finished_at < ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM iteration_attempts a
-                              WHERE a.job_id = j.id AND a.state = 'committed'
-                                AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
-                          )
-                        ORDER BY j.finished_at ASC LIMIT 1""",
-                    doneBefore,
-                ) { it.getLong(1) }.firstOrNull()
-                stage1?.let { PruneTarget(it, stage = PRUNE_STAGE_METADATA, replayProtected = it in replayProtected) }
+        if (artifactsBefore != null) {
+            var afterFinished = Long.MIN_VALUE
+            var afterId = Long.MIN_VALUE
+            while (idle()) {
+                val batch = store.executionRead { db ->
+                    val replayProtected = db.replayProtectedJobIds()
+                    val excludeReplay = if (replayProtected.isEmpty()) "" else " AND j.id NOT IN (${replayProtected.joinToString(",") { "?" }})"
+                    val args = (listOf<Any>(artifactsBefore, now, afterFinished, afterFinished, afterId) + replayProtected).toTypedArray()
+                    db.sqlRows(
+                        """SELECT j.id, j.finished_at FROM jobs j
+                            WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
+                              AND j.finished_at < ?
+                              AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.job_id = j.id AND h.expires_at > ?)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM iteration_attempts a
+                                  WHERE a.job_id = j.id AND a.state = 'committed'
+                                    AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
+                              )
+                              AND (j.finished_at > ? OR (j.finished_at = ? AND j.id > ?))$excludeReplay
+                            ORDER BY j.finished_at ASC, j.id ASC LIMIT 32""",
+                        *args,
+                    ) { it.getLong(1) to it.getLong(2) }
+                }
+                if (batch.isEmpty()) break
+                for ((jobId, finishedAt) in batch) {
+                    if (!idle()) return 0
+                    val pruned = aroundArtifactPrune(jobId) {
+                        pruneTarget(PruneTarget(jobId, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false), now, rowBatch, pauseMs, idle)
+                    }
+                    if (pruned > 0) return pruned
+                    afterFinished = finishedAt
+                    afterId = jobId
+                }
             }
+        }
+        val stage1 = store.executionRead { db ->
+            val replayProtected = db.replayProtectedJobIds()
+            val id = db.sqlRows(
+                """SELECT j.id FROM jobs j
+                    WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
+                      AND j.results_pruned = 0
+                      AND j.finished_at < ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM iteration_attempts a
+                          WHERE a.job_id = j.id AND a.state = 'committed'
+                            AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
+                      )
+                    ORDER BY j.finished_at ASC LIMIT 1""",
+                doneBefore,
+            ) { it.getLong(1) }.firstOrNull()
+            id?.let { PruneTarget(it, stage = PRUNE_STAGE_METADATA, replayProtected = it in replayProtected) }
         } ?: return 0
+        return pruneTarget(stage1, now, rowBatch, pauseMs, idle)
+    }
 
+    private fun pruneTarget(candidate: PruneTarget, now: Long, rowBatch: Int, pauseMs: Long, idle: () -> Boolean): Int {
         var cursor = 0L
         val keepArtifacts = candidate.stage < PRUNE_STAGE_ARTIFACTS
         while (true) {

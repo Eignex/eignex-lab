@@ -18,6 +18,9 @@ class JobStorage(private val paths: DataPaths, private val store: Store) {
         return withPathLock(lock) { monitor -> withFileLock(lock, monitor, block = action) }
     }
 
+    /** Runs [action] under [id]'s per-job storage lock without requiring a fixed ended timestamp. */
+    internal fun <T> withLock(id: Long, action: () -> T): T = locked(id, action)
+
     /** The candidate list may predate a retry or even a second completion. */
     internal fun <T> ifEnded(id: Long, finished: Long, action: () -> T): T? = locked(id) {
         if (store.endedAt(id) == finished) action() else null

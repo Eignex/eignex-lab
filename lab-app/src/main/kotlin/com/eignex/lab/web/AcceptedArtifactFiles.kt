@@ -112,7 +112,9 @@ internal class AcceptedArtifactFiles(private val config: Config, private val sto
             while (sizes.size > MAX_NAMES) sizes.remove(sizes.keys.first())
         }
         val logical = wanted.map { (name, sha) ->
-            val bytes = known[sha] ?: found[sha] ?: FileEntry.UNKNOWN_BYTES
+            val bytes = known[sha] ?: found[sha] ?: if (trimmed || names[name]?.trimmed == true) {
+                jobFile(root, name.split('/'))?.let { runCatching { Files.size(it) }.getOrNull() } ?: FileEntry.UNKNOWN_BYTES
+            } else FileEntry.UNKNOWN_BYTES
             FileEntry(name, bytes, sha)
         }
         return (physical.associateBy { it.path } + logical.associateBy { it.path }).values.sortedBy { it.path }

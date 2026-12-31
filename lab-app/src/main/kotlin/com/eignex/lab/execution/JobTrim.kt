@@ -11,6 +11,9 @@ import com.eignex.lab.util.*
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.name
@@ -24,7 +27,9 @@ import com.eignex.lab.execution.CaseChecks
  * every case's record is in the database too. A job is trimmed [maxAgeMs] after it ended, and sooner, largest first,
  * whenever the volume [jobsDir] is on has less than [targetFreeBytes] free ([freeBytes] reads that volume, not the data
  * directory's). A trimmed job gets a `trimmed` file saying when and how much, and is never trimmed again; its log says so
- * too. Queued and running jobs are never touched, and while [jobsDir] is missing, its volume not mounted, nothing is.
+ * too. When [artifacts] is supplied, trimming also preserves any [keeps] accepted artifacts into the job directory and
+ * removes the job's raw artifact directory/pack (and cleans up lingering artifact directories of already-trimmed jobs).
+ * Queued and running jobs are never touched, and while [jobsDir] is missing, its volume not mounted, nothing is.
  *
  * A low disk leaves a job alone for [graceMs] after it ended, so a download soon after the end finds every file, unless
  * the disk has less than [criticalFreeBytes] free. A job a download holds ([Hold], [held]) is never trimmed, neither by
@@ -56,7 +61,21 @@ class JobTrim(
     private val mounted: (Path) -> Boolean = VolumeProbes::isMounted,
     /** The trim's own log: the runner's output. */
     private val report: (String) -> Unit = ::println,
+    /** Optional artifact storage paired with each job directory, retired alongside [jobsDir] when trimming. */
+    private val artifacts: ArtifactTrimmer? = null,
 ) {
+    /** Coordinates retiring a job's artifact blobs/packs (`nomad/artifacts/<id>` and archive) alongside [JobTrim]. */
+    interface ArtifactTrimmer {
+        /** Whether removable artifact storage still exists for [id] on a mounted volume. */
+        fun exists(id: Long): Boolean
+        /** Estimated removable artifact bytes for [id] on the volume [JobTrim] is freeing, for largest-first sorting. */
+        fun bytes(id: Long): Long
+        /** Copies any [JobTrim.keeps] accepted artifacts for [id] into [jobDir] before removing raw artifact storage. */
+        fun preserveKept(id: Long, jobDir: Path)
+        /** Removes [id]'s artifact storage (hot symlink/dir first, then archived dir gently), returning freed bytes. */
+        fun remove(id: Long): Long
+    }
+
     /** Trim what is due now; returns the bytes freed. */
     fun run(): Long {
         if (VolumeProbes.mountPointOf(jobsDir, volumesRoot)?.let(mounted) == false) return 0
@@ -64,7 +83,10 @@ class JobTrim(
         val now = clock()
         val skipped = sortedSetOf<Long>()
         val skippedProtected = sortedSetOf<Long>()
-        val candidates = ended().filter { (id, _) -> jobDir(id).let { Files.isDirectory(it) && !Files.exists(it.resolve(MARKER)) } }
+        val candidates = ended().filter { (id, _) ->
+            val dir = jobDir(id)
+            Files.isDirectory(dir) && (!Files.exists(dir.resolve(MARKER)) || artifacts?.exists(id) == true)
+        }
         fun trimEnded(id: Long, finished: Long, why: String): Long {
             if (id in held()) { skipped += id; return 0L }
             if (id in replayProtected()) { skippedProtected += id; return 0L }
@@ -73,14 +95,18 @@ class JobTrim(
                 if (id in held()) { skipped += id; return@ifEnded 0L }
                 if (id in replayProtected()) { skippedProtected += id; return@ifEnded 0L }
                 val dir = jobDir(id)
-                if (Files.isDirectory(dir) && !Files.exists(dir.resolve(MARKER))) trim(id, why) else 0L
+                if (Files.isDirectory(dir) && (!Files.exists(dir.resolve(MARKER)) || artifacts?.exists(id) == true)) trim(id, why) else 0L
             } ?: 0L
         }
-        var freed = candidates.filter { (_, at) -> now - at >= maxAgeMs }
-            .sumOf { (id, finished) -> trimEnded(id, finished, "it ended over ${maxAgeMs / MS_PER_DAY} days ago") }
+        var freed = candidates.filter { (id, at) -> now - at >= maxAgeMs || Files.exists(jobDir(id).resolve(MARKER)) }
+            .sumOf { (id, finished) ->
+                val why = if (Files.exists(jobDir(id).resolve(MARKER))) "its job directory was already trimmed"
+                else "it ended over ${maxAgeMs / MS_PER_DAY} days ago"
+                trimEnded(id, finished, why)
+            }
         if (freeBytes() < targetFreeBytes) {
             val (past, recent) = candidates.filter { (id, _) -> !Files.exists(jobDir(id).resolve(MARKER)) }
-                .map { (id, at) -> Triple(id, at, removable(jobDir(id)).sumOf { size(it) }) }
+                .map { (id, at) -> Triple(id, at, removable(jobDir(id)).sumOf { size(it) } + (artifacts?.bytes(id) ?: 0L)) }
                 .filter { it.third > 0 }
                 .sortedByDescending { it.third }
                 .partition { (_, at, _) -> now - at >= graceMs }
@@ -108,34 +134,49 @@ class JobTrim(
 
     private fun trim(id: Long, why: String): Long {
         val dir = jobDir(id)
-        val files = removable(dir)
-        val bytes = files.sumOf { size(it) }
-        var deleted = 0
-        var batchStart = System.nanoTime()
-        fun pace() {
-            if (!gentle || ++deleted < GENTLE_BATCH_SIZE) return
-            val elapsedMs = (System.nanoTime() - batchStart) / 1_000_000L
-            val sleepMs = minOf(500L, maxOf(GENTLE_PAUSE_MS, elapsedMs))
-            if (sleepMs > 0) Thread.sleep(sleepMs)
-            deleted = 0
-            batchStart = System.nanoTime()
-        }
+        val alreadyTrimmed = Files.exists(dir.resolve(MARKER))
+        val hasArtifacts = artifacts?.exists(id) == true
+        if (alreadyTrimmed && !hasArtifacts) return 0L
         val jobStart = System.nanoTime()
-        for (file in files) {
-            if (Thread.currentThread().isInterrupted) throw InterruptedException()
-            Files.deleteIfExists(file)
-            pace()
-        }
-        // Directories the removed files leave empty go too, deepest first.
-        Files.walk(dir).use { paths -> paths.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && it != dir }.toList() }
-            .sortedByDescending { it.nameCount }
-            .forEach {
+        var bytes = 0L
+        if (!alreadyTrimmed) {
+            val files = removable(dir)
+            bytes += files.sumOf { size(it) }
+            var deleted = 0
+            var batchStart = System.nanoTime()
+            fun pace() {
+                if (!gentle || ++deleted < GENTLE_BATCH_SIZE) return
+                val elapsedMs = (System.nanoTime() - batchStart) / 1_000_000L
+                val sleepMs = minOf(500L, maxOf(GENTLE_PAUSE_MS, elapsedMs))
+                if (sleepMs > 0) Thread.sleep(sleepMs)
+                deleted = 0
+                batchStart = System.nanoTime()
+            }
+            for (file in files) {
                 if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                runCatching { Files.delete(it) }
+                Files.deleteIfExists(file)
                 pace()
             }
-        Files.writeString(dir.resolve(MARKER), "${clock()} $bytes\n")
-        log(id, "trimmed to its logs and records because $why: ${bytes / BYTES_PER_MB} MB freed")
+            // Directories the removed files leave empty go too, deepest first.
+            Files.walk(dir).use { paths -> paths.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && it != dir }.toList() }
+                .sortedByDescending { it.nameCount }
+                .forEach {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    runCatching { Files.delete(it) }
+                    pace()
+                }
+            if (hasArtifacts) artifacts.preserveKept(id, dir)
+            val at = clock()
+            Files.writeString(dir.resolve(MARKER), "$at $bytes\n")
+            val artifactBytes = if (hasArtifacts) artifacts.remove(id) else 0L
+            bytes += artifactBytes
+            if (artifactBytes > 0L) Files.writeString(dir.resolve(MARKER), "$at $bytes\n")
+            log(id, "trimmed to its logs and records because $why: ${bytes / BYTES_PER_MB} MB freed")
+        } else {
+            artifacts!!.preserveKept(id, dir)
+            bytes += artifacts.remove(id)
+            log(id, "trimmed archived artifacts because $why: ${bytes / BYTES_PER_MB} MB freed")
+        }
         if (gentle && !Thread.currentThread().isInterrupted) {
             val jobElapsedMs = (System.nanoTime() - jobStart) / 1_000_000L
             Thread.sleep(minOf(500L, maxOf(100L, jobElapsedMs)))
@@ -186,5 +227,183 @@ class JobTrim(
                 else -> false
             }
         }
+    }
+}
+
+/**
+ * Default [JobTrim.ArtifactTrimmer] backed by local CAS (`nomad/artifacts/<id>`) and optional [DataPaths.artifactArchive].
+ *
+ * Preserves any [JobTrim.keeps] accepted artifacts into the job directory before deleting raw artifact blobs/packs,
+ * removes hot symlinks before deleting their archive targets, and never touches unmounted archive volumes or swapped
+ * directories waiting for an unmounted archive to return.
+ */
+internal class JobArtifactTrimmer(
+    private val paths: DataPaths,
+    private val store: Store,
+    private val artifacts: ArtifactStore,
+    /** Whether [bytes] counts archived artifact bytes on [DataPaths.artifactArchive] (true for archive trim, false for hot SSD trim). */
+    private val includeArchiveBytes: Boolean = true,
+    private val mounted: (Path) -> Boolean = VolumeProbes::isMounted,
+    private val report: (String) -> Unit = ::println,
+) : JobTrim.ArtifactTrimmer {
+    private val hotArtifacts: Path = paths.dataDir.resolve("nomad/artifacts")
+
+    private fun archiveMounted(): Boolean =
+        paths.artifactArchive?.let { VolumeProbes.mountPointOf(it, paths.volumesRoot)?.let(mounted) != false } ?: false
+
+    private fun jobsArchiveMounted(): Boolean =
+        paths.jobsArchive?.let { VolumeProbes.mountPointOf(it, paths.volumesRoot)?.let(mounted) != false } ?: true
+
+    /** Whether every configured archive volume needed for kept-artifact preservation is currently mounted. */
+    internal fun volumesReady(): Boolean =
+        jobsArchiveMounted() && (paths.artifactArchive == null || archiveMounted())
+
+    /**
+     * Preserves any [JobTrim.keeps] accepted artifacts into [id]'s job directory before stage-2 result pruning drops
+     * the job's DB artifact mappings. Returns false if a required archive volume is unmounted or an I/O failure
+     * prevented preservation so stage-2 pruning defers until preservation succeeds.
+     */
+    internal fun prepareForArtifactPrune(id: Long): Boolean {
+        if (store.jobStatus(id) != Status.DONE) return true
+        if (!volumesReady()) return false
+        if (!exists(id)) return true
+        val dir = paths.jobDir(id)
+        if (!Files.isDirectory(dir)) return true
+        return try {
+            preserveKept(id, dir)
+            true
+        } catch (failure: Exception) {
+            report("job trim: deferred result-mapping prune for job $id: ${failure.javaClass.simpleName}: ${failure.message}")
+            false
+        }
+    }
+
+    override fun exists(id: Long): Boolean {
+        val name = id.toString()
+        val hotEntry = hotArtifacts.resolve(name)
+        val hotRetired = hotArtifacts.resolve(".archive-link-$name")
+        val canTouchArchive = archiveMounted()
+        if (Files.isSymbolicLink(hotEntry) && !canTouchArchive) return false
+        val hasFiles = Files.isDirectory(hotEntry, LinkOption.NOFOLLOW_LINKS) ||
+            Files.isDirectory(hotRetired, LinkOption.NOFOLLOW_LINKS) ||
+            (canTouchArchive && (Files.exists(hotEntry, LinkOption.NOFOLLOW_LINKS) ||
+                paths.artifactArchive?.resolve(name)?.let { Files.exists(it, LinkOption.NOFOLLOW_LINKS) } == true))
+        // Only DONE jobs retire their artifact store: FAILED/CANCELLED jobs remain retryable and may reuse preparation/source bundles.
+        return hasFiles && store.jobStatus(id) == Status.DONE
+    }
+
+    override fun bytes(id: Long): Long {
+        if (store.jobStatus(id) != Status.DONE) return 0L
+        val name = id.toString()
+        val hotEntry = hotArtifacts.resolve(name)
+        val hotRetired = hotArtifacts.resolve(".archive-link-$name")
+        val canTouchArchive = archiveMounted()
+        if (Files.isSymbolicLink(hotEntry) && !canTouchArchive) return 0L
+        var total = 0L
+        if (Files.isDirectory(hotEntry, LinkOption.NOFOLLOW_LINKS)) total += dirBytes(hotEntry)
+        if (Files.isDirectory(hotRetired, LinkOption.NOFOLLOW_LINKS)) total += dirBytes(hotRetired)
+        if (includeArchiveBytes && canTouchArchive) {
+            val cold = paths.artifactArchive?.resolve(name)
+            if (cold != null && Files.isDirectory(cold, LinkOption.NOFOLLOW_LINKS)) total += dirBytes(cold)
+        }
+        return total
+    }
+
+    override fun preserveKept(id: Long, jobDir: Path) {
+        if (store.jobStatus(id) != Status.DONE) return
+        val nameId = id.toString()
+        val hotEntry = hotArtifacts.resolve(nameId)
+        val hotRetired = hotArtifacts.resolve(".archive-link-$nameId")
+        val canTouchArchive = archiveMounted()
+        if (Files.isSymbolicLink(hotEntry) && !canTouchArchive) return
+        val accepted = store.execution.acceptedArtifacts(id)
+        if (accepted.isEmpty()) return
+        val sourceStore = when {
+            Files.exists(hotEntry, LinkOption.NOFOLLOW_LINKS) -> artifacts
+            canTouchArchive -> paths.artifactArchive?.let(::LocalArtifactStore)
+            else -> null
+        }
+        val normalizedRoot = jobDir.toAbsolutePath().normalize()
+        artifactLoop@ for ((name, sha) in accepted) {
+            if (!sha.matches(SHA256)) continue
+            val relative = runCatching { safeRelative(name) }.getOrNull() ?: continue
+            if (!JobTrim.keeps(relative)) continue
+            val target = normalizedRoot.resolve(relative).normalize()
+            if (!target.startsWith(normalizedRoot)) continue
+            var parent = target.parent
+            while (parent != null && parent != normalizedRoot) {
+                if (Files.isSymbolicLink(parent)) continue@artifactLoop
+                parent = parent.parent
+            }
+            if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) continue
+            if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && runCatching { hashFile(target) == sha }.getOrDefault(false)) continue
+            val fromStore = sourceStore != null && sourceStore.contains(id, sha)
+            val retiredBlob = if (fromStore) null else hotRetired.resolve(sha).takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
+            if (!fromStore && retiredBlob == null) continue
+            Files.createDirectories(target.parent)
+            val staging = target.parent.resolve(".trim-keep-${UUID.randomUUID()}.tmp")
+            try {
+                if (fromStore) {
+                    sourceStore.open(id, sha, verify = true).use { input -> Files.copy(input, staging, REPLACE_EXISTING) }
+                } else {
+                    val actual = hashFile(retiredBlob!!)
+                    check(actual == sha) { "retired artifact checksum mismatch for $id/$sha" }
+                    Files.copy(retiredBlob, staging, REPLACE_EXISTING)
+                }
+                Files.move(staging, target, ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (failure: IllegalStateException) {
+                report("job trim: skipped corrupt kept artifact $id/$name ($sha): ${failure.message}")
+            } finally {
+                Files.deleteIfExists(staging)
+            }
+        }
+    }
+
+    override fun remove(id: Long): Long {
+        if (store.jobStatus(id) != Status.DONE) return 0L
+        val name = id.toString()
+        val hotEntry = hotArtifacts.resolve(name)
+        val hotRetired = hotArtifacts.resolve(".archive-link-$name")
+        val canTouchArchive = archiveMounted()
+        if (Files.isSymbolicLink(hotEntry) && !canTouchArchive) return 0L
+        var freed = 0L
+        if (Files.isDirectory(hotEntry, LinkOption.NOFOLLOW_LINKS)) {
+            freed += dirBytes(hotEntry)
+            deleteTree(hotEntry, ignoreMissing = true)
+        } else if (canTouchArchive && Files.exists(hotEntry, LinkOption.NOFOLLOW_LINKS)) {
+            // Remove the hot symlink before deleting its archive target so readers never see a dangling link.
+            Files.deleteIfExists(hotEntry)
+        }
+        if (Files.isDirectory(hotRetired, LinkOption.NOFOLLOW_LINKS)) {
+            freed += dirBytes(hotRetired)
+            deleteTree(hotRetired, ignoreMissing = true)
+        }
+        if (canTouchArchive) {
+            val cold = paths.artifactArchive?.resolve(name)
+            if (cold != null && Files.exists(cold, LinkOption.NOFOLLOW_LINKS)) {
+                freed += dirBytes(cold)
+                // Always delete gently on the spinning archive volume even when triggered from hot-volume trim.
+                deleteTreeGentle(cold, ignoreMissing = true)
+            }
+        }
+        return freed
+    }
+
+    private fun dirBytes(dir: Path): Long {
+        val tar = dir.resolve(ArtifactPack.TAR_NAME)
+        if (Files.isRegularFile(tar, LinkOption.NOFOLLOW_LINKS)) {
+            val tarBytes = runCatching { Files.size(tar) }.getOrDefault(0L)
+            val indexBytes = runCatching { Files.size(dir.resolve(ArtifactPack.INDEX_NAME)) }.getOrDefault(0L)
+            return tarBytes + indexBytes
+        }
+        return runCatching {
+            val bulk = MacDirectoryEntries.read(dir) { if (Thread.currentThread().isInterrupted) throw InterruptedException() }
+            if (bulk != null) bulk.sumOf { if (it.regular) it.bytes else 0L }
+            else Files.list(dir).use { entries ->
+                var sum = 0L
+                for (entry in entries) if (Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) sum += Files.size(entry)
+                sum
+            }
+        }.getOrDefault(0L)
     }
 }
