@@ -41,6 +41,8 @@ class JobTrim(
     private val clock: () -> Long = System::currentTimeMillis,
     /** The jobs a download holds now; asked again just before each trim, so a hold taken meanwhile still counts. */
     private val held: () -> Set<Long> = { emptySet() },
+    /** Jobs kept untrimmed for active replays or confirmations; asked again just before each trim. */
+    private val replayProtected: () -> Set<Long> = { emptySet() },
     private val graceMs: Long = DEFAULT_GRACE_MS,
     private val criticalFreeBytes: Long = DEFAULT_CRITICAL_FREE_BYTES,
     /** Below this much free, ended jobs past their grace are trimmed early, largest first: `LAB_JOBS_TARGET_FREE_GB`. */
@@ -61,16 +63,21 @@ class JobTrim(
         if (!Files.isDirectory(jobsDir)) return 0
         val now = clock()
         val skipped = sortedSetOf<Long>()
+        val skippedProtected = sortedSetOf<Long>()
         val candidates = ended().filter { (id, _) -> jobDir(id).let { Files.isDirectory(it) && !Files.exists(it.resolve(MARKER)) } }
         fun trimEnded(id: Long, finished: Long, why: String): Long {
+            if (id in held()) { skipped += id; return 0L }
+            if (id in replayProtected()) { skippedProtected += id; return 0L }
             if (storage == null) return trim(id, why)
             return storage.ifEnded(id, finished) {
+                if (id in held()) { skipped += id; return@ifEnded 0L }
+                if (id in replayProtected()) { skippedProtected += id; return@ifEnded 0L }
                 val dir = jobDir(id)
                 if (Files.isDirectory(dir) && !Files.exists(dir.resolve(MARKER))) trim(id, why) else 0L
             } ?: 0L
         }
         var freed = candidates.filter { (_, at) -> now - at >= maxAgeMs }
-            .sumOf { (id, finished) -> if (id in held()) 0L.also { skipped += id } else trimEnded(id, finished, "it ended over ${maxAgeMs / MS_PER_DAY} days ago") }
+            .sumOf { (id, finished) -> trimEnded(id, finished, "it ended over ${maxAgeMs / MS_PER_DAY} days ago") }
         if (freeBytes() < targetFreeBytes) {
             val (past, recent) = candidates.filter { (id, _) -> !Files.exists(jobDir(id).resolve(MARKER)) }
                 .map { (id, at) -> Triple(id, at, removable(jobDir(id)).sumOf { size(it) }) }
@@ -79,19 +86,16 @@ class JobTrim(
                 .partition { (_, at, _) -> now - at >= graceMs }
             for ((id, finished, _) in past) {
                 if (freeBytes() >= targetFreeBytes) break
-                if (id in held()) skipped += id else freed += trimEnded(id, finished, "the disk had under ${targetFreeBytes / BYTES_PER_GB} GB free")
+                freed += trimEnded(id, finished, "the disk had under ${targetFreeBytes / BYTES_PER_GB} GB free")
             }
             // Jobs that ended within the grace go only when the disk is critically low, and then only until it is not.
             for ((id, finished, _) in recent) {
                 if (freeBytes() >= criticalFreeBytes) break
-                if (id in held()) {
-                    skipped += id
-                } else {
-                    freed += trimEnded(id, finished, "the disk had under ${criticalFreeBytes / BYTES_PER_GB} GB free, too little to wait out its grace")
-                }
+                freed += trimEnded(id, finished, "the disk had under ${criticalFreeBytes / BYTES_PER_GB} GB free, too little to wait out its grace")
             }
         }
         if (skipped.isNotEmpty()) report("job trim: skipped held job${if (skipped.size == 1) "" else "s"} ${skipped.joinToString()}: held for download")
+        if (skippedProtected.isNotEmpty()) report("job trim: skipped replay-protected job${if (skippedProtected.size == 1) "" else "s"} ${skippedProtected.joinToString()}: needed for replay")
         return freed
     }
 

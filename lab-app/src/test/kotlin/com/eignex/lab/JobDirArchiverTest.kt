@@ -174,4 +174,22 @@ class JobDirArchiverTest {
         assertEquals(archive.resolve("2"), paths.jobDir(2))
         assertEquals(hot.resolve("3"), paths.jobDir(3))
     }
+
+    @Test fun `a source traversal failure aborts archiving and keeps the hot directory intact`() {
+        val dir = job(12, "job.log" to "log", "blocked/secret.txt" to "keep")
+        val blocked = dir.resolve("blocked")
+        val original = Files.getPosixFilePermissions(blocked)
+        Files.setPosixFilePermissions(blocked, emptySet())
+        // Root (UID 0 in some containers) bypasses mode 000; skip only if unreadable check cannot be enforced.
+        val unreadable = try { Files.list(blocked).use { it.toList() }; false } catch (_: Exception) { true }
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(unreadable, "filesystem allows reading mode-000 directory")
+            assertEquals(emptyList(), archiver(listOf(12L to 0L)).pass())
+            assertTrue(Files.isDirectory(hot.resolve("12")), "hot directory stays intact on traversal error")
+            assertFalse(Files.exists(hot.resolve(".archived-12")), "cutover must not occur after traversal error")
+            assertTrue(logs.any { "job 12 kept on the hot volume" in it }, logs.joinToString())
+        } finally {
+            Files.setPosixFilePermissions(blocked, original)
+        }
+    }
 }

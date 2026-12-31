@@ -56,14 +56,16 @@ class Runner(
         // net in case archiving pauses or falls behind, the hot jobs directory on the internal SSD.
         val trimmed = config.jobsArchive ?: config.jobsDir
         val storage = JobStorage(config.paths, store)
+        val heldForTrim = { store.holds.active().mapTo(HashSet()) { it.job } }
+        val protectedForTrim = { store.executionMaintenance.replayProtectedJobIds() }
         JobTrim(trimmed, store::ended, { freeBytes(trimmed) }, ::log,
-            held = { store.holds.active().mapTo(HashSet()) { it.job } }, graceMs = config.trimGraceMs,
+            held = heldForTrim, replayProtected = protectedForTrim, graceMs = config.trimGraceMs,
             criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
             maxAgeMs = config.trimAgeMs, storage = storage, gentle = config.jobsArchive != null,
             volumesRoot = config.volumesRoot).start()
         if (config.jobsArchive != null) {
             JobTrim(config.jobsDir, store::ended, { freeBytes(config.jobsDir) }, ::log,
-                held = { store.holds.active().mapTo(HashSet()) { it.job } }, graceMs = config.trimGraceMs,
+                held = heldForTrim, replayProtected = protectedForTrim, graceMs = config.trimGraceMs,
                 criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
                 maxAgeMs = config.trimAgeMs, storage = storage, gentle = false,
                 volumesRoot = config.volumesRoot).start("job-trim-hot")

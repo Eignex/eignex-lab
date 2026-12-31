@@ -187,8 +187,8 @@ class JobDirArchiver(
                 entries.add(file)
                 return FileVisitResult.CONTINUE
             }
-            override fun visitFileFailed(file: Path, exc: java.io.IOException): FileVisitResult = FileVisitResult.CONTINUE
             override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): FileVisitResult {
+                if (exc != null) throw exc
                 if (dir != source && dir !in nonEmptyDirs) {
                     dirsToCreate.add(dir)
                 }
