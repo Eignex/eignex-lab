@@ -210,4 +210,148 @@ class ArtifactArchiverTest {
         assertTrue(Files.isSymbolicLink(hot.resolve("11")))
         assertEquals("hot", Files.readString(hot.resolve(".archive-link-11/$sha")))
     }
+
+    @Test fun `compressible blobs pack as per-entry gzip while tiny, precompressed and random blobs stay raw`() {
+        val logText = buildString { repeat(1500) { append("iteration $it: nodes=12345 objective=42 status=SAT\n") } }
+        val logBytes = logText.toByteArray()
+        val logSha = sha256Hex(logBytes)
+
+        val tinyBytes = "tiny".toByteArray()
+        val tinySha = sha256Hex(tinyBytes)
+
+        val preCompressed = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(logBytes) }
+        }.toByteArray()
+        val preCompressedSha = sha256Hex(preCompressed)
+
+        val randomBytes = ByteArray(8192).also { java.util.Random(42).nextBytes(it) }
+        // Avoid accidentally matching a compressed magic prefix.
+        randomBytes[0] = 'R'.code.toByte(); randomBytes[1] = 'N'.code.toByte()
+        val randomSha = sha256Hex(randomBytes)
+
+        val dir = Files.createDirectories(hot.resolve("21"))
+        Files.write(dir.resolve(logSha), logBytes)
+        Files.write(dir.resolve(tinySha), tinyBytes)
+        Files.write(dir.resolve(preCompressedSha), preCompressed)
+        Files.write(dir.resolve(randomSha), randomBytes)
+
+        assertEquals(listOf(21L), archiver(listOf(21L to 0L)).pass())
+        val pack = assertNotNull(ArtifactPack.load(archive.resolve("21")))
+        assertEquals(2, pack.index.version)
+        val logEntry = assertNotNull(pack.index.entries[logSha])
+        assertTrue(logEntry.gzip, "compressible text blob should be gzipped")
+        assertEquals(logBytes.size.toLong(), logEntry.bytes)
+        assertTrue(assertNotNull(logEntry.storedBytes) < logBytes.size / 4, "gzip should compress repetitive logs significantly")
+
+        val tinyEntry = assertNotNull(pack.index.entries[tinySha])
+        assertFalse(tinyEntry.gzip, "single-block blobs stay raw")
+        assertNull(tinyEntry.storedBytes)
+
+        val preEntry = assertNotNull(pack.index.entries[preCompressedSha])
+        assertFalse(preEntry.gzip, "already-gzipped blobs stay raw")
+
+        val randomEntry = assertNotNull(pack.index.entries[randomSha])
+        assertFalse(randomEntry.gzip, "incompressible blobs fall back to raw")
+
+        // Standard tar lists `<sha>.gz` for compressed members and `<sha>` for raw members.
+        val tarPath = archive.resolve("21/${ArtifactPack.TAR_NAME}")
+        val tarList = ProcessBuilder("tar", "-tf", tarPath.toString()).redirectErrorStream(true).start()
+        val tarNames = tarList.inputStream.bufferedReader().readLines().filter { it.isNotBlank() }.sorted()
+        assertEquals(0, tarList.waitFor(), "tar -tf output: $tarNames")
+        assertEquals(listOf("$logSha.gz", preCompressedSha, randomSha, tinySha).sorted(), tarNames)
+
+        // Extracting the `.gz` member with standard tar + gunzip yields the exact uncompressed blob.
+        val extract = ProcessBuilder("tar", "-xOf", tarPath.toString(), "$logSha.gz").start()
+        val extractedGz = extract.inputStream.readAllBytes()
+        assertEquals(0, extract.waitFor())
+        val gunzipped = java.util.zip.GZIPInputStream(extractedGz.inputStream()).use { it.readAllBytes() }
+        assertContentEquals(logBytes, gunzipped)
+
+        val store = LocalArtifactStore(hot)
+        assertEquals(logBytes.size.toLong(), store.size(21, logSha))
+        assertEquals(
+            mapOf(logSha to logBytes.size.toLong(), tinySha to tinyBytes.size.toLong(),
+                preCompressedSha to preCompressed.size.toLong(), randomSha to randomBytes.size.toLong()),
+            store.sizes(21, setOf(logSha, tinySha, preCompressedSha, randomSha)),
+        )
+        assertContentEquals(logBytes, store.open(21, logSha, verify = true).use { it.readAllBytes() })
+        assertContentEquals(preCompressed, store.open(21, preCompressedSha, verify = true).use { it.readAllBytes() })
+        assertContentEquals(randomBytes, store.open(21, randomSha, verify = true).use { it.readAllBytes() })
+        // Tail reads across ring-buffer wrap-around, exact length, and oversized request.
+        assertEquals(logText.takeLast(37), store.blob(21, logSha).readTail(37))
+        assertEquals(logText.takeLast(5000), store.blob(21, logSha).readTail(5000))
+        assertEquals(logText, store.blob(21, logSha).readTail(logBytes.size.toLong() + 100))
+        assertEquals("", store.blob(21, logSha).readTail(0))
+        // Retrying put is idempotent against a gzipped packed blob.
+        assertEquals(logBytes.size.toLong(), store.put(21, logSha, logBytes.size.toLong(), 0L, logBytes.inputStream()))
+        assertFalse(Files.exists(archive.resolve("21/$logSha")))
+    }
+
+    @Test fun `large compressible blobs spill compression buffer to disk cleanly and verify`() {
+        val text = buildString {
+            val rnd = java.util.Random(7)
+            repeat(6000) { append("case=$it val=${rnd.nextInt(10000)} ok\n") }
+        }
+        val bytes = text.toByteArray()
+        val digest = sha256Hex(bytes)
+        val src = Files.createDirectories(root.resolve("spill-src"))
+        val blob = src.resolve(digest).also { Files.write(it, bytes) }
+        val target = Files.createDirectories(root.resolve("spill-pack"))
+        assertEquals(1, ArtifactPack.write(target, listOf(blob), inMemoryCompressLimit = 512))
+        val loaded = assertNotNull(ArtifactPack.load(target))
+        val entry = assertNotNull(loaded.index.entries[digest])
+        assertTrue(entry.gzip)
+        assertTrue(assertNotNull(entry.storedBytes) > 512L, "compressed bytes should exceed the test memory limit to exercise disk spill")
+        ArtifactPack.verify(loaded.tar, entry, digest)
+        assertContentEquals(bytes, ArtifactPack.open(loaded.tar, entry).use { it.readAllBytes() })
+        assertEquals(text.takeLast(123), ArtifactPack.readTail(loaded.tar, entry, 123))
+    }
+
+    @Test fun `corrupted or length-tampered gzipped pack entries fail closed`() {
+        val body = "solver output line\n".repeat(400)
+        val bytes = body.toByteArray()
+        val digest = sha256Hex(bytes)
+        job(22, digest to body)
+        assertEquals(listOf(22L), archiver(listOf(22L to 0L)).pass())
+        val store = LocalArtifactStore(hot)
+        store.verify(22, digest)
+
+        // Mutating a byte inside the gzipped slice with restored mtime invalidates proof cache and fails verification.
+        val tar = archive.resolve("22/${ArtifactPack.TAR_NAME}")
+        val mtime = Files.getLastModifiedTime(tar)
+        val raw = Files.readAllBytes(tar)
+        val entry = assertNotNull(ArtifactPack.load(archive.resolve("22"))?.index?.entries?.get(digest))
+        assertTrue(entry.gzip)
+        val flipAt = (entry.offset + entry.sliceBytes / 2).toInt()
+        raw[flipAt] = (raw[flipAt].toInt() xor 0xFF).toByte()
+        Files.write(tar, raw)
+        Files.setLastModifiedTime(tar, mtime)
+        assertFailsWith<IllegalStateException> { store.verify(22, digest) }
+        assertFailsWith<IllegalStateException> { store.open(22, digest, verify = true) }
+        assertFailsWith<IllegalStateException> { store.blob(22, digest) }
+
+        // Restore valid tar, then tamper index `bytes` (too small and too large) — both must fail closed.
+        raw[flipAt] = (raw[flipAt].toInt() xor 0xFF).toByte()
+        Files.write(tar, raw)
+        val indexFile = archive.resolve("22/${ArtifactPack.INDEX_NAME}")
+        val originalIndex = Files.readString(indexFile)
+        Files.writeString(indexFile, originalIndex.replace("\"bytes\":${bytes.size}", "\"bytes\":${bytes.size - 10}"))
+        assertFailsWith<IllegalStateException> { LocalArtifactStore(hot).verify(22, digest) }
+        Files.writeString(indexFile, originalIndex.replace("\"bytes\":${bytes.size}", "\"bytes\":${bytes.size + 10}"))
+        assertFailsWith<IllegalStateException> { LocalArtifactStore(hot).verify(22, digest) }
+    }
+
+    @Test fun `v1 uncompressed pack indexes remain readable while rejecting invalid v1 gzip fields`() {
+        job(23, sha to "result")
+        assertEquals(listOf(23L), archiver(listOf(23L to 0L)).pass())
+        val indexFile = archive.resolve("23/${ArtifactPack.INDEX_NAME}")
+        val v1Json = """{"version":1,"entries":{"$sha":{"offset":512,"bytes":6}}}"""
+        Files.writeString(indexFile, v1Json)
+        val store = LocalArtifactStore(hot)
+        assertEquals("result", store.open(23, sha, verify = true).use { String(it.readAllBytes()) })
+        assertEquals("ult", store.blob(23, sha).readTail(3))
+
+        Files.writeString(indexFile, """{"version":1,"entries":{"$sha":{"offset":512,"bytes":6,"storedBytes":6,"gzip":true}}}""")
+        assertFailsWith<IllegalArgumentException> { ArtifactPack.load(archive.resolve("23")) }
+    }
 }

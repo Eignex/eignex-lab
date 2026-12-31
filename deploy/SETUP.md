@@ -73,7 +73,8 @@ data only, never a path running jobs write:
   and native worker templates too, so native snapshots, logs and results follow archived jobs, including jobs that
   reuse an ended job and retries of an archived one.
 - `LAB_ARTIFACT_ARCHIVE` makes `ArtifactArchiver` pack each ended job's blob directory from
-  `$LAB_DATA/nomad/artifacts` into a single sequential POSIX tar (`archive.tar` + `archive.index.json`) on the archive
+  `$LAB_DATA/nomad/artifacts` into a single sequential POSIX tar (`archive.tar` + `archive.index.json`, with
+  per-entry gzip for compressible blobs so O(1) indexed random access stays intact) on the archive
   volume `LAB_ARTIFACT_ARCHIVE_GRACE_MIN` (default 60) minutes after the job ends, leaving a symlink. Never move the
   whole artifacts directory or `$LAB_DATA/nomad/check-inputs` behind a symlink onto the archive volume instead. Keep all
   historical bundles.
