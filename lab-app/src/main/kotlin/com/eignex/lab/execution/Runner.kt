@@ -56,19 +56,22 @@ class Runner(
         // net in case archiving pauses or falls behind, the hot jobs directory on the internal SSD.
         val trimmed = config.jobsArchive ?: config.jobsDir
         val storage = JobStorage(config.paths, store)
+        val localArtifacts = LocalArtifactStore(config.dataDir.resolve("nomad/artifacts"))
         val heldForTrim = { store.holds.active().mapTo(HashSet()) { it.job } }
         val protectedForTrim = { store.executionMaintenance.replayProtectedJobIds() }
         JobTrim(trimmed, store::ended, { freeBytes(trimmed) }, ::log,
             held = heldForTrim, replayProtected = protectedForTrim, graceMs = config.trimGraceMs,
             criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
             maxAgeMs = config.trimAgeMs, storage = storage, gentle = config.jobsArchive != null,
-            volumesRoot = config.volumesRoot).start()
+            volumesRoot = config.volumesRoot,
+            artifacts = JobArtifactTrimmer(config.paths, store, localArtifacts, includeArchiveBytes = true)).start()
         if (config.jobsArchive != null) {
             JobTrim(config.jobsDir, store::ended, { freeBytes(config.jobsDir) }, ::log,
                 held = heldForTrim, replayProtected = protectedForTrim, graceMs = config.trimGraceMs,
                 criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
                 maxAgeMs = config.trimAgeMs, storage = storage, gentle = false,
-                volumesRoot = config.volumesRoot).start("job-trim-hot")
+                volumesRoot = config.volumesRoot,
+                artifacts = JobArtifactTrimmer(config.paths, store, localArtifacts, includeArchiveBytes = false)).start("job-trim-hot")
         }
         if (config.jobRetentionMs > 0) JobRetention(store::ended, config.jobRetentionMs,
             held = { store.holds.active().mapTo(HashSet()) { it.job } },

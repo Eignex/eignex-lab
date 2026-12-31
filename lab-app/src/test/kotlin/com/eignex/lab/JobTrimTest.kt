@@ -245,4 +245,109 @@ class JobTrimTest {
         assertTrue(Files.exists(replaySource.resolve(JobTrim.MARKER)))
         assertFalse(Files.exists(replaySource.resolve("nomad/prepared-trees/abc/tree/app.jar")))
     }
+
+    @Test
+    fun `trimming removes archived artifact packs and loose dirs, cleans already-trimmed leftovers, and respects unmounted archives`() {
+        val root = testDir("trim-artifacts")
+        val volumes = Files.createDirectories(root.resolve("volumes"))
+        val jobsArchive = Files.createDirectories(volumes.resolve("Ros/jobs"))
+        val artArchive = Files.createDirectories(volumes.resolve("Ros/artifacts"))
+        val config = Config(dataDir = Files.createDirectories(root.resolve("data")), jobsArchive = jobsArchive, artifactArchive = artArchive, volumesRoot = volumes)
+        val store = Store(config.database)
+        val localArtifacts = LocalArtifactStore(config.dataDir.resolve("nomad/artifacts"))
+        val now = 100 * day
+
+        fun createArchivedJob(name: String, rawBody: String, recordBody: String): Triple<Long, String, String> {
+            val id = store.create(name, "main", emptyList(), experiment = ExperimentSpec(name))
+            val rawSha = ExecutionStore.digest(rawBody)
+            val recordSha = ExecutionStore.digest(recordBody)
+            localArtifacts.put(id, rawSha, rawBody.length.toLong(), 0, rawBody.byteInputStream())
+            localArtifacts.put(id, recordSha, recordBody.length.toLong(), 0, recordBody.byteInputStream())
+            val token = ExecutionStore.token()
+            store.execution.createSession("prep-$id", id, ExecutionClass.PREPARE, "release", ResourceBudget(1000, 1024), token, "{}", 1000)
+            store.execution.bind("prep-$id", token, "alloc", "node", "release", 1001)
+            val owner = store.execution.claim("prep-$id", token, "alloc", 1002)!!.owner
+            store.execution.phase(owner, "uploading", 1003)
+            val artMap = mapOf("cases/0/out/solver.out" to rawSha, "cases/0/record.json" to recordSha)
+            store.execution.commit(owner, IterationResult(emptyList(), artMap,
+                preparation = PreparationResult(emptyList(), emptyList(), artifacts = artMap)), 1004)
+            store.finish(id, Status.DONE)
+            val jobDir = Files.createDirectories(jobsArchive.resolve("$id"))
+            Files.writeString(jobDir.resolve("job.log"), "done\n")
+            val archiver = ArtifactArchiver(config.dataDir.resolve("nomad/artifacts"), artArchive, { listOf(id to 0L) }, { false }, graceMs = 0,
+                swap = { first, second ->
+                    val parked = first.resolveSibling(".swap-${first.fileName}")
+                    Files.move(first, parked); Files.move(second, first); Files.move(parked, second)
+                }, flush = {})
+            assertEquals(listOf(id), archiver.pass())
+            return Triple(id, rawSha, recordSha)
+        }
+
+        // 1. Age-expired packed job with 0 loose removable files in jobs/<id>: record.json is preserved and archive.tar is removed.
+        val (agedId, _, _) = createArchivedJob("aged", "solver bulk\n".repeat(200), """{"ok":true}""")
+        // 2. Recent job whose bulk lives only in archive.tar: trimmed under low disk space on archive volume.
+        val (lowDiskId, _, _) = createArchivedJob("low-disk", "large output\n".repeat(500), """{"ok":2}""")
+        // 3. Already-trimmed job (e.g. from before this release) with lingering archived artifacts.
+        val (leftoverId, _, _) = createArchivedJob("leftover", "stale bulk\n".repeat(200), """{"ok":3}""")
+        Files.writeString(jobsArchive.resolve("$leftoverId/${JobTrim.MARKER}"), "1000 0\n")
+
+        var rosMounted = false
+        val storage = JobStorage(config.paths, store)
+        val archiveTrimmer = JobArtifactTrimmer(config.paths, store, localArtifacts, includeArchiveBytes = true, mounted = { rosMounted })
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE jobs SET finished_at = ? WHERE id = ?").use { ps ->
+                for ((jid, at) in listOf(agedId to now - 95 * day, lowDiskId to now - day, leftoverId to now - day)) {
+                    ps.setLong(1, at); ps.setLong(2, jid); ps.executeUpdate()
+                }
+            }
+        }
+        val ended = store::ended
+
+        // While /Volumes/Ros is unmounted, hot-trim must not unlink symlinks or touch /Volumes/Ros.
+        val hotTrimmer = JobArtifactTrimmer(config.paths, store, localArtifacts, includeArchiveBytes = false, mounted = { rosMounted })
+        assertFalse(hotTrimmer.exists(agedId))
+        assertEquals(0L, hotTrimmer.bytes(agedId))
+
+        // Mount /Volumes/Ros: age trim handles agedId and leftoverId, while lowDiskId stays (plenty of free space).
+        rosMounted = true
+        val trimByAge = JobTrim(jobsArchive, ended, { Long.MAX_VALUE }, { _, _ -> }, { now },
+            maxAgeMs = 90 * day, storage = storage, volumesRoot = volumes, mounted = { rosMounted }, artifacts = archiveTrimmer)
+        assertTrue(trimByAge.run() > 0L)
+        assertTrue(Files.exists(jobsArchive.resolve("$agedId/${JobTrim.MARKER}")))
+        assertEquals("""{"ok":true}""", Files.readString(jobsArchive.resolve("$agedId/cases/0/record.json")), "kept record is preserved before deleting archive.tar")
+        assertFalse(Files.exists(config.dataDir.resolve("nomad/artifacts/$agedId"), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(artArchive.resolve("$agedId")))
+
+        assertEquals("""{"ok":3}""", Files.readString(jobsArchive.resolve("$leftoverId/cases/0/record.json")))
+        assertFalse(Files.exists(config.dataDir.resolve("nomad/artifacts/$leftoverId"), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(Files.exists(artArchive.resolve("$leftoverId")))
+
+        assertFalse(Files.exists(jobsArchive.resolve("$lowDiskId/${JobTrim.MARKER}")))
+        assertTrue(Files.exists(artArchive.resolve("$lowDiskId/${ArtifactPack.TAR_NAME}")))
+
+        // Under low disk space on /Volumes/Ros, lowDiskId is trimmed even though jobs/<id> has 0 loose removable bytes.
+        var free = JobTrim.TARGET_FREE_BYTES - 1
+        val trimLowDisk = JobTrim(jobsArchive, ended, { free }, { _, _ -> free = JobTrim.TARGET_FREE_BYTES }, { now },
+            maxAgeMs = 90 * day, storage = storage, volumesRoot = volumes, mounted = { rosMounted }, artifacts = archiveTrimmer)
+        assertTrue(trimLowDisk.run() > 0L)
+        assertTrue(Files.exists(jobsArchive.resolve("$lowDiskId/${JobTrim.MARKER}")))
+        assertEquals("""{"ok":2}""", Files.readString(jobsArchive.resolve("$lowDiskId/cases/0/record.json")))
+        assertFalse(Files.exists(artArchive.resolve("$lowDiskId")))
+        assertEquals(0L, trimLowDisk.run(), "subsequent pass is a no-op once both job and artifacts are gone")
+
+        // Hot SSD trimmer (includeArchiveBytes = false) does not count or trim a job whose artifacts are already archived on Ros.
+        val (hotOnlyJob, _, _) = createArchivedJob("already-archived-arts", "bulk\n".repeat(300), """{"ok":4}""")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE jobs SET finished_at = ? WHERE id = ?").use { ps ->
+                ps.setLong(1, now - day); ps.setLong(2, hotOnlyJob); ps.executeUpdate()
+            }
+        }
+        Files.createDirectories(config.jobsDir.resolve("$hotOnlyJob"))
+        Files.writeString(config.jobsDir.resolve("$hotOnlyJob/job.log"), "hot log\n")
+        assertEquals(0L, hotTrimmer.bytes(hotOnlyJob), "archived artifacts on Ros free 0 bytes on SSD")
+        val trimHotLowDisk = JobTrim(config.jobsDir, store::ended, { JobTrim.TARGET_FREE_BYTES - 1 },
+            { _, _ -> }, { now }, maxAgeMs = 90 * day, storage = storage, volumesRoot = volumes, mounted = { rosMounted }, artifacts = hotTrimmer)
+        assertEquals(0L, trimHotLowDisk.run())
+        assertTrue(Files.exists(artArchive.resolve("$hotOnlyJob/${ArtifactPack.TAR_NAME}")), "SSD pressure must not delete an already-archived tarball on Ros")
+    }
 }
