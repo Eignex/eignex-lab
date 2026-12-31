@@ -62,4 +62,18 @@ class CheckSourceCacheTest {
         assertEquals("model", Files.readString(staged.resolve("models/p.mzn")))
         assertFalse(Files.exists(root.resolve("$key-crashed123")), "orphaned staging dir should be reclaimed under key lock")
     }
+
+    @Test fun `full selected staging shares one corpus tree across distinct commits and zip hashes with identical files`() {
+        val corpus = mapOf("a/model.mzn" to "model-a", "b/data.dzn" to "data-b")
+        val (first, firstBytes) = bundle('1', corpus)
+        val (second, secondBytes) = bundle('2', corpus.entries.reversed().associate { it.key to it.value })
+        val cache = VerifiedCache(root)
+
+        val a = cache.stageSelected(first, { true }) { ByteArrayInputStream(firstBytes) }
+        val b = cache.stageSelected(second, { true }) { ByteArrayInputStream(secondBytes) }
+
+        assertEquals(a, b, "identical corpus inventories should reuse a single staged directory")
+        assertEquals("model-a", Files.readString(a.resolve("a/model.mzn")))
+        assertEquals("data-b", Files.readString(a.resolve("b/data.dzn")))
+    }
 }

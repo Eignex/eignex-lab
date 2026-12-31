@@ -118,6 +118,37 @@ internal class AcceptedArtifactFiles(private val config: Config, private val sto
         return (physical.associateBy { it.path } + logical.associateBy { it.path }).values.sortedBy { it.path }
     }
 
+    /** Byte sizes of visible `<index>.out` and `<index>.err` accepted artifacts for [job], from CAS/pack metadata and regional declarations. */
+    fun commandOutputSizes(job: Long, indices: List<Int>): Map<String, Long> {
+        if (indices.isEmpty()) return emptyMap()
+        val wantedNames = LinkedHashSet<String>(indices.size * 2)
+        for (index in indices) {
+            wantedNames += "$index.out"
+            wantedNames += "$index.err"
+        }
+        val visible = listing(job).visibleNames
+        val matched = wantedNames.mapNotNull { name -> visible[name]?.let { name to it } }
+        if (matched.isEmpty()) return emptyMap()
+        val hashes = matched.mapTo(HashSet()) { it.second }
+        val known = synchronized(sizes) { hashes.mapNotNull { sha -> sizes[job to sha]?.let { sha to it } }.toMap() }
+        val missing = hashes - known.keys
+        val local = try { if (missing.isEmpty()) emptyMap() else artifacts.sizes(job, missing) }
+            catch (failure: InterruptedException) { throw failure }
+            catch (_: Exception) { emptyMap() }
+        val found = if ((missing - local.keys).isEmpty()) local
+            else store.execution.acceptedRegionalBlobs(job).filterKeys { it in missing } + local
+        synchronized(sizes) {
+            found.forEach { (sha, bytes) -> sizes[job to sha] = bytes }
+            while (sizes.size > MAX_NAMES) sizes.remove(sizes.keys.first())
+        }
+        return buildMap(matched.size) {
+            for ((name, sha) in matched) {
+                val bytes = known[sha] ?: found[sha]
+                if (bytes != null && bytes >= 0L) put(name, bytes)
+            }
+        }
+    }
+
     fun resolve(job: Long, segments: List<String>): Artifact? {
         val projected = jobFile(config.jobDir(job), segments) // Keep the existing request-path and symlink checks.
         val name = segments.joinToString("/")

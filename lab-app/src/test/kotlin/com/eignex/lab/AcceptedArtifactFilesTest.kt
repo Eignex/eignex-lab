@@ -325,4 +325,36 @@ class AcceptedArtifactFilesTest {
         assertEquals(archiveBody, zipResp.bodyAsText())
         assertEquals("\"$archiveSha\"", zipResp.headers[HttpHeaders.ETag])
     }
+
+    @Test fun `command output sizes read from packed artifacts without loose files and hide trimmed outputs`() {
+        val lab = Lab(initialCommit = false)
+        val outBody = "solver stdout"
+        val errBody = "warn"
+        val outSha = ExecutionStore.digest(outBody)
+        val errSha = ExecutionStore.digest(errBody)
+        lab.blobs.put(lab.job, outSha, outBody.length.toLong(), 0, outBody.byteInputStream())
+        lab.blobs.put(lab.job, errSha, errBody.length.toLong(), 0, errBody.byteInputStream())
+        lab.commitAccepted(mapOf("0.out" to outSha, "0.err" to errSha, "1.out" to outSha))
+        lab.store.finish(lab.job, Status.DONE)
+        val archiveRoot = Files.createDirectories(testDir("packed-cmd-sizes"))
+        val hotArtifacts = lab.config.dataDir.resolve("nomad/artifacts")
+        val archiver = ArtifactArchiver(hotArtifacts, archiveRoot, lab.store::ended, { false }, graceMs = 0,
+            swap = { first, second ->
+                val parked = first.resolveSibling(".swap-${first.fileName}")
+                Files.move(first, parked); Files.move(second, first); Files.move(parked, second)
+            }, flush = {})
+        assertEquals(listOf(lab.job), archiver.pass())
+        assertFalse(Files.exists(lab.root.resolve("0.out")))
+        val reader = AcceptedArtifactFiles(lab.config, lab.store, lab.blobs)
+        assertEquals(
+            mapOf("0.out" to outBody.length.toLong(), "0.err" to errBody.length.toLong()),
+            reader.commandOutputSizes(lab.job, listOf(0)),
+        )
+        assertEquals(
+            mapOf("0.out" to outBody.length.toLong(), "0.err" to errBody.length.toLong(), "1.out" to outBody.length.toLong()),
+            reader.commandOutputSizes(lab.job, listOf(0, 1)),
+        )
+        Files.writeString(lab.root.resolve(JobFileNames.TRIMMED), "trimmed")
+        assertTrue(reader.commandOutputSizes(lab.job, listOf(0, 1)).isEmpty())
+    }
 }

@@ -1384,7 +1384,9 @@ class NomadQueue(
             case.copy(seed = problems[case.problem].benchCase?.attributes?.get("seed")?.toLongOrNull() ?: case.seed)
         }
         preparation.corpus?.let { bundle ->
-            val root = VerifiedCache(config.dataDir.resolve("nomad/check-inputs")).stage(bundle) { artifacts.open(job.id, bundle.sha256) }
+            // Key by the extracted file inventory rather than bundle metadata/ZIP hash so distinct commits with an
+            // identical corpus share one directory instead of extracting another full copy per run.
+            val root = VerifiedCache(config.dataDir.resolve("nomad/check-inputs")).stageSelected(bundle, { true }) { artifacts.open(job.id, bundle.sha256) }
             val link = config.jobDir(job.id).resolve("nomad/prepared-corpus")
             Files.createDirectories(link.parent)
             if (!Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS)) Files.createSymbolicLink(link, root.toAbsolutePath())

@@ -116,4 +116,27 @@ class JobDirViewTest {
         assertEquals(mapOf(0 to listOf("1 timeout: stopped")), view.terminations)
         assertEquals(listOf("cases/0/out/profile.jfr"), view.produced)
     }
+
+    @Test fun `command views surface accepted artifact output sizes without loose disk copies`() {
+        val config = Config(dataDir = testDir("logical-outputs-view"), auth = Auth.Disabled)
+        val store = Store(config.database)
+        val id = store.create("logical", "main", List(2) { "true" to 1L }, experiment = ExperimentSpec("logical"))
+        store.commandFinished(id, 0, 0)
+        store.commandFinished(id, 1, 1)
+        val dir = Files.createDirectories(config.jobDir(id))
+        Files.writeString(dir.resolve("job.log"), "job")
+        val job = store.job(id)!!
+        val requested = mutableListOf<List<Int>>()
+        val failed = JobDirView.read(config.paths, job, failedOnly = true, acceptedOutputs = { indices ->
+            requested += indices
+            mapOf("1.out" to 42L, "1.err" to 7L)
+        })
+        assertEquals(listOf(listOf(1)), requested)
+        assertEquals(mapOf("1.out" to 42L, "1.err" to 7L), failed.outputs)
+
+        val overview = JobDirView.read(config.paths, job, showCommands = false, acceptedOutputs = {
+            error("overview must not query accepted output sizes")
+        })
+        assertTrue(overview.outputs.isEmpty())
+    }
 }

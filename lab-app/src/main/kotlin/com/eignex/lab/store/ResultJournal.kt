@@ -354,6 +354,23 @@ class ResultJournal(private val root: Path, private val external: ArtifactStore,
         try { return read(batch.path, batch.manifest.blobs.single { it.sha == sha }) }
         finally { synchronized(monitor) { batch.readers--; cleanup(batch) } }
     }
+    override fun contains(job: Long, sha: String): Boolean {
+        check(job, sha)
+        return synchronized(monitor) { index.containsKey(job to sha) } || external.contains(job, sha)
+    }
+    override fun sizes(job: Long, hashes: Set<String>): Map<String, Long> {
+        if (hashes.isEmpty()) return emptyMap()
+        val found = HashMap<String, Long>(hashes.size)
+        synchronized(monitor) {
+            for (sha in hashes) {
+                check(job, sha)
+                index[job to sha]?.manifest?.blobs?.firstOrNull { it.sha == sha }?.let { found[sha] = it.bytes }
+            }
+        }
+        val remaining = hashes - found.keys
+        if (remaining.isNotEmpty()) found += external.sizes(job, remaining)
+        return found
+    }
     override fun size(job: Long, sha: String): Long {
         check(job, sha)
         return synchronized(monitor) { index[job to sha]?.manifest?.blobs?.single { it.sha == sha }?.bytes }
@@ -362,6 +379,11 @@ class ResultJournal(private val root: Path, private val external: ArtifactStore,
     override fun verify(job: Long, sha: String) {
         check(job, sha)
         if (synchronized(monitor) { index.containsKey(job to sha) }) open(job, sha).use { } else external.verify(job, sha)
+    }
+    override fun cloneVerified(job: Long, sha: String, destination: Path): Boolean {
+        check(job, sha)
+        if (synchronized(monitor) { index.containsKey(job to sha) }) return false
+        return external.cloneVerified(job, sha, destination)
     }
     override fun regional(job: Long, sha: String): Boolean {
         check(job, sha)

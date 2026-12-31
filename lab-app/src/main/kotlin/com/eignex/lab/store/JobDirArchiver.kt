@@ -3,14 +3,17 @@ package com.eignex.lab.store
 import com.eignex.lab.domain.JobFileNames
 import com.eignex.lab.util.*
 
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.COPY_ATTRIBUTES
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import kotlin.io.path.invariantSeparatorsPathString
 
 /**
  * Moves ended jobs' directories from [hot] (the internal SSD, `LAB_JOBS`) to [archive] (the spinning volume,
@@ -33,26 +36,61 @@ class JobDirArchiver(
     private val clock: () -> Long = ::now,
     private val storage: JobStorage? = null,
     private val log: (String) -> Unit = { System.err.println("job archive: $it") },
+    /** Whether to leave [job]'s directory on the hot volume for now (e.g. a replay-protected native snapshot). */
+    private val defer: (Long) -> Boolean = { false },
+    /** Whether `nomad/prepared-trees` for [job] is no longer needed and should be omitted rather than copied to the archive. */
+    private val skipPreparedTrees: (Long) -> Boolean = { false },
+    /** Relative paths (slash-separated) already durably stored in the artifact store/tarball and omitted from loose job copies. */
+    private val redundantFiles: (Long) -> Set<String> = { emptySet() },
 ) {
     private data class FileStamp(val size: Long, val mtime: FileTime, val ctime: Any?, val fileKey: Any?, val sha256: String?)
+    private val urgentSizes = HashMap<Long, Pair<Long, Long>>()
 
-    /** Archives eligible jobs, oldest first, at most [limit] per pass. Returns the jobs archived. */
+    /** Archives eligible jobs (largest first when [urgent], oldest first otherwise), at most [limit] per pass. Returns the jobs archived. */
     fun pass(limit: Int = 8): List<Long> {
         require(Files.isDirectory(archive)) { "job archive volume unavailable: $archive" }
         val at = clock()
-        val grace = if (urgent()) 0L else graceMs
-        val candidates = ended().filter { (_, finished) -> at - finished >= grace }.sortedBy { it.second }
+        val isUrgent = urgent()
+        val grace = if (isUrgent) 0L else graceMs
+        val eligible = ended().filter { (_, finished) -> at - finished >= grace }
             .filter { (job, _) -> (Files.isDirectory(hot.resolve(job.toString()), NOFOLLOW_LINKS) ||
-                Files.isDirectory(hot.resolve(".archived-$job"), NOFOLLOW_LINKS)) }
+                Files.isDirectory(hot.resolve(".archived-$job"), NOFOLLOW_LINKS)) && !defer(job) }
+        val candidates = if (isUrgent) {
+            val activeIds = eligible.mapTo(HashSet(eligible.size)) { it.first }
+            urgentSizes.keys.retainAll(activeIds)
+            eligible.sortedWith(compareByDescending<Pair<Long, Long>> { hotJobBytes(it.first, at) }.thenBy { it.second })
+        } else {
+            urgentSizes.clear()
+            eligible.sortedBy { it.second }
+        }
         val archived = mutableListOf<Long>()
         for ((job, finished) in candidates) {
             if (archived.size >= limit || Thread.currentThread().isInterrupted) break
             try {
-                fun move() { archiveJob(job); archived += job }
+                fun move() { archiveJob(job); urgentSizes.remove(job); archived += job }
                 if (storage == null) move() else storage.ifEnded(job, finished, ::move)
             } catch (failure: Exception) { log("job $job kept on the hot volume: ${failure.javaClass.simpleName}: ${failure.message}") }
         }
         return archived
+    }
+
+    private fun hotJobBytes(job: Long, at: Long): Long {
+        urgentSizes[job]?.takeIf { at - it.first < SIZE_CACHE_TTL_MS }?.let { return it.second }
+        val dir = hot.resolve(job.toString()).takeIf { Files.isDirectory(it, NOFOLLOW_LINKS) }
+            ?: hot.resolve(".archived-$job").takeIf { Files.isDirectory(it, NOFOLLOW_LINKS) }
+            ?: return 0L
+        var total = 0L
+        try {
+            Files.walkFileTree(dir, object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isRegularFile) total += attrs.size()
+                    return FileVisitResult.CONTINUE
+                }
+                override fun visitFileFailed(file: Path, exc: java.io.IOException): FileVisitResult = FileVisitResult.CONTINUE
+            })
+        } catch (_: Exception) {}
+        urgentSizes[job] = at to total
+        return total
     }
 
     internal fun archiveJob(job: Long) {
@@ -65,27 +103,38 @@ class JobDirArchiver(
         check(Files.isDirectory(source, NOFOLLOW_LINKS)) { "not a hot directory" }
         val target = archive.resolve(job.toString())
         Files.createDirectories(target)
+        val skipTrees = skipPreparedTrees(job)
+        val redundant = redundantFiles(job)
         val verified = HashMap<Path, FileStamp>()
         val passStartedAt = System.currentTimeMillis()
-        copyMissing(source, target, verified = verified)
+        copyMissing(source, target, verified = verified, skipTrees = skipTrees, redundant = redundant)
         if (!Files.exists(source.resolve(JobFileNames.TRIMMED))) Files.deleteIfExists(target.resolve(JobFileNames.TRIMMED))
         flush(target)
         // One rename takes the hot directory away: from here on every reader and writer resolves the archive copy.
         Files.move(source, retired, ATOMIC_MOVE)
-        finishRetirement(job, recovering = false, verified = verified, copyStartedAt = passStartedAt)
+        finishRetirement(job, recovering = false, verified = verified, copyStartedAt = passStartedAt, skipTrees = skipTrees, redundant = redundant)
     }
 
     /** A crash or copy failure after cutover leaves the original tree here. Always flush on recovery,
      * even if a prior attempt finished copying and failed only at the volume barrier. */
     internal fun finishRetirement(job: Long, recovering: Boolean = true) =
-        finishRetirement(job, recovering, verified = null, copyStartedAt = System.currentTimeMillis())
+        finishRetirement(job, recovering, verified = null, copyStartedAt = System.currentTimeMillis(),
+            skipTrees = skipPreparedTrees(job), redundant = redundantFiles(job))
 
-    private fun finishRetirement(job: Long, recovering: Boolean, verified: Map<Path, FileStamp>?, copyStartedAt: Long) {
+    private fun finishRetirement(
+        job: Long,
+        recovering: Boolean,
+        verified: Map<Path, FileStamp>?,
+        copyStartedAt: Long,
+        skipTrees: Boolean,
+        redundant: Set<String>,
+    ) {
         val retired = hot.resolve(".archived-$job")
         if (!Files.isDirectory(retired, NOFOLLOW_LINKS)) return
         val target = archive.resolve(job.toString())
         check(Files.isDirectory(target, NOFOLLOW_LINKS)) { "archive copy missing for $job" }
-        val changed = copyMissing(retired, target, verified = null, alreadyCopied = verified, copyStartedAt = copyStartedAt)
+        val changed = copyMissing(retired, target, verified = null, alreadyCopied = verified, copyStartedAt = copyStartedAt,
+            skipTrees = skipTrees, redundant = redundant)
         val removedTrimmed = !Files.exists(retired.resolve(JobFileNames.TRIMMED)) && Files.deleteIfExists(target.resolve(JobFileNames.TRIMMED))
         if (changed > 0 || removedTrimmed || recovering) flush(target)
         deleteTree(retired, ignoreMissing = true)
@@ -98,11 +147,13 @@ class JobDirArchiver(
     }
 
     /**
-     * Copies regular files absent from [target] or with changed size/mtime, retaining empty directories. Symbolic links
-     * are recreated with the same target, so a job keeps the links to its prepared sources and corpus outside its
-     * directory (`nomad/prepared-source/<sha>`, `nomad/prepared-corpus`) that later source checks read. An absolute
-     * link into the hot volume, which the move retires, is omitted, and one the archive cannot hold is logged. Lab
-     * locks are omitted; sealed snapshot files, including consumer lock files, are retained.
+     * Copies regular files absent from [target] or with changed size/mtime, retaining genuinely empty directories.
+     * Symbolic links are recreated with the same target, so a job keeps the links to its prepared sources and corpus
+     * outside its directory (`nomad/prepared-source/<sha>`, `nomad/prepared-corpus`) that later source checks read. An
+     * absolute link into the hot volume, which the move retires, is omitted, and one the archive cannot hold is logged.
+     * Lab locks are omitted; sealed snapshot files, including consumer lock files, are retained unless [skipTrees] is
+     * true. Regular files listed in [redundant] are skipped (their bytes live in the packed artifact archive), and
+     * parent directories emptied solely by skipping files are not recreated on the archive volume.
      *
      * When [alreadyCopied] is supplied (the second pass after cutover), unchanged files are skipped purely from hot
      * attributes (or hot-side SHA-256 when written near [copyStartedAt]), avoiding byte-by-byte re-reads from the
@@ -114,18 +165,48 @@ class JobDirArchiver(
         verified: MutableMap<Path, FileStamp>?,
         alreadyCopied: Map<Path, FileStamp>? = null,
         copyStartedAt: Long = System.currentTimeMillis(),
+        skipTrees: Boolean = false,
+        redundant: Set<String> = emptySet(),
     ): Int {
         var copied = 0
-        val files = Files.walk(source).use { paths -> paths.sorted().toList() }
-        for (entry in files) {
+        val nonEmptyDirs = HashSet<Path>()
+        val dirsToCreate = ArrayList<Path>()
+        val entries = ArrayList<Path>()
+        Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (dir != source) {
+                    dir.parent?.let(nonEmptyDirs::add)
+                    if (skipTrees && source.relativize(dir).invariantSeparatorsPathString == JobFileNames.PREPARED_TREES) {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                }
+                return FileVisitResult.CONTINUE
+            }
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                file.parent?.let(nonEmptyDirs::add)
+                entries.add(file)
+                return FileVisitResult.CONTINUE
+            }
+            override fun visitFileFailed(file: Path, exc: java.io.IOException): FileVisitResult = FileVisitResult.CONTINUE
+            override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): FileVisitResult {
+                if (dir != source && dir !in nonEmptyDirs) {
+                    dirsToCreate.add(dir)
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
+        dirsToCreate.sort()
+        entries.sort()
+        for (dir in dirsToCreate) {
+            val relative = source.relativize(dir)
+            if (alreadyCopied != null && relative in alreadyCopied) continue
+            val destination = target.resolve(relative.toString())
+            if (!Files.isDirectory(destination, NOFOLLOW_LINKS)) { Files.createDirectories(destination); copied++ }
+            verified?.set(relative, FileStamp(0, FileTime.fromMillis(0), null, null, null))
+        }
+        for (entry in entries) {
             val relative = source.relativize(entry)
             val destination = target.resolve(relative.toString())
-            if (Files.isDirectory(entry, NOFOLLOW_LINKS)) {
-                if (alreadyCopied != null && relative in alreadyCopied) continue
-                if (!Files.isDirectory(destination, NOFOLLOW_LINKS)) { Files.createDirectories(destination); copied++ }
-                verified?.set(relative, FileStamp(0, FileTime.fromMillis(0), null, null, null))
-                continue
-            }
             if (Files.isSymbolicLink(entry)) {
                 val link = Files.readSymbolicLink(entry)
                 if (link.isAbsolute && link.normalize().startsWith(hot.toAbsolutePath().normalize())) continue
@@ -147,6 +228,8 @@ class JobDirArchiver(
             }
             val attrs = runCatching { Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS) }.getOrNull() ?: continue
             if (!attrs.isRegularFile) continue
+            val relStr = relative.invariantSeparatorsPathString
+            if (relStr in redundant) continue
             val name = entry.fileName.toString()
             val snapshot = relative.startsWith(JobFileNames.PREPARED_TREES) && relative.nameCount > 4 && relative.getName(3).toString() == "tree"
             if (!snapshot && (name.endsWith(".lock") || name.endsWith(".partial") || name.startsWith(".archiving-"))) continue
@@ -212,5 +295,6 @@ class JobDirArchiver(
 
     private companion object {
         const val SAME_TICK_WINDOW_MS = 2000L
+        const val SIZE_CACHE_TTL_MS = 60_000L
     }
 }

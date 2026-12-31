@@ -30,23 +30,59 @@ class ArtifactArchiver(
     private val storage: JobStorage? = null,
     private val log: (String) -> Unit = { System.err.println("artifact archive: $it") },
 ) {
-    /** Archives eligible jobs, oldest first, at most [limit] per pass. Returns the jobs archived. */
+    private val urgentSizes = HashMap<Long, Pair<Long, Long>>()
+
+    /** Archives eligible jobs (largest first when [urgent], oldest first otherwise), at most [limit] per pass. Returns the jobs archived. */
     fun pass(limit: Int = 8): List<Long> {
         require(Files.isDirectory(archive)) { "artifact archive volume unavailable: $archive" }
         val at = clock()
-        val grace = if (urgent()) 0L else graceMs
-        val candidates = ended().filter { (_, finished) -> at - finished >= grace }.sortedBy { it.second }
+        val isUrgent = urgent()
+        val grace = if (isUrgent) 0L else graceMs
+        val eligible = ended().filter { (_, finished) -> at - finished >= grace }
             .filter { (job, _) -> (Files.isDirectory(hot.resolve(job.toString()), NOFOLLOW_LINKS) ||
                 Files.isDirectory(hot.resolve(".archive-link-$job"), NOFOLLOW_LINKS)) && !pending(job) }
+        val candidates = if (isUrgent) {
+            val activeIds = eligible.mapTo(HashSet(eligible.size)) { it.first }
+            urgentSizes.keys.retainAll(activeIds)
+            eligible.sortedWith(compareByDescending<Pair<Long, Long>> { hotJobBytes(it.first, at) }.thenBy { it.second })
+        } else {
+            urgentSizes.clear()
+            eligible.sortedBy { it.second }
+        }
         val archived = mutableListOf<Long>()
         for ((job, finished) in candidates) {
             if (archived.size >= limit || Thread.currentThread().isInterrupted) break
             try {
-                fun move() { archiveJob(job); archived += job }
+                fun move() { archiveJob(job); urgentSizes.remove(job); archived += job }
                 if (storage == null) move() else storage.ifEnded(job, finished, ::move)
             } catch (failure: Exception) { log("job $job kept on the hot store: ${failure.javaClass.simpleName}: ${failure.message}") }
         }
         return archived
+    }
+
+    private fun hotJobBytes(job: Long, at: Long): Long {
+        urgentSizes[job]?.takeIf { at - it.first < SIZE_CACHE_TTL_MS }?.let { return it.second }
+        val dir = hot.resolve(job.toString()).takeIf { Files.isDirectory(it, NOFOLLOW_LINKS) }
+            ?: hot.resolve(".archive-link-$job").takeIf { Files.isDirectory(it, NOFOLLOW_LINKS) }
+            ?: return 0L
+        val total = runCatching {
+            val bulk = MacDirectoryEntries.read(dir) { if (Thread.currentThread().isInterrupted) throw InterruptedException() }
+            if (bulk != null) {
+                bulk.sumOf { if (it.regular && !it.name.endsWith(".lock") && !it.name.endsWith(".partial") && !it.name.startsWith(".")) it.bytes else 0L }
+            } else {
+                Files.list(dir).use { entries ->
+                    var sum = 0L
+                    for (entry in entries) {
+                        val name = entry.fileName.toString()
+                        if (name.endsWith(".lock") || name.endsWith(".partial") || name.startsWith(".")) continue
+                        if (Files.isRegularFile(entry, NOFOLLOW_LINKS)) sum += Files.size(entry)
+                    }
+                    sum
+                }
+            }
+        }.getOrDefault(0L)
+        urgentSizes[job] = at to total
+        return total
     }
 
     internal fun archiveJob(job: Long) {
@@ -117,5 +153,9 @@ class ArtifactArchiver(
             copied++
         }
         return copied
+    }
+
+    private companion object {
+        const val SIZE_CACHE_TTL_MS = 60_000L
     }
 }

@@ -69,7 +69,12 @@ internal fun Route.jobRoutes(services: ApiServices) {
                     if (job.backend == Backend.NOMAD && job.status.isActive)
                         jobNodes(config.status, store, listOf(job.id), services.capacitySettings.get())[job.id].orEmpty() else emptyList()
                 }
-                val files = timings.measure("files") { JobDirView.read(config.paths, job, showCommands, failedOnly) }
+                val files = timings.measure("files") {
+                    JobDirView.read(config.paths, job, showCommands, failedOnly,
+                        acceptedOutputs = { indices ->
+                            if (job.backend == Backend.NOMAD) services.acceptedFiles.commandOutputSizes(job.id, indices) else emptyMap()
+                        })
+                }
                 val parallelism = timings.measure("parallelism") {
                     if (job.runsOnNomad && job.status.isActive)
                         store.execution.parallelism(listOf(job.id))[job.id] ?: JobParallelism() else null

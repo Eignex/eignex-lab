@@ -400,10 +400,12 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
     }
 
     /**
-     * Jobs whose preparation `benchPlan` / `armPlans` / `benchDescriptor` / `corpus` may still be needed by
-     * [com.eignex.lab.execution.Confirmations] (latest 2 finished runs per schedule + sweep fingerprint) or by an
-     * active (`QUEUED`/`RUNNING`) job's `bench.replayJobs`.
+     * Jobs whose preparation `benchPlan` / `armPlans` / `benchDescriptor` / `corpus` / native prepared trees may still
+     * be needed by [com.eignex.lab.execution.Confirmations] (latest 2 finished runs per schedule + sweep fingerprint)
+     * or by an active (`QUEUED`/`RUNNING`) job's `bench.replayJobs`.
      */
+    internal fun replayProtectedJobIds(): Set<Long> = store.executionRead { it.replayProtectedJobIds() }
+
     private fun Tx.replayProtectedJobIds(): Set<Long> {
         val protectedIds = HashSet<Long>()
         for (expJson in sqlRows("SELECT experiment FROM jobs WHERE status IN ('QUEUED', 'RUNNING') AND experiment IS NOT NULL") { it.getString(1) }) {

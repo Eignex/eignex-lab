@@ -52,7 +52,8 @@ class Runner(
                 .onFailure { println("references: ${describeFailure(it)}") }
             runCatching { store.references.bindLabSources(store.plans::scoringCases) }
         }
-        // Ended jobs live on the archive volume once archived; that is the space trimming keeps free.
+        // Ended jobs live on the archive volume once archived; keep trimming both the archive and, as a low-disk safety
+        // net in case archiving pauses or falls behind, the hot jobs directory on the internal SSD.
         val trimmed = config.jobsArchive ?: config.jobsDir
         val storage = JobStorage(config.paths, store)
         JobTrim(trimmed, store::ended, { freeBytes(trimmed) }, ::log,
@@ -60,6 +61,13 @@ class Runner(
             criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
             maxAgeMs = config.trimAgeMs, storage = storage, gentle = config.jobsArchive != null,
             volumesRoot = config.volumesRoot).start()
+        if (config.jobsArchive != null) {
+            JobTrim(config.jobsDir, store::ended, { freeBytes(config.jobsDir) }, ::log,
+                held = { store.holds.active().mapTo(HashSet()) { it.job } }, graceMs = config.trimGraceMs,
+                criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
+                maxAgeMs = config.trimAgeMs, storage = storage, gentle = false,
+                volumesRoot = config.volumesRoot).start("job-trim-hot")
+        }
         if (config.jobRetentionMs > 0) JobRetention(store::ended, config.jobRetentionMs,
             held = { store.holds.active().mapTo(HashSet()) { it.job } },
             forget = { id -> storage.delete(id, respectHolds = true, log = ::println) }).start()

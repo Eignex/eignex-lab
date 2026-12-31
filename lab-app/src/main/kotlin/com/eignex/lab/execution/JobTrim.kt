@@ -96,8 +96,8 @@ class JobTrim(
     }
 
     /** Run [run] now and then every [INTERVAL_MIN] minutes, on a daemon thread. */
-    fun start() {
-        Executors.newSingleThreadScheduledExecutor { Thread(it, "job-trim").apply { isDaemon = true } }
+    fun start(threadName: String = "job-trim") {
+        Executors.newSingleThreadScheduledExecutor { Thread(it, threadName).apply { isDaemon = true } }
             .scheduleWithFixedDelay({ runCatching { run() }.onFailure { println("job trim: ${it.message}") } }, 1, INTERVAL_MIN, TimeUnit.MINUTES)
     }
     private fun jobDir(id: Long) = jobsDir.resolve(id.toString())
