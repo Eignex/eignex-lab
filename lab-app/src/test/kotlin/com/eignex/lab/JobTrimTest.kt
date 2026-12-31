@@ -432,5 +432,29 @@ class JobTrimTest {
         assertTrue(trimByAge.run() > 0L)
         assertFalse(Files.exists(artArchive.resolve("$prunedFirstId")))
         assertEquals("""{"prunedFirst":true}""", Files.readString(jobsArchive.resolve("$prunedFirstId/cases/0/record.json")))
+
+        // A failing older stage-2 candidate does not head-of-line block pruning a newer healthy job.
+        val (blockedId, _, _) = createArchivedJob("blocked-stage2", "b\n".repeat(200), """{"blocked":true}""")
+        val (healthyId, _, _) = createArchivedJob("healthy-stage2", "h\n".repeat(200), """{"healthy":true}""")
+        store.execution.markIngested(blockedId, ExecutionStore.PREPARATION)
+        store.execution.markIngested(healthyId, ExecutionStore.PREPARATION)
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE jobs SET finished_at = ? WHERE id = ?").use { ps ->
+                ps.setLong(1, now - 96 * day); ps.setLong(2, blockedId); ps.executeUpdate()
+                ps.setLong(1, now - 95 * day); ps.setLong(2, healthyId); ps.executeUpdate()
+            }
+        }
+        val skipped = store.executionMaintenance.pruneEndedResults(
+            doneBefore = now - day,
+            artifactsBefore = now - 90 * day,
+            now = now,
+            beforeArtifactPrune = { id ->
+                if (id == blockedId) false else storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) }
+            },
+        )
+        assertEquals(1, skipped)
+        assertTrue(store.execution.acceptedArtifacts(blockedId).isNotEmpty(), "deferred older job stays eligible for later retry")
+        assertTrue(store.execution.acceptedArtifacts(healthyId).isEmpty(), "newer healthy job still completes stage-2 pruning")
+        assertEquals("""{"healthy":true}""", Files.readString(jobsArchive.resolve("$healthyId/cases/0/record.json")))
     }
 }

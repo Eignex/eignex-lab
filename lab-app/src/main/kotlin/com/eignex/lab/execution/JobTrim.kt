@@ -254,6 +254,10 @@ internal class JobArtifactTrimmer(
     private fun jobsArchiveMounted(): Boolean =
         paths.jobsArchive?.let { VolumeProbes.mountPointOf(it, paths.volumesRoot)?.let(mounted) != false } ?: true
 
+    /** Whether every configured archive volume needed for kept-artifact preservation is currently mounted. */
+    internal fun volumesReady(): Boolean =
+        jobsArchiveMounted() && (paths.artifactArchive == null || archiveMounted())
+
     /**
      * Preserves any [JobTrim.keeps] accepted artifacts into [id]'s job directory before stage-2 result pruning drops
      * the job's DB artifact mappings. Returns false if a required archive volume is unmounted or an I/O failure
@@ -261,8 +265,7 @@ internal class JobArtifactTrimmer(
      */
     internal fun prepareForArtifactPrune(id: Long): Boolean {
         if (store.jobStatus(id) != Status.DONE) return true
-        if (!jobsArchiveMounted()) return false
-        if (paths.artifactArchive != null && !archiveMounted()) return false
+        if (!volumesReady()) return false
         if (!exists(id)) return true
         val dir = paths.jobDir(id)
         if (!Files.isDirectory(dir)) return true

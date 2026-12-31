@@ -305,28 +305,44 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
         beforeArtifactPrune: (Long) -> Boolean = { true },
     ): Int {
         if (!idle()) return 0
-        val stage2Candidate = if (artifactsBefore != null) {
-            store.executionRead { db ->
-                val replayProtected = db.replayProtectedJobIds()
-                val excludeReplay = if (replayProtected.isEmpty()) "" else " AND j.id NOT IN (${replayProtected.joinToString(",") { "?" }})"
-                val args = (listOf<Any>(artifactsBefore, now) + replayProtected).toTypedArray()
-                db.sqlRows(
-                    """SELECT j.id FROM jobs j
-                        WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
-                          AND j.finished_at < ?
-                          AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.job_id = j.id AND h.expires_at > ?)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM iteration_attempts a
-                              WHERE a.job_id = j.id AND a.state = 'committed'
-                                AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
-                          )$excludeReplay
-                        ORDER BY j.finished_at ASC LIMIT 1""",
-                    *args,
-                ) { it.getLong(1) }.firstOrNull()
+        var chosenStage2: Long? = null
+        if (artifactsBefore != null) {
+            var afterFinished = Long.MIN_VALUE
+            var afterId = Long.MIN_VALUE
+            while (chosenStage2 == null && idle()) {
+                val batch = store.executionRead { db ->
+                    val replayProtected = db.replayProtectedJobIds()
+                    val excludeReplay = if (replayProtected.isEmpty()) "" else " AND j.id NOT IN (${replayProtected.joinToString(",") { "?" }})"
+                    val args = (listOf<Any>(artifactsBefore, now, afterFinished, afterFinished, afterId) + replayProtected).toTypedArray()
+                    db.sqlRows(
+                        """SELECT j.id, j.finished_at FROM jobs j
+                            WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2
+                              AND j.finished_at < ?
+                              AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.job_id = j.id AND h.expires_at > ?)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM iteration_attempts a
+                                  WHERE a.job_id = j.id AND a.state = 'committed'
+                                    AND NOT EXISTS (SELECT 1 FROM execution_ingestion i WHERE i.job_id = a.job_id AND i.iteration_id = a.iteration_id)
+                              )
+                              AND (j.finished_at > ? OR (j.finished_at = ? AND j.id > ?))$excludeReplay
+                            ORDER BY j.finished_at ASC, j.id ASC LIMIT 32""",
+                        *args,
+                    ) { it.getLong(1) to it.getLong(2) }
+                }
+                if (batch.isEmpty()) break
+                for ((jobId, finishedAt) in batch) {
+                    if (!idle()) return 0
+                    if (beforeArtifactPrune(jobId)) {
+                        chosenStage2 = jobId
+                        break
+                    }
+                    afterFinished = finishedAt
+                    afterId = jobId
+                }
             }
-        } else null
-        val candidate = if (stage2Candidate != null && beforeArtifactPrune(stage2Candidate)) {
-            PruneTarget(stage2Candidate, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false)
+        }
+        val candidate = if (chosenStage2 != null) {
+            PruneTarget(chosenStage2, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false)
         } else {
             store.executionRead { db ->
                 val replayProtected = db.replayProtectedJobIds()

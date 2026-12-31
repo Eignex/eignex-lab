@@ -100,14 +100,20 @@ class Runner(
                 if (slimmed > 0) println("slimmed $slimmed batches of committed results to their metadata")
                 if (!stopping) store.executionMaintenance.markBackfillDone(ExecutionMaintenance.SLIM_RESULTS_BACKFILL)
             }
+            val deferredStage2 = HashSet<Long>()
             val prunedResults = drain(50) {
                 store.executionMaintenance.pruneEndedResults(
                     doneBefore = now - MS_PER_DAY,
-                    artifactsBefore = now - maxOf(config.trimAgeMs, MS_PER_DAY),
+                    artifactsBefore = if (archiveTrimmer.volumesReady()) now - maxOf(config.trimAgeMs, MS_PER_DAY) else null,
                     now = now,
                     pauseMs = 20L,
                     idle = { !stopping },
-                    beforeArtifactPrune = { id -> storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) } },
+                    beforeArtifactPrune = { id ->
+                        if (id in deferredStage2) false
+                        else storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) }.also { ok ->
+                            if (!ok) deferredStage2 += id
+                        }
+                    },
                 )
             }
             if (prunedResults > 0) println("pruned committed attempt results for $prunedResults done jobs")
