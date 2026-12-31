@@ -302,11 +302,12 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
         rowBatch: Int = 500,
         pauseMs: Long = 0L,
         idle: () -> Boolean = { true },
+        beforeArtifactPrune: (Long) -> Boolean = { true },
     ): Int {
         if (!idle()) return 0
-        val candidate = store.executionRead { db ->
-            val replayProtected = db.replayProtectedJobIds()
-            val stage2 = if (artifactsBefore != null) {
+        val stage2Candidate = if (artifactsBefore != null) {
+            store.executionRead { db ->
+                val replayProtected = db.replayProtectedJobIds()
                 val excludeReplay = if (replayProtected.isEmpty()) "" else " AND j.id NOT IN (${replayProtected.joinToString(",") { "?" }})"
                 val args = (listOf<Any>(artifactsBefore, now) + replayProtected).toTypedArray()
                 db.sqlRows(
@@ -322,10 +323,13 @@ class ExecutionMaintenance internal constructor(private val store: Store) {
                         ORDER BY j.finished_at ASC LIMIT 1""",
                     *args,
                 ) { it.getLong(1) }.firstOrNull()
-            } else null
-            if (stage2 != null) {
-                PruneTarget(stage2, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false)
-            } else {
+            }
+        } else null
+        val candidate = if (stage2Candidate != null && beforeArtifactPrune(stage2Candidate)) {
+            PruneTarget(stage2Candidate, stage = PRUNE_STAGE_ARTIFACTS, replayProtected = false)
+        } else {
+            store.executionRead { db ->
+                val replayProtected = db.replayProtectedJobIds()
                 val stage1 = db.sqlRows(
                     """SELECT j.id FROM jobs j
                         WHERE j.status = 'DONE' AND j.finished_at IS NOT NULL AND j.results_pruned < 2

@@ -398,5 +398,39 @@ class JobTrimTest {
         assertTrue(Files.exists(failedDir.resolve(JobTrim.MARKER)))
         assertFalse(Files.exists(failedDir.resolve("0.out")), "loose job dir bulk is still trimmed")
         assertTrue(localArtifacts.contains(failedJob, bundleSha), "retryable FAILED job retains its artifact store")
+
+        // Stage-2 result pruning preserves kept artifacts into jobs/<id> before dropping DB mappings, and defers while unmounted.
+        val (prunedFirstId, _, _) = createArchivedJob("pruned-first", "prune raw\n".repeat(200), """{"prunedFirst":true}""")
+        store.execution.markIngested(prunedFirstId, ExecutionStore.PREPARATION)
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE jobs SET finished_at = ? WHERE id = ?").use { ps ->
+                ps.setLong(1, now - 95 * day); ps.setLong(2, prunedFirstId); ps.executeUpdate()
+            }
+        }
+        rosMounted = false
+        val deferred = store.executionMaintenance.pruneEndedResults(
+            doneBefore = now - day,
+            artifactsBefore = now - 90 * day,
+            now = now,
+            beforeArtifactPrune = { id -> storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) } },
+        )
+        assertEquals(1, deferred, "stage-1 metadata pruning still runs while stage-2 defers for unmounted archive")
+        assertTrue(store.execution.acceptedArtifacts(prunedFirstId).isNotEmpty(), "artifact mappings stay intact until archive is mounted")
+
+        rosMounted = true
+        val stage2 = store.executionMaintenance.pruneEndedResults(
+            doneBefore = now - day,
+            artifactsBefore = now - 90 * day,
+            now = now,
+            beforeArtifactPrune = { id -> storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) } },
+        )
+        assertEquals(1, stage2)
+        assertTrue(store.execution.acceptedArtifacts(prunedFirstId).isEmpty(), "stage-2 dropped DB mappings")
+        assertEquals("""{"prunedFirst":true}""", Files.readString(jobsArchive.resolve("$prunedFirstId/cases/0/record.json")),
+            "kept record was preserved into jobs/<id> before stage-2 dropped mappings")
+        // Now JobTrim retires archive.tar cleanly even though acceptedArtifacts() is empty, leaving the preserved record intact.
+        assertTrue(trimByAge.run() > 0L)
+        assertFalse(Files.exists(artArchive.resolve("$prunedFirstId")))
+        assertEquals("""{"prunedFirst":true}""", Files.readString(jobsArchive.resolve("$prunedFirstId/cases/0/record.json")))
     }
 }

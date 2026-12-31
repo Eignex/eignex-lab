@@ -251,6 +251,30 @@ internal class JobArtifactTrimmer(
     private fun archiveMounted(): Boolean =
         paths.artifactArchive?.let { VolumeProbes.mountPointOf(it, paths.volumesRoot)?.let(mounted) != false } ?: false
 
+    private fun jobsArchiveMounted(): Boolean =
+        paths.jobsArchive?.let { VolumeProbes.mountPointOf(it, paths.volumesRoot)?.let(mounted) != false } ?: true
+
+    /**
+     * Preserves any [JobTrim.keeps] accepted artifacts into [id]'s job directory before stage-2 result pruning drops
+     * the job's DB artifact mappings. Returns false if a required archive volume is unmounted or an I/O failure
+     * prevented preservation so stage-2 pruning defers until preservation succeeds.
+     */
+    internal fun prepareForArtifactPrune(id: Long): Boolean {
+        if (store.jobStatus(id) != Status.DONE) return true
+        if (!jobsArchiveMounted()) return false
+        if (paths.artifactArchive != null && !archiveMounted()) return false
+        if (!exists(id)) return true
+        val dir = paths.jobDir(id)
+        if (!Files.isDirectory(dir)) return true
+        return try {
+            preserveKept(id, dir)
+            true
+        } catch (failure: Exception) {
+            report("job trim: deferred result-mapping prune for job $id: ${failure.javaClass.simpleName}: ${failure.message}")
+            false
+        }
+    }
+
     override fun exists(id: Long): Boolean {
         val name = id.toString()
         val hotEntry = hotArtifacts.resolve(name)

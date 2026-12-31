@@ -57,14 +57,14 @@ class Runner(
         val trimmed = config.jobsArchive ?: config.jobsDir
         val storage = JobStorage(config.paths, store)
         val localArtifacts = LocalArtifactStore(config.dataDir.resolve("nomad/artifacts"))
+        val archiveTrimmer = JobArtifactTrimmer(config.paths, store, localArtifacts, includeArchiveBytes = true)
         val heldForTrim = { store.holds.active().mapTo(HashSet()) { it.job } }
         val protectedForTrim = { store.executionMaintenance.replayProtectedJobIds() }
         JobTrim(trimmed, store::ended, { freeBytes(trimmed) }, ::log,
             held = heldForTrim, replayProtected = protectedForTrim, graceMs = config.trimGraceMs,
             criticalFreeBytes = config.trimCriticalFreeBytes, targetFreeBytes = config.jobsTargetFreeBytes,
             maxAgeMs = config.trimAgeMs, storage = storage, gentle = config.jobsArchive != null,
-            volumesRoot = config.volumesRoot,
-            artifacts = JobArtifactTrimmer(config.paths, store, localArtifacts, includeArchiveBytes = true)).start()
+            volumesRoot = config.volumesRoot, artifacts = archiveTrimmer).start()
         if (config.jobsArchive != null) {
             JobTrim(config.jobsDir, store::ended, { freeBytes(config.jobsDir) }, ::log,
                 held = heldForTrim, replayProtected = protectedForTrim, graceMs = config.trimGraceMs,
@@ -107,6 +107,7 @@ class Runner(
                     now = now,
                     pauseMs = 20L,
                     idle = { !stopping },
+                    beforeArtifactPrune = { id -> storage.withLock(id) { archiveTrimmer.prepareForArtifactPrune(id) } },
                 )
             }
             if (prunedResults > 0) println("pruned committed attempt results for $prunedResults done jobs")
