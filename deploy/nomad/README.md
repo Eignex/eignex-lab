@@ -241,9 +241,9 @@ and records its inode/ctime receipt in the same pass. Warm reuse prunes generate
 changed sealed files still force a fresh private copy. Repository manifests own build outputs; workers retain the complete approved inventory for every repository. `worker staging timing` separates inputs, workspace, setup,
 sealing and the executing-phase notification so cold compilation is distinguishable from filesystem overhead.
 Input downloads use bounded ranges and resume without rerunning captured cases. Accepted artifacts remain in the
-artifact store (and pack into one sequential `archive.tar` on archive) without creating loose duplicate copies in
-`jobs/<id>/`, except per-case `.termination` markers, `Work.Profile` captures and `Work.Script` outputs; source checks
-are recorded durably. A coordinator restart replays ingestion
+artifact store (and pack into one sequential `archive.tar` with per-entry gzip for compressible blobs on archive)
+without creating loose duplicate copies in `jobs/<id>/`, except per-case `.termination` markers, `Work.Profile`
+captures and `Work.Script` outputs; source checks are recorded durably. A coordinator restart replays ingestion
 and pending checks rather than resetting claims. Worker or allocation loss fences the old credentials and reruns only
 unfinished iterations on another compatible node. Repeated infrastructure losses never exhaust an experiment or
 discard accepted preparation/results. Recovery uses fresh sessions under the same concurrency, CPU/memory and capacity

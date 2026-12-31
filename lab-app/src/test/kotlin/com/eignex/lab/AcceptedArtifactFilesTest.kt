@@ -357,4 +357,39 @@ class AcceptedArtifactFilesTest {
         Files.writeString(lab.root.resolve(JobFileNames.TRIMMED), "trimmed")
         assertTrue(reader.commandOutputSizes(lab.job, listOf(0, 1)).isEmpty())
     }
+
+    @Test fun `gzip-packed archived artifacts serve exact uncompressed bytes, sizes, ETag and tail over HTTP`() = testApplication {
+        val logBody = buildString { repeat(400) { append("line $it: status=OPTIMAL obj=100\n") } }
+        val lab = Lab(initialCommit = false)
+        val logSha = ExecutionStore.digest(logBody)
+        lab.blobs.put(lab.job, logSha, logBody.length.toLong(), 0, logBody.byteInputStream())
+        lab.commitAccepted(mapOf("0.out" to logSha, "cases/0/out/solver.log" to logSha))
+        lab.store.finish(lab.job, Status.DONE)
+        val archiveRoot = Files.createDirectories(testDir("gzip-pack-http"))
+        val hotArtifacts = lab.config.dataDir.resolve("nomad/artifacts")
+        val archiver = ArtifactArchiver(hotArtifacts, archiveRoot, lab.store::ended, { false }, graceMs = 0,
+            swap = { first, second ->
+                val parked = first.resolveSibling(".swap-${first.fileName}")
+                Files.move(first, parked); Files.move(second, first); Files.move(parked, second)
+            }, flush = {})
+        assertEquals(listOf(lab.job), archiver.pass())
+        val entry = assertNotNull(ArtifactPack.load(archiveRoot.resolve("${lab.job}"))?.index?.entries?.get(logSha))
+        assertTrue(entry.gzip)
+        assertTrue(assertNotNull(entry.storedBytes) < logBody.length / 4)
+
+        application { api(lab.services) }
+        val files = Json.decodeFromString<List<FileEntry>>(client.get("/jobs/${lab.job}/files").bodyAsText())
+        val listed = files.single { it.path == "cases/0/out/solver.log" }
+        assertEquals(logBody.length.toLong(), listed.bytes)
+        assertEquals(logSha, listed.sha256)
+
+        val full = client.get("/jobs/${lab.job}/files/cases/0/out/solver.log")
+        assertEquals(HttpStatusCode.OK, full.status)
+        assertEquals(logBody, full.bodyAsText())
+        assertEquals("\"$logSha\"", full.headers[HttpHeaders.ETag])
+
+        val tail = client.get("/jobs/${lab.job}/files/0.out?tail=25")
+        assertEquals(HttpStatusCode.OK, tail.status)
+        assertEquals(logBody.takeLast(25), tail.bodyAsText())
+    }
 }

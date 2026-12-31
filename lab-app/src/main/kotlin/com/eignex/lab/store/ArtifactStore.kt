@@ -117,7 +117,7 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
     }
 
     private data class CachedPack(val indexMeta: TreeVerification.FileMetadata, val tarMeta: TreeVerification.FileMetadata, val loaded: ArtifactPack.Loaded)
-    private data class PackedKey(val tar: Path, val offset: Long, val bytes: Long, val sha: String)
+    private data class PackedKey(val tar: Path, val offset: Long, val bytes: Long, val sliceBytes: Long, val gzip: Boolean, val sha: String)
 
     internal constructor(root: Path, verification: ArtifactFileVerification) : this(root) { this.verification = verification }
     private fun directory(job: Long): Path { require(job > 0); return root.resolve(job.toString()) }
@@ -157,7 +157,7 @@ class LocalArtifactStore(private val root: Path, private val maxBytes: Long = 32
             ArtifactPack.verify(tar, entry, sha)
             return
         }
-        val key = PackedKey(tar.toAbsolutePath().normalize(), entry.offset, entry.bytes, sha)
+        val key = PackedKey(tar.toAbsolutePath().normalize(), entry.offset, entry.bytes, entry.sliceBytes, entry.gzip, sha)
         if (synchronized(verifiedPacked) { verifiedPacked[key] == before }) return
         synchronized(verifiedPacked) { verifiedPacked.remove(key) }
         ArtifactPack.verify(tar, entry, sha)
