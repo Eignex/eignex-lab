@@ -257,14 +257,16 @@ internal class JobArtifactTrimmer(
         val hotRetired = hotArtifacts.resolve(".archive-link-$name")
         val canTouchArchive = archiveMounted()
         if (Files.isSymbolicLink(hotEntry) && !canTouchArchive) return false
-        if (Files.isDirectory(hotEntry, LinkOption.NOFOLLOW_LINKS) || Files.isDirectory(hotRetired, LinkOption.NOFOLLOW_LINKS)) return true
-        if (!canTouchArchive) return false
-        if (Files.exists(hotEntry, LinkOption.NOFOLLOW_LINKS)) return true
-        val cold = paths.artifactArchive?.resolve(name)
-        return cold != null && Files.exists(cold, LinkOption.NOFOLLOW_LINKS)
+        val hasFiles = Files.isDirectory(hotEntry, LinkOption.NOFOLLOW_LINKS) ||
+            Files.isDirectory(hotRetired, LinkOption.NOFOLLOW_LINKS) ||
+            (canTouchArchive && (Files.exists(hotEntry, LinkOption.NOFOLLOW_LINKS) ||
+                paths.artifactArchive?.resolve(name)?.let { Files.exists(it, LinkOption.NOFOLLOW_LINKS) } == true))
+        // Only DONE jobs retire their artifact store: FAILED/CANCELLED jobs remain retryable and may reuse preparation/source bundles.
+        return hasFiles && store.jobStatus(id) == Status.DONE
     }
 
     override fun bytes(id: Long): Long {
+        if (store.jobStatus(id) != Status.DONE) return 0L
         val name = id.toString()
         val hotEntry = hotArtifacts.resolve(name)
         val hotRetired = hotArtifacts.resolve(".archive-link-$name")
@@ -281,14 +283,19 @@ internal class JobArtifactTrimmer(
     }
 
     override fun preserveKept(id: Long, jobDir: Path) {
-        val hotEntry = hotArtifacts.resolve(id.toString())
+        if (store.jobStatus(id) != Status.DONE) return
+        val nameId = id.toString()
+        val hotEntry = hotArtifacts.resolve(nameId)
+        val hotRetired = hotArtifacts.resolve(".archive-link-$nameId")
         val canTouchArchive = archiveMounted()
         if (Files.isSymbolicLink(hotEntry) && !canTouchArchive) return
         val accepted = store.execution.acceptedArtifacts(id)
         if (accepted.isEmpty()) return
-        val sourceStore = if (Files.exists(hotEntry, LinkOption.NOFOLLOW_LINKS)) artifacts
-            else if (canTouchArchive) paths.artifactArchive?.let(::LocalArtifactStore) ?: artifacts
-            else return
+        val sourceStore = when {
+            Files.exists(hotEntry, LinkOption.NOFOLLOW_LINKS) -> artifacts
+            canTouchArchive -> paths.artifactArchive?.let(::LocalArtifactStore)
+            else -> null
+        }
         val normalizedRoot = jobDir.toAbsolutePath().normalize()
         artifactLoop@ for ((name, sha) in accepted) {
             if (!sha.matches(SHA256)) continue
@@ -303,11 +310,19 @@ internal class JobArtifactTrimmer(
             }
             if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) continue
             if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && runCatching { hashFile(target) == sha }.getOrDefault(false)) continue
-            if (!sourceStore.contains(id, sha)) continue
+            val fromStore = sourceStore != null && sourceStore.contains(id, sha)
+            val retiredBlob = if (fromStore) null else hotRetired.resolve(sha).takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
+            if (!fromStore && retiredBlob == null) continue
             Files.createDirectories(target.parent)
             val staging = target.parent.resolve(".trim-keep-${UUID.randomUUID()}.tmp")
             try {
-                sourceStore.open(id, sha, verify = true).use { input -> Files.copy(input, staging, REPLACE_EXISTING) }
+                if (fromStore) {
+                    sourceStore.open(id, sha, verify = true).use { input -> Files.copy(input, staging, REPLACE_EXISTING) }
+                } else {
+                    val actual = hashFile(retiredBlob!!)
+                    check(actual == sha) { "retired artifact checksum mismatch for $id/$sha" }
+                    Files.copy(retiredBlob, staging, REPLACE_EXISTING)
+                }
                 Files.move(staging, target, ATOMIC_MOVE, REPLACE_EXISTING)
             } catch (failure: IllegalStateException) {
                 report("job trim: skipped corrupt kept artifact $id/$name ($sha): ${failure.message}")
@@ -318,6 +333,7 @@ internal class JobArtifactTrimmer(
     }
 
     override fun remove(id: Long): Long {
+        if (store.jobStatus(id) != Status.DONE) return 0L
         val name = id.toString()
         val hotEntry = hotArtifacts.resolve(name)
         val hotRetired = hotArtifacts.resolve(".archive-link-$name")

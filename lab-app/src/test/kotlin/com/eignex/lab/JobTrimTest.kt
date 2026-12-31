@@ -349,5 +349,54 @@ class JobTrimTest {
             { _, _ -> }, { now }, maxAgeMs = 90 * day, storage = storage, volumesRoot = volumes, mounted = { rosMounted }, artifacts = hotTrimmer)
         assertEquals(0L, trimHotLowDisk.run())
         assertTrue(Files.exists(artArchive.resolve("$hotOnlyJob/${ArtifactPack.TAR_NAME}")), "SSD pressure must not delete an already-archived tarball on Ros")
+
+        // Retired .archive-link-<id> (left by an interrupted post-swap archive) still has its kept records rescued before deletion.
+        val lateJob = store.create("late-retired", "main", emptyList(), experiment = ExperimentSpec("late-retired"))
+        val lateRaw = "late raw\n".repeat(100); val lateRawSha = ExecutionStore.digest(lateRaw)
+        val lateRecord = """{"late":true}"""; val lateRecordSha = ExecutionStore.digest(lateRecord)
+        localArtifacts.put(lateJob, lateRawSha, lateRaw.length.toLong(), 0, lateRaw.byteInputStream())
+        val lateToken = ExecutionStore.token()
+        store.execution.createSession("prep-$lateJob", lateJob, ExecutionClass.PREPARE, "release", ResourceBudget(1000, 1024), lateToken, "{}", 1000)
+        store.execution.bind("prep-$lateJob", lateToken, "alloc", "node", "release", 1001)
+        val lateOwner = store.execution.claim("prep-$lateJob", lateToken, "alloc", 1002)!!.owner
+        store.execution.phase(lateOwner, "uploading", 1003)
+        val lateMap = mapOf("cases/0/out/raw.out" to lateRawSha, "cases/0/record.json" to lateRecordSha)
+        store.execution.commit(lateOwner, IterationResult(emptyList(), lateMap, preparation = PreparationResult(emptyList(), emptyList(), artifacts = lateMap)), 1004)
+        store.finish(lateJob, Status.DONE)
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE jobs SET finished_at = ? WHERE id = ?").use { ps ->
+                ps.setLong(1, now - 95 * day); ps.setLong(2, lateJob); ps.executeUpdate()
+            }
+        }
+        Files.createDirectories(jobsArchive.resolve("$lateJob"))
+        Files.writeString(jobsArchive.resolve("$lateJob/job.log"), "done\n")
+        // Pack only lateRaw into archive, then simulate a post-swap crash leaving lateRecord only in .archive-link-<id>.
+        val lateCold = Files.createDirectories(artArchive.resolve("$lateJob"))
+        ArtifactPack.write(lateCold, listOf(config.dataDir.resolve("nomad/artifacts/$lateJob/$lateRawSha")))
+        val retiredDir = config.dataDir.resolve("nomad/artifacts/.archive-link-$lateJob")
+        Files.move(config.dataDir.resolve("nomad/artifacts/$lateJob"), retiredDir)
+        Files.writeString(retiredDir.resolve(lateRecordSha), lateRecord)
+        Files.createSymbolicLink(config.dataDir.resolve("nomad/artifacts/$lateJob"), lateCold)
+        assertTrue(trimByAge.run() > 0L)
+        assertEquals(lateRecord, Files.readString(jobsArchive.resolve("$lateJob/cases/0/record.json")), "late kept record in .archive-link-<id> must be rescued")
+        assertFalse(Files.exists(retiredDir))
+        assertFalse(Files.exists(lateCold))
+
+        // Retryable FAILED/CANCELLED jobs keep their artifact store intact on trim so retry can still serve preparation bundles.
+        val failedJob = store.create("retryable-failed", "main", emptyList(), experiment = ExperimentSpec("retryable-failed"))
+        val bundleBody = "prepared zip".repeat(100); val bundleSha = ExecutionStore.digest(bundleBody)
+        localArtifacts.put(failedJob, bundleSha, bundleBody.length.toLong(), 0, bundleBody.byteInputStream())
+        store.finish(failedJob, Status.FAILED, "boom")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE jobs SET finished_at = ? WHERE id = ?").use { ps ->
+                ps.setLong(1, now - 95 * day); ps.setLong(2, failedJob); ps.executeUpdate()
+            }
+        }
+        val failedDir = Files.createDirectories(jobsArchive.resolve("$failedJob"))
+        Files.writeString(failedDir.resolve("0.out"), "bulk")
+        trimByAge.run()
+        assertTrue(Files.exists(failedDir.resolve(JobTrim.MARKER)))
+        assertFalse(Files.exists(failedDir.resolve("0.out")), "loose job dir bulk is still trimmed")
+        assertTrue(localArtifacts.contains(failedJob, bundleSha), "retryable FAILED job retains its artifact store")
     }
 }
