@@ -53,6 +53,43 @@ class Overhaul1StorageTest {
         }
     }
 
+    @Test fun `pooled WAL reader is evicted and replaced when rollback fails`() {
+        Database(root.resolve("evict.db"), readPoolSize = 1).use { db ->
+            db.write { it.sqlUpdate("CREATE TABLE items (id INTEGER PRIMARY KEY)") }
+            db.write { it.sqlUpdate("INSERT INTO items (id) VALUES (42)") }
+
+            // Hold the single pool slot on one thread, let a second thread block in borrowReader, then break the
+            // borrowed connection so ROLLBACK throws; the reader must be evicted and the waiter must open a fresh one.
+            val borrowed = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                val first = executor.submit<Unit> {
+                    db.read { conn ->
+                        borrowed.countDown()
+                        assertTrue(release.await(5, TimeUnit.SECONDS))
+                        conn.close()
+                    }
+                }
+                assertTrue(borrowed.await(5, TimeUnit.SECONDS))
+                val waiter = executor.submit<Int> {
+                    db.read { conn -> conn.sqlRows("SELECT id FROM items") { it.getInt(1) }.single() }
+                }
+                // Give the waiter a moment to enter borrowReader before discarding the sole reader.
+                Thread.sleep(50)
+                release.countDown()
+                first.get(5, TimeUnit.SECONDS)
+                assertEquals(42, waiter.get(5, TimeUnit.SECONDS))
+            } finally {
+                executor.shutdownNow()
+            }
+
+            // Leaving the reader outside a transaction (so ROLLBACK throws) must also evict it without poisoning the pool.
+            db.read { conn -> conn.createStatement().use { it.execute("COMMIT") } }
+            assertEquals(42, db.read { conn -> conn.sqlRows("SELECT id FROM items") { it.getInt(1) }.single() })
+        }
+    }
+
     @Test fun `read-only repository methods do not block behind the store writer lock`() {
         val store = Store(root.resolve("nonblocking.db"))
         val spec = ExperimentSpec("read-isolation")
