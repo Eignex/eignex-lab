@@ -3895,4 +3895,93 @@ class NomadQueueTest {
         assertEquals(Desired.RUN, store.execution.session(waiting[1].id)!!.desired)
         assertEquals(listOf(2000, 2000, 4000), liveSolves(id).map { it.budget.cpuMillis }.sorted())
     }
+
+    @Test fun `fast running solve within cold-node payback retires unplaced cold sessions and still uses warm capacity`() {
+        val cloud = target(NomadPlatform.LINUX, "cloud-spot").let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(8000, 8), budget = ResourceBudget(8000, 16384, 8)))
+        }
+        val policy = settings.copy(targets = listOf(cloud), maxSessionsPerJob = 8, maxVcpusPerJob = 16, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(CapacityPool("cloud", "cloud-spot", 8, 16384, 4, setOf("arch:x86_64"))))
+        var now = 1_000_000L
+        val id = job(ExperimentSpec("fast-solve", host = Experiments.AWS_HOST))
+        val admission = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now })
+        admission.reconcile(); prepare(id, count = 20); backend.reconcile()
+        admission.reconcile()
+        val initial = liveSolves(id)
+        assertEquals(4, initial.size, "unmeasured job with 0 running workers starts with full fan-out")
+
+        // Bind one 4-vCPU worker and complete 4 fast cases (10s each): 16 unclaimed cases * 10s / 4 = 40s <= 180s payback.
+        val bound = initial.first()
+        control.allocations["fast-alloc"] = NomadAllocation("fast-alloc", bound.nomadJobId, "n1", "running", "run")
+        store.execution.bind(bound.id, solveToken(bound), "fast-alloc", "n1", "release")
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${config.database}").use { conn ->
+            conn.prepareStatement("UPDATE commands SET status = 'DONE', host = 'n1', started_at = ?, finished_at = ? WHERE job_id = ? AND idx < 4").use { ps ->
+                ps.setLong(1, now - 10_000L)
+                ps.setLong(2, now)
+                ps.setLong(3, id)
+                ps.executeUpdate()
+            }
+        }
+
+        // Unplaced cold sessions are retired and no new cold sessions are opened.
+        admission.reconcile()
+        assertEquals(listOf(bound.id), liveSolves(id).map { it.id })
+        assertTrue(initial.drop(1).all { s ->
+            store.execution.reports(id).single { it.session.id == s.id }.observation == COLD_GROWTH_UNNEEDED
+        })
+
+        // If a warm ready cloud node becomes available, the fast job still fills that warm node immediately.
+        control.nodeInventory["warm-fast"] = buildJsonObject {
+            put("ID", "warm-fast"); put("NodeClass", "cloud-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 16384) } }
+        }
+        val warmBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        queue(policy = policy, capacity = cap, admitting = warmBackend, nativeFree = false, clock = { now }).reconcile()
+        assertEquals(3, liveSolves(id).size, "warm node accepts 2 additional 4-vCPU sessions without booting cold nodes")
+    }
+
+    @Test fun `unmeasured solve running on warm capacity caps burst cold demand until probe window elapses`() {
+        val cloud = target(NomadPlatform.LINUX, "cloud-spot").let {
+            it.copy(template = it.template.copy(cpuCapacity = NomadCpuCapacity(8000, 8), budget = ResourceBudget(8000, 16384, 8)))
+        }
+        val policy = settings.copy(targets = listOf(cloud), maxSessionsPerJob = 8, maxVcpusPerJob = 24, localFirstMs = 0)
+        val cap = CapacitySettings(listOf(CapacityPool("cloud", "cloud-spot", 8, 16384, 4, setOf("arch:x86_64"))))
+        var now = 1_000_000L
+        val id = job(ExperimentSpec("warm-probe", host = Experiments.AWS_HOST))
+        val prepQueue = queue(policy = policy, capacity = cap, nativeFree = false, clock = { now })
+        prepQueue.reconcile(); prepare(id, count = 30); backend.reconcile()
+
+        // One warm node with 4 vCPU free (4 vCPU used by another job): job takes the 4 vCPU warm slot and caps
+        // unmeasured cold burst to 8 vCPU (2 sessions) instead of immediately opening 5 cold sessions (20 vCPU).
+        control.nodeInventory["warm-half"] = buildJsonObject {
+            put("ID", "warm-half"); put("NodeClass", "cloud-spot"); put("Status", "ready")
+            putJsonObject("Attributes") { put("kernel.name", "linux"); put("cpu.usablecompute", "8000"); put("cpu.numcores", "8") }
+            putJsonObject("NodeResources") { putJsonObject("Memory") { put("MemoryMB", 16384) } }
+        }
+        control.nodeTasks["warm-half"] = listOf(buildJsonObject {
+            put("ClientStatus", "running"); put("JobID", "other-job")
+            putJsonObject("AllocatedResources") {
+                putJsonObject("Tasks") { putJsonObject("worker") { putJsonObject("Cpu") { put("CpuShares", 4000) }; putJsonObject("Memory") { put("MemoryMB", 4096) } } }
+            }
+        })
+        val freshBackend = NomadBackend(store, control, artifacts, { root.resolve("jobs/$it") })
+        val admission = queue(policy = policy, capacity = cap, admitting = freshBackend, nativeFree = false, clock = { now })
+        admission.reconcile()
+        assertEquals(3, liveSolves(id).size, "1 warm session + at most 2 cold sessions (8 vCPU) during probe window")
+
+        // A second admission pass before the warm session binds (as triggered by NomadBackend.enqueue waking admission)
+        // must preserve warm-admitted accounting and keep the cold cap intact.
+        now += 1_000
+        admission.reconcile()
+        assertEquals(3, liveSolves(id).size, "reconciling before warm bind must not bypass the cold probe cap")
+
+        // Bind the warm session; once the 30s probe window elapses without fast completions, full cold fan-out resumes.
+        val warmSession = liveSolves(id).first()
+        control.allocations["warm-alloc"] = NomadAllocation("warm-alloc", warmSession.nomadJobId, "warm-half", "running", "run")
+        store.execution.bind(warmSession.id, solveToken(warmSession), "warm-alloc", "warm-half", "release")
+        now += COLD_FANOUT_PROBE_MS
+        admission.reconcile()
+        assertEquals(6, liveSolves(id).size, "slow unmeasured job scales to full 24 vCPU after probe window")
+    }
 }

@@ -855,32 +855,36 @@ object HetznerCapacityAdapter {
                 if (error.code == "UnfulfillableCapacity") shortagesByPool[pool] = error.at
             }
 
+        val inventoryLock = Any()
+        fun publishInventory() = synchronized(inventoryLock) {
+            publish(config) { pool ->
+                val servers = cloud.listServers(HetznerLabels.selector(pool.deploymentId, pool.pool))
+                latestServers[pool.pool] = servers
+                val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
+                val entry = inventory(
+                    pool,
+                    servers,
+                    drainingIds = draining,
+                    failure = failuresByPool[pool.pool],
+                    shortageAt = shortagesByPool[pool.pool],
+                )
+                val recorded = ((entry["capacityErrors"] as? JsonObject)?.get(pool.pool) as? JsonObject)
+                    ?.get("at")?.jsonPrimitive?.longOrNull
+                if (recorded != null) shortagesByPool[pool.pool] = recorded else shortagesByPool.remove(pool.pool)
+                entry
+            }
+            observedAt.set(System.nanoTime())
+        }
+
         return CapacityAdapter.loop(
             "Hetzner",
             once,
-            inventory = {
-                publish(config) { pool ->
-                    val servers = cloud.listServers(HetznerLabels.selector(pool.deploymentId, pool.pool))
-                    latestServers[pool.pool] = servers
-                    val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
-                    val entry = inventory(
-                        pool,
-                        servers,
-                        drainingIds = draining,
-                        failure = failuresByPool[pool.pool],
-                        shortageAt = shortagesByPool[pool.pool],
-                    )
-                    val recorded = ((entry["capacityErrors"] as? JsonObject)?.get(pool.pool) as? JsonObject)
-                        ?.get("at")?.jsonPrimitive?.longOrNull
-                    if (recorded != null) shortagesByPool[pool.pool] = recorded else shortagesByPool.remove(pool.pool)
-                    entry
-                }
-                observedAt.set(System.nanoTime())
-            },
+            inventory = ::publishInventory,
             renewal = {
                 val last = observedAt.get()?.takeIf { System.nanoTime() - it in 0..CapacityAdapter.FRESHNESS_MS * 1_000_000 }
                     ?: throw CapacityRejected("provider inventory not fresh for reconciliation")
                 val key = Files.readString(capacityTokenFile).trim()
+                var mutated = false
                 val failed = pools.mapNotNull { pool ->
                     try {
                         val grant = CapacityAdapter.grant(coordinator, pool.pool, key)
@@ -903,6 +907,7 @@ object HetznerCapacityAdapter {
                             missingSinceMs = missingSince,
                             seenNonces = seenNonces,
                         )
+                        if (outcome.deleted.isNotEmpty() || outcome.launched.isNotEmpty()) mutated = true
                         if (outcome.capacityExhausted) {
                             shortagesByPool.putIfAbsent(pool.pool, System.currentTimeMillis())
                             outcome.failure?.let { failuresByPool[pool.pool] = it }
@@ -913,6 +918,13 @@ object HetznerCapacityAdapter {
                         null
                     } catch (error: Exception) {
                         pool.pool to CapacityAdapter.code(error)
+                    }
+                }
+                if (mutated) {
+                    // Refresh inventory immediately after launches or deletions so the coordinator does not evaluate
+                    // stale pre-deletion instances as UNAVAILABLE and bounce desired back up before the next 10s poll.
+                    runCatching { publishInventory() }.onFailure { error ->
+                        println("Hetzner capacity adapter post-reconcile inventory refresh failed: ${describe(error)}")
                     }
                 }
                 if (failed.isNotEmpty()) {

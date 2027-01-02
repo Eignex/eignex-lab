@@ -552,4 +552,76 @@ class CapacityPolicyTest {
         val quiet = CapacityPolicy.evaluate(config, nodes, emptyList(), at = now)
         assertEquals(mapOf(arm.id to 3, x86.id to 3), quiet.desired)
     }
+
+    @Test fun `scale-in does not bounce desired back up when a retiring node becomes unavailable or draining`() {
+        val now = 200_000L
+        // 1. Two idle nodes: excess node retires after 60s -> desired drops 2 -> 1.
+        val n1 = CapacityNode("n1", pool.id, CapacityNodeState.READY, emptySince = 100_000L)
+        val n2 = CapacityNode("n2", pool.id, CapacityNodeState.READY, emptySince = 110_000L)
+        val first = CapacityPolicy.evaluate(settings, listOf(n1, n2), emptyList(), at = now)
+        assertEquals(1, first.desired[pool.id])
+
+        // While the scaler cordons/drains/purges n1 (still countedInTarget=true in provider inventory),
+        // desired must remain 1 instead of bouncing back to 2.
+        for (transition in listOf(CapacityNodeState.UNAVAILABLE, CapacityNodeState.DRAINING)) {
+            val mid = CapacityPolicy.evaluate(
+                settings,
+                listOf(n1.copy(state = transition, emptySince = null), n2),
+                emptyList(),
+                launched = first.desired,
+                at = now + 5_000L,
+            )
+            assertEquals(1, mid.desired[pool.id], "desired must not bounce when retiring node is $transition")
+        }
+
+        // 2. Busy + retiring node (e.g. Hetzner billing rollover): purged node still in stale inventory must not bounce desired 1 -> 2.
+        val busy = CapacityNode("busy", pool.id, CapacityNodeState.READY, listOf(CapacityReservation("r1", 1, ResourceBudget(4000, 8192))))
+        val purged = CapacityNode("purged", pool.id, CapacityNodeState.UNAVAILABLE, emptySince = null)
+        val hetznerBounce = CapacityPolicy.evaluate(settings, listOf(busy, purged), emptyList(), launched = mapOf(pool.id to 1), at = now)
+        assertEquals(1, hetznerBounce.desired[pool.id])
+
+        // 3. Scale-in to 0: transitioning the last node through UNAVAILABLE/DRAINING keeps desired at 0.
+        val toZero = CapacityPolicy.evaluate(settings, listOf(purged), emptyList(), launched = mapOf(pool.id to 0), at = now)
+        assertEquals(0, toZero.desired[pool.id])
+
+        // 4. If new unmet demand arrives during scale-in, growth still proceeds normally.
+        val regrow = CapacityPolicy.evaluate(
+            settings,
+            listOf(busy, purged),
+            listOf(demand("d1", 14000, 4096)),
+            launched = mapOf(pool.id to 1),
+            at = now,
+        )
+        assertEquals(3, regrow.desired[pool.id])
+    }
+
+    @Test fun `multi-pool fleets keep at most one retirable warm spare per market when unqueued and yield to paid hourly blocks`() {
+        val oci = pool.copy(id = "oci-x86", nodeClass = "oci-x86", vcpus = 8, memoryMiB = 32768, hourlyUsd = 0.074, idleMs = 300_000)
+        val gcpX86 = pool.copy(id = "gcp-x86", nodeClass = "gcp-x86", vcpus = 8, memoryMiB = 32768, hourlyUsd = 0.206, idleMs = 300_000)
+        val gcpArm = pool.copy(id = "gcp-arm", nodeClass = "gcp-arm", vcpus = 8, memoryMiB = 32768,
+            tags = setOf("arch:arm64", "simd:neon"), hourlyUsd = 0.106, idleMs = 300_000)
+        val hetzner = pool.copy(id = "hetzner-x86", nodeClass = "hetzner-x86", vcpus = 8, memoryMiB = 32768,
+            hourlyUsd = 0.203, idleMs = 60_000, billingIncrementMs = 3_600_000, billingRolloverBufferMs = 300_000)
+        val fleet = CapacitySettings(listOf(oci, gcpX86, gcpArm, hetzner))
+        val now = 200_000L
+        val idleOci = CapacityNode("oci-1", oci.id, CapacityNodeState.READY, emptySince = 100_000L)
+        val idleGcpX86 = CapacityNode("gcp-x86-1", gcpX86.id, CapacityNodeState.READY, emptySince = 100_000L)
+        val idleGcpArm = CapacityNode("gcp-arm-1", gcpArm.id, CapacityNodeState.READY, emptySince = 100_000L)
+        val paidHetzner = CapacityNode("hetz-1", hetzner.id, CapacityNodeState.READY, emptySince = 100_000L, launchedAt = 50_000L)
+        val allPools = setOf(oci.id, gcpX86.id, gcpArm.id, hetzner.id)
+
+        // When Hetzner already holds an empty paid-block node and all pools are unqueued, all per-second empty nodes retire at 60s.
+        val withPaid = CapacityPolicy.evaluate(fleet, listOf(idleOci, idleGcpX86, idleGcpArm, paidHetzner), emptyList(), at = now, unqueued = allPools)
+        assertEquals(mapOf(oci.id to 0, gcpX86.id to 0, gcpArm.id to 0, hetzner.id to 1), withPaid.desired)
+
+        // Without Hetzner, when all pools are unqueued, only the single cheapest pool (OCI) keeps its 300s warm spare;
+        // more expensive GCP x86 and ARM nodes retire at 60s.
+        val withoutPaid = CapacityPolicy.evaluate(fleet, listOf(idleOci, idleGcpX86, idleGcpArm), emptyList(), at = now, unqueued = allPools)
+        assertEquals(mapOf(oci.id to 1, gcpX86.id to 0, gcpArm.id to 0, hetzner.id to 0), withoutPaid.desired)
+
+        // When both architectures still have compatible active work (neither unqueued), each arch keeps its cheapest spare
+        // while redundant x86 pools (gcp-x86 alongside cheaper oci-x86) still retire at 60s.
+        val bothQueued = CapacityPolicy.evaluate(fleet, listOf(idleOci, idleGcpX86, idleGcpArm), emptyList(), at = now, unqueued = emptySet())
+        assertEquals(mapOf(oci.id to 1, gcpX86.id to 0, gcpArm.id to 1, hetzner.id to 0), bothQueued.desired)
+    }
 }
