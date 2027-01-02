@@ -346,7 +346,7 @@ class CapacityCollector(
         spotWaitingSince = SpotFallback.waitingSince(spotWaitingSince, short,
             waitingJobs.filterValues { it > 0 }.keys + leases.map { it.pool }, at)
         val fallbacks = SpotFallback.active(settings, fresh, at, waitingJobs, spotWaitingSince, reclaimed).filterValues { it !in stalePools }
-        val unqueued = if (settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
+        val unqueued = if (settings.pools.size <= 1 && settings.pools.none { it.idleUnqueuedMs != null }) emptySet()
             else CapacityObservation.unqueued(settings, activeJobsList, store.schedules.all(),
                 unclaimed = ::unclaimed, poolCompatible = ::preparedMatchesPool)
         fun ready(pool: String) = observations.count { it.pool == pool && it.state == CapacityNodeState.READY }
@@ -377,7 +377,7 @@ class CapacityCollector(
             growthBlocked = blocked + stalePools, launched = state.desired, unqueued = unqueued,
             reservedGroupVcpus = reservedGroupVcpus)
         val decision = evaluated.copy(desired = evaluated.desired + held)
-        state = CapacityState(decision.history, idle.filterKeys { id -> observations.any { it.id == id } }, decision.desired,
+        state = CapacityState(decision.history, idle.filterKeys { id -> id.substringBefore(':') in stalePools || observations.any { it.id == id } }, decision.desired,
             spotWaitingSince = spotWaitingSince, reclaims = reclaims)
         saveState()
         val unregisteredExpired = instances.filter { !it.draining && CapacityStartup.key(it) !in registered && CapacityStartup.expired(it, at) }

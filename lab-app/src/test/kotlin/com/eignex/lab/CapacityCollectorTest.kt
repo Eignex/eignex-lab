@@ -734,4 +734,47 @@ class CapacityCollectorTest {
         assertEquals(CapacityNodeState.READY, observed.state)
         assertNotNull(observed.emptySince, "ready empty node must track idle retirement")
     }
+
+    @Test fun `a stale provider inventory preserves idleSince instead of resetting idle timers`() {
+        val otherPool = pool.copy(id = "other-spot", nodeClass = "other-class")
+        val otherInventory = root.resolve("other-inventory.json")
+        val settings = CapacitySettings(listOf(pool, otherPool))
+        val nodeA = buildJsonObject {
+            put("ID", "node-a"); put("NodeClass", pool.nodeClass); put("Status", "ready"); put("ModifyIndex", 1)
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "i-a") }
+        }
+        val nodeB = buildJsonObject {
+            put("ID", "node-b"); put("NodeClass", otherPool.nodeClass); put("Status", "ready"); put("ModifyIndex", 1)
+            putJsonObject("Meta") { put(CapacityWire.CAPACITY_ID_META, "i-b") }
+        }
+        val multiControl = object : ClusterNodes {
+            val all = listOf(nodeA, nodeB)
+            override fun nodes() = all
+            override fun node(id: String) = all.firstOrNull { it.getValue("ID").jsonPrimitive.content == id }
+            override fun nodeAllocations(id: String) = emptyList<JsonObject>()
+            override fun hasActiveAllocation(job: String) = false
+        }
+        val collector = CapacityCollector(settings, listOf(inventory, otherInventory), tokenFile, state, store,
+            multiControl, { true }, setOf("local"), { at }, { nanos })
+        val startedIdleAt = at
+        Files.writeString(inventory, Json.encodeToString(CapacityInventory(at, setOf(pool.id), emptyList())))
+        Files.writeString(otherInventory, Json.encodeToString(CapacityInventory(at, setOf(otherPool.id), listOf(CapacityInstance("i-b", otherPool.id)))))
+        collector.collect()
+        assertEquals(startedIdleAt, collector.snapshot().nodes.single().emptySince)
+        assertEquals(1, collector.snapshot().decision.desired[otherPool.id])
+
+        // Provider B goes transiently stale while provider A remains fresh.
+        at += 120_000; nanos += 120_000_000_000
+        Files.writeString(inventory, Json.encodeToString(CapacityInventory(at, setOf(pool.id), emptyList())))
+        collector.collect()
+        assertEquals(1, collector.snapshot().decision.desired[otherPool.id])
+
+        // When provider B recovers at 300s, i-b keeps its original emptySince and retires immediately instead of resetting to 0.
+        at += 180_000; nanos += 180_000_000_000
+        Files.writeString(inventory, Json.encodeToString(CapacityInventory(at, setOf(pool.id), emptyList())))
+        Files.writeString(otherInventory, Json.encodeToString(CapacityInventory(at, setOf(otherPool.id), listOf(CapacityInstance("i-b", otherPool.id)))))
+        collector.collect()
+        assertEquals(startedIdleAt, collector.snapshot().nodes.single().emptySince)
+        assertEquals(0, collector.snapshot().decision.desired[otherPool.id])
+    }
 }

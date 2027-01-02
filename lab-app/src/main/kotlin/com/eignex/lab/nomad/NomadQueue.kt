@@ -32,8 +32,20 @@ internal const val WARM_CLOUD_ALTERNATIVE = "placement-warm-capacity"
 /** Why a pending cloud session left a pool whose quota group is full for another compatible group with headroom. */
 internal const val QUOTA_ALTERNATIVE = "placement-quota-alternative"
 
+/** Why an unplaced cold cloud solve session was retired because already-running workers will finish soon. */
+internal const val COLD_GROWTH_UNNEEDED = "placement-finishing-warm"
+
 /** Cooldown between warm-cloud placement moves per job, preventing thrashing on cached node samples. */
 internal const val WARM_CLOUD_COOLDOWN_MS = 60_000L
+
+/** Minimum timed cases before a job's own mean case duration gates cold cloud VM growth. */
+internal const val COLD_GROWTH_MIN_MEASURED = 4
+
+/** Remaining wall time on already-running workers below which booting a new cold cloud VM does not pay back. */
+internal const val COLD_NODE_PAYBACK_MS = 180_000L
+
+/** Probe window while warm/native workers are already solving before bursting cold cloud VM launches for unmeasured jobs. */
+internal const val COLD_FANOUT_PROBE_MS = 30_000L
 
 /** Preparation ordering tier for native build cores when native solve cores are full. */
 private const val SATURATED_NATIVE_TIER = 6
@@ -67,6 +79,8 @@ class NomadQueue(
     /** Job preparations whose accepted builds are recorded, and when each job waiting for an identical build began to wait. */
     private val recordedBuilds = mutableSetOf<Pair<Long, String>>()
     private val waitingForBuild = mutableMapOf<Long, Long>()
+    /** When each job first had active/warm solve capacity running, to probe fast jobs before bursting cold VMs. */
+    private val firstRunningSolveAt = mutableMapOf<Long, Long>()
     /** Per-job backoff for failing domain-completion hooks so a poison pill cannot wedge queue admission. */
     private val domainCompletionRetryAt = mutableMapOf<Long, Pair<Int, Long>>()
     /** Pass-scoped CloudPriority snapshot shared across jobs/targets within one [reconcile] pass and cleared on mutations. */
@@ -120,7 +134,11 @@ class NomadQueue(
         val backlog = active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
         val boundJobs = store.execution.boundJobs()
         publishedSources.retain(active)
-        active.map { it.id }.toSet().let { ids -> recordedBuilds.retainAll { it.first in ids }; waitingForBuild.keys.retainAll(ids) }
+        active.map { it.id }.toSet().let { ids ->
+            recordedBuilds.retainAll { it.first in ids }
+            waitingForBuild.keys.retainAll(ids)
+            firstRunningSolveAt.keys.retainAll(ids)
+        }
         val passGeneration = asyncGeneration()
         var deferredPriority: Int? = null
         for (listed in active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
@@ -467,7 +485,32 @@ class NomadQueue(
                     bestWarmCloudBudget(settings, target, current, preparationForTarget(target)?.caseResources ?: preparedResources,
                         nodes, moveMaxCases, cpuCeiling, rowWidth, buildMemory(target), cloudSolves)
                 }?.let { sessions = it }
-                val active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
+                val solveNow = clock.now()
+                var active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
+                val runningSolvesNow = active.filter { it.allocation != null || it.node != null || backend.isPlacedOnReadyNode(it.nomadJobId) }
+                val initialExecutingParallel = runningSolvesNow.sumOf { it.budget.parallel }
+                val summaryLazy = lazy { store.jobSummary(job.id) }
+                if (capacitySettings != null && initialExecutingParallel > 0) {
+                    val unclaimedNow = store.unclaimed(job.id)
+                    if (measuredRemainingWithinPayback(summaryLazy.value, initialExecutingParallel, unclaimedNow)) {
+                        var retiredCold = false
+                        for (waiting in active.filter { it.desired == Desired.RUN && it.allocation == null && it.node == null && !backend.isPlacedOnReadyNode(it.nomadJobId) }) {
+                            val placement = store.execution.placement(waiting.id)
+                            if (placement.native) continue
+                            val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass }
+                            val excluded = (placement.pool as? WorkerPool.Cloud)?.excludedNodes.orEmpty()
+                            val hasWarm = source != null && backend.hasCapacity(source.template.copy(excludedNodes = source.template.excludedNodes + excluded), waiting.budget)
+                            if (!hasWarm && store.execution.loseUnallocatedSession(waiting.id, COLD_GROWTH_UNNEEDED)) {
+                                invalidatePrioritySnapshot()
+                                retiredCold = true
+                            }
+                        }
+                        if (retiredCold) {
+                            sessions = store.execution.sessions(job.id)
+                            active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
+                        }
+                    }
+                }
                 var keptCpu = 0
                 var keptWorkers = 0
                 for (session in active.filter { it.desired == Desired.RUN }) {
@@ -478,6 +521,11 @@ class NomadQueue(
                     }
                 }
                 var admittedSolve = false
+                var warmAdmittedParallel = 0
+                var unplacedColdCpu = active.filter { solve ->
+                    solve.desired == Desired.RUN && solve.allocation == null && solve.node == null &&
+                        !backend.isPlacedOnReadyNode(solve.nomadJobId) && !store.execution.placement(solve.id).native
+                }.sumOf { it.budget.cpuMillis }
                 var deferredCloudSolveToSupplement = false
                 val canSupplement = spec.isBench && buildTarget == null && !recipeSummary.hasBenchReplay &&
                     spec.host != Experiments.LAB_HOST && !Placement.localOnly(spec, current.origin, Placement.cloudSchedule(current.origin, schedules))
@@ -537,9 +585,17 @@ class NomadQueue(
                         val ordered = orderedForSolve(fitted.keys.toList(), { buildMemory(it) == 0 },
                             shrunk = { !it.native && it.template.nodeClass in shrunkCloud },
                             excludedNodes = { cloudExcludedNodes(it, fitted.getValue(it), cloudSolves) }) { fitted.getValue(it) }
+                        val executingParallel = initialExecutingParallel + warmAdmittedParallel
                         val (target, budget) = ordered.map { it to fitted.getValue(it) }.firstOrNull { (target, budget) ->
-                            if (!target.native) cloudMayRun(target, current, budget, settings, backlog, boundJobs, targets.any { it.native },
-                                excludedNodes = cloudExcludedNodes(target, budget, cloudSolves)) else {
+                            if (!target.native) {
+                                val excluded = cloudExcludedNodes(target, budget, cloudSolves)
+                                val template = if (excluded.isEmpty()) target.template else target.template.copy(excludedNodes = target.template.excludedNodes + excluded)
+                                val warm = backend.hasCapacity(template, budget)
+                                (warm || allowsColdSolveGrowth(job.id, executingParallel, unplacedColdCpu + budget.cpuMillis,
+                                    store.unclaimed(job.id), summaryLazy, solveNow)) &&
+                                    cloudMayRun(target, current, budget, settings, backlog, boundJobs, targets.any { it.native },
+                                        excludedNodes = excluded)
+                            } else {
                                 reserved.first + budget.cpuMillis <= checkNotNull(ceilings[target]) &&
                                     reserved.second + budget.memoryMiB <= target.template.budget.memoryMiB
                             }
@@ -573,12 +629,18 @@ class NomadQueue(
                             sharedSourceInputs = if (needsSourceInputs) targetPrep.sharedSourceInputs else emptyList(),
                             sourceInputs = if (needsSourceInputs) targetPrep.sourceInputs else null)
                         val excluded = cloudExcludedNodes(target, budget, cloudSolves)
+                        val placedOnWarm = target.native || backend.hasCapacity(
+                            if (excluded.isEmpty()) target.template else target.template.copy(excludedNodes = target.template.excludedNodes + excluded),
+                            budget,
+                        )
                         backend.enqueue(job.id, manifest, target.template.copy(budget = budget, nativeCapacity = nativeCapacity(target, ExecutionClass.SOLVE),
                             nativeBuildsApart = target.native && config.buildCores > 0, excludedNodes = target.template.excludedNodes + excluded, perHostParallel = this.settings.perHostParallel, environment = target.template.environment + ("LAB_WORKER_MAX_CONCURRENT_BUILDS" to this.settings.maxConcurrentBuildsPerNode.toString())),
                             settings.workerApi)
                         invalidatePrioritySnapshot()
                         sessions = store.execution.sessions(job.id)
                         admittedSolve = true
+                        if (placedOnWarm) warmAdmittedParallel += budget.parallel
+                        else if (!target.native) unplacedColdCpu += budget.cpuMillis
                     }
                 }
                 // If this job's existing preparation(s) pinned it to a platform that currently lacks capacity (e.g. Mac
@@ -939,6 +1001,39 @@ class NomadQueue(
         // A job the clock places in the future has waited for nothing yet.
         if (localCandidate && !localFirstElapsed(job, target, pool, active, boundJobs)) return false
         return true
+    }
+
+    private fun measuredRemainingWithinPayback(job: Job?, executingParallel: Int, unclaimedCases: Int): Boolean {
+        if (job == null || executingParallel <= 0 || job.timed < COLD_GROWTH_MIN_MEASURED) return false
+        val meanCaseMs = job.timedMs.toDouble() / job.timed
+        val remainingWallMs = unclaimedCases.toDouble() * meanCaseMs / executingParallel.toDouble()
+        return remainingWallMs <= COLD_NODE_PAYBACK_MS
+    }
+
+    /**
+     * Whether [jobId] justifies opening a cold (unplaced) cloud solve session that triggers launching a new VM.
+     * Warm ready nodes and native cores bypass this gate. A job with no running/warm-admitted solve capacity yet is
+     * never held back. Once workers are already running on warm/native capacity:
+     * - If at least [COLD_GROWTH_MIN_MEASURED] cases have timed and already-running workers will finish the remaining
+     *   unclaimed cases within [COLD_NODE_PAYBACK_MS], cold VM growth is blocked.
+     * - Before [COLD_GROWTH_MIN_MEASURED] cases finish and within [COLD_FANOUT_PROBE_MS], cap unplaced cold demand to
+     *   one node's worth (`2 * maxSessionVcpus`, at least 8 vCPUs) so fast jobs already running on warm capacity do
+     *   not burst-launch multiple cold nodes before their first cases measure themselves.
+     */
+    private fun allowsColdSolveGrowth(jobId: Long, executingParallel: Int, projectedColdCpuMillis: Int,
+                                      unclaimedCases: Int, summary: Lazy<Job?>, now: Long): Boolean {
+        if (capacitySettings == null || executingParallel <= 0) {
+            if (executingParallel <= 0) firstRunningSolveAt.remove(jobId)
+            return true
+        }
+        val started = firstRunningSolveAt.getOrPut(jobId) { now }
+        val job = summary.value
+        if (job != null && job.timed >= COLD_GROWTH_MIN_MEASURED) {
+            return !measuredRemainingWithinPayback(job, executingParallel, unclaimedCases)
+        }
+        if (now - started >= COLD_FANOUT_PROBE_MS) return true
+        val probeColdCapMillis = maxOf(8000, Math.multiplyExact(this.settings.maxSessionVcpus, 2000))
+        return projectedColdCpuMillis <= probeColdCapMillis
     }
 
     private fun localFirstElapsed(job: Job, target: NomadQueueTarget, pool: CapacityPool?,

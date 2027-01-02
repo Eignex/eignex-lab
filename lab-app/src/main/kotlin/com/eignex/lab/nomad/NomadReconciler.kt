@@ -324,7 +324,7 @@ internal class NomadReconciler(
             // solves; do not recreate the original cloud intent in between.
             val observation = store.execution.reports(job.id).firstOrNull { it.session.id == previous.id }?.observation
             if (previous.executionClass == ExecutionClass.SOLVE &&
-                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, "priority")) return yielded
+                observation in setOf("placement-native-capacity", SPOT_ALTERNATIVE, WARM_CLOUD_ALTERNATIVE, QUOTA_ALTERNATIVE, COLD_GROWTH_UNNEEDED, "priority")) return yielded
             // Queue admission owns cloud priority-retired preparations (pendingPreparationRetry matches HARD_QUOTA
             // only); native preparations retired for priority must still be replaced here once the local host is free.
             if (previous.executionClass == ExecutionClass.PREPARE &&

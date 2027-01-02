@@ -674,38 +674,42 @@ object OciCapacityAdapter {
                 if (error.code == "UnfulfillableCapacity") shortagesByPool[pool] = error.at
             }
 
+        val inventoryLock = Any()
+        fun publishInventory() = synchronized(inventoryLock) {
+            val startedNanos = System.nanoTime()
+            val observedStartMs = System.currentTimeMillis()
+            // Fetch each distinct compartment once per poll so multi-pool configs share one listing call,
+            // while charging the full listing duration against the freshness deadline and observedAt timestamp.
+            val compartments = pools.map { it.compartmentId }.distinct()
+            val byCompartment = CapacityAdapter.parallel(compartments) { id -> id to cloud.listInstances(id) }.toMap()
+            publish(config, startedNanos = startedNanos) { pool ->
+                val instances = byCompartment[pool.compartmentId].orEmpty()
+                val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
+                val entry = inventory(
+                    pool,
+                    instances,
+                    drainingIds = draining,
+                    failure = failuresByPool[pool.pool],
+                    shortageAt = shortagesByPool[pool.pool],
+                    at = { observedStartMs },
+                )
+                val recorded = ((entry["capacityErrors"] as? JsonObject)?.get(pool.pool) as? JsonObject)
+                    ?.get("at")?.jsonPrimitive?.longOrNull
+                if (recorded != null) shortagesByPool[pool.pool] = recorded else shortagesByPool.remove(pool.pool)
+                entry
+            }
+            observedAt.set(startedNanos)
+        }
+
         return CapacityAdapter.loop(
             "OCI",
             once,
-            inventory = {
-                val startedNanos = System.nanoTime()
-                val observedStartMs = System.currentTimeMillis()
-                // Fetch each distinct compartment once per poll so multi-pool configs share one listing call,
-                // while charging the full listing duration against the freshness deadline and observedAt timestamp.
-                val compartments = pools.map { it.compartmentId }.distinct()
-                val byCompartment = CapacityAdapter.parallel(compartments) { id -> id to cloud.listInstances(id) }.toMap()
-                publish(config, startedNanos = startedNanos) { pool ->
-                    val instances = byCompartment[pool.compartmentId].orEmpty()
-                    val draining = drainingByPool.computeIfAbsent(pool.pool) { ConcurrentHashMap.newKeySet() }
-                    val entry = inventory(
-                        pool,
-                        instances,
-                        drainingIds = draining,
-                        failure = failuresByPool[pool.pool],
-                        shortageAt = shortagesByPool[pool.pool],
-                        at = { observedStartMs },
-                    )
-                    val recorded = ((entry["capacityErrors"] as? JsonObject)?.get(pool.pool) as? JsonObject)
-                        ?.get("at")?.jsonPrimitive?.longOrNull
-                    if (recorded != null) shortagesByPool[pool.pool] = recorded else shortagesByPool.remove(pool.pool)
-                    entry
-                }
-                observedAt.set(startedNanos)
-            },
+            inventory = ::publishInventory,
             renewal = {
                 val fresh = observedAt.get()?.let { System.nanoTime() - it in 0..CapacityAdapter.FRESHNESS_MS * 1_000_000 } == true
                 if (!fresh) throw CapacityRejected("provider inventory not fresh for reconciliation")
                 val key = Files.readString(capacityTokenFile).trim()
+                var mutated = false
                 val failed = pools.mapNotNull { pool ->
                     try {
                         val grant = CapacityAdapter.grant(coordinator, pool.pool, key)
@@ -731,6 +735,7 @@ object OciCapacityAdapter {
                             seenNonces = seenNonces,
                             launchAllowed = launchAllowed,
                         )
+                        if (outcome.deleted.isNotEmpty() || outcome.launched.isNotEmpty()) mutated = true
                         if (outcome.backoffMs > 0L) {
                             launchBackoffUntilByPool[pool.pool] = System.currentTimeMillis() + outcome.backoffMs
                         }
@@ -749,6 +754,13 @@ object OciCapacityAdapter {
                         null
                     } catch (error: Exception) {
                         pool.pool to CapacityAdapter.code(error)
+                    }
+                }
+                if (mutated) {
+                    // Refresh inventory immediately after launches or terminations so the coordinator does not evaluate
+                    // stale pre-termination instances as UNAVAILABLE and bounce desired back up before the next 10s poll.
+                    runCatching { publishInventory() }.onFailure { error ->
+                        println("OCI capacity adapter post-reconcile inventory refresh failed: ${describe(error)}")
                     }
                 }
                 if (failed.isNotEmpty()) {

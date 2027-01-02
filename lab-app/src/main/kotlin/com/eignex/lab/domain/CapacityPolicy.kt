@@ -217,6 +217,7 @@ object CapacityPolicy {
         val counts = settings.pools.associate { it.id to nodes.count { node -> node.pool == it.id && node.countedInTarget } }.toMutableMap()
         val history = previous.toMutableMap()
         val placements = mutableListOf<CapacityPlacement>(); val waiting = mutableListOf<CapacityWait>()
+        val waitingDemands = mutableListOf<CapacityDemand>()
         val groupQuota = settings.quotaGroups.mapValues { (group, limit) ->
             limit.toLong() - (reservedGroupVcpus[group] ?: 0L) -
                 nodes.filter { pools.getValue(it.pool).quotaGroup == group }.sumOf { pools.getValue(it.pool).vcpus.toLong() }
@@ -304,6 +305,7 @@ object CapacityPolicy {
                     if (candidates.any { mayGrowIgnoringGroupQuota(it) && it.quotaGroup != null && !hasQuota(it) }) {
                         groupQuotaWaiting += d
                     }
+                    waitingDemands += d
                     waiting += CapacityWait(d.id, when {
                         candidates.isEmpty() -> "no compatible ${d.market.tag} pool"
                         candidates.all { it.id in growthBlocked } -> "startup replacement circuit open"
@@ -352,28 +354,72 @@ object CapacityPolicy {
         val poolFloors = settings.pools.associate { p ->
             p.id to maxOf(p.warmNodes, manual.filter { it.pool == p.id && it.expiresAt > at }.maxOfOrNull { it.nodes } ?: 0)
         }
+        val retirableEmptyByPool = settings.pools.associate { p ->
+            p.id to bins.filter {
+                it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() &&
+                    p.inBillingRetirementWindow(it.node.launchedAt, at)
+            }.sortedBy { it.node.emptySince ?: Long.MAX_VALUE }
+        }
+        // Pools that already retain an empty READY node regardless of idle grace (outside an hourly billing retirement
+        // window, or kept empty by a warm/manual floor) already provide warm idle capacity at zero extra marginal cost.
+        val heldEmptyPools = settings.pools.filter { p ->
+            val emptyReady = bins.filter { it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() }
+            if (emptyReady.isEmpty()) return@filter false
+            val floor = poolFloors.getValue(p.id)
+            val nonEmptyBins = bins.count { it.node.pool == p.id && it.allocations.isNotEmpty() }
+            emptyReady.any { !p.inBillingRetirementWindow(it.node.launchedAt, at) } || floor > nonEmptyBins
+        }.mapTo(hashSetOf()) { it.id }
+        val spareRank = compareBy<Bin> { it.node.pool in unqueued }
+            .thenBy { pools.getValue(it.node.pool).hourlyUsd ?: Double.POSITIVE_INFINITY }
+            .thenByDescending { it.node.emptySince ?: Long.MIN_VALUE }
+            .thenBy { it.node.id }
+        // Keep at most one retirable warm spare per (market, arch) for full [keep] grace (none if an already-held
+        // paid-block or floored empty node covers that group). Across unqueued pools of the same market, keep at most
+        // one retirable spare in all so multi-pool fleets do not hold one idle node per pool for the full idleMs.
+        val archSpares = settings.pools.groupBy { p -> p.market to p.tags.first { it.startsWith("arch:") } }
+            .values.mapNotNull { group ->
+                if (group.any { it.id in heldEmptyPools }) return@mapNotNull null
+                group.flatMap { retirableEmptyByPool.getValue(it.id) }.minWithOrNull(spareRank)
+            }
+        val warmSpareNodeIds = archSpares.groupBy { pools.getValue(it.node.pool).market }.flatMap { (market, spares) ->
+            val marketHasHeldEmpty = settings.pools.any { it.market == market && it.id in heldEmptyPools }
+            val (unqueuedSpares, queuedSpares) = spares.partition { it.node.pool in unqueued }
+            when {
+                marketHasHeldEmpty || queuedSpares.isNotEmpty() -> queuedSpares
+                else -> listOfNotNull(unqueuedSpares.minWithOrNull(spareRank))
+            }
+        }.mapTo(hashSetOf()) { it.node.id }
         val retiredNodes = mutableSetOf<String>()
         for (p in settings.pools) {
             val floor = poolFloors.getValue(p.id)
             // With no active job that could use the pool, an empty node only waits for a job not yet submitted.
             val keep = if (p.id in unqueued) p.idleUnqueuedMs ?: p.idleMs else p.idleMs
             val excessKeep = minOf(keep, EXCESS_IDLE_MS)
-            // Keep at most one warm empty node for the full [keep] grace; excess empty nodes retire after [excessKeep]
-            // (still respecting billing-increment windows and warm/manual floors).
-            val retirableEmpty = bins.filter {
-                it.node.pool == p.id && it.node.state == CapacityNodeState.READY && it.allocations.isEmpty() &&
-                    p.inBillingRetirementWindow(it.node.launchedAt, at)
-            }.sortedBy { it.node.emptySince ?: Long.MAX_VALUE }
-            val retiring = retirableEmpty.withIndex().filter { (index, bin) ->
-                val required = if (index < retirableEmpty.lastIndex) excessKeep else keep
+            val retirableEmpty = retirableEmptyByPool.getValue(p.id)
+            val retiring = retirableEmpty.filter { bin ->
+                val required = if (bin.node.id in warmSpareNodeIds) keep else excessKeep
                 bin.node.emptySince?.let { since -> at - since >= required } == true
-            }.map { it.value }
+            }
             // A launch request with no remaining work must not survive indefinitely when Spot is unavailable.
             val unusedLaunches = bins.count { it.node.pool == p.id && it.node.state in setOf(CapacityNodeState.BOOTING, CapacityNodeState.REPLACING) && it.allocations.isEmpty() }
+            // Empty DRAINING/UNAVAILABLE nodes still counted in the provider target during an in-progress scale-in
+            // (cordoned, draining, or purged before provider inventory refreshes) must not bounce desired back up
+            // unless this pool has active replacement or waiting demand that needs the target held.
             val current = counts.getValue(p.id)
-            val after = maxOf(current - retiring.size - unusedLaunches, minOf(floor, current))
+            val pendingScaleIn = (current - (launched[p.id] ?: current)).coerceAtLeast(0)
+            val needsReplacement = bins.any { it.node.pool == p.id && it.node.state != CapacityNodeState.READY && it.allocations.isNotEmpty() } ||
+                waitingDemands.any { compatible(it, p) }
+            val departing = if (needsReplacement || pendingScaleIn == 0) 0 else minOf(
+                pendingScaleIn,
+                nodes.count {
+                    it.pool == p.id && it.countedInTarget &&
+                        it.state in setOf(CapacityNodeState.DRAINING, CapacityNodeState.UNAVAILABLE) &&
+                        it.reservations.isEmpty()
+                },
+            )
+            val after = maxOf(current - retiring.size - unusedLaunches - departing, minOf(floor, current))
             val actualRetired = (current - after).coerceAtLeast(0)
-            retiring.take(actualRetired).forEach { retiredNodes += it.node.id }
+            retiring.take((actualRetired - unusedLaunches - departing).coerceAtLeast(0)).forEach { retiredNodes += it.node.id }
             if (actualRetired > 0) {
                 p.quotaGroup?.let { group ->
                     groupQuotaShortfall[group]?.let { remainingShortfall ->
