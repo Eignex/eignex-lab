@@ -81,6 +81,8 @@ class NomadQueue(
     private val waitingForBuild = mutableMapOf<Long, Long>()
     /** When each job first had active/warm solve capacity running, to probe fast jobs before bursting cold VMs. */
     private val firstRunningSolveAt = mutableMapOf<Long, Long>()
+    /** Recently warm-admitted solve sessions (`sessionId -> admittedAt`) not yet observed bound/placed in Nomad. */
+    private val warmAdmittedSolves = mutableMapOf<String, Long>()
     /** Per-job backoff for failing domain-completion hooks so a poison pill cannot wedge queue admission. */
     private val domainCompletionRetryAt = mutableMapOf<Long, Pair<Int, Long>>()
     /** Pass-scoped CloudPriority snapshot shared across jobs/targets within one [reconcile] pass and cleared on mutations. */
@@ -134,11 +136,13 @@ class NomadQueue(
         val backlog = active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
         val boundJobs = store.execution.boundJobs()
         publishedSources.retain(active)
+        val passNow = clock.now()
         active.map { it.id }.toSet().let { ids ->
             recordedBuilds.retainAll { it.first in ids }
             waitingForBuild.keys.retainAll(ids)
             firstRunningSolveAt.keys.retainAll(ids)
         }
+        warmAdmittedSolves.entries.removeAll { (_, admittedAt) -> passNow - admittedAt !in 0 until COLD_FANOUT_PROBE_MS }
         val passGeneration = asyncGeneration()
         var deferredPriority: Int? = null
         for (listed in active.filter { it.runsOnNomad && !it.paused && !it.cancelRequested }
@@ -487,14 +491,22 @@ class NomadQueue(
                 }?.let { sessions = it }
                 val solveNow = clock.now()
                 var active = sessions.filter { it.executionClass == ExecutionClass.SOLVE && it.desired != Desired.STOP }
-                val runningSolvesNow = active.filter { it.allocation != null || it.node != null || backend.isPlacedOnReadyNode(it.nomadJobId) }
+                fun isRunningOrPlaced(s: ExecutionSession): Boolean =
+                    s.allocation != null || s.node != null || backend.isPlacedOnReadyNode(s.nomadJobId)
+                fun isPendingWarm(s: ExecutionSession): Boolean =
+                    !isRunningOrPlaced(s) && warmAdmittedSolves[s.id]?.let { solveNow - it in 0 until COLD_FANOUT_PROBE_MS } == true
+                for (s in sessions) {
+                    if (s.desired == Desired.STOP || isRunningOrPlaced(s)) warmAdmittedSolves.remove(s.id)
+                }
+                val runningSolvesNow = active.filter(::isRunningOrPlaced)
                 val initialExecutingParallel = runningSolvesNow.sumOf { it.budget.parallel }
+                val pendingWarmParallel = active.filter(::isPendingWarm).sumOf { it.budget.parallel }
                 val summaryLazy = lazy { store.jobSummary(job.id) }
                 if (capacitySettings != null && initialExecutingParallel > 0) {
                     val unclaimedNow = store.unclaimed(job.id)
                     if (measuredRemainingWithinPayback(summaryLazy.value, initialExecutingParallel, unclaimedNow)) {
                         var retiredCold = false
-                        for (waiting in active.filter { it.desired == Desired.RUN && it.allocation == null && it.node == null && !backend.isPlacedOnReadyNode(it.nomadJobId) }) {
+                        for (waiting in active.filter { it.desired == Desired.RUN && !isRunningOrPlaced(it) && !isPendingWarm(it) }) {
                             val placement = store.execution.placement(waiting.id)
                             if (placement.native) continue
                             val source = targets.firstOrNull { !it.native && it.template.nodeClass == placement.nodeClass }
@@ -523,8 +535,8 @@ class NomadQueue(
                 var admittedSolve = false
                 var warmAdmittedParallel = 0
                 var unplacedColdCpu = active.filter { solve ->
-                    solve.desired == Desired.RUN && solve.allocation == null && solve.node == null &&
-                        !backend.isPlacedOnReadyNode(solve.nomadJobId) && !store.execution.placement(solve.id).native
+                    solve.desired == Desired.RUN && !isRunningOrPlaced(solve) && !isPendingWarm(solve) &&
+                        !store.execution.placement(solve.id).native
                 }.sumOf { it.budget.cpuMillis }
                 var deferredCloudSolveToSupplement = false
                 val canSupplement = spec.isBench && buildTarget == null && !recipeSummary.hasBenchReplay &&
@@ -585,7 +597,7 @@ class NomadQueue(
                         val ordered = orderedForSolve(fitted.keys.toList(), { buildMemory(it) == 0 },
                             shrunk = { !it.native && it.template.nodeClass in shrunkCloud },
                             excludedNodes = { cloudExcludedNodes(it, fitted.getValue(it), cloudSolves) }) { fitted.getValue(it) }
-                        val executingParallel = initialExecutingParallel + warmAdmittedParallel
+                        val executingParallel = initialExecutingParallel + pendingWarmParallel + warmAdmittedParallel
                         val (target, budget) = ordered.map { it to fitted.getValue(it) }.firstOrNull { (target, budget) ->
                             if (!target.native) {
                                 val excluded = cloudExcludedNodes(target, budget, cloudSolves)
@@ -639,8 +651,10 @@ class NomadQueue(
                         invalidatePrioritySnapshot()
                         sessions = store.execution.sessions(job.id)
                         admittedSolve = true
-                        if (placedOnWarm) warmAdmittedParallel += budget.parallel
-                        else if (!target.native) unplacedColdCpu += budget.cpuMillis
+                        if (placedOnWarm) {
+                            warmAdmittedParallel += budget.parallel
+                            warmAdmittedSolves[manifest.session] = solveNow
+                        } else if (!target.native) unplacedColdCpu += budget.cpuMillis
                     }
                 }
                 // If this job's existing preparation(s) pinned it to a platform that currently lacks capacity (e.g. Mac

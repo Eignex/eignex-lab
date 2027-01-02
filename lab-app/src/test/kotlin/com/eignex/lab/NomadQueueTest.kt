@@ -3970,6 +3970,12 @@ class NomadQueueTest {
         admission.reconcile()
         assertEquals(3, liveSolves(id).size, "1 warm session + at most 2 cold sessions (8 vCPU) during probe window")
 
+        // A second admission pass before the warm session binds (as triggered by NomadBackend.enqueue waking admission)
+        // must preserve warm-admitted accounting and keep the cold cap intact.
+        now += 1_000
+        admission.reconcile()
+        assertEquals(3, liveSolves(id).size, "reconciling before warm bind must not bypass the cold probe cap")
+
         // Bind the warm session; once the 30s probe window elapses without fast completions, full cold fan-out resumes.
         val warmSession = liveSolves(id).first()
         control.allocations["warm-alloc"] = NomadAllocation("warm-alloc", warmSession.nomadJobId, "warm-half", "running", "run")
