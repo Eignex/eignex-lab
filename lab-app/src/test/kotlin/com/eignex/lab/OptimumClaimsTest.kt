@@ -360,6 +360,64 @@ class OptimumClaimsTest {
         assertEquals(SourceVerdict.VALID, Outcome.of(reader.plans.scoringCases(claim).single().record)?.sourceValidation)
     }
 
+    @Test
+    fun `retained evidence deduplicates repeated points and interns shared scopes`() {
+        val store = Store(testDir("optimum-compact").resolve("lab.db"))
+        val claimCase = point("10", proven = true)
+        val firstJob = retain(store, point("10"))
+        // Repeated identical (scope, witness, objective) across multiple jobs should collapse to one point.
+        retain(store, point("10"))
+        retain(store, point("10"))
+        // Different witness with the same objective must stay so checkedClaim still recognizes it.
+        val altWitness = "v x=2"
+        val altPoint = edit(point("10")) {
+            put("finalWitness", JsonPrimitive(altWitness))
+            put("labCheck", buildJsonObject {
+                put("state", LabCheck.VALID); put("policy", Policies.XCSP3)
+                put("checkerSha256", "b".repeat(64)); put("witnessSha256", sha256Hex(altWitness.toByteArray()))
+                put("sourceSha256", buildJsonObject { put("model", source) })
+            })
+        }
+        retain(store, altPoint)
+        val betterJob = retain(store, point("8"))
+
+        val evidence = OptimumClaims.retained(store, claimCase)
+        assertEquals(3, evidence.points.size)
+        assertEquals(firstJob, evidence.points.first().job)
+        // All points from identical scopeJson rows share one Scope instance.
+        assertTrue(evidence.points.all { it.scope === evidence.points.first().scope })
+
+        val claimJob = retain(store, claimCase)
+        val result = requireNotNull(OptimumClaims.assessment(OptimumClaims.qualify(store, store.plans.scoringCases(claimJob)).single().record))
+        assertEquals(OptimumAssessment.CONTRADICTED, result.state)
+        assertEquals(betterJob, result.evidenceJob)
+    }
+
+    @Test
+    fun `trend evidence cache replaces stale entries in place when stamp advances`() {
+        val store = Store(testDir("trend-evidence-cache").resolve("lab.db"))
+        val data = TrendData.of(store) as StoreTrendData
+        val claimJob = retain(store, point("10", proven = true))
+
+        val first = OptimumClaims.assessment(data.scoringCases(claimJob).single().record)
+        assertEquals(OptimumAssessment.NO_COUNTEREXAMPLE, first?.state)
+        assertEquals(1, data.cachedEvidenceCount)
+
+        // Finishing another job advances store.lastFinished() and must replace the cached entry rather than grow the LRU.
+        Thread.sleep(5)
+        val betterJob = retain(store, point("8"))
+        val second = OptimumClaims.assessment(data.scoringCases(claimJob).single().record)
+        assertEquals(OptimumAssessment.CONTRADICTED, second?.state)
+        assertEquals(betterJob, second?.evidenceJob)
+        assertEquals(1, data.cachedEvidenceCount)
+
+        // Advancing again keeps a single entry per problem.
+        Thread.sleep(5)
+        retain(store, point("9"))
+        data.scoringCases(claimJob)
+        assertEquals(1, data.cachedEvidenceCount)
+    }
+
     private fun retain(store: Store, case: CaseResult, name: String = "point"): Long {
         val id = store.create(name, "fixture", emptyList(), experiment = ExperimentSpec(name, emptyList()))
         store.plan(id, listOf(PlannedArm(Arm(case.arm, emptyMap()), "fixture")), listOf(case.problem),

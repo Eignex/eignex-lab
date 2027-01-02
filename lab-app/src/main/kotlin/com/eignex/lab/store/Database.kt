@@ -103,6 +103,7 @@ class Database(
         }
         val reader = borrowReader()
         var started = false
+        var healthy = false
         try {
             reader.createStatement().use { it.execute("BEGIN DEFERRED") }
             started = true
@@ -111,9 +112,14 @@ class Database(
         } finally {
             activeRead.remove()
             if (started) {
-                try { reader.createStatement().use { s -> s.execute("ROLLBACK") } } catch (_: Throwable) {}
+                try {
+                    reader.createStatement().use { s -> s.execute("ROLLBACK") }
+                    healthy = !reader.isClosed
+                } catch (_: Throwable) {
+                    healthy = false
+                }
             }
-            returnReader(reader)
+            if (healthy) returnReader(reader) else discardReader(reader)
         }
     }
 
@@ -134,15 +140,14 @@ class Database(
 
     private fun borrowReader(): Connection {
         readers.poll()?.let { return it }
-        synchronized(poolLock) {
-            check(!closed) { "database is closed" }
-            readers.poll()?.let { return it }
-            if (allReaders.size < readPoolSize) {
-                return openReader().also { allReaders += it }
-            }
-        }
         while (true) {
-            check(!closed) { "database is closed" }
+            synchronized(poolLock) {
+                check(!closed) { "database is closed" }
+                readers.poll()?.let { return it }
+                if (allReaders.size < readPoolSize) {
+                    return openReader().also { allReaders += it }
+                }
+            }
             val borrowed = readers.poll(100L, TimeUnit.MILLISECONDS) ?: continue
             if (closed) {
                 try { borrowed.close() } catch (_: Throwable) {}
@@ -154,12 +159,22 @@ class Database(
 
     private fun returnReader(reader: Connection) {
         if (closed) {
-            try { reader.close() } catch (_: Throwable) {}
+            discardReader(reader)
             return
         }
         if (!readers.offer(reader)) {
-            try { reader.close() } catch (_: Throwable) {}
+            discardReader(reader)
+            return
         }
+        if (closed && readers.remove(reader)) {
+            discardReader(reader)
+        }
+    }
+
+    /** Evict a reader whose transaction could not be cleanly rolled back, releasing its WAL snapshot and pool slot. */
+    private fun discardReader(reader: Connection) {
+        synchronized(poolLock) { allReaders.remove(reader) }
+        try { reader.close() } catch (_: Throwable) {}
     }
 
     private fun retryingBusy(action: () -> Unit) {

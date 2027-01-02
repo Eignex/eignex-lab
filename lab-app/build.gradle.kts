@@ -59,7 +59,8 @@ tasks.register<JavaExec>("devUi") {
 application {
     applicationName = "eignex-lab"
     mainClass.set("com.eignex.lab.cli.MainKt")
-    applicationDefaultJvmArgs = runtimeJvmArgs
+    // Fail fast on heap exhaustion so launchd/systemd restarts the service instead of leaving a degraded JVM.
+    applicationDefaultJvmArgs = runtimeJvmArgs + "-XX:+ExitOnOutOfMemoryError"
 }
 
 tasks.withType<Test>().configureEach {

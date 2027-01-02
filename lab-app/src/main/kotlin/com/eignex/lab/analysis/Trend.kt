@@ -141,33 +141,43 @@ interface TrendData {
     fun referencesChangedSince(stamp: Long): Map<ProblemKey, Long>
 
     companion object {
-        /** Problems whose checked points [of] keeps between runs; each is a handful of small points. */
-        private const val MAX_EVIDENCE = 1024
-
         /** The trend's data as [store] keeps it. */
-        fun of(store: Store): TrendData = object : TrendData {
-            // Every run of a schedule claims optima on the same problems; one retained-evidence read per problem serves
-            // them all until another run finishes or a source check changes, instead of a full scan per run.
-            // Only the compact checked points are kept: retained runs with their witnesses can be tens of megabytes each.
-            private val evidence = Lru<Triple<String, String, Long>, OptimumClaims.Evidence>(MAX_EVIDENCE)
-            override fun runs(series: String, limit: Int) = store.jobs(limit = limit, name = series, withCommands = false)
-            override fun arms(job: Long) = store.plans.arms(job)
-            override fun scoringCases(job: Long): List<CaseResult> {
-                val stamp = (store.lastFinished() ?: 0) + store.plans.checkRevision()
-                return OptimumClaims.qualify(store, store.plans.scoringCases(job)) { claim ->
-                    val key = claim.problem.referenceKey
-                    evidence.getOrPut(Triple(key.collection, key.problem, stamp)) { OptimumClaims.retained(store, claim) }
-                }
-            }
-            // A run's own cases and the lab's source checks. Evidence later jobs retain reaches stored points through
-            // their maximum age ([TrendCache.maxAgeMs]) instead of invalidating every point whenever any job finishes.
-            override fun caseRevision(job: Long) = store.plans.caseRevision(job) + store.plans.checkRevision()
-            override fun references(keys: Collection<ProblemKey>, sources: Map<ProblemKey, String?>) = store.references.matching(keys, sources = sources)
-            override fun features(keys: Collection<ProblemKey>) = store.references.features(keys)
-            override fun schedules() = store.schedules.all()
-            override fun referenceStamp() = store.references.stamp()
-            override fun referencesChangedSince(stamp: Long) = store.references.changedSince(stamp)
+        fun of(store: Store): TrendData = StoreTrendData(store)
+    }
+}
+
+internal class StoreTrendData(private val store: Store) : TrendData {
+    // Every run of a schedule claims optima on the same problems; one retained-evidence read per problem serves
+    // them all until another run finishes or a source check changes, instead of a full scan per run.
+    // Keyed by problem with the stamp stored in the value so advancing the stamp replaces the stale entry
+    // in-place instead of filling the LRU with duplicate historical snapshots of the same problems.
+    // Only the compact checked points are kept: retained runs with their witnesses can be tens of megabytes each.
+    private val evidence = Lru<ProblemKey, Pair<Long, OptimumClaims.Evidence>>(MAX_EVIDENCE)
+
+    internal val cachedEvidenceCount: Int get() = evidence.size
+
+    override fun runs(series: String, limit: Int) = store.jobs(limit = limit, name = series, withCommands = false)
+    override fun arms(job: Long) = store.plans.arms(job)
+    override fun scoringCases(job: Long): List<CaseResult> {
+        val stamp = (store.lastFinished() ?: 0) + store.plans.checkRevision()
+        return OptimumClaims.qualify(store, store.plans.scoringCases(job)) { claim ->
+            val key = claim.problem.referenceKey
+            evidence[key]?.takeIf { it.first == stamp }?.second
+                ?: OptimumClaims.retained(store, claim).also { evidence[key] = stamp to it }
         }
+    }
+    // A run's own cases and the lab's source checks. Evidence later jobs retain reaches stored points through
+    // their maximum age ([TrendCache.maxAgeMs]) instead of invalidating every point whenever any job finishes.
+    override fun caseRevision(job: Long) = store.plans.caseRevision(job) + store.plans.checkRevision()
+    override fun references(keys: Collection<ProblemKey>, sources: Map<ProblemKey, String?>) = store.references.matching(keys, sources = sources)
+    override fun features(keys: Collection<ProblemKey>) = store.references.features(keys)
+    override fun schedules() = store.schedules.all()
+    override fun referenceStamp() = store.references.stamp()
+    override fun referencesChangedSince(stamp: Long) = store.references.changedSince(stamp)
+
+    private companion object {
+        /** Problems whose checked points [StoreTrendData] keeps between runs; each is a handful of small points. */
+        private const val MAX_EVIDENCE = 1024
     }
 }
 

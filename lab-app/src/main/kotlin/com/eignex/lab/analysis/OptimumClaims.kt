@@ -53,10 +53,10 @@ object OptimumClaims {
     class Evidence internal constructor(internal val points: List<Point>)
 
     /** [runs] of [claim]'s problem reduced to their checked points; the witnesses are verified here and then dropped. */
-    fun evidence(claim: CaseResult, runs: List<ProblemRun>): Evidence = Evidence(points(runs.map { run ->
+    fun evidence(claim: CaseResult, runs: List<ProblemRun>): Evidence = Evidence(compact(points(runs.map { run ->
         claim.copy(index = run.case, status = run.status, record = run.record, arm = run.arm,
             seed = run.seed, repeat = run.repeat, origin = CaseOrigin(run.job, null))
-    }))
+    })))
 
     private fun points(cases: List<CaseResult>): List<Point> = cases.filter { it.status == Status.DONE }.mapNotNull(::point)
 
@@ -144,11 +144,33 @@ object OptimumClaims {
                 )
             }
         }
-        Evidence(rows.mapNotNull { row ->
-            val scope = runCatching { json.decodeFromString(Scope.serializer(), row.scopeJson) }.getOrNull()
-            val objective = Q.parse(row.objective)
-            if (scope != null && objective != null) Point(scope, objective, row.witnessSha256, row.checkerPolicy, row.jobId, row.caseIdx) else null
-        }.filter(::isAcceptedPolicy))
+        val scopes = HashMap<String, Scope?>()
+        val objectives = HashMap<String, Q?>()
+        val policies = HashMap<String, String>()
+        val parsed = rows.mapNotNull { row ->
+            val scope = scopes.getOrPut(row.scopeJson) {
+                runCatching { json.decodeFromString(Scope.serializer(), row.scopeJson) }.getOrNull()
+            } ?: return@mapNotNull null
+            val objective = objectives.getOrPut(row.objective) { Q.parse(row.objective) } ?: return@mapNotNull null
+            val policy = policies.getOrPut(row.checkerPolicy) { row.checkerPolicy }
+            Point(scope, objective, row.witnessSha256, policy, row.jobId, row.caseIdx)
+        }.filter(::isAcceptedPolicy)
+        Evidence(compact(parsed))
+    }
+
+    /** Keep one representative per distinct `(scope, witness, objective)` in first-seen order and share equal [Scope] instances. */
+    private fun compact(points: List<Point>): List<Point> {
+        if (points.size <= 1) return points
+        val scopes = HashMap<Scope, Scope>()
+        val seen = HashSet<Triple<Scope, String, Q>>()
+        return buildList {
+            for (point in points) {
+                val scope = scopes.getOrPut(point.scope) { point.scope }
+                if (seen.add(Triple(scope, point.witness, point.objective))) {
+                    add(if (scope === point.scope) point else point.copy(scope = scope))
+                }
+            }
+        }
     }
 
     private val XCSP3_INTEGER_SEMANTICS = sha256Hex("xcsp3-integer-source-v1")
